@@ -137,6 +137,37 @@ export class Broker {
     );
   }
 
+  hasReviewObservation(task: Task, handle: ReviewHandle) {
+    return (
+      prRef(task).provider === 'github' &&
+      !!this.store.setting(this.reviewObservationKey(task, handle))
+    );
+  }
+
+  async readCurrentReview(
+    task: Task,
+    handle: ReviewHandle,
+    previous?: ReviewSnapshot,
+    provider = this.provider(prRef(task)),
+  ) {
+    if (!this.hasReviewObservation(task, handle)) return provider.getReview(prRef(task), handle);
+    const snapshot = await this.readReviewObservation(task, handle, previous, provider);
+    assertReviewNotDismissed(snapshot);
+    return snapshot;
+  }
+
+  private async confirmReviewAccount(
+    task: Task,
+    handle: ReviewHandle,
+    provider = this.provider(prRef(task)),
+  ) {
+    if ((await provider.reviewAccount?.()) !== handle.authorId)
+      throw new AppError(
+        'draft_changed',
+        'Reconnect the original GitHub account to use this review.',
+      );
+  }
+
   async readReviewObservation(
     task: Task,
     handle: ReviewHandle,
@@ -190,8 +221,30 @@ export class Broker {
         if (previous?.dismissed) assertReviewNotDismissed(previous);
       }
       const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
-      assertConsistentReview(previous, snapshot, placeholder);
-      assertConsistentReview(current?.snapshot, snapshot, placeholder);
+      // A fulfilled removal is durable before the cached snapshot or decision is updated.
+      const removed = new Set(
+        this.store.db
+          .prepare(
+            "SELECT id AS operation, json_extract(result, '$.id') AS comment FROM operations WHERE task_id=? AND status='done' AND id GLOB ?",
+          )
+          .all(task.id, handle.marker + ':*:remove_comment:*')
+          .filter(
+            (row) =>
+              String(row.operation)
+                .slice(handle.marker.length + 1)
+                .split(':')[1] === 'remove_comment',
+          )
+          .map((row) => row.comment),
+      );
+      for (const prior of [previous, current?.snapshot])
+        assertConsistentReview(
+          prior && {
+            ...prior,
+            comments: prior.comments.filter((comment) => !removed.has(comment.id)),
+          },
+          snapshot,
+          placeholder,
+        );
       if (current?.version !== observed?.version)
         throw new GitHubRetryError(
           'github_read_unavailable',
@@ -417,88 +470,96 @@ export class Broker {
     if (job.role === 'author' && !['read_review', 'record_decision'].includes(tool))
       throw new AppError('role_forbidden', 'Only the reviewer can edit review comments', 403);
     const provider = this.provider(prRef(task));
-    const handle =
-      task.review ?? (tool === 'read_review' ? task.conflictFeedbackReview : undefined);
+    const ref = prRef(task);
+    const readOnly = tool === 'read_review';
+    if (readOnly) schemas.read_review.parse(input);
+    const ciSource =
+      readOnly &&
+      job.kind === 'fix' &&
+      job.role === 'author' &&
+      sameRevision(task.ciRepairRevision, task.revision) &&
+      !(task.reviewAdmission && task.snapshot?.status === 'published') &&
+      task.previousPublishedReview?.id !== task.review?.id &&
+      task.previousPublishedReview?.revision.head === task.revision?.head
+        ? task.previousPublishedReview
+        : undefined;
+    const handle = ciSource ?? task.review ?? (readOnly ? task.conflictFeedbackReview : undefined);
     if (!handle) throw new AppError('review_missing', 'No native review is attached to this task');
-    if (tool === 'read_review') {
-      schemas.read_review.parse(input);
-      const ref = prRef(task);
-      const original =
-        ref.provider === 'github' &&
-        handle.authorId &&
-        (task.reviewAdmission === handle.id ||
-          task.conflictFeedbackReview?.id === handle.id ||
-          (job.kind === 'review' && this.store.setting(this.reviewObservationKey(task, handle))));
-      let snapshot: ReviewSnapshot;
-      if (original) {
-        const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-        const pr = await provider.getPR(ref);
-        if (
-          !sameReviewTarget(task.pr, pr) ||
-          !sameRevision(task.revision, pr) ||
-          pr.state !== 'open' ||
-          pr.draft ||
-          (await provider.reviewAccount?.()) !== handle.authorId ||
-          (!sameRevision(handle.revision, pr) &&
-            !(
-              handle.revision.head === pr.head &&
-              handle.revision.base !== pr.base &&
-              (await provider.targetAdvanced?.(ref, handle.revision.base, pr.base))
-            ))
-        )
-          throw new AppError(
-            'draft_changed',
-            'The original GitHub review no longer applies to this task.',
-          );
-        snapshot = await this.readReviewObservation(
-          task,
-          handle,
-          task.review?.id === handle.id ? task.snapshot : task.feedback,
-          provider,
+    const original =
+      ref.provider === 'github' &&
+      handle.authorId &&
+      (task.reviewAdmission === handle.id ||
+        task.conflictFeedbackReview?.id === handle.id ||
+        ciSource?.id === handle.id ||
+        this.hasReviewObservation(task, handle));
+    let snapshot: ReviewSnapshot;
+    if (original) {
+      const pr = await provider.getPR(ref);
+      if (
+        !sameReviewTarget(task.pr, pr) ||
+        !sameRevision(task.revision, pr) ||
+        pr.state !== 'open' ||
+        pr.draft ||
+        (!sameRevision(handle.revision, pr) &&
+          !(
+            handle.revision.head === pr.head &&
+            handle.revision.base !== pr.base &&
+            (await provider.targetAdvanced?.(ref, handle.revision.base, pr.base))
+          ))
+      )
+        throw new AppError(
+          'draft_changed',
+          'The original GitHub review no longer applies to this task.',
         );
-        assertReviewNotDismissed(snapshot);
-        const latest = await provider.getPR(ref);
-        const currentTask = this.store.getTask(task.id);
-        const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      await this.confirmReviewAccount(task, handle, provider);
+      snapshot = await this.readReviewObservation(
+        task,
+        handle,
+        task.review?.id === handle.id ? task.snapshot : task.feedback,
+        provider,
+      );
+      assertReviewNotDismissed(snapshot);
+      const latest = await provider.getPR(ref);
+      await this.confirmReviewAccount(task, handle);
+      const currentTask = this.store.getTask(task.id);
+      const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        !sameReviewTarget(pr, latest) ||
+        !sameRevision(pr, latest) ||
+        latest.state !== 'open' ||
+        latest.draft ||
+        currentTask.generation !== job.generation ||
+        currentTask.state === 'paused' ||
+        currentGroup?.generation !== job.groupGeneration ||
+        currentGroup?.daddyState === 'paused' ||
+        currentGroup?.daddyState === 'archived' ||
+        currentGroup?.deletedAt ||
+        currentGroup?.deletion
+      )
+        throw new AppError(
+          'draft_changed',
+          'The original GitHub review no longer applies to this task.',
+        );
+    } else {
+      snapshot = await provider.getReview(ref, handle);
+      if (!readOnly) {
+        const current = await provider.getPR(ref);
         if (
-          !sameReviewTarget(pr, latest) ||
-          !sameRevision(pr, latest) ||
-          latest.state !== pr.state ||
-          latest.draft ||
-          currentTask.generation !== job.generation ||
-          currentTask.state === 'paused' ||
-          currentGroup?.generation !== group?.generation ||
-          currentGroup?.generation !== job.groupGeneration ||
-          currentGroup?.daddyState === 'paused' ||
-          currentGroup?.daddyState === 'archived' ||
-          currentGroup?.deletedAt ||
-          currentGroup?.deletion ||
-          (await this.provider(ref).reviewAccount?.()) !== handle.authorId
+          current.state !== 'open' ||
+          !sameRevision(current, task.revision) ||
+          this.store.getTask(task.id).generation !== job.generation
         )
           throw new AppError(
-            'draft_changed',
-            'The original GitHub review no longer applies to this task.',
+            'stale_revision',
+            'The PR changed during this run; start a new review before editing comments',
           );
-      } else {
-        snapshot = await provider.getReview(ref, handle);
       }
+    }
+    if (readOnly) {
       if (job.role === 'author' && snapshot.status !== 'published')
         throw new AppError('draft_private', 'Draft feedback has not been published', 403);
       return snapshot;
     }
-    if (!task.review)
-      throw new AppError('review_missing', 'No native review is attached to this task');
-    const snapshot = await provider.getReview(prRef(task), task.review);
-    const current = await provider.getPR(prRef(task));
-    if (
-      current.state !== 'open' ||
-      !sameRevision(current, task.revision) ||
-      this.store.getTask(task.id).generation !== job.generation
-    )
-      throw new AppError(
-        'stale_revision',
-        'The PR changed during this run; start a new review before editing comments',
-      );
     if (tool === 'record_decision') {
       const data = schemas.record_decision.parse(input);
       if (job.role === 'author' && !['disputed', 'accepted'].includes(data.outcome))
@@ -511,11 +572,11 @@ export class Broker {
     }
     assertDraft(snapshot);
     const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
-    const key = `${task.review.marker}:${job.id}:${tool}:${callId}:${hash}`;
-    const refresh = () => provider.getReview(prRef(task), task.review!);
+    const key = `${handle.marker}:${job.id}:${tool}:${callId}:${hash}`;
+    const refresh = () => provider.getReview(prRef(task), handle);
     if (tool === 'add_comment') {
       const data = schemas.add_comment.parse(input),
-        marker = `${task.review.marker}:comment:${data.key}`;
+        marker = `${handle.marker}:comment:${data.key}`;
       if (
         data.path &&
         (!data.line || data.path.startsWith('/') || data.path.split('/').includes('..'))
@@ -544,7 +605,7 @@ export class Broker {
           .prepare(
             "SELECT 1 FROM operations WHERE task_id=? AND id GLOB ? AND status='done' LIMIT 1",
           )
-          .get(task.id, `${task.review.marker}:${job.id}:set_summary:*`);
+          .get(task.id, `${handle.marker}:${job.id}:set_summary:*`);
         if (!priorWrite && !diagnosis)
           throw new AppError(
             'review_strategy_needed',
@@ -565,7 +626,7 @@ export class Broker {
         task.id,
         marker,
         data,
-        () => provider.createComment(prRef(task), task.review!, data.body, marker, location),
+        () => provider.createComment(prRef(task), handle, data.body, marker, location),
         async () => {
           const found = (await refresh()).comments.find((c) => c.body.includes(tag(marker)));
           return found ? { found: true, value: found } : { found: false };
@@ -583,9 +644,7 @@ export class Broker {
         key,
         data,
         async () =>
-          old.body === next
-            ? old
-            : provider.updateComment(prRef(task), task.review!, data.id, next, old),
+          old.body === next ? old : provider.updateComment(prRef(task), handle, data.id, next, old),
         async () => {
           const found = (await refresh()).comments.find((c) => c.id === data.id && c.body === next);
           return found ? { found: true, value: found } : { found: false };
@@ -602,7 +661,7 @@ export class Broker {
         key,
         data,
         async () => {
-          await provider.deleteComment(prRef(task), task.review!, data.id, old);
+          await provider.deleteComment(prRef(task), handle, data.id, old);
           return { id: data.id };
         },
         async () => ({
@@ -612,7 +671,7 @@ export class Broker {
       );
       // A confirmed removal through this tool is evidence that the ID may disappear.
       this.store.transaction(() => {
-        const observationKey = this.reviewObservationKey(task, task.review!);
+        const observationKey = this.reviewObservationKey(task, handle);
         const observed = this.store.setting<{ snapshot: ReviewSnapshot; version: number }>(
           observationKey,
         );
@@ -621,11 +680,7 @@ export class Broker {
           this.store.setSetting(observationKey, { ...observed, version: observed.version + 1 });
         }
         const current = this.store.getTask(task.id);
-        if (
-          observed &&
-          current.review?.id === task.review?.id &&
-          current.snapshot?.status === 'draft'
-        ) {
+        if (observed && current.review?.id === handle.id && current.snapshot?.status === 'draft') {
           current.snapshot.comments = current.snapshot.comments.filter((c) => c.id !== data.id);
           this.store.saveTask(current);
         }
@@ -645,12 +700,12 @@ export class Broker {
       key,
       data,
       async () => {
-        await provider.updateSummary(prRef(task), task.review!, data.body);
+        await provider.updateSummary(prRef(task), handle, data.body);
         return null;
       },
       async () => {
         const s = await refresh();
-        return s.body === `${data.body}\n\n${tag(task.review!.marker)}`
+        return s.body === `${data.body}\n\n${tag(handle.marker)}`
           ? { found: true, value: null }
           : { found: false };
       },
@@ -709,11 +764,13 @@ export class Broker {
     if (!task.review) throw new AppError('review_missing', 'No review to publish');
     const ref = prRef(task),
       handle = task.review;
+    const original = this.hasReviewObservation(task, handle);
     const key = handle.marker + ':publish';
     const read = async () => {
       const pr = await provider.getPR(ref);
       if (
         !sameOpenTarget(task.pr, pr) ||
+        (original && (!sameReviewTarget(task.pr, pr) || pr.draft)) ||
         pr.head !== handle.revision.head ||
         (!verifyFindings && !sameRevision(pr, handle.revision))
       )
@@ -721,8 +778,24 @@ export class Broker {
           'stale_revision',
           'PR revision changed. This review cannot release feedback for the new revision.',
         );
-      const draft = await provider.getReview(ref, handle);
+      if (original) await this.confirmReviewAccount(task, handle, provider);
+      const draft = await this.readCurrentReview(task, handle, task.snapshot, provider);
       if (verifyFindings) await verifyFindings(pr, draft);
+      if (original) {
+        const fresh = await provider.getPR(ref);
+        await this.confirmReviewAccount(task, handle);
+        if (
+          !sameOpenTarget(pr, fresh) ||
+          !sameReviewTarget(pr, fresh) ||
+          !sameRevision(pr, fresh) ||
+          fresh.draft ||
+          this.store.getTask(task.id).generation !== task.generation
+        )
+          throw new AppError(
+            'draft_changed',
+            'The original GitHub review no longer applies to this task.',
+          );
+      }
       return draft;
     };
     const draft = await read();
@@ -793,6 +866,6 @@ export class Broker {
         return { found: true, value: await send() };
       },
     );
-    return provider.getReview(prRef(task), task.review);
+    return this.readCurrentReview(task, handle, task.snapshot, provider);
   }
 }

@@ -384,6 +384,8 @@ export interface Task {
   /** The published review to reread before starting a conflict repair. */
   conflictFeedbackReview?: ReviewHandle;
   previousPublishedReview?: ReviewHandle;
+  earlierPublishedReviews?: ReviewHandle[];
+  earlierPublishedFeedback?: ReviewSnapshot[];
   createdAt: string;
   updatedAt: string;
 }

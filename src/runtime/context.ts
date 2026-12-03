@@ -123,6 +123,8 @@ export function buildContext(
       ? {
           nativeReview: task.snapshot,
           previousPublishedFeedback: task.feedback,
+          earlierPublishedFeedback:
+            job.kind === 'verify_merge' ? task.earlierPublishedFeedback : undefined,
         }
       : {
           publishedFeedback:

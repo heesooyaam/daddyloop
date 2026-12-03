@@ -765,15 +765,16 @@ export class Worker {
         const ref = prRef(task);
         const provider = this.engine.provider(ref);
         const handle = repairingConflict ? conflictReview : task.review;
+        const original = handle && this.engine.broker.hasReviewObservation(task, handle);
         const actual =
           handle &&
           (repairingConflict && ref.provider === 'github' && handle.authorId
             ? await this.engine.broker.readReviewObservation(task, handle, task.feedback, provider)
-            : await provider.getReview(ref, handle));
+            : await this.engine.broker.readCurrentReview(task, handle, task.snapshot, provider));
         if (actual) assertReviewNotDismissed(actual);
         const freshPR = await provider.getPR(ref);
         if (
-          repairingConflict &&
+          (repairingConflict || original) &&
           handle?.authorId &&
           ref.provider === 'github' &&
           provider.reviewAccount &&
@@ -894,6 +895,7 @@ export class Worker {
         task = current;
         if (publication.snapshot) task.snapshot = publication.snapshot;
         if (publication.previous) task.feedback = publication.previous;
+        task.earlierPublishedFeedback = publication.earlier;
         store.saveTask(task);
       }
       let agentCwd = cwd;
