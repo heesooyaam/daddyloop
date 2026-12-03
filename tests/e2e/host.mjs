@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, chmodSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { resolve, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import https from 'node:https';
 import http from 'node:http';
 import { buildApp } from '../../dist/server/server/app.js';
@@ -21,6 +22,13 @@ const [dataDir = '.daddyloop/e2e', httpPort = '0', httpsPort = '0'] = process.ar
 const dir = resolve(dataDir);
 const host = '127.0.0.1';
 mkdirSync(dir, { recursive: true, mode: 0o700 });
+// Keep a separate SQLite lock while the fixture can write. The OS releases it on process exit.
+const runLock = new DatabaseSync(join(dir, 'run-lock.sqlite'), { timeout: 0 });
+try {
+  runLock.exec('BEGIN IMMEDIATE');
+} catch (cause) {
+  throw new Error(`Cannot lock browser test data directory ${dir}`, { cause });
+}
 const key = join(dir, 'test-key.pem'),
   cert = join(dir, 'test-cert.pem');
 execFileSync(
@@ -317,6 +325,7 @@ async function stop() {
   await new Promise((resolve) => proxy.close(resolve));
   await app.close();
   store.close();
+  runLock.close();
   process.exit(0);
 }
 process.on('SIGTERM', () => void stop());
