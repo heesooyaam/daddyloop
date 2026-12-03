@@ -653,8 +653,8 @@ export class Engine {
       const mergedDuringRetry =
         sameRevision(task.ciRepairRevision, task.revision) &&
         pr.state === 'merged' &&
-        task.mergeVerificationRequest?.kind === 'retry' &&
-        !!task.reviewAdmission &&
+        ((task.mergeVerificationRequest?.kind === 'retry' && !!task.reviewAdmission) ||
+          (task.draftStart?.retry && !!task.draftStart.previousPublishedReview)) &&
         task.revision?.head === pr.head &&
         sameReviewTarget(task.pr, pr);
       if (
@@ -1154,6 +1154,13 @@ export class Engine {
             task.pr = previous.pr;
             task.feedback = previous.snapshot;
           }
+          if ((await this.provider(ref).reviewAccount?.()) !== owner)
+            throw new AppError('draft_changed', draftInspectionRequired);
+          if (
+            !this.currentReviewStart(task) ||
+            (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
+          )
+            return false;
           delete task.reviewAdmission;
           this.store.saveTask(task);
           return true;
@@ -2173,13 +2180,25 @@ export class Engine {
     return { snapshot: native, pr };
   }
 
-  async readPreviousPublication(task: Task, pr: PullRequest) {
+  async readPreviousPublication(task: Task, pr: PullRequest, allowMerge = false) {
     const handle = task.previousPublishedReview;
     if (!handle || handle.id === task.review?.id) return;
     // A verified submission changes the head. Its historical feedback remains context,
     // and only the publication on the pinned head is applicable as a live review.
     if (handle.revision.head !== pr.head) return;
-    return this.readOriginalPublication(task, pr, handle, task.feedback);
+    return this.readOriginalPublication(task, pr, handle, task.feedback, undefined, allowMerge);
+  }
+
+  async readMergePublications(task: Task, pr: PullRequest) {
+    const current = this.heldMergeReviewId(task)
+      ? await this.readHeldPublication(task, pr)
+      : undefined;
+    const previous = await this.readPreviousPublication(task, current?.pr ?? pr);
+    return {
+      pr: previous?.pr ?? current?.pr ?? pr,
+      snapshot: current?.snapshot,
+      previous: previous?.snapshot,
+    };
   }
 
   private restoreDraftPublication(task: Task) {
@@ -2851,7 +2870,10 @@ export class Engine {
     let task = this.store.getTask(id);
     if (task.state === 'paused' || isTicket(task) || this.reviewWaitingForResources(task))
       return task;
-    if (this.heldMergeReviewId(task)) {
+    if (
+      this.heldMergeReviewId(task) ||
+      (task.mergeVerificationActive && task.previousPublishedReview)
+    ) {
       if (task.state === 'awaiting_checks' || task.state === 'awaiting_plan_approval') {
         const pr = await this.provider(prRef(task)).getPR(prRef(task));
         if (await this.confirmHeldMerge(task, pr)) await this.finish(task);
@@ -3201,7 +3223,10 @@ export class Engine {
             'merge_unconfirmed',
             'The completed verification belongs to a different merge',
           );
-        if (this.heldMergeReviewId(task)) {
+        if (
+          this.heldMergeReviewId(task) ||
+          (task.mergeVerificationActive && task.previousPublishedReview)
+        ) {
           if (!(await this.confirmHeldMerge(task, pr, true))) return this.store.getTask(task.id);
         } else {
           task.pr = pr;
@@ -3221,14 +3246,14 @@ export class Engine {
   private async confirmHeldMerge(task: Task, observed: PullRequest, allowPaused = false) {
     const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
     const checked = task.verifiedMerge;
-    let current: Awaited<ReturnType<Engine['readHeldPublication']>> | undefined;
+    let current: Awaited<ReturnType<Engine['readMergePublications']>> | undefined;
     try {
       if (
         observed.state === 'merged' &&
         sameRevision(checked, observed) &&
         checked?.mergeCommit === observed.mergeCommit
       )
-        current = await this.readHeldPublication(task, observed);
+        current = await this.readMergePublications(task, observed);
     } catch (error) {
       if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
     }
@@ -3239,7 +3264,10 @@ export class Engine {
       return false;
     if (
       !current ||
-      !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(current.snapshot)))
+      (current.snapshot &&
+        !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(current.snapshot)))) ||
+      (current.previous &&
+        !isDeepStrictEqual(task.feedback, JSON.parse(JSON.stringify(current.previous))))
     ) {
       task.verifiedMerge = undefined;
       task.approvedAt = undefined;
@@ -4150,8 +4178,10 @@ export class Engine {
           pr.mergeCommit === task.pr?.mergeCommit &&
           result.checkedHead === pr.head;
         const publication =
-          sameMerge && this.heldMergeReviewId(task) && result.status === 'completed'
-            ? await this.readHeldPublication(task, pr)
+          sameMerge &&
+          (this.heldMergeReviewId(task) || task.previousPublishedReview) &&
+          result.status === 'completed'
+            ? await this.readMergePublications(task, pr)
             : undefined;
         if (publication) {
           const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
@@ -4168,8 +4198,10 @@ export class Engine {
             requestsHumanInput(result) ? job : undefined,
           );
         } else if (
-          publication &&
-          !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(publication.snapshot)))
+          (publication?.snapshot &&
+            !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(publication.snapshot)))) ||
+          (publication?.previous &&
+            !isDeepStrictEqual(task.feedback, JSON.parse(JSON.stringify(publication.previous))))
         ) {
           this.state(
             task,
@@ -4556,7 +4588,10 @@ export class Engine {
               current.mergeCommit !== task.verifiedMerge.mergeCommit))
         )
           throw new AppError('stale_plan', 'The plan changed after review');
-        if (this.heldMergeReviewId(task)) {
+        if (
+          this.heldMergeReviewId(task) ||
+          (task.mergeVerificationActive && task.previousPublishedReview)
+        ) {
           if (!(await this.confirmHeldMerge(task, current))) return task;
           task.approvedAt = now();
           await this.finish(task);
@@ -4589,7 +4624,11 @@ export class Engine {
             'stale_revision',
             'The PR changed; a waiver cannot apply to a new revision',
           );
-        if (this.heldMergeReviewId(task) && !(await this.confirmHeldMerge(task, current)))
+        if (
+          (this.heldMergeReviewId(task) ||
+            (task.mergeVerificationActive && task.previousPublishedReview)) &&
+          !(await this.confirmHeldMerge(task, current))
+        )
           return task;
         task.checksWaivedAt = now();
         this.store.event(id, 'checks.waived', {

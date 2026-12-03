@@ -1310,16 +1310,21 @@ it.each(['reviewer chat', 'CI worker'] as const)(
   },
 );
 
-it.each(['CI worker', 'reviewer chat', 'conflict repair'] as const)(
+it.each(['CI worker', 'reviewer chat', 'conflict repair', 'first reviewer'] as const)(
   'checks original publication applicability inside read_review for the %s',
   async (role) => {
     const f = await reviewFixture();
     try {
       if (role === 'conflict repair') f.enableAutoMerge();
-      await holdEarlyPublication(f);
+      if (role === 'first reviewer') {
+        await f.engine.review(f.task.id);
+        f.options.hidden = false;
+        f.due();
+        await f.engine.review(f.task.id);
+      } else await holdEarlyPublication(f);
       if (role === 'reviewer chat')
         await f.engine.chat(f.task.id, 'reviewer', 'Explain the original review');
-      else {
+      else if (role !== 'first reviewer') {
         if (role === 'CI worker') f.remote.checks = 'failing';
         else Object.assign(f.remote, { mergeConflict: true, mergeable: false });
         await f.engine.review(f.task.id, true);
@@ -1327,8 +1332,18 @@ it.each(['CI worker', 'reviewer chat', 'conflict repair'] as const)(
       const { worker, run } = reviewer(f);
       let checked = false;
       run.mockImplementationOnce(async (input) => {
+        if (role === 'first reviewer')
+          f.comments.push({ id: 456, body: 'Owner **note**', html_url: f.task.ref.url });
         expect(await input.onTool('read_review', {}, 'original')).toMatchObject({
-          status: 'published',
+          status: role === 'first reviewer' ? 'draft' : 'published',
+          comments: [{ id: '456' }],
+        });
+        f.options.incompleteComments = true;
+        await expect(input.onTool('read_review', {}, 'partial')).rejects.toMatchObject({
+          code: 'github_read_unavailable',
+        });
+        f.options.incompleteComments = false;
+        expect(await input.onTool('read_review', {}, 'restored')).toMatchObject({
           comments: [{ id: '456' }],
         });
         const { targetBranch } = f.remote;
@@ -1413,6 +1428,228 @@ it.each([
         expect(f.writeAttempts).toEqual(['POST', 'POST']);
       } finally {
         await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['verify-merge', 'bound'],
+  ['retry', 'bound'],
+  ['verify-merge', 'unbound'],
+] as const)(
+  'requires fresh original findings with an accepted successor (%s, %s)',
+  async (route, binding) => {
+    const f = await reviewFixture();
+    try {
+      await holdEarlyPublication(f);
+      f.reviews[0].html_url = f.task.ref.url + '#pullrequestreview-123';
+      if (binding === 'unbound') {
+        const read = f.github.getReview.bind(f.github);
+        vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
+          const snapshot = await read(...args);
+          if (args[1].id === '124' && f.remote.state === 'open')
+            vi.mocked(f.github.getPR).mockRejectedValueOnce(
+              new AppError('provider_503', 'Control read failed'),
+            );
+          return snapshot;
+        });
+      }
+      await f.engine.review(f.task.id, true, 'Verify the owner checklist');
+      if (binding === 'bound')
+        expect(f.store.getTask(f.task.id)).toMatchObject({ review: { id: '124' } });
+      else expect(f.store.getTask(f.task.id).draftStart).toBeDefined();
+      f.restart();
+      if (binding === 'unbound') f.due();
+      Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+      f.comments[0].body = 'Updated **source finding**';
+      f.comments.push({ id: 789, body: 'Another **source finding**', html_url: f.task.ref.url });
+      const { worker, run } = reviewer(f);
+      run.mockResolvedValue({
+        status: 'completed',
+        checkedHead: f.remote.head,
+        summary: 'Only checked one comment',
+        verifiedCommentIds: ['456'],
+      });
+      try {
+        if (binding === 'bound') {
+          await worker.tick();
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+          expect(run).not.toHaveBeenCalled();
+        }
+        if (route === 'verify-merge') await f.engine.action(f.task.id, route);
+        else await f.engine.review(f.task.id, true);
+        await worker.tick();
+        await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+        expect(run.mock.calls[0][0].prompt).toContain('#pullrequestreview-123');
+        expect(run.mock.calls[0][0].prompt).toContain('Updated **source finding**');
+        expect(run.mock.calls[0][0].task.feedback?.comments).toMatchObject([
+          { id: '456' },
+          { id: '789' },
+        ]);
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id)).toMatchObject({
+            state: 'needs_input',
+            reason: expect.stringContaining('not verified all'),
+          }),
+        );
+        expect(f.writeAttempts).toEqual(['POST', 'POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['before successor', 'after refused successor'] as const)(
+  'passes fresh publication to the CI worker %s',
+  async (timing) => {
+    const f = await reviewFixture();
+    try {
+      await holdEarlyPublication(f);
+      if (timing === 'after refused successor') {
+        f.options.secondPostStatus = 422;
+        f.options.secondPostAccepted = false;
+        await expect(f.engine.review(f.task.id, true)).rejects.toMatchObject({
+          code: 'provider_422',
+        });
+      }
+      f.remote.checks = 'failing';
+      await f.engine.review(f.task.id, true, 'Owner **rollout**');
+      f.restart();
+      f.comments[0].body = 'Updated **source finding**';
+      f.comments.push({ id: 789, body: 'Another **source finding**', html_url: f.task.ref.url });
+      const { worker, run } = reviewer(f);
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+        const input = run.mock.calls[0][0];
+        expect(input.job.kind).toBe('fix');
+        expect(input.prompt).toContain('Owner **rollout**');
+        expect(input.prompt).toContain('Updated **source finding**');
+        expect(input.task.feedback?.comments).toMatchObject([{ id: '456' }, { id: '789' }]);
+        expect(f.posts).toHaveLength(timing === 'before successor' ? 1 : 2);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['review', 'same'],
+  ['review', 'during preparation'],
+  ['review', 'during read'],
+  ['conflict', 'same'],
+  ['conflict', 'during preparation'],
+  ['conflict', 'during read'],
+  ['CI', 'same'],
+  ['CI', 'during read'],
+] as const)('checks original account before launching %s (%s)', async (kind, timing) => {
+  const f = await reviewFixture();
+  try {
+    if (kind === 'review') {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+    } else {
+      if (kind === 'conflict') f.enableAutoMerge();
+      await holdEarlyPublication(f);
+      if (kind === 'conflict') Object.assign(f.remote, { mergeConflict: true, mergeable: false });
+      else f.remote.checks = 'failing';
+      await f.engine.review(f.task.id, true);
+    }
+    const { worker, run, prepare } = reviewer(f);
+    if (timing === 'during preparation')
+      prepare.mockImplementationOnce(async () => {
+        f.options.owner = 77;
+        return '/tmp';
+      });
+    if (timing === 'during read') {
+      const read = f.github.getReview.bind(f.github);
+      vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...args) => {
+        const observation = await read(...args);
+        f.options.owner = 77;
+        return observation;
+      });
+    }
+    try {
+      await worker.tick();
+      if (timing === 'same') await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      else {
+        await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+        expect(run).not.toHaveBeenCalled();
+        const saved = f.store.getTask(f.task.id);
+        expect(saved.review?.id ?? saved.conflictFeedbackReview?.id).toBe('123');
+      }
+    } finally {
+      await worker.stop();
+    }
+  } finally {
+    f.close();
+  }
+});
+
+it.each(['full', 'incomplete'] as const)(
+  'keeps published findings at the conflict worker after a %s response',
+  async (response) => {
+    const f = await reviewFixture();
+    try {
+      f.enableAutoMerge();
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const review = reviewer(f);
+      review.run.mockImplementationOnce(async () => {
+        f.comments.push({ id: 456, body: 'Confirmed **finding**', html_url: f.task.ref.url });
+        return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+      });
+      try {
+        await review.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      f.reviews[0].state = 'COMMENTED';
+      Object.assign(f.remote, { mergeConflict: true, mergeable: false });
+      await f.engine.reconcile(f.task.id);
+      expect(f.store.getTask(f.task.id).feedback?.comments).toMatchObject([{ id: '456' }]);
+      f.restart();
+      const fix = reviewer(f);
+      if (response === 'incomplete')
+        fix.prepare.mockImplementationOnce(async () => {
+          f.options.incompleteComments = true;
+          return '/tmp';
+        });
+      try {
+        await fix.worker.tick();
+        if (response === 'incomplete') {
+          await vi.waitFor(() =>
+            expect(f.store.activeJobs(f.task.id)).toMatchObject([
+              { kind: 'fix', status: 'queued', notBefore: expect.any(String) },
+            ]),
+          );
+          expect(fix.run).not.toHaveBeenCalled();
+          expect(f.store.getTask(f.task.id).feedback?.comments).toMatchObject([{ id: '456' }]);
+          const [job] = f.store.activeJobs(f.task.id);
+          f.store.saveJob({ ...job, notBefore: undefined });
+          f.options.incompleteComments = false;
+          await fix.worker.tick();
+        }
+        await vi.waitFor(() => expect(fix.run).toHaveBeenCalledTimes(1));
+        expect(fix.run.mock.calls[0][0].prompt).toContain('Confirmed **finding**');
+      } finally {
+        await fix.worker.stop();
       }
     } finally {
       f.close();

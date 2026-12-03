@@ -113,14 +113,9 @@ export class Broker {
     return review;
   }
 
-  async readReviewObservation(
-    task: Task,
-    handle: ReviewHandle,
-    previous?: ReviewSnapshot,
-    provider = this.provider(prRef(task)),
-  ) {
+  private reviewObservationKey(task: Task, handle: ReviewHandle) {
     const ref = prRef(task);
-    const key =
+    return (
       'review.observation:' +
       JSON.stringify([
         task.id,
@@ -135,7 +130,18 @@ export class Broker {
         handle.revision.base,
         handle.revision.start,
         handle.revision.revisionId,
-      ]);
+      ])
+    );
+  }
+
+  async readReviewObservation(
+    task: Task,
+    handle: ReviewHandle,
+    previous?: ReviewSnapshot,
+    provider = this.provider(prRef(task)),
+  ) {
+    const ref = prRef(task);
+    const key = this.reviewObservationKey(task, handle);
     const attachment = (current: Task) =>
       JSON.stringify([
         current.generation,
@@ -170,14 +176,19 @@ export class Broker {
       )
         throw new AppError('stale_task', 'The task changed while reading the original review');
       const current = this.store.setting<typeof observed>(key);
-      const known = current?.snapshot ?? previous;
+      const known = previous?.status === 'published' ? previous : (current?.snapshot ?? previous);
       if (
         snapshot.authorId &&
         (snapshot.authorId !== handle.authorId || !sameRevision(snapshot.revision, handle.revision))
       )
         throw new AppError('draft_changed', 'The original GitHub review changed owner or commit.');
-      if (known?.dismissed && !snapshot.dismissed) assertReviewNotDismissed(known);
-      assertConsistentReview(known, snapshot, 'Review in progress.\n\n' + tag(handle.marker));
+      if (!snapshot.dismissed) {
+        if (current?.snapshot.dismissed) assertReviewNotDismissed(current.snapshot);
+        if (previous?.dismissed) assertReviewNotDismissed(previous);
+      }
+      const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
+      assertConsistentReview(previous, snapshot, placeholder);
+      assertConsistentReview(current?.snapshot, snapshot, placeholder);
       if (current?.version !== observed?.version)
         throw new GitHubRetryError(
           'github_read_unavailable',
@@ -412,7 +423,9 @@ export class Broker {
       const original =
         ref.provider === 'github' &&
         handle.authorId &&
-        (task.reviewAdmission === handle.id || task.conflictFeedbackReview?.id === handle.id);
+        (task.reviewAdmission === handle.id ||
+          task.conflictFeedbackReview?.id === handle.id ||
+          (job.kind === 'review' && this.store.setting(this.reviewObservationKey(task, handle))));
       let snapshot: ReviewSnapshot;
       if (original) {
         const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
@@ -594,6 +607,26 @@ export class Broker {
           value: { id: data.id },
         }),
       );
+      // A confirmed removal through this tool is evidence that the ID may disappear.
+      this.store.transaction(() => {
+        const observationKey = this.reviewObservationKey(task, task.review!);
+        const observed = this.store.setting<{ snapshot: ReviewSnapshot; version: number }>(
+          observationKey,
+        );
+        if (observed?.snapshot.status === 'draft') {
+          observed.snapshot.comments = observed.snapshot.comments.filter((c) => c.id !== data.id);
+          this.store.setSetting(observationKey, { ...observed, version: observed.version + 1 });
+        }
+        const current = this.store.getTask(task.id);
+        if (
+          observed &&
+          current.review?.id === task.review?.id &&
+          current.snapshot?.status === 'draft'
+        ) {
+          current.snapshot.comments = current.snapshot.comments.filter((c) => c.id !== data.id);
+          this.store.saveTask(current);
+        }
+      });
       this.store.decision(task, {
         commentId: data.id,
         outcome: data.outcome,

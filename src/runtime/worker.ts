@@ -756,6 +756,17 @@ export class Worker {
         if (actual) assertReviewNotDismissed(actual);
         const freshPR = await provider.getPR(ref);
         if (
+          repairingConflict &&
+          handle?.authorId &&
+          ref.provider === 'github' &&
+          provider.reviewAccount &&
+          (await this.engine.provider(ref).reviewAccount?.()) !== handle.authorId
+        )
+          throw new AppError(
+            'draft_owner_changed',
+            'Reconnect the original GitHub account to use the preserved review.',
+          );
+        if (
           (!repairingConflict && !handle) ||
           (handle &&
             (actual?.status !== 'published' ||
@@ -803,7 +814,7 @@ export class Worker {
         const publication =
           task.reviewAdmission && task.snapshot?.status === 'published'
             ? await this.engine.readHeldPublication(task, observed, undefined, true)
-            : undefined;
+            : await this.engine.readPreviousPublication(task, observed, true);
         const pr = publication?.pr ?? observed;
         const current = store.getTask(job.taskId);
         if (current.generation !== job.generation || abort.signal.aborted)
@@ -822,7 +833,8 @@ export class Worker {
         task = current;
         task.pr = pr;
         if (publication) {
-          task.snapshot = publication.snapshot;
+          if (task.reviewAdmission && task.review?.id === task.reviewAdmission)
+            task.snapshot = publication.snapshot;
           task.feedback = publication.snapshot;
         }
         store.saveTask(task);
@@ -841,8 +853,12 @@ export class Worker {
         }
         task = store.getTask(job.taskId);
       }
-      if (job.kind === 'verify_merge' && this.engine.heldMergeReviewId(task) && startingPR) {
-        const publication = await this.engine.readHeldPublication(task, startingPR);
+      if (
+        job.kind === 'verify_merge' &&
+        (this.engine.heldMergeReviewId(task) || task.previousPublishedReview) &&
+        startingPR
+      ) {
+        const publication = await this.engine.readMergePublications(task, startingPR);
         const current = store.getTask(job.taskId);
         const currentGroup = current.groupId ? store.getGroup(current.groupId) : undefined;
         if (
@@ -859,7 +875,8 @@ export class Worker {
           return;
         }
         task = current;
-        task.snapshot = publication.snapshot;
+        if (publication.snapshot) task.snapshot = publication.snapshot;
+        if (publication.previous) task.feedback = publication.previous;
         store.saveTask(task);
       }
       let agentCwd = cwd;
