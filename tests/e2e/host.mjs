@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, chmodSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { resolve, join } from 'node:path';
 import https from 'node:https';
 import http from 'node:http';
@@ -16,7 +17,9 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { writeFileSync, existsSync } from 'node:fs';
 import { usageFixture } from './usage-fixture.mjs';
-const dir = resolve('.daddyloop/e2e');
+const [dataDir = '.daddyloop/e2e', httpPort = '0', httpsPort = '0'] = process.argv.slice(2);
+const dir = resolve(dataDir);
+const host = '127.0.0.1';
 mkdirSync(dir, { recursive: true, mode: 0o700 });
 const key = join(dir, 'test-key.pem'),
   cert = join(dir, 'test-cert.pem');
@@ -42,6 +45,38 @@ execFileSync(
   { stdio: 'ignore' },
 );
 chmodSync(key, 0o600);
+let upstreamPort;
+const proxy = https.createServer(
+  { key: readFileSync(key), cert: readFileSync(cert) },
+  (req, res) => {
+    if (upstreamPort === undefined) {
+      res.writeHead(503).end();
+      return;
+    }
+    const upstream = http.request(
+      {
+        hostname: host,
+        port: upstreamPort,
+        path: req.url,
+        method: req.method,
+        headers: req.headers,
+      },
+      (reply) => {
+        res.writeHead(reply.statusCode ?? 502, reply.headers);
+        reply.pipe(res);
+      },
+    );
+    upstream.on('error', () => {
+      res.writeHead(502);
+      res.end();
+    });
+    req.pipe(upstream);
+    res.on('close', () => upstream.destroy());
+  },
+);
+proxy.listen(Number(httpsPort), host);
+await once(proxy, 'listening');
+const publicOrigin = `https://${host}:${proxy.address().port}`;
 const fixtureProfiles = {
   worker: { engine: 'codex', model: 'gpt-5.6-sol', effort: 'max' },
   daddy: { engine: 'codex', model: 'gpt-6-astra', effort: 'max' },
@@ -268,36 +303,12 @@ const { app, worker } = await buildApp({
     ok: true,
     reasons: [],
   }),
-  config: configSchema.parse({ publicOrigin: 'https://localhost:4319', agents: fixtureProfiles }),
+  config: configSchema.parse({ publicOrigin, agents: fixtureProfiles }),
 });
 // The browser fixture keeps completed implementations local, with no native writes.
 worker.autoSubmit = undefined;
-await app.listen({ host: '127.0.0.1', port: 4318 });
-const proxy = https.createServer(
-  { key: readFileSync(key), cert: readFileSync(cert) },
-  (req, res) => {
-    const upstream = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: 4318,
-        path: req.url,
-        method: req.method,
-        headers: req.headers,
-      },
-      (reply) => {
-        res.writeHead(reply.statusCode ?? 502, reply.headers);
-        reply.pipe(res);
-      },
-    );
-    upstream.on('error', () => {
-      res.writeHead(502);
-      res.end();
-    });
-    req.pipe(upstream);
-    res.on('close', () => upstream.destroy());
-  },
-);
-await new Promise((resolve) => proxy.listen(4319, '127.0.0.1', resolve));
+const baseURL = await app.listen({ host, port: Number(httpPort) });
+upstreamPort = app.server.address().port;
 let stopping = false;
 async function stop() {
   if (stopping) return;
@@ -310,3 +321,8 @@ async function stop() {
 }
 process.on('SIGTERM', () => void stop());
 process.on('SIGINT', () => void stop());
+if (process.send) {
+  process.on('disconnect', () => void stop());
+  if (process.connected) process.send({ baseURL, publicOrigin });
+  else await stop();
+}
