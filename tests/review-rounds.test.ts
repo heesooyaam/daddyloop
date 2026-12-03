@@ -1,25 +1,36 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { Engine } from '../src/core/engine.js';
 import { Store } from '../src/core/store.js';
+import { prRef } from '../src/core/types.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { daddyFixture } from './daddy-fixture.js';
 
 const command = fileURLToPath(new URL('../scripts/review-rounds.mjs', import.meta.url));
 const runReport = (file: string, session: string) =>
   execFileSync(process.execPath, [command, file, session], { encoding: 'utf8', stdio: 'pipe' });
+// Closing a second descriptor in the writer process can release SQLite's POSIX locks.
+const readOpenDatabaseFile = (file: string) =>
+  execFileSync(process.execPath, [
+    '--eval',
+    'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))',
+    file,
+  ]);
 
 async function reviewFixture(engineName: 'codex' | 'claude') {
   const f = daddyFixture(true);
@@ -44,52 +55,67 @@ async function reviewFixture(engineName: 'codex' | 'claude') {
   return { ...f, task, file, report };
 }
 
-it('counts a recovered draft only once a review run starts', async () => {
-  const f = await reviewFixture('codex');
-  try {
-    const record = f.store.event.bind(f.store);
-    const interruption = vi.spyOn(f.store, 'event').mockImplementation((id, type, data, run) => {
-      if (type === 'operation.completed') throw new Error('Lost draft receipt event');
-      return record(id, type, data, run);
-    });
-    await expect(f.engine.review(f.task.id)).rejects.toThrow('Lost draft receipt event');
-    interruption.mockRestore();
-    const reopened = new Store(f.file);
+it.each([false, true])(
+  'counts a recovered draft only after start (base advanced: %s)',
+  async (advanceBase) => {
+    const f = await reviewFixture('codex');
     try {
-      const resumed = new Engine(reopened, () => new DemoProvider(reopened));
-      await resumed.review(f.task.id, true);
-    } finally {
-      reopened.close();
-    }
-    expect(f.store.events(f.task.id).some((event) => event.type === 'operation.completed')).toBe(
-      false,
-    );
-    expect(f.report().roundNumbers).toEqual([]);
-    const cancelled = f.store.claim()!;
-    f.store.saveJob({ ...cancelled, status: 'cancelled' });
-    expect(f.report().roundNumbers).toEqual([]);
-    await f.engine.review(f.task.id, true);
-    f.agentRuntime.run.mockImplementationOnce(async (input) => {
-      input.onSession('codex:thread', 'review-turn');
-      return { status: 'completed', checkedHead: input.task.revision!.head, summary: 'Reviewed' };
-    });
-    await f.worker.tick();
-    await vi.waitFor(() => expect(f.store.jobs(f.task.id).at(-1)?.status).toBe('completed'));
-    const job = f.store.jobs(f.task.id).at(-1)!;
-    expect(job.nativeReviewMarker).toBe(f.store.getTask(f.task.id).review?.marker);
-    expect(f.report()).toMatchObject({ roundNumbers: [1], fullReviews: 0 });
+      const ref = prRef(f.task);
+      const provider = new DemoProvider(f.store);
+      const record = f.store.event.bind(f.store);
+      const interruption = vi.spyOn(f.store, 'event').mockImplementation((id, type, data, run) => {
+        if (type === 'operation.completed') throw new Error('Lost draft receipt event');
+        return record(id, type, data, run);
+      });
+      await expect(f.engine.review(f.task.id)).rejects.toThrow('Lost draft receipt event');
+      interruption.mockRestore();
+      const before = f.store.getTask(f.task.id);
+      const draft = (await provider.findReview(ref, before.draftStart!.marker))!;
+      if (advanceBase) {
+        await provider.updateSummary(ref, draft, 'Review in progress.');
+        const pr = await provider.getPR(ref);
+        f.store.setSetting('demo-pr:1', { ...pr, base: 'c'.repeat(40), draft: false });
+      }
+      const reopened = new Store(f.file);
+      try {
+        const resumed = new Engine(reopened, () => new DemoProvider(reopened));
+        await resumed.review(f.task.id, true);
+      } finally {
+        reopened.close();
+      }
+      expect(f.store.events(f.task.id).some((event) => event.type === 'operation.completed')).toBe(
+        false,
+      );
+      const recovered = f.store.getTask(f.task.id);
+      expect(recovered.review).toMatchObject({ id: draft.id, marker: draft.marker });
+      expect(recovered.generation).toBe(before.generation + Number(advanceBase));
+      expect(f.report().roundNumbers).toEqual([]);
+      const cancelled = f.store.claim()!;
+      f.store.saveJob({ ...cancelled, status: 'cancelled', nativeReviewMarker: undefined });
+      expect(f.report().roundNumbers).toEqual([]);
+      await f.engine.review(f.task.id, true);
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        input.onSession('codex:thread', 'review-turn');
+        return { status: 'completed', checkedHead: input.task.revision!.head, summary: 'Reviewed' };
+      });
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.store.jobs(f.task.id).at(-1)?.status).toBe('completed'));
+      const job = f.store.jobs(f.task.id).at(-1)!;
+      expect(job.nativeReviewMarker).toBe(f.store.getTask(f.task.id).review?.marker);
+      expect(f.report()).toMatchObject({ roundNumbers: [1], fullReviews: 0 });
 
-    f.store.saveJob({ ...job, nativeReviewMarker: undefined });
-    expect(f.report().roundNumbers).toEqual([1]);
-    f.store.saveJob(job);
-    f.store.db
-      .prepare("DELETE FROM events WHERE task_id = ? AND type = 'operation.started'")
-      .run(f.task.id);
-    expect(f.report().roundNumbers).toEqual([1]);
-  } finally {
-    await f.close();
-  }
-});
+      f.store.saveJob({ ...job, nativeReviewMarker: undefined });
+      expect(f.report().roundNumbers).toEqual([1]);
+      f.store.saveJob(job);
+      f.store.db
+        .prepare("DELETE FROM events WHERE task_id = ? AND type = 'operation.started'")
+        .run(f.task.id);
+      expect(f.report().roundNumbers).toEqual([1]);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it.each([
   ['codex', 'review'],
@@ -175,13 +201,29 @@ it('reads a checkpointed snapshot without sidecars and sees committed rows in a 
         INSERT INTO review_groups VALUES ('session', '{}');
         PRAGMA wal_checkpoint(TRUNCATE);
       `);
-      const checkpointed = readFileSync(file);
+      const checkpointed = readOpenDatabaseFile(file);
       store.db.exec(`
         INSERT INTO tasks VALUES ('new', '{"groupId":"session","state":"implementing"}');
       `);
-      expect(readFileSync(file)).toEqual(checkpointed);
+      expect(readOpenDatabaseFile(file)).toEqual(checkpointed);
       expect(statSync(file + '-wal').size).toBeGreaterThan(0);
       expect(liveReport()).toMatchObject([{ taskId: 'new' }]);
+
+      const snapshotDir = join(dir, 'copy');
+      mkdirSync(snapshotDir);
+      const snapshot = join(snapshotDir, 'state.sqlite');
+      writeFileSync(snapshot, checkpointed);
+      writeFileSync(snapshot + '-wal', readOpenDatabaseFile(file + '-wal'));
+      chmodSync(snapshot, 0o400);
+      chmodSync(snapshot + '-wal', 0o400);
+      chmodSync(snapshotDir, 0o555);
+      try {
+        expect(JSON.parse(runReport(snapshot, 'session')).open).toMatchObject([{ taskId: 'new' }]);
+        expect(readdirSync(snapshotDir)).toEqual(['state.sqlite', 'state.sqlite-wal']);
+      } finally {
+        chmodSync(snapshotDir, 0o700);
+        rmSync(snapshotDir, { recursive: true, force: true });
+      }
     } finally {
       store.close();
     }
@@ -194,6 +236,50 @@ it('reads a checkpointed snapshot without sidecars and sees committed rows in a 
     expect(readdirSync(dir)).toEqual(['snapshot #?.sqlite']);
   } finally {
     chmodSync(dir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps rollback-mode changes out of the report until commit', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddy-rollback-report-'));
+  const file = join(dir, 'state.sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`
+      PRAGMA journal_mode=DELETE;
+      CREATE TABLE review_groups (id TEXT PRIMARY KEY);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, data TEXT);
+      CREATE TABLE events (id INTEGER, task_id TEXT, run_id TEXT, type TEXT, data TEXT);
+      CREATE TABLE jobs (id TEXT, task_id TEXT, data TEXT);
+      CREATE TABLE operations (id TEXT, task_id TEXT, status TEXT, result TEXT);
+      CREATE TABLE cache_spill (filler BLOB);
+      INSERT INTO review_groups VALUES ('session');
+      INSERT INTO tasks VALUES ('task', '{"groupId":"session","state":"queued"}');
+      PRAGMA cache_size=2;
+      BEGIN;
+      UPDATE tasks SET data=json_set(data,'$.state','complete');
+      INSERT INTO cache_spill VALUES (zeroblob(100000));
+    `);
+    // Prove the uncommitted page reached the main file before invoking the reader.
+    expect(readOpenDatabaseFile(file).includes(Buffer.from('"state":"complete"'))).toBe(true);
+    const files = readdirSync(dir);
+    const pending = spawnSync(process.execPath, [command, file, 'session'], { encoding: 'utf8' });
+    if (pending.status === 0) {
+      expect(JSON.parse(pending.stdout)).toMatchObject({
+        open: [{ taskId: 'task', state: 'queued' }],
+        completed: [],
+      });
+    } else {
+      expect(pending.status).toBe(1);
+      expect(pending.stderr).toContain('database is locked');
+    }
+    expect(readdirSync(dir)).toEqual(files);
+    db.exec('ROLLBACK');
+    expect(JSON.parse(runReport(file, 'session')).open).toMatchObject([{ taskId: 'task' }]);
+    db.exec("BEGIN; UPDATE tasks SET data=json_set(data,'$.state','complete'); COMMIT;");
+    expect(JSON.parse(runReport(file, 'session')).completed).toMatchObject([{ taskId: 'task' }]);
+  } finally {
+    db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,13 +1,26 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import {
+  closeSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 function hasConfirmedStart({ turnId, engine, threadId }) {
   // Codex attaches a thread before turn/start confirms the turn.
   return Boolean(turnId || (engine === 'claude' && threadId));
 }
 
-function countTask(taskId, events, creations, jobs) {
+function countTask(task, events, creations, jobs) {
+  const { taskId, generation, reviewId, reviewMarker } = task;
   const publications = new Map();
   const taskJobs = jobs.all(taskId);
   const jobsById = new Map(taskJobs.map((job) => [job.id, job]));
@@ -18,7 +31,7 @@ function countTask(taskId, events, creations, jobs) {
   for (const { marker, reviewId } of creations.iterate(taskId)) {
     const match = /^daddyloop:([^:]+):(\d+):(\d+)$/.exec(marker);
     if (!match || match[1] !== taskId || typeof reviewId !== 'string' || !reviewId) continue;
-    const draft = { reviewId, generation: Number(match[2]), round: Number(match[3]) };
+    const draft = { marker, reviewId, generation: Number(match[2]), round: Number(match[3]) };
     draftsByMarker.set(marker, draft);
     if (!numbersByReview.has(reviewId)) numbersByReview.set(reviewId, draft);
   }
@@ -43,8 +56,12 @@ function countTask(taskId, events, creations, jobs) {
       case 'job.queued': {
         const job = jobsById.get(event.runId);
         if (job?.kind !== 'review' || job.role !== 'reviewer') break;
-        // A done operation can lack its completion event after a restart.
-        if (pendingDraft && pendingDraft.generation === job.generation) {
+        // A recovered draft can cross generations when only the target branch advances.
+        const carriedDraft =
+          generation === job.generation &&
+          pendingDraft?.marker === reviewMarker &&
+          pendingDraft?.reviewId === reviewId;
+        if (pendingDraft && (pendingDraft.generation === job.generation || carriedDraft)) {
           activeReview = pendingDraft.reviewId;
           pendingDraft = undefined;
         }
@@ -107,6 +124,9 @@ function readReport(path, sessionId) {
       throw new Error('Session ID not found');
     const tasks = db.prepare(`
       SELECT id AS taskId, json_extract(data, '$.state') AS state,
+        json_extract(data, '$.generation') AS generation,
+        json_extract(data, '$.review.id') AS reviewId,
+        json_extract(data, '$.review.marker') AS reviewMarker,
         coalesce(json_extract(data, '$.state') = 'paused'
           AND json_extract(data, '$.reason') = 'This task reached its review round limit'
           AND json_extract(data, '$.round') >= json_extract(data, '$.reviewRoundLimit'),
@@ -145,12 +165,13 @@ function readReport(path, sessionId) {
 
     const completed = [];
     const open = [];
-    for (const { taskId, state, heldAtReviewLimit } of tasks.iterate(sessionId)) {
+    for (const task of tasks.iterate(sessionId)) {
+      const { taskId, state, heldAtReviewLimit } = task;
       const row = {
         taskId,
         state,
         heldAtReviewLimit: Boolean(heldAtReviewLimit),
-        ...countTask(taskId, events, creations, jobs),
+        ...countTask(task, events, creations, jobs),
       };
       (state === 'complete' ? completed : open).push(row);
     }
@@ -166,21 +187,50 @@ function readReport(path, sessionId) {
   }
 }
 
+function usesWal(file) {
+  const db = openSync(file, 'r');
+  try {
+    // SQLite header bytes 18 and 19 are the write and read format versions.
+    const formats = Buffer.alloc(2);
+    return (
+      readSync(db, formats, 0, formats.length, 18) === 2 && formats[0] === 2 && formats[1] === 2
+    );
+  } finally {
+    closeSync(db);
+  }
+}
+
+function fileStamp(file) {
+  const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && `${stat.dev}:${stat.ino}:${stat.size}:${stat.ctimeNs}`;
+}
+
 function reportFromFile(path, sessionId) {
   const file = realpathSync(path);
-  const hasSidecars = () => existsSync(file + '-wal') || existsSync(file + '-shm');
-  const before = statSync(file, { bigint: true });
-  if (hasSidecars()) return readReport(file, sessionId);
+  const fileBefore = fileStamp(file);
+  const shm = file + '-shm';
+  const journal = file + '-journal';
+  if (existsSync(shm) || existsSync(journal) || !usesWal(file)) return readReport(file, sessionId);
 
-  // A checkpointed WAL database would otherwise need writable sidecar files.
-  const snapshot = pathToFileURL(file);
-  snapshot.searchParams.set('immutable', '1');
-  const report = readReport(snapshot, sessionId);
-  const sidecarsAppeared = hasSidecars();
-  const after = statSync(file, { bigint: true });
-  if (sidecarsAppeared || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs)
-    throw new Error('The SQLite snapshot changed during reading. Run the report again.');
-  return report;
+  // Give SQLite a private directory for rebuilding a missing WAL index.
+  const wal = file + '-wal';
+  const walBefore = fileStamp(wal);
+  const dir = mkdtempSync(join(tmpdir(), 'daddy-review-snapshot-'));
+  try {
+    const copy = join(dir, 'snapshot.sqlite');
+    copyFileSync(file, copy, constants.COPYFILE_FICLONE);
+    if (walBefore) copyFileSync(wal, copy + '-wal', constants.COPYFILE_FICLONE);
+    if (
+      existsSync(shm) ||
+      existsSync(journal) ||
+      fileBefore !== fileStamp(file) ||
+      walBefore !== fileStamp(wal)
+    )
+      throw new Error('The SQLite snapshot changed while copying. Run the report again.');
+    return readReport(copy, sessionId);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 const [path, sessionId] = process.argv.slice(2);
