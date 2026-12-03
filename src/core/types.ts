@@ -425,6 +425,7 @@ export interface Job {
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   threadId?: string;
   turnId?: string;
+  reviewTurnConfirmed?: true;
   error?: string;
   startedAt?: string;
   firstStartedAt?: string;

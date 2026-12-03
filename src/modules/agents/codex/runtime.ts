@@ -111,6 +111,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           ...session,
           threadId,
           onSession,
+          prompt: input.rebuildPrompt?.() ?? session.prompt,
           instructions:
             session.instructions +
             '\nContinue the interrupted review. Inspect the saved draft or report and the current pinned revision before acting. Preserve completed work and do not duplicate findings.',

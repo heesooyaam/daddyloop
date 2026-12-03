@@ -193,6 +193,7 @@ export function restoreSessionWork(store: Store, group: ReviewGroup, legacyOnly 
         finishedAt: undefined,
         turnId: undefined,
         threadId: undefined,
+        reviewTurnConfirmed: undefined,
         error: undefined,
         errorCode: undefined,
       };

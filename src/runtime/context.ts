@@ -20,7 +20,8 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
   // linkPR records the verified head in the state transition immediately before
   // ticket.pr_connected. The outbox receipt identifies the PR created by submit().
   // That proof belongs to the submitted commit and survives rescheduling the review.
-  // A reserved draft round or a claimed job can exist before a reviewer session attaches.
+  // Confirmation is saved with the review job before session.attached is journaled.
+  // Older jobs already carry the acknowledged Codex turn ID or Claude session handle.
   const runs = store.db
     .prepare(
       `SELECT saved.run_id FROM events AS connected
@@ -38,12 +39,16 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
          AND linked.type='task.state' AND json_extract(linked.data,'$.state')='queued'
          AND json_extract(linked.data,'$.head')=?
          AND NOT EXISTS (
-           SELECT 1 FROM events AS started
-           JOIN jobs AS review ON review.id=started.run_id AND review.task_id=started.task_id
-           WHERE started.task_id=connected.task_id AND started.id>connected.id
-             AND started.type='session.attached'
-             AND json_extract(started.data,'$.role')='reviewer'
+           SELECT 1 FROM jobs AS review
+           WHERE review.task_id=connected.task_id
+             AND json_extract(review.data,'$.generation')>=json_extract(linked.data,'$.generation')
+             AND json_extract(review.data,'$.role')='reviewer'
              AND json_extract(review.data,'$.kind')='review'
+             AND (
+               json_extract(review.data,'$.reviewTurnConfirmed')=1
+               OR json_extract(review.data,'$.turnId')<>''
+               OR json_extract(review.data,'$.threadId') GLOB 'claude:?*'
+             )
          )
        LIMIT 2`,
     )

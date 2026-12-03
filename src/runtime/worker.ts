@@ -759,6 +759,14 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      const buildPrompt = () =>
+        buildContext(store, task, job, [
+          preservedCopy &&
+            `Earlier uncommitted work is preserved at ${preservedCopy}. Inspect its Git diff and untracked files. Reconcile relevant changes with the current merge in your active checkout, leave unrelated files in the preserved copy, and account for the earlier work in your report.`,
+          job.kind === 'review' &&
+            task.draftRecheck &&
+            `The target branch advanced. Independently recheck each remaining draft finding (${task.draftRecheck.commentIds.join(', ')}). For every finding still valid, call edit_comment with its native ID and the verified text (omit the service marker). Remove obsolete findings with a reason. Call set_summary with your current assessment. Publication waits for these checks.`,
+        ]);
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -770,13 +778,8 @@ export class Worker {
               ...(this.workspaces.readPaths?.(task) ?? []),
               ...(preservedCopy ? [preservedCopy] : []),
             ],
-        prompt: buildContext(store, task, job, [
-          preservedCopy &&
-            `Earlier uncommitted work is preserved at ${preservedCopy}. Inspect its Git diff and untracked files. Reconcile relevant changes with the current merge in your active checkout, leave unrelated files in the preserved copy, and account for the earlier work in your report.`,
-          job.kind === 'review' &&
-            task.draftRecheck &&
-            `The target branch advanced. Independently recheck each remaining draft finding (${task.draftRecheck.commentIds.join(', ')}). For every finding still valid, call edit_comment with its native ID and the verified text (omit the service marker). Remove obsolete findings with a reason. Call set_summary with your current assessment. Publication waits for these checks.`,
-        ]),
+        prompt: buildPrompt(),
+        ...(job.kind === 'review' && !isTicket(task) && { rebuildPrompt: buildPrompt }),
         signal: abort.signal,
         tools,
         onSession: (threadId, turnId) => {
@@ -812,6 +815,15 @@ export class Worker {
           } else if (job.role === 'author') current.authorThreadId = threadId;
           else current.reviewerThreadId = threadId;
           store.saveTask(current);
+          if (
+            job.kind === 'review' &&
+            !isTicket(current) &&
+            (turnId ||
+              job.turnId ||
+              job.threadId?.startsWith('claude:') ||
+              (job.profile?.engine === 'claude' && threadId))
+          )
+            job.reviewTurnConfirmed = true;
           job.threadId = threadId;
           job.turnId = turnId;
           store.saveJob(job);

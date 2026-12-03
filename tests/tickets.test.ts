@@ -1,7 +1,7 @@
 import { AppError } from '../src/core/types.js';
 import { it, expect, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   TicketReader,
@@ -15,6 +15,10 @@ import { Workspaces, git } from '../src/runtime/workspaces.js';
 import { TicketWorkflow } from '../src/core/ticket-workflow.js';
 import { codexInputLimit } from '../src/runtime/agent.js';
 import { buildContext } from '../src/runtime/context.js';
+import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
+import { ClaudeRuntime } from '../src/modules/agents/claude/runtime.js';
+import type { ClaudeQuery } from '../src/modules/agents/claude/connection.js';
+import { AgentRegistry } from '../src/modules/agents/registry.js';
 import { ticketInput } from './planning-fixture.js';
 const response = (value: unknown) => new Response(JSON.stringify(value));
 it('canonicalizes ticket links and rejects unsafe or invalid addresses', () => {
@@ -278,7 +282,12 @@ it.each([
   'draft 503 with stable base',
   'draft 503 with advanced base',
   'draft 503 with advanced head',
-  'retry after runtime started',
+  'Codex rejects turn',
+  'Codex confirms turn',
+  'Codex confirms turn before journal failure',
+  'Codex retries after compaction',
+  'Claude confirms turn',
+  'Claude confirms turn before journal failure',
   'published correction',
   'advanced head',
   'ambiguous history',
@@ -286,7 +295,7 @@ it.each([
   'lost link event',
 ])('passes the submitted worker report through the ticket cycle (%s)', async (scenario) => {
   const { Worker } = await import('../src/runtime/worker.js');
-  const { healthy } = await import('./planning-fixture.js');
+  const { healthy, catalogue } = await import('./planning-fixture.js');
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-ticket-cycle-'));
   const database = join(dir, 'state.sqlite');
   let store = new Store(database);
@@ -294,6 +303,11 @@ it.each([
   let engine = new Engine(store, () => provider);
   const ws = new Workspaces(join(dir, 'state'));
   const report = 'Implementation verified by running the fixture. ' + 'x\n'.repeat(1250);
+  const claude = scenario.startsWith('Claude ');
+  const turnBoundary = claude || scenario.startsWith('Codex ');
+  const rejectedTurn = scenario === 'Codex rejects turn';
+  const compaction = scenario === 'Codex retries after compaction';
+  const journalFailure = scenario.endsWith('journal failure');
   let worker: InstanceType<typeof Worker> | undefined;
   try {
     // Keep the submitted commit identical in the two restart controls.
@@ -314,6 +328,7 @@ it.each([
       input = ticketInput();
     const task = await engine.createTicket({
       ...input,
+      agents: claude ? { ...input.agents, daddy: { engine: 'claude' } } : input.agents,
       ...(await ws.describeTicket(repo, input.ref)),
     });
     const native = await provider.getPR({ ...input.ref, kind: undefined });
@@ -344,9 +359,61 @@ it.each([
     const workflow = new TicketWorkflow(engine, ws, reader);
     let crowdedPrompt: string | undefined;
     let reviewCalls = 0;
+    const codexTrace = join(dir, 'codex-turns.jsonl');
+    const sdkPrompts: string[] = [];
     const fixReport = 'Verified the fix against the published finding';
+    const modelReview = async (input: import('../src/runtime/agent.js').AgentInput) => {
+      const connect: ClaudeQuery = ({ prompt }) => {
+        sdkPrompts.push(String(prompt));
+        const messages = (async function* () {
+          yield {
+            type: 'result',
+            subtype: 'success',
+            session_id: 'fixture-review',
+            is_error: false,
+            structured_output: {
+              status: 'completed',
+              summary: 'Reviewed',
+              checkedHead: remoteHead,
+              question: null,
+              verifiedCommentIds: [],
+              disputedCommentIds: [],
+            },
+            modelUsage: {},
+          };
+        })();
+        return Object.assign(messages, { close() {} }) as unknown as ReturnType<ClaudeQuery>;
+      };
+      const adapter = claude
+        ? new ClaudeRuntime({ connect })
+        : new CodexRuntime({
+            executable: process.execPath,
+            args: [
+              resolve('tests/fixtures/fake-codex.mjs'),
+              rejectedTurn && reviewCalls === 1
+                ? 'reject-turn'
+                : compaction
+                  ? 'review-compact'
+                  : 'review-turn',
+              codexTrace,
+              remoteHead,
+            ],
+            timeoutMs: 5000,
+          });
+      const engine = claude ? 'claude' : 'codex';
+      const result = await new AgentRegistry([
+        { id: engine, name: engine, catalogue, runtime: adapter },
+      ]).run(input);
+      if (reviewCalls === 1 && !compaction) return { ...result, status: 'incomplete' as const };
+      await input.onTool('set_summary', { body: 'Reviewed the fixture on retry' });
+      return result;
+    };
     const runtime = {
       run: vi.fn(async (input: import('../src/runtime/agent.js').AgentInput) => {
+        if (input.job.kind === 'review' && turnBoundary) {
+          reviewCalls++;
+          return modelReview(input);
+        }
         if (input.job.kind === 'review' && scenario === 'first review') {
           // Leave enough room for the review once the report is dropped.
           const instruction =
@@ -354,18 +421,12 @@ it.each([
           crowdedPrompt = buildContext(store, input.task, input.job, [instruction]);
           expect(crowdedPrompt.endsWith(instruction)).toBe(true);
         }
-        input.onSession(`${input.job.role}-${task.id}`);
+        input.onSession(`${input.job.role}-${task.id}`, 'fixture-turn');
         if (input.job.kind === 'implement')
           writeFileSync(join(input.cwd, 'code.txt'), 'implemented\n');
         if (input.job.kind === 'fix') writeFileSync(join(input.cwd, 'code.txt'), 'corrected\n');
         if (input.job.kind === 'review') {
           reviewCalls++;
-          if (reviewCalls === 1 && scenario === 'retry after runtime started')
-            return {
-              status: 'incomplete' as const,
-              summary: 'Interrupted after runtime started',
-              checkedHead: input.task.revision!.head,
-            };
           if (reviewCalls === 1 && scenario === 'published correction')
             await input.onTool('add_comment', { key: 'fixture', body: 'Correct the fixture' });
           await input.onTool('set_summary', {
@@ -391,6 +452,16 @@ it.each([
       await vi.waitFor(() =>
         expect(store.jobs().some((job) => job.status === 'running')).toBe(false),
       );
+    };
+    const restart = async () => {
+      await worker!.stop();
+      store.close();
+      store = new Store(database);
+      provider = new DemoProvider(store);
+      engine = new Engine(store, () => provider);
+      mockPR();
+      engine.recoverInterruptedJobs();
+      worker = new Worker(engine, ws, runtime, runtime, healthy, 0);
     };
     await turn();
     expect(store.getTask(task.id).state).toBe('discussing');
@@ -473,14 +544,7 @@ it.each([
       });
     }
     if (['after restart', 'restart after claiming review', 'lost link event'].includes(scenario)) {
-      await worker.stop();
-      store.close();
-      store = new Store(database);
-      provider = new DemoProvider(store);
-      engine = new Engine(store, () => provider);
-      mockPR();
-      engine.recoverInterruptedJobs();
-      worker = new Worker(engine, ws, runtime, runtime, healthy, 0);
+      await restart();
     }
     if (scenario === 'after restart' || scenario === 'lost link event') {
       expect(store.getTask(task.id)).toMatchObject({
@@ -522,9 +586,37 @@ it.each([
       remoteHead = base;
 
     if (deferredDraft && scenario !== 'draft 503 with stable base') await turn();
+    if (journalFailure) {
+      const record = store.event.bind(store);
+      vi.spyOn(store, 'event').mockImplementation((id, type, data, runId) => {
+        if (type === 'session.attached' && (claude || (data as { turnId?: string }).turnId))
+          throw new Error('Interrupted after saving confirmed review turn');
+        return record(id, type, data, runId);
+      });
+    }
     await turn();
-    if (scenario === 'retry after runtime started') {
+    if (turnBoundary && !compaction) {
       expect(store.getTask(task.id).state).toBe('needs_input');
+      if (rejectedTurn)
+        expect(store.getTask(task.id).reason).toContain('Fixture rejected turn/start');
+      if (journalFailure) {
+        expect(store.getTask(task.id).reason).toContain(
+          'Interrupted after saving confirmed review turn',
+        );
+        expect(
+          store
+            .events(task.id)
+            .filter(
+              (event) =>
+                event.type === 'session.attached' &&
+                (event.data as { role: string }).role === 'reviewer',
+            ),
+        ).toHaveLength(claude ? 0 : 1);
+      }
+      await restart();
+      const firstJob = store.jobs(task.id).find((job) => job.kind === 'review')!;
+      expect(firstJob.threadId).toMatch(claude ? /^claude:/ : /^codex:/);
+      expect(Boolean(firstJob.turnId)).toBe(!claude && !rejectedTurn);
       await engine.review(task.id, true);
       await turn();
     }
@@ -544,7 +636,7 @@ it.each([
     const followup =
       scenario === 'published correction'
         ? ['fix', 'review']
-        : scenario === 'retry after runtime started'
+        : turnBoundary && !compaction
           ? ['review']
           : [];
     expect(runtime.run.mock.calls.map(([input]) => input.job.kind)).toEqual([
@@ -580,10 +672,24 @@ it.each([
       scenario === 'published correction' ? linked.revision?.head : remoteHead,
     );
     expect(material.workerReport).toBe(expectedReport);
+    if (turnBoundary) {
+      const prompts = claude
+        ? sdkPrompts
+        : readFileSync(codexTrace, 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+            .filter((packet) => packet.method === 'turn/start')
+            .map((packet) => packet.params.input[0].text);
+      expect(prompts.map((prompt) => materialFrom(prompt).workerReport?.length)).toEqual([
+        2400,
+        rejectedTurn ? 2400 : undefined,
+      ]);
+    }
     if (repeated) {
       const next = materialFrom(repeated[0].prompt);
       expect(repeated[0].task.revision?.head).toBe(remoteHead);
-      expect(next.workerReport).toBeUndefined();
+      expect(next.workerReport).toBe(rejectedTurn ? expectedReport : undefined);
       if (scenario === 'published correction') expect(next.correctionReport).toBe(fixReport);
     }
     if (scenario === 'first review') {
