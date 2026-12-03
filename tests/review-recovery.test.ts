@@ -1,4 +1,6 @@
 import { expect, it, vi } from 'vitest';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { git } from '../src/runtime/git.js';
 import { join } from 'node:path';
 import { daddyFixture } from './daddy-fixture.js';
 import { DemoProvider } from '../src/providers/demo.js';
@@ -8,8 +10,12 @@ import { Engine } from '../src/core/engine.js';
 import { activityStatus } from '../src/core/task-activity.js';
 import { taskCard } from '../src/integrations/telegram-tasks.js';
 import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
-import { prRef, type AgentResult, type Job } from '../src/core/types.js';
-import { repeatedReviewFindings } from '../src/core/review-recovery.js';
+import { prRef, type AgentResult, type Job, type PullRequest } from '../src/core/types.js';
+import {
+  recoveryEvidence,
+  repeatedReviewFindings,
+  reviewTarget,
+} from '../src/core/review-recovery.js';
 
 async function scenario() {
   const f = daddyFixture(true);
@@ -494,3 +500,305 @@ it.each([true, false])(
     }
   },
 );
+
+it.each([
+  'confirmed merge',
+  'legacy merge',
+  'mixed repair',
+  'merges only',
+  'another PR',
+  'another target',
+  'external commit',
+  'unconfirmed merge',
+  'review count only',
+])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
+  const f = daddyFixture(true);
+  try {
+    const source = join(f.dir, 'source');
+    const remotePath = join(f.dir, 'remote.git');
+    mkdirSync(source);
+    const command = (...args: string[]) => git(args, source);
+    await command('init', '-b', 'main');
+    await command('config', 'user.name', 'Test');
+    await command('config', 'user.email', 'test@localhost');
+    writeFileSync(join(source, 'feature'), 'original\n');
+    await command('add', 'feature');
+    await command('commit', '-m', 'original');
+    const base = await command('rev-parse', 'HEAD');
+    await command('branch', 'feature');
+    writeFileSync(join(source, 'feature'), 'upstream\n');
+    await command('commit', '-am', 'target change');
+    const advanced = await command('rev-parse', 'HEAD');
+    await command('clone', '--bare', source, remotePath);
+
+    const ref = {
+      provider: 'github',
+      host: 'github.com',
+      repo: 'test/repo',
+      number: 201,
+      url: 'https://github.com/test/repo/pull/201',
+    };
+    const cloneUrl = 'ssh://git@github.com/test/repo.git';
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const provider = new DemoProvider(f.store);
+    let pr: PullRequest = {
+      ...(await provider.getPR(ref)),
+      head: base,
+      base,
+      start: base,
+      branch: 'feature',
+      cloneUrl,
+      draft: false,
+      mergeable: true,
+    };
+    const update = (patch: Partial<PullRequest>) => {
+      pr = { ...pr, ...patch };
+      f.store.setSetting('demo-pr:' + ref.number, pr);
+    };
+    update({});
+    const task = await f.engine.create({
+      ref,
+      repoPath: source,
+      groupId: group.id,
+      requirements: 'Preserve the feature',
+    });
+    await f.daddy.settings(group.id, { autoMerge: true });
+    const current = () => f.store.getTask(task.id);
+    const review = async (finding?: string, beforePublish?: () => void) => {
+      await f.engine.review(task.id);
+      const job = f.store.claim()!;
+      expect(job.kind).toBe('review');
+      await f.engine.broker.call(job, 'set_summary', { body: finding ?? 'Clean review' });
+      if (finding)
+        await f.engine.broker.call(job, 'add_comment', {
+          key: 'criterion',
+          body: finding,
+          path: 'feature',
+          line: 1,
+        });
+      await f.engine.completeJob(job, {
+        status: 'completed',
+        checkedHead: pr.head,
+        summary: 'Full review',
+        verifiedCommentIds: finding ? [] : current().feedback?.comments.map((c) => c.id),
+      });
+      f.store.saveJob({ ...job, status: 'completed' });
+      if (beforePublish) {
+        const handle = current().review!;
+        await provider.publish(ref, handle);
+        beforePublish();
+        await f.engine.reconcile(task.id);
+      } else {
+        await f.engine.publish(task.id);
+      }
+    };
+    const fix = async (value: string, delayed = false, feedback?: string) => {
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        expect(input.job.kind).toBe('fix');
+        if (input.task.fixingMergeConflict) {
+          expect(input.prompt.includes('"publishedFeedback"')).toBe(!!feedback);
+          if (feedback) expect(input.prompt).toContain(feedback);
+        }
+        await git(['config', 'protocol.allow', 'never'], input.cwd);
+        await git(['config', 'protocol.file.allow', 'always'], input.cwd);
+        await git(['config', 'url.' + remotePath + '.insteadOf', cloneUrl], input.cwd);
+        writeFileSync(join(input.cwd, 'feature'), value + '\n');
+        return { status: 'completed', summary: value, checkedHead: pr.head };
+      });
+      await f.worker.tick();
+      await vi.waitFor(() => expect(current().state, current().reason).toBe('awaiting_push'));
+      const saved = current().pendingAuthorHead!;
+      await f.engine.submitSavedFix(task.id, async (t, head) => {
+        await f.checkouts.pushSavedFix(t, head);
+        if (delayed) throw new Error('Connection lost after local push');
+        update({ head, mergeConflict: false, mergeable: true });
+      });
+      if (delayed) {
+        expect(current().state).toBe('awaiting_push');
+        expect(
+          f.store
+            .events(task.id)
+            .some(
+              (e) =>
+                e.type === 'author.fix_confirmed' &&
+                (e.data as { revision: { head: string } }).revision.head === saved,
+            ),
+        ).toBe(false);
+        const restarted = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          const engine = new Engine(restarted, () => new DemoProvider(restarted));
+          engine.recoverInterruptedJobs();
+          expect((await engine.reconcile(task.id)).state).toBe('awaiting_push');
+          update({ head: saved, mergeConflict: false, mergeable: true });
+          expect((await engine.reconcile(task.id)).state).toBe('queued');
+        } finally {
+          restarted.close();
+        }
+      }
+      expect(current().state).toBe('queued');
+      return saved;
+    };
+
+    const mixed = variant === 'mixed repair' || variant === 'review count only';
+    const onlyMerges = variant === 'merges only';
+    const advance = () =>
+      update({ base: advanced, start: advanced, mergeable: false, mergeConflict: true });
+    let a = base;
+    if (!mixed && !onlyMerges) {
+      await review('first failure');
+      a = await fix('first fix');
+      await review();
+    }
+    if (mixed) {
+      await review('findings for the conflict worker', advance);
+    } else {
+      advance();
+      await f.engine.reconcile(task.id);
+    }
+    expect(current().fixingMergeConflict, current().state + ': ' + current().reason).toBe(true);
+    const merge = await fix(
+      'merge resolution',
+      variant === 'confirmed merge',
+      mixed ? 'findings for the conflict worker' : undefined,
+    );
+    expect(await git(['show', '-s', '--format=%P', merge], remotePath)).toBe(a + ' ' + advanced);
+    expect(await git(['rev-parse', 'refs/heads/feature'], remotePath)).toBe(merge);
+    const mergeReceipt = f.store
+      .events(task.id)
+      .find((e) => e.type === 'author.fixes_saved' && (e.data as { head: string }).head === merge)!;
+    const changeReceipt = (patch: string, ...args: string[]) =>
+      f.store.db
+        .prepare(`UPDATE events SET data=${patch} WHERE id=?`)
+        .run(...args, mergeReceipt.id);
+    if (variant === 'legacy merge') {
+      changeReceipt("json_remove(data,'$.target')");
+    }
+    if (variant === 'another PR' || variant === 'another target') {
+      const wrongTarget = reviewTarget({
+        ...current(),
+        ref: { ...ref, number: variant === 'another PR' ? ref.number + 1 : ref.number },
+        pr: { ...pr, targetBranch: variant === 'another target' ? 'release' : pr.targetBranch },
+      });
+      changeReceipt("json_set(data,'$.target',?)", wrongTarget!);
+    }
+    if (variant === 'legacy merge' || variant === 'unconfirmed merge') {
+      f.store.db
+        .prepare(
+          "DELETE FROM events WHERE task_id=? AND type='author.fix_confirmed' AND json_extract(data,'$.receiptId')=?",
+        )
+        .run(task.id, mergeReceipt.id);
+    }
+    if (variant === 'review count only') {
+      const reviewId = (mergeReceipt.data as { reviewId: string }).reviewId;
+      f.store.db
+        .prepare(
+          "UPDATE events SET type='review.findings_published', data=json_object('reviewId', ?, 'comments', 1) WHERE task_id=? AND type='review.published' AND json_extract(data,'$.reviewId')=?",
+        )
+        .run(reviewId, task.id, reviewId);
+      f.store.db
+        .prepare(
+          "DELETE FROM events WHERE task_id=? AND run_id=? AND type='author.conflict_feedback'",
+        )
+        .run(task.id, mergeReceipt.runId!);
+    }
+    if (variant === 'external commit' || onlyMerges) {
+      await review();
+      const parent = onlyMerges ? advanced : merge;
+      const tree = await git(['rev-parse', parent + '^{tree}'], remotePath);
+      const head = await git(
+        [
+          '-c',
+          'user.name=External',
+          '-c',
+          'user.email=external@localhost',
+          'commit-tree',
+          tree,
+          '-p',
+          parent,
+          '-m',
+          'external update',
+        ],
+        remotePath,
+      );
+      await command('fetch', '--no-tags', remotePath, head);
+      if (onlyMerges) {
+        update({ base: head, start: head, mergeable: false, mergeConflict: true });
+        await f.engine.reconcile(task.id);
+        await fix('second merge');
+      } else {
+        await git(['update-ref', 'refs/heads/feature', head], remotePath);
+        update({ head });
+        await f.engine.reconcile(task.id);
+      }
+    }
+
+    let b = pr.head;
+    if (!onlyMerges) {
+      await review('second failure');
+      b = await fix('second fix');
+    }
+    await review('third failure');
+
+    if (!['confirmed merge', 'legacy merge', 'mixed repair'].includes(variant)) {
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+      expect(
+        f.store.events(task.id).filter((e) => e.type === 'review.architect_requested'),
+      ).toHaveLength(0);
+      return;
+    }
+    expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'plan' }]);
+    expect(
+      current().reviewRecovery?.attempts.map((step) => [step.before.head, step.after]),
+    ).toEqual([
+      [base, mixed ? merge : a],
+      [merge, b],
+    ]);
+    const t = current();
+    expect(
+      recoveryEvidence(f.store, t, t.reviewRecovery!).fixes.map((fix) => ({
+        body: fix.findings?.[0]?.body,
+        report: fix.workerReport,
+      })),
+    ).toEqual([
+      {
+        body: expect.stringContaining(mixed ? 'findings for the conflict worker' : 'first failure'),
+        report: mixed ? 'merge resolution' : 'first fix',
+      },
+      { body: expect.stringContaining('second failure'), report: 'second fix' },
+    ]);
+    const restarted = new Store(join(f.dir, 'state.sqlite'));
+    try {
+      const engine = new Engine(restarted, () => new DemoProvider(restarted));
+      engine.recoverInterruptedJobs();
+      const planner = restarted.claim()!;
+      await engine.completeJob(planner, {
+        status: 'completed',
+        checkedHead: b,
+        summary: 'Revised plan for the same worker',
+      });
+      restarted.saveJob({ ...planner, status: 'completed' });
+      restarted.cancelJobs(task.id);
+      const replay = restarted.getTask(task.id);
+      delete replay.reviewRecovery;
+      restarted.saveTask(replay);
+      restarted.enqueue(replay, 'author', 'fix', 'Resume the same publication');
+      expect(await engine.admitReviewWork(restarted.claim()!, replay.snapshot!, replay.pr!)).toBe(
+        false,
+      );
+      expect(restarted.getTask(task.id).reviewRecovery?.plan).toBe(
+        'Revised plan for the same worker',
+      );
+      expect(
+        restarted.events(task.id).filter((e) => e.type === 'review.architect_requested'),
+      ).toHaveLength(1);
+      expect(restarted.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+    } finally {
+      restarted.close();
+    }
+    await fix('third fix');
+    await review();
+    expect(current().state).toBe('awaiting_merge');
+  } finally {
+    await f.close();
+  }
+});

@@ -220,6 +220,7 @@ export interface ReviewSnapshot {
 export interface ReviewFixAttempt {
   runId: string;
   before: Revision;
+  feedbackRevision?: Revision;
   after: string;
   reviewId?: string;
 }
@@ -319,8 +320,14 @@ export interface Task {
   };
   fixingMergeConflict?: boolean;
   conflictCheckpoint?: string;
+  conflictFeedback?: { reviewId: string; snapshot: ReviewSnapshot };
   deferredWorkerInstructions?: { id: string; text: string }[];
-  pendingFix?: { revision: Revision; attempted?: boolean; confirmUntil?: string };
+  pendingFix?: {
+    revision: Revision;
+    receiptId?: number;
+    attempted?: boolean;
+    confirmUntil?: string;
+  };
   reviewerWorktree?: string;
   arcWorkspaces?: Partial<
     Record<

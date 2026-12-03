@@ -1,6 +1,7 @@
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
+  reviewTarget,
   repeatedReviewFindings,
   completedArchitectPlan,
 } from './review-recovery.js';
@@ -1036,9 +1037,11 @@ export class Engine {
     task.verifiedMerge = undefined;
     task.fixingMergeConflict = undefined;
     task.conflictCheckpoint = undefined;
+    delete task.conflictFeedback;
     this.store.event(task.id, 'revision.changed', {
       revision: task.revision,
       generation: task.generation,
+      target: reviewTarget(task),
     });
   }
   private queueReportReview(task: Task) {
@@ -1594,11 +1597,24 @@ export class Engine {
       checkpoint = await options.checkpoint(task);
     }
     const feedback = options.snapshot ?? task.snapshot;
+    const review = task.review;
+    const conflictFeedback =
+      review &&
+      feedback?.status === 'published' &&
+      feedback.comments.length &&
+      sameRevision(review.revision, feedback.revision) &&
+      feedback.revision.head === pr.head
+        ? { reviewId: review.id, snapshot: feedback }
+        : action.preparation === 'preserve-checkpoint' &&
+            task.conflictFeedback?.snapshot.revision.head === pr.head
+          ? task.conflictFeedback
+          : undefined;
     this.store.transaction(() => {
       if (action.preparation !== 'resume') {
         this.invalidate(task, pr, !options.finishingRun);
         task.pendingFix = undefined;
         task.conflictCheckpoint = checkpoint;
+        task.conflictFeedback = conflictFeedback;
         if (feedback?.status === 'published' && feedback.revision.head === pr.head)
           task.feedback = feedback;
       }
@@ -2127,7 +2143,10 @@ export class Engine {
           ? await this.provider(prRef(task)).getReview(prRef(task), old)
           : undefined;
       this.store.transaction(() => {
+        const receiptId = task.pendingFix?.receiptId;
         this.invalidate(task, pr, false);
+        if (receiptId !== undefined)
+          this.store.event(task.id, 'author.fix_confirmed', { receiptId, revision: task.revision });
         task.pendingAuthorHead = head;
         if (old && (snapshot?.status === 'draft' || snapshot?.status === 'partial')) {
           task.review = old;
@@ -2199,6 +2218,7 @@ export class Engine {
         return;
       }
       task.pendingFix = {
+        ...task.pendingFix,
         revision: task.pendingFix?.revision ?? task.revision,
         attempted: true,
         confirmUntil: confirmationDeadline(),
@@ -2755,7 +2775,7 @@ export class Engine {
       const head = saved.head;
       this.store.transaction(() => {
         task.pendingAuthorHead = head;
-        task.pendingFix = { revision: task.revision! };
+        task.pendingFix = { revision: task.revision!, receiptId: Number(saved.id) };
         task.resumeState = 'awaiting_push';
         this.state(
           task,
@@ -3015,21 +3035,26 @@ export class Engine {
           // Recovery can submit this commit even if the following PR read never finishes.
           this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
           task.pendingAuthorHead = head;
-          task.pendingFix = head === result.checkedHead ? undefined : { revision: task.revision! };
-          this.store.saveTask(task);
-          this.store.event(
+          const revision = task.revision!;
+          const conflictFeedback = task.fixingMergeConflict ? task.conflictFeedback : undefined;
+          const receipt = this.store.event(
             task.id,
             'author.fixes_saved',
             {
               head,
               revision: task.revision,
-              reviewId: task.review?.id,
+              reviewId: conflictFeedback?.reviewId ?? task.review?.id,
+              feedbackRevision: conflictFeedback?.snapshot.revision,
+              target: reviewTarget(task),
               branch: task.pr?.branch,
               targetBranch: task.pr?.targetBranch,
               conflict: task.fixingMergeConflict,
             },
             job.id,
           );
+          task.pendingFix =
+            head === result.checkedHead ? undefined : { revision, receiptId: receipt.id };
+          this.store.saveTask(task);
         });
       }
       if (isTicket(task)) {

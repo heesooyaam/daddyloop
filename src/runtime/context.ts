@@ -168,11 +168,10 @@ export function buildContext(
         }
       : {
           publishedFeedback:
-            job.kind === 'fix' &&
-            (!task.fixingMergeConflict ||
-              task.conflictCheckpoint ||
-              task.feedback?.status === 'published')
-              ? task.feedback
+            job.kind === 'fix'
+              ? task.fixingMergeConflict
+                ? task.conflictFeedback?.snapshot
+                : task.feedback
               : undefined,
         }),
   };

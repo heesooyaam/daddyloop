@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { Store } from './store.js';
 import {
+  isTicket,
   sameRevision,
+  type Revision,
   type ReviewComment,
   type ReviewFixAttempt,
   type ReviewRecovery,
@@ -29,26 +31,95 @@ export function feedbackFingerprint(snapshot: ReviewSnapshot) {
     .digest('hex');
 }
 
-function releasedFeedback(store: Store, taskId: string, attempt: ReviewFixAttempt) {
-  // The author reads the published native snapshot at admission, including in pre-upgrade stores.
-  let row = store.db
-    .prepare(
-      "SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' ORDER BY id DESC LIMIT 1",
-    )
-    .get(taskId, attempt.runId);
-  if (!row && attempt.reviewId)
+export function reviewTarget(task: Task) {
+  if (isTicket(task) || !task.pr) return;
+  const { provider, host, repo, number } = task.ref;
+  const { branch, targetBranch, cloneUrl } = task.pr;
+  return createHash('sha256')
+    .update(JSON.stringify([provider, host, repo, number, branch, targetBranch, cloneUrl]))
+    .digest('hex');
+}
+
+function releasedFeedback(
+  store: Store,
+  taskId: string,
+  attempt: ReviewFixAttempt,
+  allowPublicationFallback = true,
+) {
+  const run = attempt.feedbackRevision
+    ? store.db
+        .prepare(
+          `SELECT json_extract(data,'$.snapshot') AS data FROM events
+          WHERE task_id=? AND run_id=? AND type='author.conflict_feedback'
+          AND json_extract(data,'$.reviewId')=? ORDER BY id DESC LIMIT 1`,
+        )
+        .get(taskId, attempt.runId, attempt.reviewId ?? '')
+    : store.db
+        .prepare(
+          `SELECT data FROM events
+          WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' ORDER BY id DESC LIMIT 1`,
+        )
+        .get(taskId, attempt.runId);
+  let row = run;
+  if (!row && allowPublicationFallback && !attempt.feedbackRevision && attempt.reviewId)
     row = store.db
       .prepare(
         "SELECT json_extract(data,'$.snapshot') AS data FROM events WHERE task_id=? AND type='review.published' AND json_extract(data,'$.reviewId')=? ORDER BY id DESC LIMIT 1",
       )
       .get(taskId, attempt.reviewId);
   if (typeof row?.data !== 'string') return;
-  const snapshot: ReviewSnapshot = JSON.parse(row.data);
-  if (snapshot.status === 'published' && sameRevision(snapshot.revision, attempt.before))
+  const snapshot: ReviewSnapshot | null = JSON.parse(row.data);
+  if (
+    snapshot?.status === 'published' &&
+    Array.isArray(snapshot.comments) &&
+    sameRevision(snapshot.revision, attempt.feedbackRevision ?? attempt.before)
+  )
     return snapshot;
 }
 
-/** Walk two real commit edges backwards. Re-reading the same head or receiving an external push proves no failed fix. */
+interface SavedFix {
+  revision: Revision;
+  head: string;
+  reviewId?: string;
+  feedbackRevision?: Revision;
+  target?: string;
+  branch?: string;
+  targetBranch?: string;
+  conflict?: boolean;
+}
+
+function confirmedFix(
+  store: Store,
+  task: Task,
+  receipt: SavedFix,
+  savedId: number,
+  generation: number,
+  cursor: number,
+) {
+  const direct = store.db
+    .prepare(
+      `SELECT id FROM events WHERE task_id=? AND id>? AND id<?
+      AND type='author.fix_confirmed' AND json_extract(data,'$.receiptId')=?
+      AND json_extract(data,'$.revision.head')=? ORDER BY id LIMIT 1`,
+    )
+    .get(task.id, savedId, cursor, savedId, receipt.head);
+  if (direct || receipt.target !== undefined) return direct;
+  // Older receipts record the push separately. Require the first revision change
+  // after saving to adopt that head, with a successful push and the expected generation.
+  return store.db
+    .prepare(
+      `SELECT observed.id FROM events observed WHERE observed.id=(
+      SELECT min(id) FROM events WHERE task_id=? AND type='revision.changed' AND id>? AND id<?
+    ) AND json_extract(observed.data,'$.generation')=?
+      AND json_extract(observed.data,'$.revision.head')=?
+      AND EXISTS (SELECT 1 FROM events sent WHERE sent.task_id=observed.task_id
+        AND sent.id>? AND sent.id<observed.id AND sent.type='author.submitted'
+        AND json_extract(sent.data,'$.head')=? AND json_extract(sent.data,'$.pushed')=1)`,
+    )
+    .get(task.id, savedId, cursor, generation + 1, receipt.head, savedId, receipt.head);
+}
+
+/** Follow confirmed saves back to two corrections. Conflict resolution can connect them. */
 export function repeatedReviewFindings(
   store: Store,
   task: Task,
@@ -57,6 +128,8 @@ export function repeatedReviewFindings(
   if (
     task.kind !== 'code' ||
     task.reportOnly ||
+    isTicket(task) ||
+    task.partialReview ||
     !task.review ||
     !task.pr ||
     task.fixingMergeConflict ||
@@ -83,45 +156,63 @@ export function repeatedReviewFindings(
     ),
   ];
   const attempts: ReviewFixAttempt[] = [];
-  let next = snapshot.revision;
+  let head = snapshot.revision.head;
   let cursor = Number.MAX_SAFE_INTEGER;
-  const seen = new Set([next.head]);
+  const seen = new Set([head]);
+  const recentHeads = new Set([head]);
+  const target = reviewTarget(task)!;
   const saved = store.db
-    .prepare(`SELECT e.id,e.data,e.run_id FROM events e JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
+    .prepare(`SELECT e.id,e.data,e.run_id,json_extract(j.data,'$.generation') AS generation FROM events e JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
     WHERE e.task_id=? AND e.id<? AND e.type='author.fixes_saved' AND json_extract(e.data,'$.head')=?
-    AND json_extract(e.data,'$.revision.head')!=? AND json_extract(j.data,'$.kind')='fix'
+    AND json_extract(e.data,'$.revision.head')!=? AND json_extract(j.data,'$.kind')='fix' AND json_extract(j.data,'$.role')='author'
     ORDER BY e.id DESC LIMIT 1`);
   while (keys.length && attempts.length < 2) {
-    const row = saved.get(task.id, cursor, next.head, next.head);
+    const row = saved.get(task.id, cursor, head, head);
     if (!row) return;
-    const receipt = JSON.parse(String(row.data)) as {
-      revision: ReviewFixAttempt['before'];
-      head: string;
-      reviewId?: string;
-      branch?: string;
-      targetBranch?: string;
-      conflict?: boolean;
-    };
-    if (receipt.conflict || seen.has(receipt.revision.head)) return;
+    const receipt: SavedFix = JSON.parse(String(row.data));
+    if (seen.has(receipt.revision.head)) return;
     if (
-      receipt.targetBranch !== undefined
-        ? receipt.targetBranch !== task.pr.targetBranch || receipt.branch !== task.pr.branch
-        : receipt.revision.base !== next.base
+      receipt.target !== undefined
+        ? receipt.target !== target
+        : receipt.targetBranch !== task.pr.targetBranch || receipt.branch !== task.pr.branch
     )
       return;
+    const confirmed = confirmedFix(
+      store,
+      task,
+      receipt,
+      Number(row.id),
+      Number(row.generation),
+      cursor,
+    );
+    if (!confirmed) return;
+    const changed = store.db
+      .prepare(
+        `SELECT 1 FROM events WHERE task_id=? AND id>? AND id<? AND
+        (type='ticket.pr_connected' OR (type='revision.changed' AND (
+          json_extract(data,'$.revision.head') IS NOT ? OR
+          coalesce(json_extract(data,'$.target'),?) != ?
+        ))) LIMIT 1`,
+      )
+      .get(task.id, confirmed.id, cursor, receipt.head, target, target);
+    if (changed) return;
     const attempt: ReviewFixAttempt = {
       runId: String(row.run_id),
       before: receipt.revision,
       after: receipt.head,
       reviewId: receipt.reviewId,
+      ...(receipt.feedbackRevision && { feedbackRevision: receipt.feedbackRevision }),
     };
-    const prior = releasedFeedback(store, task.id, attempt);
-    if (!prior) return;
-    const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
-    keys = keys.filter((k) => earlier.has(k));
-    attempts.push(attempt);
+    if (!receipt.conflict || receipt.feedbackRevision) {
+      const prior = releasedFeedback(store, task.id, attempt, receipt.target === undefined);
+      if (!prior || (receipt.conflict && prior.revision.head !== receipt.revision.head)) return;
+      const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
+      keys = keys.filter((k) => earlier.has(k));
+      attempts.push(attempt);
+    }
+    if (attempts.length <= 1) recentHeads.add(attempt.before.head);
     seen.add(attempt.before.head);
-    next = attempt.before;
+    head = attempt.before.head;
     cursor = Number(row.id);
   }
   if (attempts.length !== 2) return;
@@ -129,8 +220,7 @@ export function repeatedReviewFindings(
     last &&
     last.branch === task.pr.branch &&
     last.targetBranch === task.pr.targetBranch &&
-    (last.revision.head === snapshot.revision.head ||
-      last.revision.head === attempts[0].before.head)
+    recentHeads.has(last.revision.head)
   )
     keys = keys.filter((k) => !last.criteria.includes(k));
   if (!keys.length) return;
