@@ -472,6 +472,7 @@ it.each(['unselected', 'selected', 'expired', 'committed'] as const)(
       f.store.setSetting('telegram.newSession:7:-10042:20:command', {
         update: request,
         selected: snapshot === 'unselected' ? undefined : original.id,
+        bot: 'fixture_bot',
         expiresAt: Date.now() + (snapshot === 'expired' ? -60_000 : 600_000),
         generations: { [original.id]: original.generation },
       });
@@ -634,9 +635,15 @@ it.each(
   },
 );
 
-it.each([false, true, 'same'] as const)(
-  'scopes a saved session choice to its original bot, selection=%s',
-  async (selected) => {
+it.each([
+  { selected: false, alreadyRotated: false },
+  { selected: true, alreadyRotated: false },
+  { selected: false, alreadyRotated: true },
+  { selected: true, alreadyRotated: true },
+  { selected: 'same', alreadyRotated: false },
+] as const)(
+  'scopes a saved session choice to its original bot, selection=$selected, rotated before update=$alreadyRotated',
+  async ({ selected, alreadyRotated }) => {
     const f = daddyFixture(true);
     const file = join(f.dir, 'fixture-token');
     writeFileSync(file, '123456:abcdefghijklmnopqrstuvwxyz123456', { mode: 0o600 });
@@ -669,6 +676,21 @@ it.each([false, true, 'same'] as const)(
         expiresAt: Date.now() + 600_000,
         generations: { [first.id]: first.generation, [second.id]: second.generation },
       });
+      if (alreadyRotated) {
+        f.store.setSetting('telegram.botId', newBot);
+        f.store.setSetting('telegram.pairing', null);
+      } else {
+        f.store.db.prepare('INSERT INTO bot_actions(id,data) VALUES(?,?)').run(
+          'legacy-choice',
+          JSON.stringify({
+            kind: 'choose-session',
+            pendingKey: 'telegram.newSession:7:7:0:command',
+            ownerId: 7,
+            update: old,
+            expiresAt: Date.now() + 600_000,
+          }),
+        );
+      }
       bot = await Telegram.create(f.engine, file);
       bot.configure({
         daddy: f.daddy,
@@ -702,6 +724,99 @@ it.each([false, true, 'same'] as const)(
     } finally {
       await bot?.stop();
       vi.unstubAllGlobals();
+      await f.close();
+    }
+  },
+);
+
+it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
+  'restores an interrupted invitation or holds its original request after replacement: %s',
+  async (scenario) => {
+    const f = daddyFixture(true);
+    const { api, sent } = transport();
+    const bot = new Telegram(f.engine, api, 'fixture_bot');
+    bot.configure({
+      daddy: f.daddy,
+      catalogue,
+      updates: new UpdateMonitor(f.store, { agents: [] }),
+    });
+    try {
+      const session = f.daddy.create({ workspaceId: f.workspace.id });
+      const attached = f.daddy.create({ workspaceId: f.workspace.id });
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      const privateChat = scenario === 'private';
+      const superseded = scenario.startsWith('superseded');
+      if (!privateChat) {
+        f.store.setSetting('telegram.group', { chatId: -10042, title: 'Work', ownerId: 7 });
+        f.store.db
+          .prepare('INSERT INTO telegram_topics VALUES(?,?,?)')
+          .run(
+            '7:-10042:' + session.id,
+            session.id,
+            JSON.stringify({ chatId: -10042, threadId: 17, groupId: session.id, ownerId: 7 }),
+          );
+      }
+      const make = (id: number, text: string) => {
+        const value = update(id, text);
+        value.message!.message_id = id;
+        if (!privateChat)
+          Object.assign(value.message!, {
+            chat: { id: -10042, type: 'supergroup' },
+            message_thread_id: 20,
+          });
+        return value;
+      };
+      const request = make(37, '/task --no-plan -- First request');
+      if (superseded) await bot.handle(request);
+      else {
+        const key = privateChat ? '7:7:0' : '7:-10042:20';
+        f.store.setSetting('telegram.newSession:' + key + ':command', {
+          update: request,
+          invitation: 'interrupted',
+          bot: 'fixture_bot',
+          expiresAt: Date.now() + 600_000,
+          generations: { [session.id]: session.generation },
+        });
+        expect(sent).toHaveLength(0);
+        await bot.handle(request);
+      }
+      const choices = () =>
+        sent.filter(
+          ({ method, body }) =>
+            method === 'sendMessage' && String(body.text).includes('Choose a session'),
+        );
+      expect(choices()).toHaveLength(1);
+      expect(f.store.tasks()).toHaveLength(0);
+      if (superseded) {
+        await bot.handle(make(38, scenario.endsWith('queue') ? '/queue' : '/task Second request'));
+        expect(choices()).toHaveLength(2);
+        await bot.handle(make(39, '/attach ' + attached.id));
+        await bot.handle({ ...request, update_id: 40 });
+        expect(f.store.tasks()).toHaveLength(0);
+        return;
+      }
+      await bot.handle({ ...request, update_id: 40 });
+      expect(choices()).toHaveLength(1);
+      const keyboard = choices()[0]!.body.reply_markup as {
+        inline_keyboard: { callback_data: string }[][];
+      };
+      await bot.handle({
+        update_id: 41,
+        callback_query: {
+          id: 'choose-after-interrupt',
+          from: { id: 7 },
+          message: {
+            chat: request.message!.chat,
+            message_thread_id: request.message!.message_thread_id,
+          },
+          data: keyboard.inline_keyboard[0]![0]!.callback_data,
+        },
+      });
+      expect(f.store.tasks().map(({ groupId, requirements }) => [groupId, requirements])).toEqual([
+        [session.id, 'First request'],
+      ]);
+    } finally {
+      await bot.stop();
       await f.close();
     }
   },

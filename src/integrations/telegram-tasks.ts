@@ -23,7 +23,7 @@ import {
 import { translator, type Locale } from '../i18n/index.js';
 import { safeLink, TelegramText, type TelegramCard } from './telegram-text.js';
 
-export const taskCommands = /^\/(task|queue|workers|worker)(?:\s+([\s\S]+))?$/;
+export const taskCommands = /^\/(task|queue|workers|worker)(?:(?:\r\n|\s)([\s\S]*))?$/;
 export const taskReferenceId = (text: string) =>
   /^(?:DADDY-([a-f0-9]{8})|([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))$/i
     .exec(text)
@@ -32,17 +32,19 @@ export const taskReferenceId = (text: string) =>
     ?.toLowerCase();
 
 export function parseTaskInput(args: string, engine: string, architectEngine = engine) {
-  if (!args) return;
-  if (!args.startsWith('--')) return { requirements: args };
-  const separator = /(?:^|\s)--\s+/.exec(args);
+  if (!args.trim()) return;
+  const options = args.trimStart();
+  if (!options.startsWith('--')) return { requirements: args };
+  args = options;
+  const separator = /(?:^|\s)--(?:\r\n|\s)/.exec(args);
   if (!separator) {
-    const single = /^--(no-plan|plan)\s+(?!-)([\s\S]+)$/.exec(args);
+    const single = /^--(no-plan|plan)(?:\r\n|\s)(?!-)([\s\S]+)$/.exec(args);
     return single && single[2].trim()
-      ? { requirements: single[2].trim(), validatePlan: single[1] === 'plan' }
+      ? { requirements: single[2], validatePlan: single[1] === 'plan' }
       : undefined;
   }
-  const requirements = args.slice(separator.index + separator[0].length).trim();
-  if (!requirements) return;
+  const requirements = args.slice(separator.index + separator[0].length);
+  if (!requirements.trim()) return;
   try {
     const { values } = parseArgs({
       args: args.slice(0, separator.index).trim().split(/\s+/).filter(Boolean),

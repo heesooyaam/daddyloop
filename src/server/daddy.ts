@@ -169,7 +169,10 @@ export function registerDaddy(app: FastifyInstance, daddy: Daddy) {
   app.post<{ Params: { id: string } }>('/api/daddy/sessions/:id/tasks', async (request, reply) => {
     const input = z
       .object({
-        requirements: z.string().trim().min(1).max(20000),
+        requirements: z
+          .string()
+          .max(20000)
+          .refine((value) => !!value.trim()),
         requestId: id,
         expectedGeneration: generation.optional(),
         repository: repositorySelectionSchema.optional(),

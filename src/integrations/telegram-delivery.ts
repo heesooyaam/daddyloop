@@ -290,6 +290,15 @@ export class TelegramDelivery {
     };
   }
 
+  hasDelivery(destination: TelegramDestination, key: string) {
+    const stored = this.store.setting<Delivery>(this.deliveryKey(destination, key));
+    return !!stored && stored.status !== 'cancelled';
+  }
+
+  private deliveryKey({ chatId, threadId }: TelegramDestination, key: string) {
+    return prefix + digest([this.bot, { chatId, threadId }, key]);
+  }
+
   async send(
     destination: TelegramDestination,
     content: TelegramCard | FormattedText,
@@ -299,7 +308,7 @@ export class TelegramDelivery {
       chatId: destination.chatId,
       ...(destination.threadId === undefined ? {} : { threadId: destination.threadId }),
     };
-    const key = prefix + digest([this.bot, destination, options.key ?? randomUUID()]);
+    const key = this.deliveryKey(destination, options.key ?? randomUUID());
     let value = this.pending.get(key) ?? this.store.setting<Delivery>(key);
     if (value) {
       if (

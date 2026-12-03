@@ -56,6 +56,7 @@ import {
 } from './worker-pool.js';
 import {
   dependencyDetail,
+  reviewLimitReason,
   queueDetail,
   activityReason,
   activityStatus,
@@ -390,8 +391,8 @@ export class Daddy {
           throw new AppError('daddy_paused', 'Resume daddy before sending another message');
         if (tasks.length >= 100)
           throw new AppError('session_full', 'Start another daddy session after 100 tasks');
-        const requirements = input.requirements.trim();
-        if (!requirements || requirements.length > 20000)
+        const requirements = input.requirements;
+        if (!requirements.trim() || requirements.length > 20000)
           throw new AppError(
             'invalid_message',
             'Send a message between 1 and 20000 characters',
@@ -1832,6 +1833,18 @@ export class Daddy {
           scope: task.scope,
           dependsOn: task.dependsOn,
           revision: task.revision,
+          reviewLimit:
+            task.reason === reviewLimitReason && task.revision && group.generation !== undefined
+              ? {
+                  task: {
+                    head: task.revision.head,
+                    revision: task.revision,
+                    generation: task.generation,
+                  },
+                  groupGeneration: group.generation,
+                  limit: task.reviewRoundLimit ?? null,
+                }
+              : undefined,
           policy: task.policy,
           checks: task.pr?.checks,
           checkDetails: task.pr?.checkDetails,
@@ -2149,6 +2162,7 @@ export class Daddy {
           validatePlan?: boolean;
           architectProfile?: AgentProfile;
           reason?: string;
+          reviewLimit?: ExpectedReviewLimit;
           dependsOn?: string[];
           profile?: AgentProfile;
         };
@@ -2219,9 +2233,13 @@ export class Daddy {
           await this.engine.chat(task.id, 'author', options.instruction!, actionId);
         } else if (name === 'pause_task' && task.state !== 'paused')
           await this.engine.action(task.id, 'pause', options.reason);
-        else if (name === 'resume_task' && ['paused', 'needs_input'].includes(task.state))
-          await this.engine.action(task.id, 'resume');
-        else if (name === 'submit_task') {
+        else if (name === 'resume_task' && ['paused', 'needs_input'].includes(task.state)) {
+          if (task.reason === reviewLimitReason && options.reviewLimit)
+            await this.resumeAfterReviewLimit(group.id, task.id, options.reviewLimit, () =>
+              this.active(job, signal),
+            );
+          else await this.engine.action(task.id, 'resume');
+        } else if (name === 'submit_task') {
           await this.tickets.submit(task.id);
         } else if (name === 'retry_review') {
           if (this.store.busy(task.id))

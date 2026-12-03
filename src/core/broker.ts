@@ -105,7 +105,11 @@ export class Broker {
           ? async (owner) => {
               if (replay) {
                 const pr = await provider.getPR(prRef(task));
-                if (!sameOpenTarget(task.pr, pr) || !sameRevision(revision, pr) || pr.draft)
+                if (
+                  !sameOpenTarget(task.pr, pr) ||
+                  !sameRevision(revision, pr) ||
+                  (pr.draft && !task.reviewLimitResume)
+                )
                   throw new AppError(
                     'draft_revision_changed',
                     'The PR changed during draft recovery.',

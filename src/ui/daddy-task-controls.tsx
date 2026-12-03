@@ -46,7 +46,7 @@ export function QueueTaskForm({
   const submit = async () => {
     if (busy || stale || voiceBusy || editingRepository || !requirements.trim()) return;
     const input = {
-      requirements: requirements.trim(),
+      requirements,
       expectedGeneration: shownGeneration,
       validatePlan,
       architectProfile: validatePlan ? architect : undefined,

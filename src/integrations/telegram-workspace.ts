@@ -1103,7 +1103,21 @@ export class TelegramWorkspace {
     const pending = this.store.setting<PendingSessionCommand>(
       this.creationKey(destination) + ':command',
     );
-    if (pending && (pending.bot === undefined || pending.bot === this.botIdentity)) return pending;
+    if (!pending) return;
+    if (pending.bot !== undefined) return pending.bot === this.botIdentity ? pending : undefined;
+    // The old integration cleared these actions on bot rotation, but left the command behind.
+    const action = this.store.db
+      .prepare(
+        `SELECT 1 FROM bot_actions WHERE json_extract(data,'$.kind')='choose-session'
+        AND json_extract(data,'$.pendingKey')=? AND json_extract(data,'$.update.update_id')=?
+        AND json_extract(data,'$.ownerId')=? LIMIT 1`,
+      )
+      .get(
+        this.creationKey(destination) + ':command',
+        pending.update.update_id,
+        this.pair()?.userId ?? 0,
+      );
+    if (action) return pending;
   }
 
   private pendingTaskRequest(update: Update, destination: Destination) {
@@ -1315,7 +1329,7 @@ export class TelegramWorkspace {
       );
       return;
     }
-    const reference = taskReferenceId(args);
+    const reference = taskReferenceId(args.trim());
     if (reference) {
       const tasks = this.store.tasks(groupId).filter((task) => task.id.startsWith(reference));
       if (tasks.length > 1)
@@ -1406,36 +1420,62 @@ export class TelegramWorkspace {
       },
     );
   }
-  private async showSessionChoices(update: Update, destination: Destination) {
+  private async showSessionChoices(
+    update: Update,
+    destination: Destination,
+    existing?: PendingSessionCommand,
+  ) {
     const groups = this.daddy.sessions();
-    const invitation = randomBytes(12).toString('base64url');
     const pendingKey = this.creationKey(destination) + ':command';
-    const generations = Object.fromEntries(groups.map((group) => [group.id, group.generation]));
-    this.store.setSetting(pendingKey, {
-      update,
-      bot: this.botIdentity,
-      invitation,
-      expiresAt: Date.now() + taskChoiceLifetime,
-      generations,
-    });
-    await this.api.send(destination, {
-      ...new TelegramText().add(this.t('Choose a session')),
-      buttons: groups.slice(0, 15).map((group) => [
-        {
-          text: group.title,
-          callback_data:
-            'dad:choose:' +
-            this.actionKey(destination, {
-              kind: 'choose-session',
-              groupId: group.id,
-              generation: group.generation,
-              update,
-              pendingKey,
-              invitation,
-            }),
-        },
-      ]),
-    });
+    const invitation = existing?.invitation ?? randomBytes(12).toString('base64url');
+    const deliveryKey = 'session-choice:' + invitation;
+    if (this.api.delivery?.hasDelivery(destination, deliveryKey)) return;
+    const generations =
+      existing?.generations ??
+      Object.fromEntries(groups.map((group) => [group.id, group.generation]));
+    if (!existing) {
+      this.store.transaction(() => {
+        this.store.setSetting(pendingKey, {
+          update,
+          bot: this.botIdentity,
+          invitation,
+          expiresAt: Date.now() + taskChoiceLifetime,
+          generations,
+        });
+        if (taskCommands.exec(update.message?.text ?? '')?.[1] === 'task')
+          this.store.setSetting('telegram.sessionChoice:' + this.taskQueueKey(update), true);
+      });
+    }
+    await this.api.send(
+      destination,
+      {
+        ...new TelegramText().add(this.t('Choose a session')),
+        buttons: groups
+          .filter((group) => generations[group.id] === group.generation)
+          .slice(0, 15)
+          .map((group) => [
+            {
+              text: group.title,
+              callback_data:
+                'dad:choose:' +
+                this.actionKey(
+                  destination,
+                  {
+                    kind: 'choose-session',
+                    groupId: group.id,
+                    generation: group.generation,
+                    update,
+                    pendingKey,
+                    invitation,
+                  },
+                  true,
+                ),
+            },
+          ]),
+      },
+      undefined,
+      { key: deliveryKey },
+    );
   }
 
   private async runSelected(
@@ -3282,7 +3322,7 @@ export class TelegramWorkspace {
       const groupId = privateChat
         ? (replyGroup ?? this.store.setting<string>('telegram.currentDaddy'))
         : this.groupAt(destination);
-      const task = taskCommands.exec(text);
+      const task = taskCommands.exec(message?.text?.trimStart() ?? text);
       const queueKey =
         task?.[1] === 'task'
           ? (this.update.getStore()?.queueKey ?? this.taskQueueKey(update))
@@ -3301,6 +3341,24 @@ export class TelegramWorkspace {
             if (pending.expiresAt <= Date.now()) await this.showSessionChoices(update, destination);
             else if (pending.selected)
               await this.runSelected(pending.update, pending.selected, destination);
+            else await this.showSessionChoices(pending.update, destination, pending);
+            return true;
+          }
+          const legacy = this.store.setting<PendingSessionCommand>(
+            this.creationKey(destination) + ':command',
+          );
+          if (
+            legacy &&
+            legacy.bot === undefined &&
+            legacy.update.message?.text === update.message?.text &&
+            legacy.update.message &&
+            this.taskQueueKey(legacy.update) === queueKey
+          ) {
+            await this.showSessionChoices(update, destination);
+            return true;
+          }
+          if (this.store.setting('telegram.sessionChoice:' + queueKey)) {
+            await this.api.send(destination, this.t('This action expired. Open a fresh card.'));
             return true;
           }
         }

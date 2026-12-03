@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { translate, type Locale } from '../src/i18n/index.js';
-import { AppError, type AgentProfile } from '../src/core/types.js';
+import { AppError, prRef, type AgentProfile } from '../src/core/types.js';
 import Fastify from 'fastify';
 import { registerDaddy } from '../src/server/daddy.js';
 import { TelegramWorkspace } from '../src/integrations/telegram-workspace.js';
@@ -1642,6 +1642,8 @@ it.each(['http', 'private', 'topic'] as const)(
         [task.requirements.replace('\n', '\r\n'), false],
         ['Тикет GitHub —\n' + issue.source.url + '/\n' + example, false],
         [task.requirements.replace('\n', '\r\n'), true],
+        [example + '\nGitHub issue: ' + issue.source.url, false],
+        [example + '\nGitHub issue: ' + issue.source.url, true],
       ] as const) {
         await answerOldBrief();
         if (saveBrief) await local(description, true);
@@ -1699,18 +1701,30 @@ it.each(['http', 'private', 'topic'] as const)(
 );
 
 it.each(
-  ['http', 'http-task-action', 'telegram'].flatMap((route) =>
-    [
-      { when: 'before confirmation', field: 'head' },
-      { when: 'before confirmation', field: 'base' },
-      { when: 'before confirmation', field: 'start' },
-      { when: 'after confirmation', field: 'head' },
-      { when: 'after confirmation', field: 'base' },
-      { when: 'after confirmation', field: 'start' },
-      { when: 'during CI', field: 'base' },
-      { when: 'unchanged', field: 'head' },
-      ...(route === 'http' ? [{ when: 'with included fix', field: 'head' }] : []),
-    ].map(({ when, field }) => ({ route, when, field })),
+  ['http', 'http-task-action', 'telegram', 'coordinator'].flatMap((route) =>
+    (route === 'coordinator'
+      ? [{ when: 'after confirmation', field: 'head' }]
+      : [
+          { when: 'before confirmation', field: 'head' },
+          { when: 'before confirmation', field: 'base' },
+          { when: 'before confirmation', field: 'start' },
+          { when: 'after confirmation', field: 'head' },
+          { when: 'after confirmation', field: 'base' },
+          { when: 'after confirmation', field: 'start' },
+          { when: 'during CI', field: 'base' },
+          { when: 'unchanged', field: 'head' },
+          { when: 'draft', field: 'head' },
+          { when: 'moved draft', field: 'head' },
+          { when: 'draft', field: 'gitlab' },
+          { when: 'moved draft', field: 'gitlab' },
+          { when: 'late CI', field: 'pending' },
+          { when: 'late CI', field: 'failing' },
+          { when: 'late revision', field: 'github-empty' },
+          { when: 'late revision', field: 'github-comment' },
+          { when: 'late revision', field: 'gitlab' },
+          ...(route === 'http' ? [{ when: 'with included fix', field: 'head' }] : []),
+        ]
+    ).map(({ when, field }) => ({ route, when, field })),
   ),
 )(
   'starts only a review round confirmed on that revision via $route, $when ($field)',
@@ -1725,13 +1739,15 @@ it.each(
         repoPath: f.dir,
         ref: {
           kind: 'pull_request',
-          provider: 'github',
+          provider: field === 'gitlab' ? 'gitlab' : 'github',
           host: 'fixture.local',
           repo: 'test/repo',
           number: 42,
           url: 'https://fixture.local/pr/42',
         },
       });
+      if (['draft', 'moved draft'].includes(when))
+        f.store.setSetting('demo-pr:42', { ...task.pr, draft: true });
       f.store.saveTask({ ...task, round: 15, reviewRoundLimit: 15 });
       await f.engine.review(task.id);
       const path = '/tasks/' + task.id + '/review-limit';
@@ -1750,6 +1766,30 @@ it.each(
       expect((await controls.post(path, { limit: 16, expected: snapshot() })).statusCode).toBe(200);
       const prepare = async () => {
         const shown = snapshot();
+        if (route === 'coordinator')
+          return async () => {
+            f.runtime.runSession.mockImplementationOnce(async (input) => {
+              await expect(
+                input.onTool('resume_task', { taskId: task.id }, 'unversioned'),
+              ).rejects.toMatchObject({ code: 'review_limit_held' });
+              const result = (await input.onTool('read_task', { taskId: task.id }, 'read')) as {
+                task: { reviewLimit: typeof shown };
+              };
+              expect(result.task.reviewLimit).toEqual(shown);
+              await input.onTool(
+                'resume_task',
+                {
+                  taskId: task.id,
+                  reviewLimit: result.task.reviewLimit,
+                },
+                'confirmed',
+              );
+              return { status: 'completed', summary: 'Confirmed', checkedHead: '' };
+            });
+            f.daddy.chat(group.id, 'Resume one round on the shown revision');
+            f.daddy.tick();
+            await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('queued'));
+          };
         if (route === 'http') return () => controls.post(path + '/resume', shown);
         if (route === 'http-task-action')
           return () =>
@@ -1775,7 +1815,7 @@ it.each(
       };
       const displayed = snapshot();
       const original = f.store.getTask(task.id).pr!;
-      const advanced = { ...original, [field]: 'c'.repeat(40) };
+      const advanced = { ...original, [field === 'gitlab' ? 'head' : field]: 'c'.repeat(40) };
       if (when === 'unchanged' && route === 'http') {
         const partial = {
           ...displayed,
@@ -1806,9 +1846,12 @@ it.each(
           Object.assign(new DemoProvider(f.store), { targetAdvanced: async () => true }),
         );
       }
-      if (when === 'before confirmation') f.store.setSetting('demo-pr:42', advanced);
+      const movedBefore = ['before confirmation', 'moved draft'].includes(when);
+      const late = when === 'late CI' || when === 'late revision';
+      const unchanged = when === 'unchanged' || when === 'draft';
+      if (movedBefore) f.store.setSetting('demo-pr:42', advanced);
       const response = await confirm();
-      if (when === 'before confirmation') {
+      if (movedBefore) {
         if (response) expect(response.statusCode).toBe(409);
       } else {
         expect(f.store.getTask(task.id).state).toBe('queued');
@@ -1822,10 +1865,10 @@ it.each(
           expect(f.store.activeJobs(task.id)).toHaveLength(0);
           f.engine.recoverInterruptedJobs();
         }
-        if (when !== 'unchanged') f.store.setSetting('demo-pr:42', advanced);
+        if (!unchanged && !late) f.store.setSetting('demo-pr:42', advanced);
         await f.engine.review(task.id);
       }
-      if (when !== 'unchanged') {
+      if (!unchanged && !late) {
         expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
         expect(f.store.activeJobs(task.id)).toHaveLength(0);
         if (when === 'with included fix') {
@@ -1844,17 +1887,93 @@ it.each(
       const jobs = f.store.jobs(task.id).filter((job) => job.kind === 'review');
       expect(jobs).toHaveLength(1);
       expect(f.store.getTask(task.id).review?.revision).toEqual(snapshot().task.revision);
-      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      const prepareWorkspace = vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      if (late) {
+        const current = f.store.getTask(task.id);
+        const handle = { ...current.review!, authorId: 'owner' };
+        f.store.saveTask({ ...current, review: handle });
+        const native = new DemoProvider(f.store);
+        const reviewKey = 'demo-review:' + handle.id;
+        const initial = await native.getReview(prRef(task), handle);
+        const snapshot = {
+          ...initial,
+          authorId: 'owner',
+          body: 'Review in progress.\n\n<!-- ' + handle.marker + ' -->',
+        };
+        f.store.setSetting(reviewKey, snapshot);
+        const ownerComment = { id: '456', body: 'Owner comment' };
+        const discard = vi.fn(async () =>
+          f.store.setSetting(reviewKey, { ...snapshot, status: 'missing' }),
+        );
+        const edited = field.startsWith('github-');
+        if (field === 'github-empty') {
+          const get = native.getReview.bind(native);
+          vi.spyOn(native, 'getReview').mockImplementation(async (ref, review) => {
+            const result = await get(ref, review);
+            if (review.id === handle.id && !result.comments.length && result.status === 'draft')
+              f.store.setSetting(reviewKey, { ...result, comments: [ownerComment] });
+            return result;
+          });
+        }
+        vi.spyOn(f.engine, 'provider').mockReturnValue(
+          Object.assign(native, { discardSupersededDraft: discard }),
+        );
+        prepareWorkspace.mockImplementationOnce(async () => {
+          f.store.setSetting(
+            'demo-pr:42',
+            when === 'late CI'
+              ? { ...original, checks: field }
+              : { ...original, head: 'c'.repeat(40) },
+          );
+          if (field === 'github-comment')
+            f.store.setSetting(reviewKey, { ...snapshot, comments: [ownerComment] });
+          return f.dir;
+        });
+        await f.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(task.id).state).toBe(
+            when === 'late CI' ? 'awaiting_review_checks' : 'needs_input',
+          ),
+        );
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        expect(discard).not.toHaveBeenCalled();
+        expect(f.store.getTask(task.id).review?.id).toBe(handle.id);
+        expect((await native.getReview(prRef(task), handle)).comments).toHaveLength(edited ? 1 : 0);
+        if (when === 'late CI') {
+          f.store.setSetting('demo-pr:42', original);
+          await f.engine.review(task.id);
+        } else {
+          expect(f.store.getTask(task.id).round).toBe(15);
+          const changed = { ...original, head: 'c'.repeat(40) };
+          f.store.setSetting('demo-pr:42', original);
+          await f.engine.review(task.id, true);
+          expect(f.store.getTask(task.id)).toMatchObject({ state: 'needs_input', round: 15 });
+          expect(f.store.activeJobs(task.id)).toHaveLength(0);
+          f.store.setSetting('demo-pr:42', changed);
+          f.store.setSetting('demo-review:' + handle.id, { ...snapshot, status: 'missing' });
+          await f.engine.action(task.id, 'resume');
+          expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
+          await (
+            await prepare()
+          )();
+          await f.engine.review(task.id);
+        }
+      }
       await f.worker.tick();
       await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledOnce());
       const consumed = f.agentRuntime.run.mock.calls[0]![0];
-      expect(consumed.job.id).toBe(jobs[0]!.id);
+      if (!late) expect(consumed.job.id).toBe(jobs[0]!.id);
       expect(consumed.task.round).toBe(16);
-      expect(consumed.task.revision).toMatchObject(
-        when === 'unchanged'
-          ? { head: original.head, base: original.base, start: original.start }
-          : { head: advanced.head, base: advanced.base, start: advanced.start },
-      );
+      expect(consumed.task.revision).toMatchObject({
+        head:
+          unchanged || when === 'late CI'
+            ? original.head
+            : when === 'late revision'
+              ? 'c'.repeat(40)
+              : advanced.head,
+        base: unchanged || late ? original.base : advanced.base,
+        start: unchanged || late ? original.start : advanced.start,
+      });
     } finally {
       await controls.close();
       await f.close();

@@ -328,5 +328,7 @@ export function normalizeTelegramText(value: string | undefined, username: strin
   const command = text && /^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?=\s|$)/i.exec(text);
   if (!command) return text;
   if (command[2] && command[2].toLowerCase() !== username.toLowerCase()) return;
-  return '/' + command[1].toLowerCase() + text.slice(command[0].length);
+  const name = command[1].toLowerCase();
+  const original = name === 'task' ? value!.trimStart() : text;
+  return '/' + name + original.slice(command[0].length);
 }

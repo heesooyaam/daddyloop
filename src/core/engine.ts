@@ -268,12 +268,19 @@ export class Engine {
     });
   }
   private matchesReviewLimitRevision(task: Task, pr: PullRequest, revision: Revision) {
-    return sameOpenTarget(task.pr, pr) && !pr.draft && sameRevision(revision, pr);
+    return sameOpenTarget(task.pr, pr) && sameRevision(revision, pr);
   }
   private async holdMovedReviewLimit(task: Task, pr: PullRequest, provider: ReviewProvider) {
-    if (task.review && !(await this.retireSupersededDraft(task, provider))) return task;
+    const snapshot = task.review && (await provider.getReview(prRef(task), task.review));
+    const needsInspection = snapshot && !['missing', 'published'].includes(snapshot.status);
     this.store.transaction(() => {
       if (task.reviewLimitResume) task.round = task.reviewLimitResume.previousRound;
+      if (needsInspection) {
+        this.store.cancelJobs(task.id);
+        task.snapshot = snapshot;
+        this.state(task, 'needs_input', draftInspectionRequired);
+        return;
+      }
       delete task.reviewLimitResume;
       this.invalidate(task, pr);
       task.resumeState = 'queued';
@@ -285,6 +292,7 @@ export class Engine {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
       const entryGeneration = task.generation;
+      if (task.reviewLimitResume && task.reason === draftInspectionRequired) return task;
       const session = task.groupId ? this.store.getGroup(task.groupId) : undefined;
       if (session?.daddyState === 'paused' || session?.daddyState === 'archived') return task;
       if (this.store.busy(id))
@@ -334,9 +342,10 @@ export class Engine {
         if (
           !sameRevision(task.draftStart.revision, pr) ||
           !sameOpenTarget(task.pr, pr) ||
-          pr.draft ||
-          (pr.checks === 'failing' && needsReviewChecks(task, pr)) ||
-          this.prAction(task, pr).kind === 'repair'
+          (!approval &&
+            (pr.draft ||
+              (pr.checks === 'failing' && needsReviewChecks(task, pr)) ||
+              this.prAction(task, pr).kind === 'repair'))
         ) {
           return this.settleMovedDraftStart(task, pr, provider);
         }
@@ -550,16 +559,19 @@ export class Engine {
         return true;
       }
       if (!needsReviewChecks(task, pr)) return false;
-      this.store.transaction(() => {
-        if (sameRevision(task.revision, pr)) task.pr = pr;
-        task.reviewAfterChecks = {
-          input: job.input,
-          freshContextRetry: job.freshContextRetry,
-          timeoutRetry: job.timeoutRetry,
-        };
-        this.parkForCI(task, job);
-      });
+      this.parkNativeReview(task, job, pr);
       return true;
+    });
+  }
+  private parkNativeReview(task: Task, job: Job, pr: PullRequest) {
+    this.store.transaction(() => {
+      if (sameRevision(task.revision, pr)) task.pr = pr;
+      task.reviewAfterChecks = {
+        input: job.input,
+        freshContextRetry: job.freshContextRetry,
+        timeoutRetry: job.timeoutRetry,
+      };
+      this.parkForCI(task, job);
     });
   }
   async admitConfirmedReview(job: Job) {
@@ -572,6 +584,10 @@ export class Engine {
       const pr = await provider.getPR(prRef(task));
       if (!this.matchesReviewLimitRevision(task, pr, approval.revision)) {
         await this.holdMovedReviewLimit(task, pr, provider);
+        return false;
+      }
+      if (needsReviewChecks(task, pr)) {
+        this.parkNativeReview(task, job, pr);
         return false;
       }
       delete task.reviewLimitResume;
@@ -607,7 +623,11 @@ export class Engine {
   private async holdReviewForChecks(task: Task, pr: PullRequest) {
     task.pr = pr;
     if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
-    if (pr.checks === 'failing' && !sameRevision(task.ciRepairRevision, pr)) {
+    if (
+      !(task.reviewLimitResume && task.review) &&
+      pr.checks === 'failing' &&
+      !sameRevision(task.ciRepairRevision, pr)
+    ) {
       // Release recorded findings through the normal publication path before changing their head.
       if (task.review && task.ref.provider === 'github') {
         const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
@@ -680,6 +700,13 @@ export class Engine {
       );
       task.snapshot = await provider.getReview(prRef(task), task.review);
       if (!this.currentReviewStart(task)) return this.store.getTask(task.id);
+      if (
+        task.reviewLimitResume &&
+        !this.matchesReviewLimitRevision(task, pr, task.reviewLimitResume.revision)
+      ) {
+        delete task.draftStart;
+        return this.holdMovedReviewLimit(task, pr, provider);
+      }
       if (
         task.snapshot.status !== 'draft' ||
         task.snapshot.authorId !== existing.authorId ||
@@ -2020,7 +2047,8 @@ export class Engine {
     await this.retireIncludedFix(task, pr);
     if (
       task.reviewLimitResume &&
-      !this.matchesReviewLimitRevision(task, pr, task.reviewLimitResume.revision)
+      (task.reason === draftInspectionRequired ||
+        !this.matchesReviewLimitRevision(task, pr, task.reviewLimitResume.revision))
     )
       return this.holdMovedReviewLimit(task, pr, provider);
     if (
@@ -3453,16 +3481,19 @@ export class Engine {
         this.store.cancelJobs(id);
         this.onCancel(id);
         this.state(task, 'paused', reason || 'Paused by the user');
-      } else if (action === 'resume-review-limit') {
-        const revision = expected?.revision;
+      } else if (
+        action === 'resume-review-limit' ||
+        (action === 'resume' && !task.groupId && task.reason === reviewLimitReason)
+      ) {
+        const revision = expected?.revision ?? (action === 'resume' ? task.revision : undefined);
         if (!revision)
           throw new AppError(
             'stale_task',
             'The task changed. Refresh it before confirming this action.',
           );
         if (
-          !task.groupId ||
-          this.store.getGroup(task.groupId).daddyState !== 'active' ||
+          (action === 'resume-review-limit' &&
+            (!task.groupId || this.store.getGroup(task.groupId).daddyState !== 'active')) ||
           !canResumeAfterReviewLimit(task) ||
           task.resumeState !== 'queued'
         )
@@ -3493,6 +3524,15 @@ export class Engine {
         });
         return task;
       } else if (action === 'resume') {
+        if (task.reason === reviewLimitReason)
+          throw new AppError(
+            'review_limit_held',
+            'Confirm the next review round on the current revision',
+          );
+        if (task.reviewLimitResume && task.reason === draftInspectionRequired) {
+          const provider = this.provider(prRef(task));
+          return this.holdMovedReviewLimit(task, await provider.getPR(prRef(task)), provider);
+        }
         if (task.state !== 'paused' && task.state !== 'needs_input')
           throw new AppError('cannot_resume', 'This task is not paused or waiting for input');
         if (this.store.busy(id))
