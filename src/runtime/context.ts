@@ -20,6 +20,7 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
 
   // linkPR records the verified head in the state transition immediately before
   // ticket.pr_connected. The outbox receipt identifies the PR created by submit().
+  // That proof belongs to the submitted commit and survives rescheduling the review.
   const runs = store.db
     .prepare(
       `SELECT saved.run_id FROM events AS connected
@@ -35,11 +36,10 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
        WHERE connected.task_id=? AND connected.type='ticket.pr_connected'
          AND json_extract(connected.data,'$.ref.url')=?
          AND linked.type='task.state' AND json_extract(linked.data,'$.state')='queued'
-         AND json_extract(linked.data,'$.generation')=?
          AND json_extract(linked.data,'$.head')=?
        LIMIT 2`,
     )
-    .all(task.id, task.ref.url, job.generation, task.revision.head);
+    .all(task.id, task.ref.url, task.revision.head);
   const runId = runs[0]?.run_id;
   if (runs.length !== 1 || typeof runId !== 'string') return;
   const message = store.messageById(task.id, runId);

@@ -272,9 +272,13 @@ it('looks up an uncertain GitHub create on the retry queue without sending a sec
 it.each([
   'first review',
   'after restart',
+  'paused and resumed',
+  'restart after claiming review',
+  'advanced base',
   'advanced head',
   'ambiguous history',
   'interrupted link',
+  'lost link event',
 ])('passes the submitted worker report through the ticket cycle (%s)', async (scenario) => {
   const { Worker } = await import('../src/runtime/worker.js');
   const { healthy } = await import('./planning-fixture.js');
@@ -287,6 +291,9 @@ it.each([
   const report = 'Implementation verified by running the fixture. ' + 'x\n'.repeat(1250);
   let worker: InstanceType<typeof Worker> | undefined;
   try {
+    // Keep the submitted commit identical in the two restart controls.
+    vi.stubEnv('GIT_AUTHOR_DATE', '2026-01-01T00:00:00Z');
+    vi.stubEnv('GIT_COMMITTER_DATE', '2026-01-01T00:00:00Z');
     const repo = join(dir, 'source');
     mkdirSync(repo);
     await git(['init'], repo);
@@ -306,13 +313,14 @@ it.each([
     });
     const native = await provider.getPR({ ...input.ref, kind: undefined });
     let remoteHead = base;
+    let remoteBase = base;
     const mockPR = () =>
       vi.spyOn(provider, 'getPR').mockImplementation(async () => ({
         ...native,
         branch: task.ticketRepository!.branch,
         targetBranch: task.ticketRepository!.baseBranch,
         head: remoteHead,
-        base,
+        base: remoteBase,
         start: base,
         checks: 'passing',
       }));
@@ -394,8 +402,32 @@ it.each([
       worker.autoSubmit = (id) => workflow.submit(id);
       await turn();
       await vi.waitFor(() => expect(store.getTask(task.id).ref.kind).not.toBe('ticket'));
+    } else if (scenario === 'lost link event') {
+      const record = store.event.bind(store);
+      const journal = vi.spyOn(store, 'event').mockImplementation((id, type, data, runId) => {
+        if (type === 'ticket.pr_connected') throw new Error('Interrupted before recording PR link');
+        return record(id, type, data, runId);
+      });
+      await expect(workflow.submit(task.id)).rejects.toThrow(
+        'Interrupted before recording PR link',
+      );
+      journal.mockRestore();
     } else await workflow.submit(task.id);
-    if (scenario === 'after restart') {
+    const linked = store.getTask(task.id);
+    expect(linked.ref.number).toBe(77);
+    expect(linked.revision?.head).toBe(remoteHead);
+    if (scenario === 'paused and resumed') {
+      await engine.action(task.id, 'pause');
+      await engine.action(task.id, 'resume');
+    }
+    if (scenario === 'restart after claiming review') {
+      await engine.review(task.id);
+      expect(store.claim((job) => job.taskId === task.id)).toMatchObject({
+        kind: 'review',
+        status: 'running',
+      });
+    }
+    if (['after restart', 'restart after claiming review', 'lost link event'].includes(scenario)) {
       await worker.stop();
       store.close();
       store = new Store(database);
@@ -404,6 +436,42 @@ it.each([
       mockPR();
       engine.recoverInterruptedJobs();
       worker = new Worker(engine, ws, runtime, runtime, healthy, 0);
+    }
+    if (scenario === 'after restart' || scenario === 'lost link event') {
+      expect(store.getTask(task.id)).toMatchObject({
+        state: 'queued',
+        ref: linked.ref,
+        revision: linked.revision,
+      });
+      expect(store.events(task.id).some((event) => event.type === 'ticket.pr_connected')).toBe(
+        scenario === 'after restart',
+      );
+      expect(
+        store.db
+          .prepare('SELECT status FROM operations WHERE id=?')
+          .get('ticket-submit:' + task.id),
+      ).toEqual({ status: 'done' });
+    }
+    if (scenario === 'restart after claiming review') {
+      expect(store.getTask(task.id).state).toBe('needs_input');
+      await engine.review(task.id, true);
+    }
+    if (scenario === 'advanced base') {
+      remoteBase = await git(
+        [
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@localhost',
+          'commit-tree',
+          `${base}^{tree}`,
+          '-p',
+          base,
+          '-m',
+          'Advance target',
+        ],
+        saved.authorWorktree!,
+      );
     }
     if (scenario === 'advanced head') remoteHead = base;
 
@@ -418,7 +486,12 @@ it.each([
       'review',
     ]);
     const review = runtime.run.mock.calls.find(([input]) => input.job.kind === 'review')![0];
-    const expectedReport = ['advanced head', 'ambiguous history'].includes(scenario)
+    if (['paused and resumed', 'restart after claiming review', 'advanced base'].includes(scenario))
+      expect(review.job.generation).toBeGreaterThan(linked.generation);
+    expect(review.task.revision?.base).toBe(remoteBase);
+    const expectedReport = ['advanced head', 'ambiguous history', 'lost link event'].includes(
+      scenario,
+    )
       ? undefined
       : report.slice(0, 2400);
     const material = JSON.parse(
@@ -444,6 +517,7 @@ it.each([
     await worker?.stop();
     store.close();
     rmSync(dir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   }
 });
 
