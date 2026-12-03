@@ -2269,3 +2269,47 @@ test('an open task report follows live confirmation stages', async ({ page }) =>
   stage++;
   await expect(report.getByRole('button', { name: 'Waive CI checks' })).toHaveCount(0);
 });
+
+test('saves only edited notification preferences across a newer mention change', async ({
+  page,
+}) => {
+  await login(page);
+  const postPreferences = async (data: {
+    enabled: boolean;
+    mode: 'attention' | 'all';
+    mentionOwner: boolean;
+  }) => {
+    const response = await page.request.post('/api/notifications', {
+      headers: { 'X-daddyloop-Request': '1' },
+      data,
+    });
+    expect(response.ok()).toBe(true);
+  };
+  const path = '/api/notifications';
+  for (const mentionFirst of [true, false]) {
+    await postPreferences({ enabled: true, mode: 'attention', mentionOwner: true });
+    await page.getByRole('button', { name: 'Notifications', exact: true }).click();
+    const modal = page.getByRole('dialog', { name: 'Notifications and Telegram' });
+    const checkbox = modal.getByLabel('Mention me when a decision needs my reply');
+    await expect(checkbox).toBeChecked();
+    await modal.getByLabel('Notify me').selectOption('all');
+    if (mentionFirst)
+      await postPreferences({ enabled: true, mode: 'attention', mentionOwner: false });
+    const saved = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === path && response.request().method() === 'POST',
+    );
+    await modal.getByRole('button', { name: 'Save notifications' }).click();
+    const response = await saved;
+    expect(response.ok()).toBe(true);
+    expect(response.request().postDataJSON()).toEqual({ mode: 'all' });
+    if (!mentionFirst) await postPreferences({ enabled: true, mode: 'all', mentionOwner: false });
+    expect((await (await page.request.get(path)).json()).telegram).toEqual({
+      enabled: true,
+      mode: 'all',
+      mentionOwner: false,
+    });
+    await page.keyboard.press('Escape');
+    await expect(modal).toBeHidden();
+  }
+});

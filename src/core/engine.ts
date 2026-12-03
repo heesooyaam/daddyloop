@@ -3299,7 +3299,6 @@ export class Engine {
     expected?: ExpectedTask,
     check?: () => void,
     onCommit?: () => void,
-    options?: { allowPausedSession?: boolean },
   ) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
@@ -3325,8 +3324,7 @@ export class Engine {
         if (
           !expected ||
           !task.groupId ||
-          (!options?.allowPausedSession &&
-            this.store.getGroup(task.groupId).daddyState !== 'active') ||
+          this.store.getGroup(task.groupId).daddyState !== 'active' ||
           !canResumeAfterReviewLimit(task) ||
           task.resumeState !== 'queued'
         )
@@ -3554,7 +3552,7 @@ export class Engine {
       ) {
         this.state(task, 'awaiting_publication', 'Waiting to retry GitHub review publication');
       }
-      if (!task.latestClarification && task.state !== 'complete') {
+      if (task.latestClarification === undefined && task.state !== 'complete') {
         const review = this.store
           .jobs(task.id)
           .findLast((j) => j.kind === 'review' && j.input.startsWith(clarifiedReviewPrefix));
@@ -4140,6 +4138,8 @@ export class Engine {
   updateTicketRequirements(task: Task, requirements?: string) {
     if (requirements === undefined || requirements === task.requirements) return;
     task.requirements = requirements;
+    // Keep the historical answer in messages and prevent recovery from promoting it again.
+    task.latestClarification = null;
     // The old scheduler instruction and its plan both refer to the superseded brief.
     if (task.planning) task.planning = {};
   }

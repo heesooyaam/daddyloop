@@ -782,7 +782,6 @@ export class Daddy {
         );
       },
       onCommit,
-      { allowPausedSession: true },
     );
   }
 
@@ -1808,7 +1807,7 @@ export class Daddy {
           id: task.id,
           title: task.title,
           requirements: task.requirements,
-          clarification: task.latestClarification,
+          clarification: task.latestClarification ?? undefined,
           architecturePlan: task.planning?.result,
           revisedFixPlan: task.reviewRecovery && {
             criteria: task.reviewRecovery.criteria,

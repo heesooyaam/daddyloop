@@ -1184,11 +1184,15 @@ it.each([
       expect(f.store.getTask(task.id).state).toBe('queued');
       return;
     }
-    if (client === 'http') {
-      expect((await controls.post(path + '/resume', { ...expected, limit: 16 })).statusCode).toBe(
-        200,
-      );
-    } else {
+    const resumeTask = async () => {
+      if (client === 'http')
+        return (
+          await controls.post(path + '/resume', {
+            ...expected,
+            groupGeneration: f.daddy.group(group.id).generation,
+            limit: 16,
+          })
+        ).statusCode;
       await controls.confirm('dad:task:' + task.id);
       const button = controls.cards
         .at(-1)
@@ -1197,13 +1201,16 @@ it.each([
       if (!button || !('callback_data' in button) || !button.callback_data)
         throw new Error('Missing resume button');
       await controls.confirm(button.callback_data);
-    }
-    expect(f.store.getTask(task.id).state).toBe('queued');
-    await f.worker.tick();
-    expect(f.store.getTask(task.id)).toMatchObject({ state: 'queued', round: 15 });
-    expect(f.store.getTask(task.id).review).toBeUndefined();
+    };
+    const rejected = await resumeTask();
+    if (client === 'http') expect(rejected).toBe(409);
+    expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
     expect(f.store.activeJobs(task.id)).toHaveLength(0);
     await f.daddy.resume(group.id);
+    expect(f.store.getTask(task.id).state).toBe('paused');
+    const accepted = await resumeTask();
+    if (client === 'http') expect(accepted).toBe(200);
+    expect(f.store.getTask(task.id)).toMatchObject({ state: 'queued', round: 15 });
     await f.engine.review(task.id);
     expect(f.store.getTask(task.id)).toMatchObject({ state: 'reviewing', round: 16 });
     expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'review' }]);
@@ -1563,13 +1570,42 @@ it.each(['http', 'private', 'topic'] as const)(
           planning: { instruction: oldInstruction, result: oldPlan },
         });
       };
-      reset();
+      const oldAnswer = 'Use file A exclusively for this task';
+      const answerOldBrief = async () => {
+        f.store.cancelJobs(task.id);
+        f.store.saveTask({
+          ...f.store.getTask(task.id),
+          requirements: task.requirements,
+          planning: { instruction: oldInstruction },
+          state: 'needs_input',
+          resumeState: 'implementing',
+          reason: 'Which file should the plan cover?',
+          inputRequest: { role: 'author', generation: task.generation, runId: randomUUID() },
+        });
+        await f.engine.chat(task.id, 'author', oldAnswer);
+        expect(f.store.getTask(task.id).latestClarification?.text).toBe(oldAnswer);
+        reset();
+      };
+      await answerOldBrief();
       await start('Тикет GitHub —\r\n' + issue.source.url);
       expect(f.store.getTask(task.id).requirements).toBe('Keep the audited constraint');
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'implement' }]);
+      f.agentRuntime.run.mockResolvedValue({
+        status: 'needs_input',
+        checkedHead: task.revision!.head,
+        summary: 'Pause after checking the request',
+      });
+      await f.worker.tick();
+      await vi.waitFor(() =>
+        expect(f.store.activeJobs(task.id).some((job) => job.status === 'running')).toBe(false),
+      );
+      const original = f.agentRuntime.run.mock.calls.at(-1)![0];
+      expect(original.job.kind).toBe('implement');
+      expect(original.prompt).toContain('"latestTaskClarification"');
+      expect(original.prompt).toContain(oldAnswer);
 
       for (const savedDuringDiscussion of [false, true]) {
-        reset();
+        await answerOldBrief();
         const requirement = savedDuringDiscussion ? 'Use file C' : 'Use file B';
         if (savedDuringDiscussion) await local(requirement, true);
         await start(
@@ -1592,6 +1628,10 @@ it.each(['http', 'private', 'topic'] as const)(
           expect(input.job.kind).toBe(role);
           expect(input.prompt).toContain(requirement);
           expect(input.job.input).not.toContain(oldInstruction);
+          expect(input.prompt).not.toContain('"latestTaskClarification"');
+          expect(f.store.messages(task.id).some((message) => message.text === oldAnswer)).toBe(
+            true,
+          );
         }
         expect(f.agentRuntime.run.mock.calls).toHaveLength(first + 2);
       }

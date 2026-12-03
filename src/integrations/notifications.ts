@@ -23,6 +23,8 @@ export function setNotificationPreferences(store: Store, update: Partial<Notific
   return next;
 }
 
+export const notificationCommand = /^\/notifications(?:\s+(on|off|all))?$/;
+
 export function notificationAction(store: Store, action: string) {
   if (action === 'show') return notificationPreferences(store);
   if (action === 'mentions-on' || action === 'mentions-off')

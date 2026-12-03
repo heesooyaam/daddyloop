@@ -277,7 +277,7 @@ export interface Task {
   revision?: Revision;
   pr?: PullRequest;
   review?: ReviewHandle;
-  latestClarification?: { text: string; question?: string };
+  latestClarification?: { text: string; question?: string } | null;
   openReviewQuestion?: { head: string; text: string };
   partialReview?: {
     reviewId: string;

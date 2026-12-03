@@ -91,7 +91,7 @@ export function buildContext(
         ? fixReport.text.slice(0, 2400)
         : undefined,
     unresolvedReviewQuestion: task.openReviewQuestion,
-    latestTaskClarification: task.latestClarification,
+    latestTaskClarification: task.latestClarification ?? undefined,
     ...(group
       ? {
           reviewGroup: {

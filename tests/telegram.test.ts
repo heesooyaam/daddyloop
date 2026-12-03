@@ -1,3 +1,5 @@
+import Fastify from 'fastify';
+import { registerPlanning } from '../src/server/planning.js';
 import { daddyFixture } from './daddy-fixture.js';
 import { catalogue } from './planning-fixture.js';
 import { UpdateMonitor } from '../src/core/updates.js';
@@ -371,6 +373,213 @@ it.each([false, true])(
       expect(transportFixture.sent.at(-1)!.body.text).toContain(task.id.slice(0, 8));
     } finally {
       await bot.stop();
+      await f.close();
+    }
+  },
+);
+
+it.each([12121, 12122])(
+  'replays the legacy card for bot %s when both bots handled message 3',
+  async (botId) => {
+    const f = daddyFixture(true);
+    const started: Telegram[] = [];
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      const results = [];
+      for (const id of [12121, 12122]) {
+        const group = f.daddy.create({ workspaceId: f.workspace.id });
+        f.store.setSetting('telegram.botId', id);
+        const { api, sent } = transport();
+        const bot = new Telegram(f.engine, api, 'fixture_bot');
+        started.push(bot);
+        bot.configure({
+          daddy: f.daddy,
+          catalogue,
+          updates: new UpdateMonitor(f.store, { agents: [] }),
+        });
+        const task = await f.daddy.createTask(group.id, {
+          requirements: 'Queue once for this bot',
+          requestId: 'telegram:task:7:3',
+          validatePlan: false,
+        });
+        await api.send(
+          7,
+          'Task queued',
+          [[{ text: 'Task', callback_data: 'dad:task:' + task.id }]],
+          {
+            key: 'telegram:task:7:3',
+          },
+        );
+        results.push({ id, task, bot, sent });
+      }
+      const original = results.find((result) => result.id === botId)!;
+      const other = results.find((result) => result.id !== botId)!;
+      f.store.setSetting('telegram.botId', botId);
+      f.store.setSetting('telegram.currentDaddy', other.task.groupId);
+      const replay = update(49, '/task --no-plan -- Queue once for this bot');
+      replay.message!.message_id = 3;
+      const before = results.map(({ task }) => f.store.jobs(task.id).map((job) => job.id));
+      await original.bot.handle(replay);
+      expect(
+        original.sent.filter(({ method }) => method === 'sendMessage').at(-1)?.body.text,
+      ).toContain(original.task.id.slice(0, 8));
+      expect(f.store.tasks()).toHaveLength(2);
+      expect(results.map(({ task }) => f.store.jobs(task.id).map((job) => job.id))).toEqual(before);
+    } finally {
+      for (const bot of started) await bot.stop();
+      await f.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  'replays the original request after attaching its source topic, previously committed=%s',
+  async (committed) => {
+    const f = daddyFixture(true);
+    const { api, sent } = transport();
+    const bot = new Telegram(f.engine, api, 'fixture_bot');
+    bot.configure({
+      daddy: f.daddy,
+      catalogue,
+      updates: new UpdateMonitor(f.store, { agents: [] }),
+    });
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      f.store.setSetting('telegram.group', { chatId: -10042, title: 'Work', ownerId: 7 });
+      const original = f.daddy.create({ workspaceId: f.workspace.id });
+      const attached = f.daddy.create({ workspaceId: f.workspace.id });
+      const request = update(37, '/task --no-plan -- Preserve the original session');
+      Object.assign(request.message!, {
+        chat: { id: -10042, type: 'supergroup' },
+        message_thread_id: 20,
+        message_id: 37,
+      });
+      f.store.setSetting('telegram.newSession:7:-10042:20:command', {
+        update: request,
+        selected: original.id,
+        expiresAt: Date.now() + 600_000,
+        generations: { [original.id]: original.generation },
+      });
+      const saved = committed
+        ? await f.daddy.createTask(original.id, {
+            requirements: 'Preserve the original session',
+            requestId: 'telegram:task:-10042:37',
+            validatePlan: false,
+          })
+        : undefined;
+      const attach = structuredClone(request);
+      attach.update_id = 38;
+      attach.message!.message_id = 38;
+      attach.message!.text = '/attach ' + attached.id;
+      await bot.handle(attach);
+      await bot.handle(request);
+      expect(f.store.tasks()).toHaveLength(1);
+      const [task] = f.store.tasks();
+      expect(task!.groupId).toBe(committed ? original.id : attached.id);
+      expect(f.store.jobs(task!.id)).toHaveLength(1);
+      expect(sent.filter(({ method }) => method === 'sendMessage').at(-1)?.body.text).toContain(
+        (saved?.id ?? task!.id).slice(0, 8),
+      );
+    } finally {
+      await bot.stop();
+      await f.close();
+    }
+  },
+);
+
+it.each(
+  [false, true].flatMap((topic) => [' ', '  ', '\n'].map((separator) => ({ topic, separator }))),
+)(
+  'keeps the mention preference when a Telegram notification command uses $separator in topic=$topic',
+  async ({ topic, separator }) => {
+    const f = daddyFixture();
+    const { api } = transport();
+    const bot = new Telegram(f.engine, api, 'fixture_bot');
+    bot.configure({
+      daddy: f.daddy,
+      catalogue,
+      updates: new UpdateMonitor(f.store, { agents: [] }),
+    });
+    try {
+      const group = f.daddy.create({ workspaceId: f.workspace.id });
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      f.store.setSetting('telegram.currentDaddy', group.id);
+      if (topic) {
+        f.store.setSetting('telegram.group', { chatId: -10042, title: 'Work', ownerId: 7 });
+        f.store.db
+          .prepare('INSERT INTO telegram_topics VALUES(?,?,?)')
+          .run(
+            '7:-10042:' + group.id,
+            group.id,
+            JSON.stringify({ chatId: -10042, threadId: 17, groupId: group.id, ownerId: 7 }),
+          );
+      }
+      await bot.handle({
+        update_id: 1,
+        callback_query: {
+          id: 'preferences',
+          data: 'notifications:mentions-off',
+          from: { id: 7 },
+          message: { chat: { id: 7, type: 'private' } },
+        },
+      });
+      const request = update(2, '/notifications@fixture_bot' + separator + 'all');
+      if (topic)
+        Object.assign(request.message!, {
+          chat: { id: -10042, type: 'supergroup' },
+          message_thread_id: 17,
+        });
+      await bot.handle(request);
+      expect(f.store.setting('notifications.telegram')).toEqual({
+        enabled: true,
+        mode: 'all',
+        mentionOwner: false,
+      });
+    } finally {
+      await bot.stop();
+      await f.close();
+    }
+  },
+);
+
+it.each([true, false])(
+  'combines the HTTP mode and Telegram mention preference, Telegram first=%s',
+  async (telegramFirst) => {
+    const f = daddyFixture();
+    const app = Fastify();
+    registerPlanning(app, f.engine, catalogue, 1);
+    const { api } = transport();
+    const bot = new Telegram(f.engine, api, 'fixture_bot');
+    bot.configure({
+      daddy: f.daddy,
+      catalogue,
+      updates: new UpdateMonitor(f.store, { agents: [] }),
+    });
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      const telegramEdit = () =>
+        bot.handle({
+          update_id: 1,
+          callback_query: {
+            id: 'preferences',
+            data: 'notifications:mentions-off',
+            from: { id: 7 },
+            message: { chat: { id: 7, type: 'private' } },
+          },
+        });
+      if (telegramFirst) await telegramEdit();
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/notifications',
+        payload: { mode: 'all' },
+      });
+      expect(response.statusCode).toBe(200);
+      if (!telegramFirst) await telegramEdit();
+      const saved = await app.inject('/api/notifications');
+      expect(saved.json().telegram).toEqual({ enabled: true, mode: 'all', mentionOwner: false });
+    } finally {
+      await bot.stop();
+      await app.close();
       await f.close();
     }
   },

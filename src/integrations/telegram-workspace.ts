@@ -46,7 +46,11 @@ import {
 } from './daddy-cards.js';
 import { TelegramProgress } from './telegram-progress.js';
 import { translator, type Locale } from '../i18n/index.js';
-import { notificationAction, notificationPreferences } from './notifications.js';
+import {
+  notificationAction,
+  notificationCommand,
+  notificationPreferences,
+} from './notifications.js';
 import type { Workspace } from '../core/types.js';
 import type { RepositorySelection } from '../core/workspace-registry.js';
 import type { UsageBackend, ResetPlan } from '../core/usage.js';
@@ -1098,24 +1102,47 @@ export class TelegramWorkspace {
     const original = this.legacyTaskRequestId(update);
     const destination = { chatId: message.chat.id, threadId: message.message_thread_id };
     const receipt = this.api.delivery?.queuedTaskReceipt(destination, original);
-    const route = this.daddy.queuedTask(this.taskQueueKey(update, true));
-    const task = this.daddy.legacyQueuedTask(original, groupId, notBefore);
-    if (!receipt && !route && !task) return;
+    if (receipt) {
+      const result = this.store.getTask(receipt);
+      if (groupId && result.groupId !== groupId)
+        throw new AppError('wrong_session', 'This action expired. Open a fresh card.');
+      return result;
+    }
+
+    const pending = this.store.setting<{ update: Update; selected?: string; expiresAt: number }>(
+      this.creationKey(destination) + ':command',
+    );
+    const recordedSession =
+      pending?.update.message && this.taskQueueKey(pending.update) === this.taskQueueKey(update)
+        ? pending.selected
+        : undefined;
+    if (recordedSession && groupId && groupId !== recordedSession)
+      throw new AppError('wrong_session', 'This action expired. Open a fresh card.');
     const ownership = this.api.delivery?.legacyTaskOwner(original);
     if (ownership === 'other') return;
-    if (ownership === 'conflict' || (!receipt && !selected && ownership !== 'current'))
+    const route = this.daddy.queuedTask(this.taskQueueKey(update, true));
+    const selectedAt = recordedSession
+      ? new Date(pending!.expiresAt - taskChoiceLifetime).toISOString()
+      : undefined;
+    const task = this.daddy.legacyQueuedTask(
+      original,
+      groupId ?? recordedSession,
+      notBefore ?? selectedAt,
+    );
+    if (!route && !task) return;
+    if (ownership === 'conflict' || (!recordedSession && !selected && ownership !== 'current'))
       throw new AppError(
         'ambiguous_queue_result',
         'The original Telegram request cannot be linked to this bot and owner.',
       );
-    const matches = new Set([receipt, route?.id, task?.id].filter((id): id is string => !!id));
-    if (matches.size !== 1)
+    if (route && task && route.id !== task.id)
       throw new AppError(
         'ambiguous_queue_result',
         'More than one task matches the original request.',
       );
-    const result = this.store.getTask([...matches][0]!);
-    if (groupId && result.groupId !== groupId)
+    const result = (route ?? task)!;
+    const expectedSession = groupId ?? recordedSession;
+    if (expectedSession && result.groupId !== expectedSession)
       throw new AppError('wrong_session', 'This action expired. Open a fresh card.');
     return result;
   }
@@ -3168,7 +3195,7 @@ export class TelegramWorkspace {
         await this.api.send(destination, this.t('Language updated.'));
         return true;
       }
-      const notifications = /^\/notifications(?: (on|off|all))?$/.exec(text);
+      const notifications = notificationCommand.exec(text);
       if (notifications)
         return await this.callback('notifications:' + (notifications[1] ?? 'show'), destination);
       const privateCommand = /^\/(cleanup|updates|group|web)(?:\s|$)/.exec(text);
@@ -3235,7 +3262,7 @@ export class TelegramWorkspace {
       if (queueKey) {
         const completed = this.update.getStore()?.queueKey
           ? this.daddy.queuedTask(queueKey)
-          : this.taskResult(update, privateChat ? undefined : groupId);
+          : this.taskResult(update);
         if (completed) {
           await this.showQueuedResult(destination, completed);
           return true;

@@ -15,7 +15,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Engine } from '../core/engine.js';
 import { AppError, now, type Event } from '../core/types.js';
 import { rememberSecret, redact } from '../core/security.js';
-import { notificationAction, notificationPreferences } from './notifications.js';
+import {
+  notificationAction,
+  notificationCommand,
+  notificationPreferences,
+} from './notifications.js';
 import {
   splitTelegramText,
   TelegramText,
@@ -689,14 +693,12 @@ export class Telegram {
         await this.showUpdates(chat.id, false);
         return;
       }
-      if (/^\/notifications(?:\s+(on|off|all))?$/.test(text)) {
-        const mode = text.split(/\s+/)[1];
+      const notifications = notificationCommand.exec(text);
+      if (notifications) {
+        const mode = notifications[1];
         if (mode)
           store.transaction(() => {
-            store.setSetting('notifications.telegram', {
-              enabled: mode !== 'off',
-              mode: mode === 'all' ? 'all' : 'attention',
-            });
+            notificationAction(store, mode);
             commitTelegramOperation(store, update.update_id, operationDestination(update));
           });
         await this.api.send(
