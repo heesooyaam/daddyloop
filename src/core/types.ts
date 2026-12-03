@@ -270,6 +270,7 @@ export interface Task {
   round: number;
   noProgress: number;
   reviewRoundLimit?: number;
+  reviewLimitResume?: { revision: Revision; previousRound: number };
   reviewAfterChecks?: Pick<Job, 'input' | 'freshContextRetry' | 'timeoutRetry'>;
   /** Previously saved jobs held at CI admission. */
   reviewChecksJob?: string;

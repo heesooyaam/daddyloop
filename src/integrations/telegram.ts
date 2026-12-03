@@ -1071,6 +1071,10 @@ export class Telegram {
           .prepare("DELETE FROM settings WHERE key GLOB 'telegram.operationResult:*'")
           .run();
         engine.store.db.prepare('DELETE FROM bot_actions').run();
+        // Legacy pending commands had no bot ID and belong to the previous pairing.
+        engine.store.db
+          .prepare("DELETE FROM settings WHERE key GLOB 'telegram.newSession:*:command'")
+          .run();
       });
     }
     return new Telegram(engine, api, me.username, publicOrigin);

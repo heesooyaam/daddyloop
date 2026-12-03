@@ -439,7 +439,7 @@ it.each([
   },
 );
 
-it.each(['unselected', 'selected', 'committed'] as const)(
+it.each(['unselected', 'selected', 'expired', 'committed'] as const)(
   'replays the original request after attaching its source topic, snapshot=%s',
   async (snapshot) => {
     const f = daddyFixture(true);
@@ -472,7 +472,7 @@ it.each(['unselected', 'selected', 'committed'] as const)(
       f.store.setSetting('telegram.newSession:7:-10042:20:command', {
         update: request,
         selected: snapshot === 'unselected' ? undefined : original.id,
-        expiresAt: Date.now() + 600_000,
+        expiresAt: Date.now() + (snapshot === 'expired' ? -60_000 : 600_000),
         generations: { [original.id]: original.generation },
       });
       const saved =
@@ -489,6 +489,16 @@ it.each(['unselected', 'selected', 'committed'] as const)(
       attach.message!.text = '/attach ' + attached.id;
       await bot.handle(attach);
       await bot.handle(request);
+      if (snapshot === 'expired') {
+        expect(f.store.tasks()).toHaveLength(0);
+        await bot.handle({ ...request, update_id: 40 });
+        expect(f.store.tasks()).toHaveLength(0);
+        await bot.handle({
+          ...attach,
+          update_id: 41,
+          message: { ...attach.message!, message_id: 41, text: '/session ' + original.id },
+        });
+      }
       expect(f.store.tasks()).toHaveLength(1);
       const [task] = f.store.tasks();
       expect(task!.groupId).toBe(snapshot === 'unselected' ? attached.id : original.id);
@@ -619,6 +629,79 @@ it.each(
     } finally {
       await bot.stop();
       await app.close();
+      await f.close();
+    }
+  },
+);
+
+it.each([false, true, 'same'] as const)(
+  'scopes a saved session choice to its original bot, selection=%s',
+  async (selected) => {
+    const f = daddyFixture(true);
+    const file = join(f.dir, 'fixture-token');
+    writeFileSync(file, '123456:abcdefghijklmnopqrstuvwxyz123456', { mode: 0o600 });
+    const newBot = selected === 'same' ? 12121 : 12122;
+    vi.stubGlobal(
+      'fetch',
+      async (url: string) =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            result: url.endsWith('getMe')
+              ? { id: newBot, username: 'test_bot' }
+              : url.endsWith('getWebhookInfo')
+                ? { url: '' }
+                : { message_id: 99 },
+          }),
+        ),
+    );
+    let bot: Telegram | undefined;
+    try {
+      const first = f.daddy.create({ workspaceId: f.workspace.id });
+      const second = f.daddy.create({ workspaceId: f.workspace.id });
+      f.store.setSetting('telegram.botId', 12121);
+      f.store.setSetting('telegram.pairing', { userId: 7, chatId: 7 });
+      const old = update(3, '/task --no-plan -- Queue where I chose');
+      old.message!.message_id = 3;
+      f.store.setSetting('telegram.newSession:7:7:0:command', {
+        update: old,
+        selected: selected ? first.id : undefined,
+        expiresAt: Date.now() + 600_000,
+        generations: { [first.id]: first.generation, [second.id]: second.generation },
+      });
+      bot = await Telegram.create(f.engine, file);
+      bot.configure({
+        daddy: f.daddy,
+        catalogue,
+        updates: new UpdateMonitor(f.store, { agents: [] }),
+      });
+      if (selected === 'same') {
+        await bot.handle(old);
+        expect(f.store.tasks(first.id).map((task) => task.requirements)).toEqual([
+          'Queue where I chose',
+        ]);
+        expect(f.store.tasks()).toHaveLength(1);
+        return;
+      }
+      await bot.handle(update(1, '/start ' + new URL(bot.pair().url).searchParams.get('start')));
+      if (!selected) {
+        await bot.handle(update(2, '/session ' + second.id));
+        expect(f.store.tasks()).toHaveLength(0);
+      }
+      const next = update(3, '/task --no-plan -- Independent second bot');
+      next.message!.message_id = 3;
+      await bot.handle(next);
+      if (selected) {
+        expect(f.store.tasks()).toHaveLength(0);
+        await bot.handle(update(4, '/session ' + second.id));
+      }
+      expect(f.store.tasks(first.id)).toHaveLength(0);
+      expect(f.store.tasks(second.id).map((task) => task.requirements)).toEqual([
+        'Independent second bot',
+      ]);
+    } finally {
+      await bot?.stop();
+      vi.unstubAllGlobals();
       await f.close();
     }
   },

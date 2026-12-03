@@ -1592,7 +1592,8 @@ it.each(['http', 'private', 'topic'] as const)(
         discussedBrief,
       });
     try {
-      const task = await local('GitHub issue: ' + issue.source.url + '\nOnly patch the fixture');
+      const example = '    step_one()\n    step_two()\nPreserve the relative indentation.';
+      const task = await local('GitHub issue: ' + issue.source.url + '\n' + example);
       const start = async (description: string) => {
         if (route === 'http') {
           const response = await controls.post('/tasks', {
@@ -1638,7 +1639,7 @@ it.each(['http', 'private', 'topic'] as const)(
         [issue.source.url, false],
         [task.requirements, false],
         [task.requirements.replace('\n', '\r\n'), false],
-        ['Тикет GitHub —\n' + issue.source.url + '/\nOnly patch the fixture', false],
+        ['Тикет GitHub —\n' + issue.source.url + '/\n' + example, false],
         [task.requirements.replace('\n', '\r\n'), true],
       ] as const) {
         await answerOldBrief();
@@ -1656,15 +1657,16 @@ it.each(['http', 'private', 'topic'] as const)(
         expect(original.prompt).toContain(oldAnswer);
       }
 
-      for (const savedDuringDiscussion of [false, true]) {
+      for (const [requirement, savedDuringDiscussion] of [
+        ['Use file B', false],
+        ['Use file C', true],
+        [example.replace('    step_one()', 'step_one()'), false],
+        [example.replace('    step_one()', 'step_one()'), true],
+      ] as const) {
         await answerOldBrief();
-        const requirement = savedDuringDiscussion ? 'Use file C' : 'Use file B';
-        if (savedDuringDiscussion) await local(requirement, true);
-        await start(
-          savedDuringDiscussion
-            ? issue.source.url
-            : 'GitHub issue: ' + issue.source.url + '\r' + requirement,
-        );
+        const changed = 'GitHub issue: ' + issue.source.url + '\r' + requirement;
+        if (savedDuringDiscussion) await local(changed, true);
+        await start(savedDuringDiscussion ? issue.source.url : changed);
         f.agentRuntime.run.mockImplementation(async (input) => ({
           status: input.job.kind === 'plan' ? 'completed' : 'needs_input',
           checkedHead: input.task.revision!.head,
@@ -1678,7 +1680,8 @@ it.each(['http', 'private', 'topic'] as const)(
           );
           const input = f.agentRuntime.run.mock.calls.at(-1)![0];
           expect(input.job.kind).toBe(role);
-          expect(input.prompt).toContain(requirement);
+          expect(input.task.requirements).toBe(changed);
+          expect(input.prompt).toContain(JSON.stringify(requirement).slice(1, -1));
           expect(input.job.input).not.toContain(oldInstruction);
           expect(input.prompt).not.toContain('"latestTaskClarification"');
           expect(f.store.messages(task.id).some((message) => message.text === oldAnswer)).toBe(
@@ -1687,6 +1690,139 @@ it.each(['http', 'private', 'topic'] as const)(
         }
         expect(f.agentRuntime.run.mock.calls).toHaveLength(first + 2);
       }
+    } finally {
+      await controls.close();
+      await f.close();
+    }
+  },
+);
+
+it.each(
+  ['http', 'http-task-action', 'telegram'].flatMap((route) =>
+    [
+      { when: 'before confirmation', field: 'head' },
+      { when: 'before confirmation', field: 'base' },
+      { when: 'before confirmation', field: 'start' },
+      { when: 'after confirmation', field: 'head' },
+      { when: 'after confirmation', field: 'base' },
+      { when: 'after confirmation', field: 'start' },
+      { when: 'during CI', field: 'base' },
+      { when: 'unchanged', field: 'head' },
+    ].map(({ when, field }) => ({ route, when, field })),
+  ),
+)(
+  'starts only a review round confirmed on that revision via $route, $when ($field)',
+  async ({ route, when, field }) => {
+    const f = daddyFixture(true);
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const controls = confirmWorker(f, group.id);
+    try {
+      const task = await f.engine.create({
+        groupId: group.id,
+        requirements: 'Review the shown revision',
+        repoPath: f.dir,
+        ref: {
+          kind: 'pull_request',
+          provider: 'github',
+          host: 'fixture.local',
+          repo: 'test/repo',
+          number: 42,
+          url: 'https://fixture.local/pr/42',
+        },
+      });
+      f.store.saveTask({ ...task, round: 15, reviewRoundLimit: 15 });
+      await f.engine.review(task.id);
+      const path = '/tasks/' + task.id + '/review-limit';
+      const snapshot = () => {
+        const current = f.store.getTask(task.id);
+        return {
+          task: {
+            head: current.revision!.head,
+            revision: current.revision!,
+            generation: current.generation,
+          },
+          groupGeneration: group.generation!,
+          limit: current.reviewRoundLimit!,
+        };
+      };
+      expect((await controls.post(path, { limit: 16, expected: snapshot() })).statusCode).toBe(200);
+      const prepare = async () => {
+        const shown = snapshot();
+        if (route === 'http') return () => controls.post(path + '/resume', shown);
+        if (route === 'http-task-action')
+          return () =>
+            controls.post('/task-action', {
+              taskId: task.id,
+              action: 'resume-review-limit',
+              expectedHead: shown.task.head,
+              expectedRevision: shown.task.revision,
+              expectedGeneration: shown.task.generation,
+              expectedGroupGeneration: shown.groupGeneration,
+              expectedLimit: shown.limit,
+            });
+        await controls.confirm('dad:task:' + task.id);
+        const button = controls.cards
+          .at(-1)
+          ?.buttons?.flat()
+          .find(({ text }) => text === 'Resume task');
+        if (!button || !('callback_data' in button) || !button.callback_data)
+          throw new Error('Missing resume button');
+        return async () => {
+          await controls.confirm(button.callback_data!);
+        };
+      };
+      const displayed = snapshot();
+      const original = f.store.getTask(task.id).pr!;
+      const advanced = { ...original, [field]: 'c'.repeat(40) };
+      if (when === 'unchanged' && route === 'http') {
+        const partial = {
+          ...displayed,
+          task: { head: displayed.task.head, generation: displayed.task.generation },
+        };
+        expect((await controls.post(path + '/resume', partial)).statusCode).toBe(409);
+      }
+      const confirm = await prepare();
+      if (when === 'before confirmation') f.store.setSetting('demo-pr:42', advanced);
+      const response = await confirm();
+      if (when === 'before confirmation') {
+        if (response) expect(response.statusCode).toBe(409);
+      } else {
+        expect(f.store.getTask(task.id).state).toBe('queued');
+        if (when === 'during CI') {
+          f.store.setSetting('demo-pr:42', { ...original, checks: 'pending' });
+          await f.engine.review(task.id);
+          expect(f.store.getTask(task.id)).toMatchObject({
+            state: 'awaiting_review_checks',
+            round: 15,
+          });
+          expect(f.store.activeJobs(task.id)).toHaveLength(0);
+          f.engine.recoverInterruptedJobs();
+        }
+        if (when !== 'unchanged') f.store.setSetting('demo-pr:42', advanced);
+        await f.engine.review(task.id);
+      }
+      if (when !== 'unchanged') {
+        expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
+        expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        await (
+          await prepare()
+        )();
+        await f.engine.review(task.id);
+      }
+      const jobs = f.store.jobs(task.id).filter((job) => job.kind === 'review');
+      expect(jobs).toHaveLength(1);
+      expect(f.store.getTask(task.id).review?.revision).toEqual(snapshot().task.revision);
+      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledOnce());
+      const consumed = f.agentRuntime.run.mock.calls[0]![0];
+      expect(consumed.job.id).toBe(jobs[0]!.id);
+      expect(consumed.task.round).toBe(16);
+      expect(consumed.task.revision).toMatchObject(
+        when === 'unchanged'
+          ? { head: original.head, base: original.base, start: original.start }
+          : { head: advanced.head, base: advanced.base, start: advanced.start },
+      );
     } finally {
       await controls.close();
       await f.close();

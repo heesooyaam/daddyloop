@@ -763,6 +763,13 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      if (job.kind === 'review' && task.reviewLimitResume) {
+        if (!(await this.engine.admitConfirmedReview(job)) || abort.signal.aborted) {
+          job.status = 'cancelled';
+          return;
+        }
+        task = store.getTask(job.taskId);
+      }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,

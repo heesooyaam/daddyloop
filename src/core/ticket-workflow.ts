@@ -58,9 +58,10 @@ export function githubTaskIssue(
 
 export function sameTicketRequirements(task: Task, requirements: string) {
   const content = (text: string) => {
-    const normalized = text.replace(/\r\n?/g, '\n').trim();
+    const normalized = text.replace(/\r\n?/g, '\n');
     const source = githubTaskSource(normalized, task.ref);
-    return source && source.url === task.source?.url ? source.body.trim() : normalized;
+    const body = source && source.url === task.source?.url ? source.body : normalized;
+    return body.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
   };
   return content(requirements) === content(task.requirements);
 }
