@@ -7,6 +7,46 @@ import { sourcePublications, sourceReviewIndex } from './review-sources.js';
 import type { Store } from '../core/store.js';
 import { AppError, type Task, type Job } from '../core/types.js';
 
+function submittedWorkerReport(store: Store, task: Task, job: Job): string | undefined {
+  if (
+    task.kind !== 'code' ||
+    job.role !== 'reviewer' ||
+    job.kind !== 'review' ||
+    job.taskId !== task.id ||
+    job.generation !== task.generation ||
+    !task.revision
+  )
+    return;
+
+  // linkPR records the verified head in the state transition immediately before
+  // ticket.pr_connected. The outbox receipt identifies the PR created by submit().
+  // That proof belongs to the submitted commit and survives rescheduling the review.
+  const runs = store.db
+    .prepare(
+      `SELECT saved.run_id FROM events AS connected
+       JOIN operations AS receipt ON receipt.id='ticket-submit:' || connected.task_id
+         AND receipt.task_id=connected.task_id AND receipt.status='done'
+         AND json_extract(receipt.result,'$.url')=json_extract(connected.data,'$.ref.url')
+       JOIN events AS linked ON linked.id=(
+         SELECT max(id) FROM events WHERE task_id=connected.task_id AND id<connected.id
+       )
+       JOIN events AS saved ON saved.task_id=connected.task_id AND saved.id<linked.id
+         AND saved.type='author.implementation_saved'
+         AND json_extract(saved.data,'$.head')=json_extract(linked.data,'$.head')
+       WHERE connected.task_id=? AND connected.type='ticket.pr_connected'
+         AND json_extract(connected.data,'$.ref.url')=?
+         AND linked.type='task.state' AND json_extract(linked.data,'$.state')='queued'
+         AND json_extract(linked.data,'$.head')=?
+       LIMIT 2`,
+    )
+    .all(task.id, task.ref.url, task.revision.head);
+  const runId = runs[0]?.run_id;
+  if (runs.length !== 1 || typeof runId !== 'string') return;
+  const message = store.messageById(task.id, runId);
+  if (message?.runId === runId && message.role === 'author' && message.sender === 'agent')
+    return message.text.trim().slice(0, 2400) || undefined;
+}
+
 export function buildContext(
   store: Store,
   task: Task,
@@ -45,6 +85,7 @@ export function buildContext(
     : undefined;
   if (reportReview && !report)
     throw new AppError('report_missing', 'The saved worker report could not be loaded');
+  const submittedReport = !ticket ? submittedWorkerReport(store, task, job) : undefined;
   const recovery = task.reviewRecovery;
   const revisingPlan = job.kind === 'plan' && !ticket && recovery;
   const relevantPlan =
@@ -85,7 +126,7 @@ export function buildContext(
         }
       : undefined,
     source: task.source,
-    workerReport: report?.text,
+    workerReport: report?.text ?? submittedReport,
     sourceReviews: undefined as ReturnType<typeof sourceReviewIndex> | undefined,
     correctionReport:
       fixReport?.sender === 'agent' &&
@@ -176,6 +217,10 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
   const remainingBudget = () =>
     limit - render({ ...material, decisions: [], moreDecisions: false }).length;
   let remaining = remainingBudget();
+  if (remaining < 0 && submittedReport) {
+    material.workerReport = undefined;
+    remaining = remainingBudget();
+  }
   if (remaining < 0 && job.kind === 'verify_merge' && sourcePublications(task).length) {
     material = {
       ...material,
