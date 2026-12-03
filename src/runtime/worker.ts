@@ -796,6 +796,12 @@ export class Worker {
         ]),
         signal: abort.signal,
         tools,
+        ...(job.role === 'reviewer' &&
+          (job.kind === 'review' || job.kind === 'verify_merge') && {
+            onTurnUsage: (usage) => {
+              if (!abort.signal.aborted) store.saveTurnUsage(job.id, usage);
+            },
+          }),
         onSession: (threadId, turnId) => {
           const current = store.getTask(job.taskId);
           if (current.generation !== job.generation || abort.signal.aborted) return;

@@ -36,6 +36,19 @@ Before comparing the workflows, pair tasks of comparable size and original scope
 
 Keep using the preset if completed tasks take fewer rounds and both groups detect seeded violations. If the result is inconclusive, retain the reproduction and conclusion in the report.
 
+To compare token usage alongside the round count, bind `:run_id` to the review run ID from the log and query a consistent copy of the service's SQLite database. The query returns the observed counters for each Codex turn under that run.
+
+```sql
+SELECT j.id, j.status, u.turn_id, u.input_tokens, u.cached_input_tokens,
+       u.output_tokens, u.total_tokens, coalesce(u.coverage, 'unknown') AS coverage
+FROM jobs AS j
+LEFT JOIN run_turn_usage AS u ON u.run_id = j.id
+WHERE j.id = :run_id
+ORDER BY u.thread_id, u.turn_id;
+```
+
+`complete` means Codex confirmed that the turn finished and the counters cover the turn from its starting value. `partial` means the row includes the last attributable usage before interruption or covers only part of the turn. When Codex resumes a thread without reporting the starting counters, only growth between observed snapshots can be attributed. `unknown` with NULL counters means no usage could be attributed, including for historical runs. Zero represents a measured count. Cached input is included in input tokens. The total comes from Codex. Use the review log to count completed rounds, since a run can have more than one turn after context compaction.
+
 ## Attach a skill
 
 ![Session instructions and skill selection](../media/en/daddy-instructions.png)

@@ -407,6 +407,15 @@ export interface Decision {
   head: string;
   at: string;
 }
+export interface TurnUsage {
+  threadId: string;
+  turnId: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  coverage: 'partial' | 'complete';
+}
 export interface Job {
   instructions?: import('./instructions.js').AgentInstructions;
   id: string;

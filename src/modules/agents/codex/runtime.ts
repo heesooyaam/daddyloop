@@ -16,11 +16,12 @@ import { dynamicTools } from '../../../core/broker.js';
 import { AppError, type AgentResult } from '../../../core/types.js';
 import { redact } from '../../../core/security.js';
 import { type Executable } from '../../../runtime/executable.js';
+import { parseUsage, trackUsage, type UsageSnapshot } from './turn-usage.js';
 
 // compact/start acknowledges scheduling. Only the compaction turn can confirm completion.
 async function compactThread(rpc: CodexConnection, threadId: string, interrupted: Promise<void>) {
   let onMessage!: (message: RpcMessage) => void;
-  const finished = new Promise<void>((resolve, reject) => {
+  const finished = new Promise<string>((resolve, reject) => {
     let started: string | undefined;
     let compactTurn: string | undefined;
     onMessage = ({ method, params }) => {
@@ -42,15 +43,16 @@ async function compactThread(rpc: CodexConnection, threadId: string, interrupted
         turn.status === 'completed' &&
         (turn.id === compactTurn || turn.items?.some((item) => item.type === 'contextCompaction'))
       )
-        resolve();
+        resolve(turn.id);
     };
     rpc.on('message', onMessage);
   });
   try {
-    await Promise.race([
+    const result = await Promise.race([
       Promise.all([rpc.request('thread/compact/start', { threadId }), finished]),
       interrupted,
     ]);
+    return result?.[1];
   } catch (error) {
     if (error instanceof AppError && error.code === 'codex_rpc')
       throw new AppError(
@@ -138,6 +140,12 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     const host = input.execution !== 'sandbox';
     let threadId = input.threadId;
     let turnId: string | undefined;
+    const recoveringContext = compacting;
+    let usageBaseline: UsageSnapshot | undefined;
+    let startingTurn = false;
+    const compactUsage = new Map<string, UsageSnapshot>();
+    const earlyUsage = new Map<string, UsageSnapshot[]>();
+    let usage: ReturnType<typeof trackUsage> | undefined;
     let final = '',
       completed = false;
     let toolChain = Promise.resolve();
@@ -163,6 +171,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       Math.max(1, deadline - Date.now()),
     );
     const acceptCompletion = (turn: Record<string, unknown>) => {
+      usage?.finish(turn.status === 'completed');
       if (turn.status !== 'completed') {
         if (
           (turn.error as { codexErrorInfo?: unknown } | null)?.codexErrorInfo ===
@@ -194,6 +203,36 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     rpc.on('message', (message: RpcMessage) => {
       const params = message.params ?? {};
       if (params.threadId && threadId && params.threadId !== threadId) return;
+      if (message.method === 'thread/tokenUsage/updated') {
+        if (
+          !input.onTurnUsage ||
+          input.signal.aborted ||
+          message.id !== undefined ||
+          !threadId ||
+          params.threadId !== threadId ||
+          typeof params.turnId !== 'string' ||
+          !params.turnId
+        )
+          return;
+        const snapshot = parseUsage(params.tokenUsage);
+        if (!snapshot) return;
+        if (compacting) compactUsage.set(params.turnId, snapshot);
+        else if (turnId === params.turnId) {
+          try {
+            usage?.observe(snapshot);
+          } catch (error) {
+            rejectDone(error instanceof Error ? error : new Error(String(error)));
+          }
+        } else if (startingTurn && !turnId && !earlyCompletions.has(params.turnId)) {
+          const pending = earlyUsage.get(params.turnId) ?? [];
+          pending.push(snapshot);
+          earlyUsage.set(params.turnId, pending);
+        } else if (!startingTurn && input.threadId && !recoveringContext) {
+          // Resume replays the persisted total before the next start request.
+          usageBaseline ??= snapshot;
+        }
+        return;
+      }
       if (compacting) {
         if (message.id !== undefined && message.method)
           rpc.send({
@@ -282,10 +321,15 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           delta: params.delta,
           itemId: params.itemId,
         });
-      } else if (message.method === 'turn/completed') {
+      } else if (message.method === 'turn/completed' && params.threadId === threadId) {
         const turn = params.turn as Record<string, unknown>;
-        if (turnId === turn.id) acceptCompletion(turn);
-        else earlyCompletions.set(String(turn.id), turn);
+        if (turnId === turn.id) {
+          try {
+            acceptCompletion(turn);
+          } catch (error) {
+            rejectDone(error instanceof Error ? error : new Error(String(error)));
+          }
+        } else if (!turnId) earlyCompletions.set(String(turn.id), turn);
       } else if (message.method === 'error') input.onEvent('runtime.error', params);
     });
     let history: Awaited<ReturnType<typeof startReviewHistory>> | undefined;
@@ -322,7 +366,11 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           excludeTurns: true,
         });
         if (compacting) {
-          await compactThread(rpc, threadId, done);
+          const compactTurn = await compactThread(rpc, threadId, done);
+          // A compaction sample belongs to the maintenance turn. It can only
+          // serve as the starting total for the next review turn.
+          usageBaseline = compactTurn ? compactUsage.get(compactTurn) : undefined;
+          compactUsage.clear();
           compacting = false;
           input.onEvent('review.compacted', {});
         }
@@ -349,6 +397,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         threadId = response.thread.id;
       }
       input.onSession(threadId!);
+      startingTurn = true;
       const response = await rpc.request<{ turn: { id: string } }>('turn/start', {
         threadId,
         ...(profile?.model ? { model: profile.model } : {}),
@@ -373,6 +422,11 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       });
       turnId = response.turn.id;
       input.onSession(threadId!, turnId);
+      if (input.onTurnUsage && !input.signal.aborted) {
+        usage = trackUsage(threadId!, turnId, usageBaseline, !input.threadId, input.onTurnUsage);
+        for (const snapshot of earlyUsage.get(turnId) ?? []) usage.observe(snapshot);
+      }
+      earlyUsage.clear();
       if (earlyCompletions.has(turnId)) acceptCompletion(earlyCompletions.get(turnId)!);
       await done.finally(() => toolChain);
       let parsed: z.infer<typeof resultSchema>;

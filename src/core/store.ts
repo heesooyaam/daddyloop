@@ -18,6 +18,7 @@ import {
   type AgentProfiles,
   type Workspace,
   type DaddyJob,
+  type TurnUsage,
 } from './types.js';
 
 // A replacement run keeps the queue position of the original, including across restarts.
@@ -62,6 +63,17 @@ export class Store {
       CREATE INDEX IF NOT EXISTS job_status ON jobs(status);
       CREATE INDEX IF NOT EXISTS jobs_by_task ON jobs(task_id);
       CREATE UNIQUE INDEX IF NOT EXISTS one_running_per_task ON jobs(task_id) WHERE status = 'running';
+      CREATE TABLE IF NOT EXISTS run_turn_usage (
+        run_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        cached_input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        total_tokens INTEGER NOT NULL,
+        coverage TEXT NOT NULL CHECK(coverage IN ('partial','complete')),
+        PRIMARY KEY(run_id,thread_id,turn_id)
+      );
       CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS decisions_by_task ON decisions(task_id);
@@ -256,6 +268,28 @@ export class Store {
         'INSERT INTO jobs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data',
       )
       .run(job.id, job.taskId, job.status, JSON.stringify(job));
+  }
+  saveTurnUsage(runId: string, usage: TurnUsage) {
+    this.db
+      .prepare(
+        `
+      INSERT INTO run_turn_usage VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(run_id,thread_id,turn_id) DO UPDATE SET
+        input_tokens=excluded.input_tokens, cached_input_tokens=excluded.cached_input_tokens,
+        output_tokens=excluded.output_tokens, total_tokens=excluded.total_tokens,
+        coverage=excluded.coverage
+    `,
+      )
+      .run(
+        runId,
+        usage.threadId,
+        usage.turnId,
+        usage.inputTokens,
+        usage.cachedInputTokens,
+        usage.outputTokens,
+        usage.totalTokens,
+        usage.coverage,
+      );
   }
   jobs(taskId?: string): Job[] {
     return (

@@ -5,7 +5,24 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const mode = process.argv[2] ?? 'happy';
 const threadId = 'thread-fixture',
-  turnId = 'turn-fixture';
+  turnId = mode === 'shared-usage-abort' ? 'turn-second' : 'turn-fixture';
+const usage = (id, count, last = 1, thread = threadId) => {
+  const counts = (n) => ({
+    inputTokens: 100 * n,
+    cachedInputTokens: 25 * n,
+    outputTokens: 30 * n,
+    reasoningOutputTokens: 5 * n,
+    totalTokens: 131 * n,
+  });
+  send({
+    method: 'thread/tokenUsage/updated',
+    params: {
+      threadId: thread,
+      turnId: id,
+      tokenUsage: { total: counts(count), last: counts(last) },
+    },
+  });
+};
 let result;
 let compacted = false;
 let historyConfig;
@@ -21,6 +38,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (m.method === 'thread/start' || m.method === 'thread/resume') {
     historyConfig = m.params.config?.mcp_servers?.daddyloop_history;
     send({ id: m.id, result: { thread: { id: threadId } } });
+    if (m.method === 'thread/resume' && mode === 'shared-usage-abort') usage('turn-fixture', 2);
   }
   if (m.method === 'thread/inject_items')
     send(
@@ -46,10 +64,21 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         method: 'item/completed',
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
+      if (mode === 'compact-success') usage(id, 5);
       send({ method: 'turn/completed', params: { threadId, turn: { id, status } } });
     }, 40);
   }
   if (m.method === 'turn/start') {
+    if (mode === 'shared-usage-abort') {
+      usage(turnId, 2); // An unchanged counter can be emitted for the new turn.
+      usage(turnId, 3);
+      send({ id: m.id, result: { turn: { id: turnId } } });
+      usage('turn-fixture', 9);
+      usage(turnId, 9, 1, 'another-thread');
+      usage(turnId, 3);
+      setTimeout(() => usage(turnId, 5), 25);
+      return;
+    }
     if (mode === 'reject-turn') {
       send({ id: m.id, error: { code: -32602, message: 'Fixture rejected turn/start' } });
       return;
@@ -66,6 +95,20 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       (!compacted || mode === 'compact-overflows-again')
     ) {
       send({ id: m.id, result: { turn: { id: turnId } } });
+      if (mode === 'compact-success') {
+        usage(turnId, 1);
+        send({
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId,
+            turnId,
+            tokenUsage: {
+              modelContextWindow: 8192,
+              total: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 8192 },
+            },
+          },
+        });
+      }
       send({
         method: 'turn/completed',
         params: {
@@ -138,8 +181,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       });
     } else {
       // Notifications may be delivered before the turn/start response.
-      complete();
-      send({ id: m.id, result: { turn: { id: turnId } } });
+      const id = mode === 'compact-success' ? 'turn-after-compact' : turnId;
+      if (mode === 'compact-success') usage(id, 6);
+      complete(id);
+      send({ id: m.id, result: { turn: { id } } });
     }
   }
   if (m.id === 'tool-1' && m.result) {
@@ -148,7 +193,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     complete();
   }
 });
-function complete() {
+function complete(id = turnId) {
+  if (mode === 'shared-usage-complete') {
+    for (const count of [1, 2, 1, 2]) usage(turnId, count);
+  }
+  if (mode === 'zero-usage') usage(turnId, 0, 0);
+  if (mode === 'usage-without-baseline') {
+    for (const count of [7, 7, 8]) usage(turnId, count);
+  }
   if (mode === 'messages') {
     for (const item of [
       {
@@ -171,12 +223,13 @@ function complete() {
     method: 'item/completed',
     params: {
       threadId,
-      turnId,
+      turnId: id,
       item: { type: 'agentMessage', text: result, phase: 'final_answer' },
     },
   });
   send({
     method: 'turn/completed',
-    params: { threadId, turn: { id: turnId, status: 'completed' } },
+    params: { threadId, turn: { id, status: 'completed' } },
   });
+  if (mode === 'shared-usage-complete') usage(turnId, 9);
 }
