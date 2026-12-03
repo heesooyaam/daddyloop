@@ -30,6 +30,9 @@ interface UsageCheckpoint {
   turnId: string;
   baseline: UsageBaseline;
 }
+interface ResumeTurnPage {
+  data: { id: string; status: string }[];
+}
 
 const checkpointKey = (threadId: string) => 'codex.reviewUsage:' + threadId;
 
@@ -162,10 +165,13 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       threadId && !compacting
         ? usageStore?.setting<UsageCheckpoint | null>(checkpointKey(threadId))
         : undefined;
-    let usageBaseline = checkpoint?.baseline;
-    let baselineTurnId = checkpoint?.turnId;
+    let usageBaseline: UsageBaseline | undefined;
+    let baselineTurnId: string | undefined;
+    let resumePage: ResumeTurnPage | null | undefined;
     let startingTurn = false;
-    const compactUsage = new Map<string, UsageBaseline>();
+    const precedingUsage = new Map<string, UsageBaseline>();
+    const replayedTurns = new Set<string>();
+    if (checkpoint) precedingUsage.set(checkpoint.turnId, checkpoint.baseline);
     const earlyUsage: { turnId: string; snapshot: UsageSnapshot }[] = [];
     const workUsage: UsageSnapshot[] = [];
     let usage: ReturnType<typeof trackUsage> | undefined;
@@ -175,7 +181,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         workUsage.push(snapshot);
         return usage.observe(snapshot);
       }
-      if (checkpoint || id !== baselineTurnId) return;
+      if (id !== baselineTurnId) return;
       const firstMeasured = workUsage.find((item) => !item.contextFull);
       if (firstMeasured && countsRegressed(firstMeasured.total, snapshot.total)) return;
       const next = advanceUsageBaseline(usageBaseline, snapshot);
@@ -266,12 +272,13 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           return;
         const snapshot = parseUsage(params.tokenUsage);
         if (!snapshot) return;
-        if (compacting)
-          compactUsage.set(
+        if (compacting || (!startingTurn && input.threadId)) {
+          replayedTurns.add(params.turnId);
+          precedingUsage.set(
             params.turnId,
-            advanceUsageBaseline(compactUsage.get(params.turnId), snapshot),
+            advanceUsageBaseline(precedingUsage.get(params.turnId), snapshot),
           );
-        else if (turnId && !turnEnded) {
+        } else if (turnId && !turnEnded) {
           try {
             const observation = observeUsage(params.turnId, snapshot);
             if (observation) input.onTurnUsage(observation);
@@ -280,16 +287,6 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           }
         } else if (startingTurn && !turnId && !earlyCompletions.has(params.turnId)) {
           earlyUsage.push({ turnId: params.turnId, snapshot });
-        } else if (
-          !startingTurn &&
-          input.threadId &&
-          !checkpoint &&
-          (!recoveringContext || params.turnId === baselineTurnId)
-        ) {
-          // Resume replays the persisted total before the next start request.
-          const next = advanceUsageBaseline(usageBaseline, snapshot);
-          if (next !== usageBaseline) baselineTurnId = params.turnId;
-          usageBaseline = next;
         }
         return;
       }
@@ -420,20 +417,27 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         developerInstructions: executionInstructions(input),
       };
       if (threadId) {
-        await rpc.request('thread/resume', {
-          ...common,
-          threadId,
-          excludeTurns: true,
-        });
+        const resumed = await rpc.request<{ initialTurnsPage?: ResumeTurnPage | null }>(
+          'thread/resume',
+          {
+            ...common,
+            threadId,
+            excludeTurns: true,
+            ...(input.onTurnUsage &&
+              !compacting && {
+                initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' },
+              }),
+          },
+        );
+        resumePage = resumed.initialTurnsPage;
         if (compacting) {
           if (usageStore?.setting(checkpointKey(threadId)))
             usageStore.setSetting(checkpointKey(threadId), null);
+          precedingUsage.clear();
           const compactTurn = await compactThread(rpc, threadId, done);
           // A compaction sample belongs to the maintenance turn. It can only
           // serve as the starting total for the next review turn.
           baselineTurnId = compactTurn;
-          usageBaseline = compactTurn ? compactUsage.get(compactTurn) : undefined;
-          compactUsage.clear();
           compacting = false;
           input.onEvent('review.compacted', {});
         }
@@ -460,6 +464,15 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         threadId = response.thread.id;
       }
       input.onSession(threadId!);
+      if (input.threadId && !recoveringContext) {
+        // The last turn in the resumed history owns the boundary. An old
+        // checkpoint can survive an intervening turn from an older adapter.
+        const previous = resumePage?.data?.[0];
+        if (previous && previous.status !== 'inProgress') baselineTurnId = previous.id;
+        else if (!resumePage && replayedTurns.size === 1)
+          baselineTurnId = replayedTurns.values().next().value;
+      }
+      if (baselineTurnId) usageBaseline = precedingUsage.get(baselineTurnId);
       startingTurn = true;
       // A turn may mutate the stream even if its start response is lost. Reuse
       // the preceding boundary only in this execution until a new one is confirmed.

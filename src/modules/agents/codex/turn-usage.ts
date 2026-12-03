@@ -61,6 +61,7 @@ export interface UsageBaseline {
   first?: UsageSnapshot;
   reset?: Counts;
   seen?: Set<string>;
+  increments?: UsageIncrements;
 }
 
 const countsKey = (counts: Counts) =>
@@ -71,16 +72,42 @@ const countsKey = (counts: Counts) =>
     counts.totalTokens,
   ]);
 
-function followsReset(sample: UsageSnapshot | undefined, reset: Counts) {
-  const last = sample?.last;
-  return (
-    sample &&
-    last &&
-    sample.total.inputTokens - last.inputTokens === reset.inputTokens &&
-    sample.total.cachedInputTokens - last.cachedInputTokens === reset.cachedInputTokens &&
-    sample.total.outputTokens - last.outputTokens === reset.outputTokens &&
-    sample.total.totalTokens - last.totalTokens === reset.totalTokens
-  );
+function previousCounts(sample: UsageSnapshot) {
+  const { last, total } = sample;
+  if (!last || sample.lastIsZero || countsRegressed(total, last)) return;
+  return {
+    inputTokens: total.inputTokens - last.inputTokens,
+    cachedInputTokens: total.cachedInputTokens - last.cachedInputTokens,
+    outputTokens: total.outputTokens - last.outputTokens,
+    totalTokens: total.totalTokens - last.totalTokens,
+  };
+}
+
+// Each valid total - last pair describes a step between absolute totals.
+type UsageIncrements = Map<string, Map<string, UsageSnapshot>>;
+
+function rememberIncrement(increments: UsageIncrements, sample: UsageSnapshot) {
+  const previous = previousCounts(sample);
+  if (!previous || sameCounts(previous, sample.total)) return;
+  const key = countsKey(previous);
+  const targets = increments.get(key) ?? new Map<string, UsageSnapshot>();
+  targets.set(countsKey(sample.total), sample);
+  increments.set(key, targets);
+}
+
+function linkedUsage(increments: UsageIncrements, reset: Counts) {
+  const pending = [countsKey(reset)];
+  const visited = new Set(pending);
+  let latest: UsageSnapshot | undefined;
+  for (const key of pending) {
+    for (const [next, sample] of increments.get(key) ?? []) {
+      if (visited.has(next)) continue;
+      visited.add(next);
+      pending.push(next);
+      if (!latest || !countsRegressed(sample.total, latest.total)) latest = sample;
+    }
+  }
+  return latest;
 }
 
 export function advanceUsageBaseline(
@@ -88,20 +115,39 @@ export function advanceUsageBaseline(
   received: UsageSnapshot,
 ): UsageBaseline {
   const seen = previous?.seen ?? new Set<string>();
+  const increments = previous?.increments ?? new Map();
+  if (previous && !previous.increments) {
+    rememberIncrement(increments, previous.latest);
+    if (previous.first) rememberIncrement(increments, previous.first);
+  }
   if (received.contextFull) {
     // Codex assigns the window size on overflow, even if the old total was higher.
     // Replaying the same reset must not discard growth since it was observed.
     if (previous?.reset && sameCounts(received.total, previous.reset)) return previous;
-    if (previous && followsReset(previous.first ?? previous.latest, received.total))
-      return { ...previous, reset: received.total, seen };
-    return { latest: received, reset: received.total, seen };
+    const latest = linkedUsage(increments, received.total) ?? received;
+    return { latest, reset: received.total, seen, increments };
   }
+  rememberIncrement(increments, received);
   const key = countsKey(received.total);
-  if (previous && seen.has(key) && !sameCounts(received.total, previous.latest.total))
-    return previous;
+  const repeated = seen.has(key);
   seen.add(key);
-  if (previous && countsRegressed(received.total, previous.latest.total)) return previous;
-  return { latest: received, first: previous?.first ?? received, reset: previous?.reset, seen };
+  let latest = received;
+  if (
+    previous &&
+    ((repeated && !sameCounts(received.total, previous.latest.total)) ||
+      countsRegressed(received.total, previous.latest.total))
+  )
+    latest = previous.latest;
+  // An older sample may connect two observations from the current series.
+  const linked = previous?.reset && linkedUsage(increments, previous.reset);
+  if (
+    linked &&
+    !sameCounts(linked.total, latest.total) &&
+    !countsRegressed(linked.total, latest.total)
+  )
+    latest = linked;
+  if (previous?.latest === latest && previous.increments) return previous;
+  return { latest, first: previous?.first ?? received, reset: previous?.reset, seen, increments };
 }
 
 export function trackUsage(
@@ -118,6 +164,11 @@ export function trackUsage(
   let snapshot: TurnUsage | undefined;
   let closed = false;
   const measured = new Set<string>();
+  const increments: UsageIncrements = new Map();
+  if (startingUsage) {
+    rememberIncrement(increments, startingUsage.latest);
+    if (startingUsage.first) rememberIncrement(increments, startingUsage.first);
+  }
   return {
     observe(received: UsageSnapshot): TurnUsage | undefined {
       if (closed) return;
@@ -126,11 +177,8 @@ export function trackUsage(
         // A resumed turn can replay a reset before emitting any measured usage.
         // Without a baseline, anchor on the first measured total.
         if (inheritedReset && sameCounts(total, inheritedReset)) return;
-        if (
-          !followsReset(firstMeasured, total) &&
-          !followsReset(startingUsage?.first, total) &&
-          !followsReset(latest, total)
-        ) {
+        const linked = linkedUsage(increments, total);
+        if (!linked || !latest || !sameCounts(linked.total, latest.total)) {
           coveredFromStart = false;
           baseline = undefined;
           latest = undefined;
@@ -139,6 +187,7 @@ export function trackUsage(
         inheritedReset = total;
         return;
       }
+      rememberIncrement(increments, received);
       const key = countsKey(total);
       if (inheritedReset) {
         if (measured.has(key) && (!latest || !sameCounts(total, latest.total))) return;

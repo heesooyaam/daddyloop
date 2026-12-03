@@ -11,9 +11,16 @@ const resumedWithoutBaseline = mode.startsWith('resumed-usage-no-baseline-');
 const reviewCompaction = mode.startsWith('compact-usage-') || mode === 'compact-success';
 const windowWithoutBaseline = mode.startsWith('compact-usage-window-no-baseline');
 const resumedWindow = mode.startsWith('window-resume-');
+const windowOrder = mode.split(':')[1];
+const interveningTurn = sharedOrder === 'intervening';
 const replayAfterWindowGrowth = mode === 'compact-usage-window-reset-repeat';
 const threadId = 'thread-fixture',
-  turnId = sharedAbort || resumedUsage || resumedWindow ? 'turn-second' : 'turn-fixture';
+  turnId =
+    mode === 'shared-usage-intervening'
+      ? 'turn-intervening'
+      : sharedAbort || resumedUsage || resumedWindow
+        ? 'turn-second'
+        : 'turn-fixture';
 const counts = (n, totalTokens = 131 * n) => ({
   inputTokens: 100 * n,
   cachedInputTokens: 25 * n,
@@ -41,6 +48,11 @@ const windowUsage = (id, count) =>
     total: counts(count, 8192 + 131 * count),
     last: counts(1),
   });
+const windowSequence = (id) => {
+  for (const step of windowOrder)
+    if (step === '0') fullWindow(id);
+    else windowUsage(id, Number(step));
+};
 let result;
 let compacted = false;
 let historyConfig;
@@ -55,7 +67,24 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (m.method === 'initialize') send({ id: m.id, result: { userAgent: 'fixture' } });
   if (m.method === 'thread/start' || m.method === 'thread/resume') {
     historyConfig = m.params.config?.mcp_servers?.daddyloop_history;
-    send({ id: m.id, result: { thread: { id: threadId } } });
+    send({
+      id: m.id,
+      result: {
+        thread: { id: threadId },
+        ...(m.method === 'thread/resume' && m.params.initialTurnsPage && !mode.endsWith(':no-page')
+          ? {
+              initialTurnsPage: {
+                data: [
+                  {
+                    id: interveningTurn ? 'turn-intervening' : 'turn-fixture',
+                    status: 'completed',
+                  },
+                ],
+              },
+            }
+          : {}),
+      },
+    });
     if (
       m.method === 'thread/resume' &&
       (sharedAbort || (resumedUsage && !resumedWithoutBaseline))
@@ -71,11 +100,18 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         mode !== 'shared-usage-abort-in-flight'
       )
         usage('turn-fixture', 2);
+      if (interveningTurn) usage('turn-intervening', 3);
+      if (sharedOrder === 'refined') usage('turn-fixture', 3);
     }
+    if (m.method === 'thread/resume' && mode === 'shared-usage-intervening')
+      usage('turn-fixture', 2);
     if (m.method === 'thread/resume' && resumedWindow) {
-      if (mode === 'window-resume-forward') fullWindow('turn-fixture');
-      windowUsage('turn-fixture', 1);
-      if (mode === 'window-resume-reverse') fullWindow('turn-fixture');
+      if (windowOrder) windowSequence('turn-fixture');
+      else {
+        if (mode === 'window-resume-forward') fullWindow('turn-fixture');
+        windowUsage('turn-fixture', 1);
+        if (mode === 'window-resume-reverse') fullWindow('turn-fixture');
+      }
     }
   }
   if (m.method === 'thread/inject_items')
@@ -103,7 +139,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
       if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
-      if (mode.startsWith('compact-usage-window')) {
+      if (mode.startsWith('compact-usage-window') && windowOrder) windowSequence(id);
+      else if (mode.startsWith('compact-usage-window')) {
         if (!windowWithoutBaseline) fullWindow(id);
         if (mode === 'compact-usage-window-reset-old-replay') usage(id, 100);
         if (replayAfterWindowGrowth) {
@@ -119,17 +156,26 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     if (sharedAbort) {
       if (sharedOrder) {
         if (sharedOrder === 'in-flight') usage('turn-fixture', 2);
-        usage(turnId, mode.includes(':echo:') ? 2 : 3);
+        usage(
+          turnId,
+          mode.includes(':echo:') ? 2 : interveningTurn || sharedOrder === 'refined' ? 4 : 3,
+        );
         if (sharedOrder === 'after-sample') usage('turn-fixture', 2);
         send({ id: m.id, result: { turn: { id: turnId } } });
         usage('turn-fixture', 9);
         usage('unrelated-turn', 3);
         if (!mode.includes(':echo:')) usage(turnId, 5);
-        if (sharedOrder === 'after-response') usage('turn-fixture', 2);
-        send({
-          method: 'item/agentMessage/delta',
-          params: { threadId, turnId, delta: 'samples sent' },
-        });
+        const signalSamplesSent = () =>
+          send({
+            method: 'item/agentMessage/delta',
+            params: { threadId, turnId, delta: 'samples sent' },
+          });
+        if (sharedOrder === 'after-response')
+          setTimeout(() => {
+            usage('turn-fixture', 2);
+            signalSamplesSent();
+          }, 25);
+        else signalSamplesSent();
         return;
       }
       if (mode === 'shared-usage-abort-in-flight') usage('turn-fixture', 2);
@@ -251,10 +297,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       // Notifications may be delivered before the turn/start response.
       const id = reviewCompaction ? 'turn-after-compact' : turnId;
       if (resumedWindow) {
-        windowUsage(id, 2);
-        windowUsage(id, 3);
+        windowUsage(id, windowOrder ? 3 : 2);
+        windowUsage(id, windowOrder ? 4 : 3);
       }
-      if (mode.startsWith('compact-usage-window')) {
+      if (mode.startsWith('compact-usage-window') && windowOrder) {
+        windowUsage(id, 3);
+        windowUsage(id, 4);
+      } else if (mode.startsWith('compact-usage-window')) {
         if (mode.endsWith('-repeat')) fullWindow(id);
         if (!replayAfterWindowGrowth) windowUsage(id, 1);
         if (
@@ -280,6 +329,7 @@ function complete(id = turnId) {
   if (mode === 'shared-usage-complete') {
     for (const count of [1, 2, 1, 2]) usage(turnId, count);
   }
+  if (mode === 'shared-usage-intervening') usage(turnId, 3);
   if (mode === 'zero-usage') usage(turnId, 0, 0);
   if (mode === 'resumed-usage-zero') usage(turnId, 2, 0);
   if (mode === 'resumed-usage-echo') usage(turnId, 2);

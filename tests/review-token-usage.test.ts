@@ -32,6 +32,8 @@ const runtime = (mode: string, usageStore?: Store) =>
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
+const windowOrders = ['012', '210', '201', '102', '120', '021'];
+
 it.each([
   'shared-usage-abort',
   'shared-usage-abort-stale',
@@ -43,6 +45,13 @@ it.each([
   'shared-usage-abort:after-response:legacy:stale',
   'shared-usage-abort:after-response:legacy:echo:stale',
   'shared-usage-abort:no-replay',
+  ...['before-request', 'in-flight', 'after-response'].map(
+    (order) => `shared-usage-abort:${order}:legacy:end`,
+  ),
+  'shared-usage-abort:before-request:legacy:no-page',
+  'shared-usage-abort:refined',
+  'shared-usage-abort:intervening:old',
+  'shared-usage-abort:intervening:new',
 ])(
   'keeps cancelled usage by run in a database copy when a shared reviewer switches tasks (%s)',
   async (mode) => {
@@ -67,10 +76,18 @@ it.each([
     f.store.saveTask({ ...f.task, groupId: group.id });
     const a = runtime('shared-usage-complete', mode.includes(':legacy:') ? undefined : f.store);
     const b = runtime(mode, f.store);
+    const intervening = runtime(
+      'shared-usage-intervening',
+      mode.endsWith(':new') ? f.store : undefined,
+    );
+    const expects262 = mode.includes(':intervening:') || mode.endsWith(':refined');
+    let interveningTaskId: string | undefined;
     const runA = a.run.bind(a);
-    const run = vi
-      .spyOn(a, 'run')
-      .mockImplementation((input) => (input.task.id === f.task.id ? runA(input) : b.run(input)));
+    const run = vi.spyOn(a, 'run').mockImplementation((input) => {
+      if (input.task.id === f.task.id) return runA(input);
+      if (input.task.id === interveningTaskId) return intervening.run(input);
+      return b.run(input);
+    });
     const agent = registry(f.store, a);
     const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
     try {
@@ -85,6 +102,20 @@ it.each([
         total_tokens: 262,
         coverage: 'complete',
       });
+      if (mode.includes(':intervening:')) {
+        const c = await f.engine.create({
+          ...f.task,
+          ref: { ...f.task.ref, number: 3, url: 'https://demo.local/pull/3' },
+          groupId: group.id,
+        });
+        interveningTaskId = c.id;
+        await worker.tick();
+        await vi.waitFor(() => expect(f.store.jobs(c.id)[0].status).toBe('completed'));
+        expect(f.store.db.prepare(query).get(f.store.jobs(c.id)[0].id)).toMatchObject({
+          total_tokens: 131,
+          coverage: 'complete',
+        });
+      }
       const child = await f.engine.create({
         ...f.task,
         ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
@@ -116,10 +147,10 @@ it.each([
             ...(mode.includes(':echo:')
               ? unknown
               : {
-                  input_tokens: 300,
-                  cached_input_tokens: 75,
-                  output_tokens: 90,
-                  total_tokens: 393,
+                  input_tokens: expects262 ? 200 : 300,
+                  cached_input_tokens: expects262 ? 50 : 75,
+                  output_tokens: expects262 ? 60 : 90,
+                  total_tokens: expects262 ? 262 : 393,
                   coverage: 'partial',
                 }),
           },
@@ -221,6 +252,7 @@ it.each([
   'compact-usage-window-no-baseline-late-more',
   'compact-usage-only-first',
   'compact-usage-only-second',
+  ...windowOrders.map((order) => `compact-usage-window-chain:${order}`),
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
   const f = await fixture();
   const agent = registry(f.store, runtime(mode));
@@ -229,22 +261,23 @@ it.each([
     await worker.tick();
     const job = f.store.jobs(f.task.id)[0];
     await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
-    const continuation = [
-      'compact-usage-window-reset',
-      'compact-usage-window-reset-old-replay',
-      'compact-usage-window-no-baseline-late-more',
-    ].includes(mode)
-      ? {
-          input_tokens: 200,
-          cached_input_tokens: 50,
-          output_tokens: 60,
-          total_tokens: 262,
-          coverage: mode.endsWith('-late-more') ? 'partial' : 'complete',
-        }
-      : {
-          ...measured,
-          coverage: mode.startsWith('compact-usage-window-no-baseline') ? 'partial' : 'complete',
-        };
+    const continuation =
+      [
+        'compact-usage-window-reset',
+        'compact-usage-window-reset-old-replay',
+        'compact-usage-window-no-baseline-late-more',
+      ].includes(mode) || mode.startsWith('compact-usage-window-chain:')
+        ? {
+            input_tokens: 200,
+            cached_input_tokens: 50,
+            output_tokens: 60,
+            total_tokens: 262,
+            coverage: mode.endsWith('-late-more') ? 'partial' : 'complete',
+          }
+        : {
+            ...measured,
+            coverage: mode.startsWith('compact-usage-window-no-baseline') ? 'partial' : 'complete',
+          };
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
@@ -261,7 +294,7 @@ it.each([
   }
 });
 
-it.each(['forward', 'reverse'])(
+it.each(['forward', 'reverse', ...windowOrders.map((order) => `chain:${order}`)])(
   'reports the same spend for a resumed window (%s)',
   async (mode) => {
     const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' });
