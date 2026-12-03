@@ -36,30 +36,30 @@ function countTask(taskId, events, creations, jobs) {
   }
 
   // Older jobs lack a review marker. Replay the queue against the draft journal for those jobs.
-  let activeReview;
+  let activeDraft;
   let pendingDraft;
-  let pendingGeneration;
   let baseAdvance;
   for (const event of events.iterate(taskId)) {
     switch (event.type) {
       case 'operation.started': {
         const draft = draftsByMarker.get(event.operationId);
         if (draft) {
+          if (activeDraft?.reviewId !== draft.reviewId) activeDraft = undefined;
           pendingDraft = draft;
-          pendingGeneration = draft.generation;
           baseAdvance = undefined;
         }
         break;
       }
       case 'operation.completed':
       case 'operation.recovered': {
-        const reviewId = draftsByMarker.get(event.operationId)?.reviewId;
-        if (reviewId && pendingDraft?.reviewId === reviewId) pendingDraft = undefined;
-        if (reviewId && !publications.has(reviewId)) activeReview = reviewId;
+        const draft = draftsByMarker.get(event.operationId);
+        if (draft && pendingDraft?.reviewId === draft.reviewId) pendingDraft = undefined;
+        if (draft && !publications.has(draft.reviewId)) activeDraft = draft;
         break;
       }
       case 'revision.changed': {
         baseAdvance = undefined;
+        if (activeDraft?.head && activeDraft.head !== event.revisionHead) activeDraft = undefined;
         if (
           pendingDraft?.head &&
           pendingDraft?.base &&
@@ -71,7 +71,7 @@ function countTask(taskId, events, creations, jobs) {
         break;
       }
       case 'task.state': {
-        // restartNativeReview records the carry before queueing or waiting for CI.
+        // A confirmed carry selects the draft even when CI delays queueing past a pause.
         if (
           pendingDraft &&
           event.generation === baseAdvance &&
@@ -80,19 +80,21 @@ function countTask(taskId, events, creations, jobs) {
             event.reason === 'The target branch advanced. Reviewing the updated change.') ||
             (event.state === 'awaiting_review_checks' &&
               event.reason === 'Waiting for CI results before review'))
-        )
-          pendingGeneration = event.generation;
+        ) {
+          activeDraft = pendingDraft;
+          pendingDraft = undefined;
+        }
         baseAdvance = undefined;
         break;
       }
       case 'job.queued': {
         const job = jobsById.get(event.runId);
         if (job?.kind !== 'review' || job.role !== 'reviewer') break;
-        if (pendingDraft && pendingGeneration === job.generation) {
-          activeReview = pendingDraft.reviewId;
+        if (pendingDraft && pendingDraft.generation === job.generation) {
+          activeDraft = pendingDraft;
           pendingDraft = undefined;
         }
-        if (activeReview) reviewsByRun.set(job.id, activeReview);
+        if (activeDraft) reviewsByRun.set(job.id, activeDraft.reviewId);
         break;
       }
       case 'session.attached':
@@ -105,7 +107,7 @@ function countTask(taskId, events, creations, jobs) {
           publications.set(event.reviewId, event.type);
       // Publication also ends the active draft.
       case 'review.draft_archived':
-        if (activeReview === event.reviewId) activeReview = undefined;
+        if (activeDraft?.reviewId === event.reviewId) activeDraft = undefined;
         if (pendingDraft?.reviewId === event.reviewId) pendingDraft = undefined;
         break;
     }

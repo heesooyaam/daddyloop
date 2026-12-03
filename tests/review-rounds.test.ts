@@ -56,13 +56,14 @@ async function reviewFixture(engineName: 'codex' | 'claude') {
 }
 
 it.each([
-  { advanceBase: false, waitForChecks: false, startReview: true },
-  { advanceBase: true, waitForChecks: false, startReview: true },
-  { advanceBase: true, waitForChecks: true, startReview: true },
-  { advanceBase: true, waitForChecks: false, startReview: false },
+  { advanceBase: false, waitForChecks: false, startReview: true, pauseBeforeQueue: false },
+  { advanceBase: true, waitForChecks: false, startReview: true, pauseBeforeQueue: false },
+  { advanceBase: true, waitForChecks: true, startReview: true, pauseBeforeQueue: false },
+  { advanceBase: true, waitForChecks: true, startReview: true, pauseBeforeQueue: true },
+  { advanceBase: true, waitForChecks: false, startReview: false, pauseBeforeQueue: false },
 ])(
-  'counts a recovered draft across pause (base advanced: $advanceBase, waits for CI: $waitForChecks, started: $startReview)',
-  async ({ advanceBase, waitForChecks, startReview }) => {
+  'counts a recovered draft across pause (base advanced: $advanceBase, waits for CI: $waitForChecks, started: $startReview, paused before queue: $pauseBeforeQueue)',
+  async ({ advanceBase, waitForChecks, startReview, pauseBeforeQueue }) => {
     const f = await reviewFixture('codex');
     try {
       const ref = prRef(f.task);
@@ -103,19 +104,32 @@ it.each([
       if (waitForChecks) {
         expect(f.store.getTask(f.task.id).state).toBe('awaiting_review_checks');
         expect(f.store.jobs(f.task.id)).toHaveLength(0);
+        if (pauseBeforeQueue) {
+          await f.engine.action(f.task.id, 'pause');
+          await f.engine.action(f.task.id, 'resume');
+          expect(f.store.getTask(f.task.id)).toMatchObject({
+            state: 'awaiting_review_checks',
+            generation: recovered.generation + 1,
+            review: { id: draft.id, marker: draft.marker },
+          });
+          expect(f.store.jobs(f.task.id)).toHaveLength(0);
+          expect(f.report()).toMatchObject({ roundNumbers: [], fullReviews: 0 });
+        }
         const pr = await provider.getPR(ref);
         f.store.setSetting('demo-pr:1', { ...pr, checks: 'passing' });
         await f.engine.review(f.task.id);
       }
-      const cancelled = f.store.claim()!;
-      f.store.saveJob({ ...cancelled, status: 'cancelled', nativeReviewMarker: undefined });
+      if (!pauseBeforeQueue) {
+        const cancelled = f.store.claim()!;
+        f.store.saveJob({ ...cancelled, status: 'cancelled', nativeReviewMarker: undefined });
+      }
       expect(f.report().roundNumbers).toEqual([]);
       if (!startReview) {
         await f.engine.action(f.task.id, 'pause');
         expect(f.report()).toMatchObject({ state: 'paused', roundNumbers: [], fullReviews: 0 });
         return;
       }
-      await f.engine.review(f.task.id, true);
+      if (!pauseBeforeQueue) await f.engine.review(f.task.id, true);
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
         input.onSession('codex:thread', 'review-turn');
         return { status: 'completed', checkedHead: input.task.revision!.head, summary: 'Reviewed' };
