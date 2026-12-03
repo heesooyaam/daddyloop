@@ -14,7 +14,19 @@ const root = new URL('../../', import.meta.url);
 const git = (...args) => execFileSync('git', args, { cwd: fileURLToPath(root), encoding: 'utf8' });
 const suffix = '?telegram-released=';
 const replayRevision = process.env.DADDYLOOP_LEGACY_REPLAY_HEAD;
-const revisions = [release, ...(replayRevision ? [replayRevision] : [])];
+const recoveryWriters = [
+  'bed65a75f1a129dd18177b92b9bcb7ff7845bc20',
+  '01869811d5014e44fcc26fd6407af7e7a83cf07c',
+];
+const clockWriter = 'd4929577f4b949c411ca215221ee13423953661f';
+const revisions = [
+  ...new Set([
+    release,
+    clockWriter,
+    ...recoveryWriters,
+    ...(replayRevision ? [replayRevision] : []),
+  ]),
+];
 const sources = new Map(
   revisions.map((revision) => [
     revision,
@@ -263,7 +275,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       group: (id = group) => store.getGroup(id),
       createTask,
       catalogue: { validate: async () => {} },
-      workspaces: { modules: () => [] },
+      workspaces: { modules: () => [], list: () => [] },
       running: new Map(),
       maintenance: new Map(),
       ...(!needsEngine && { board: (id = group) => ({ group: store.getGroup(id) }) }),
@@ -350,6 +362,9 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         presets: '/presets',
         repoDefault: '/repo default',
         modules: '/modules',
+        workspaces: '/workspaces',
+        new: '/new',
+        groupHelp: '/group',
         notifications: privateChat ? '/notifications' : 'notifications:show',
         worker: '/worker 1 example max',
         forcedWorker: '/worker 1 example max --force',
@@ -437,8 +452,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           reply,
           menu: (action, inPrivate = privateChat) => menu(inPrivate, action),
           notify,
-          promote: async (defer = false) => {
-            const message = store.finishDaddyReply(group, 'Reply C', 'next', true);
+          promote: async (defer = false, needsReply = true) => {
+            const message = store.finishDaddyReply(group, 'Reply C', 'next', needsReply);
             assert.equal(message.id, 'C');
             const event = store.events(group).at(-1);
             if (!defer) await notify(event);
@@ -448,18 +463,19 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             store.daddyMessage(group, 'user', 'Web reply');
             await notify(store.events(group).at(-1));
           },
-          taskQuestion: async () => {
-            const job = store.jobs(taskId).find(({ kind }) => kind === 'implement');
+          taskChat: (role) => engine.chat(taskId, role, 'Continue'),
+          taskQuestion: async (question = 'Which fixture?', enqueue = true) => {
+            const job = store.jobs(taskId).at(-1);
             assert.ok(job);
             await engine.completeJob(job, {
               status: 'needs_input',
-              summary: 'Which fixture?',
-              question: 'Which fixture?',
+              summary: question,
+              question,
               checkedHead: store.getTask(taskId).revision.head,
             });
             const event = store.events(taskId).findLast(({ type }) => type === 'task.state');
             assert.equal(event.data.state, 'needs_input');
-            await notify(event);
+            if (enqueue) await notify(event);
           },
           implementTask: () => engine.implement(taskId),
           pauseTask: () => engine.action(taskId, 'pause'),
@@ -667,7 +683,13 @@ function sentLabel(body) {
   return '/status';
 }
 
-async function replay(path, acknowledgedReply, includePrivate = false, captureTitle = false) {
+async function replay(
+  path,
+  acknowledgedReply,
+  includePrivate = false,
+  captureTitle = false,
+  inspect,
+) {
   const { Store: CurrentStore } = await import(
     replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
   );
@@ -682,6 +704,7 @@ async function replay(path, acknowledgedReply, includePrivate = false, captureTi
     store,
     {
       async call(method, body) {
+        inspect?.onCall(method, body);
         if (
           method === 'sendMessage' &&
           (body.chat_id === -10042 ||
@@ -699,11 +722,50 @@ async function replay(path, acknowledgedReply, includePrivate = false, captureTi
     'offline_fixture:local',
     () => clock,
   );
+  let workspace;
+  if (inspect?.replay) {
+    const { TelegramWorkspace } = await import(
+      replayRevision
+        ? pinned('src/integrations/telegram-workspace.ts', replayRevision)
+        : '../../src/integrations/telegram-workspace.ts'
+    );
+    workspace = new TelegramWorkspace(
+      {
+        engine: { store },
+        group: (id) => store.getGroup(id),
+        sessions: () => store.groups(),
+      },
+      {
+        delivery,
+        call: async () => ({ first_name: 'Owner' }),
+        send: (destination, content, _format, options) =>
+          delivery.send(
+            typeof destination === 'number' ? { chatId: destination } : destination,
+            content,
+            options,
+          ),
+      },
+      'offline_fixture',
+      () => 'en',
+    );
+  }
+  const replayHistory = async () => {
+    workspace?.replay();
+    await workspace?.pending;
+  };
   try {
+    if (inspect?.afterDeadline) clock += 10_001;
+    else {
+      await replayHistory();
+      await delivery.flush();
+      assert.deepEqual(actions, []);
+      clock += 10_000;
+    }
     await delivery.flush();
-    assert.deepEqual(actions, []);
-    clock += 10_000;
-    await delivery.flush();
+    if (inspect?.afterDeadline) {
+      await replayHistory();
+      await delivery.flush();
+    }
     if (acknowledgedReply) {
       const receipt = store.db
         .prepare(
@@ -715,6 +777,7 @@ async function replay(path, acknowledgedReply, includePrivate = false, captureTi
     }
     return actions;
   } finally {
+    await workspace?.stop();
     await delivery.stop();
     store.close();
   }
@@ -1508,6 +1571,329 @@ try {
             },
             menuFirst ? ['/status', 'B'] : ['B', '/status'],
           );
+        }
+      }
+    }
+  }
+  for (const privateChat of [false, true]) {
+    const runCase = async (id, name, history, expected, prepare, inspect) => {
+      if (!matches(id, name)) return;
+      const path = join(directory, 'round-19-' + name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', {
+        privateChat,
+        history,
+        prepare,
+        splitRoute: true,
+      });
+      const deliveries = await replay(path, 'A', true, false, inspect);
+      if (expected)
+        assert.deepEqual(
+          deliveries,
+          expected.map((value) => (privateChat ? 'private ' + value : value)),
+          id + ' ' + name,
+        );
+    };
+    const prepare = (startImplementation) => (_daddy, _store, createTask) =>
+      createTask(group, {
+        requirements: 'Existing task',
+        requestId: 'earlier-task',
+        startImplementation,
+      });
+    const b = (reply) => reply('B', 'Reply B', 'final');
+
+    await runCase(
+      '4792900818',
+      'ordinary-final-before-question',
+      async ({ reply, menu, promote }) => {
+        await reply('C', 'Reply C', 'progress', 'next');
+        await promote(false, false);
+        await b(reply);
+        await promote();
+        await menu('status');
+      },
+      ['C', 'B', '/status'],
+    );
+
+    for (const afterDeadline of [false, true]) {
+      for (const answered of [false, true]) {
+        const name = 'question-mention-' + afterDeadline + '-' + answered;
+        if (!matches('4792917719', name)) continue;
+        const calls = [];
+        await runCase(
+          '4792917719',
+          name,
+          async ({ reply, promote, ownerReply, store, advance }) => {
+            await reply('C', 'Reply C', 'progress', 'next');
+            await promote(false, false);
+            await promote();
+            store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+            if (answered) {
+              advance();
+              await ownerReply();
+            }
+          },
+          undefined,
+          undefined,
+          { afterDeadline, replay: true, onCall: (method, body) => calls.push({ method, body }) },
+        );
+        assert.equal(
+          calls.filter(
+            ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+          ).length,
+          1,
+          name,
+        );
+        const mentions = calls.filter(
+          ({ method, body }) =>
+            method === 'sendMessage' && body.entities?.some(({ url }) => url === 'tg://user?id=7'),
+        );
+        assert.equal(mentions.length, answered ? 0 : 1, '4792917719 ' + name);
+      }
+    }
+
+    for (const menuFirst of [true, false]) {
+      await runCase(
+        '4792830896',
+        'instruction-bridge-second-question-' + menuFirst,
+        async ({ taskQuestion, taskChat, daddy, menu, reply, advance }) => {
+          await taskQuestion('Which version?', false);
+          await daddy.settings(group, {
+            instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+          });
+          await taskChat('author');
+          await taskQuestion();
+          await menu('instructionList');
+          advance();
+          if (!menuFirst) await b(reply);
+          await menu('instructions');
+          if (menuFirst) await b(reply);
+        },
+        [
+          'question',
+          'instructions:old',
+          ...(menuFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+        ],
+        prepare(true),
+      );
+      for (const prior of privateChat
+        ? ['workspaces', 'new', 'modules']
+        : ['workspaces', 'new', 'groupHelp', 'modules']) {
+        await runCase(
+          '4792833218',
+          'rename-after-' + prior + '-' + menuFirst,
+          async ({ daddy, menu, advance, reply }) => {
+            daddy.rename(group, 'Recovered title');
+            daddy.rename(group, 'Session');
+            advance();
+            await menu(prior);
+            advance();
+            if (!menuFirst) await b(reply);
+            await menu('rename');
+            if (menuFirst) await b(reply);
+          },
+          ['/status', ...(menuFirst ? ['/rename', 'B'] : ['B', '/rename'])],
+        );
+      }
+      for (const role of ['author', 'reviewer']) {
+        for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
+          const label =
+            view === 'board' ? 'resume' : view === 'taskDetails' ? 'task merge:old' : '/status';
+          await runCase(
+            '4792842782',
+            'chat-' + role + '-' + view + '-' + menuFirst,
+            async ({ taskChat, menu, reply }) => {
+              if (!menuFirst) await b(reply);
+              await taskChat(role);
+              await menu(view);
+              if (menuFirst) await b(reply);
+            },
+            menuFirst ? [label, 'B'] : ['B', label],
+            prepare(false),
+          );
+        }
+      }
+      for (const view of ['workspaces', 'new']) {
+        for (const [from, to] of [
+          ['en', 'ru'],
+          ['ru', 'en'],
+        ]) {
+          await runCase(
+            '4792842782',
+            'locale-' + view + '-' + from + '-' + menuFirst,
+            async ({ store, advance, menu, reply }) => {
+              setLocale(store, from);
+              advance();
+              if (!menuFirst) await b(reply);
+              setLocale(store, to);
+              await menu(view);
+              if (menuFirst) await b(reply);
+            },
+            menuFirst ? ['/status', 'B'] : ['B', '/status'],
+          );
+        }
+      }
+    }
+  }
+  if (!selected || ['4792844946', '4792844946 drained', '4792851190'].includes(selected)) {
+    const { TelegramDelivery: Reader } = await import(
+      replayRevision
+        ? pinned('src/integrations/telegram-delivery.ts', replayRevision)
+        : '../../src/integrations/telegram-delivery.ts'
+    );
+    const { Store: CurrentStore } = await import(
+      replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
+    );
+    for (const revision of [clockWriter, ...recoveryWriters]) {
+      const { TelegramDelivery: Writer } = await import(
+        pinned('src/integrations/telegram-delivery.ts', revision)
+      );
+      const { Store: WriterStore } = await import(pinned('src/core/store.ts', revision));
+      for (const route of [{ chatId: 7 }, { chatId: -10042, threadId: 17 }]) {
+        for (const mode of ['after deadline', 'drained', 'clock rollback']) {
+          if (revision === clockWriter && mode !== 'clock rollback') continue;
+          if (selected === '4792844946 drained' && mode !== 'drained') continue;
+          if (selected === '4792851190' && mode !== 'clock rollback') continue;
+          if (selected?.startsWith('4792844946') && mode === 'clock rollback') continue;
+          for (const menuFirst of mode === 'drained' ? [false] : [false, true]) {
+            clock = at;
+            const name = [revision.slice(0, 8), route.chatId, mode, menuFirst].join('-');
+            const old = new WriterStore(join(directory, 'old-' + name));
+            const snapshotPath = join(directory, 'upgraded-' + name);
+            old.setSetting('telegram.pairing', { userId: 7, chatId: 7 });
+            if (route.threadId)
+              old.setSetting('telegram.group', { chatId: route.chatId, ownerId: 7 });
+            let hang;
+            let flood = true;
+            const card = (text) => ({ text, entities: [] });
+            const menu = (writer, text) =>
+              writer.send(route, card(text), { key: text, requestedMenu: true });
+            const oldDelivery = new Writer(
+              old,
+              {
+                async call(method, body, signal) {
+                  if (body.text === '/help' && flood) {
+                    flood = false;
+                    throw Object.assign(new Error('Flood wait'), {
+                      retryAfter: 10,
+                      telegramStatus: 429,
+                    });
+                  }
+                  if (hang)
+                    await new Promise((_, reject) =>
+                      signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+                    );
+                  return { message_id: body.text === 'old status' ? 101 : 102 };
+                },
+              },
+              'upgrade-fixture',
+              () => clock,
+            );
+            let restored, next;
+            let releaseEdit;
+            let inFlight;
+            try {
+              if (mode === 'drained')
+                await oldDelivery.send(route, card('old status'), { key: 'status', replace: true });
+              await menu(oldDelivery, '/help');
+              await oldDelivery.flush();
+              const deadline = at + 10_000;
+              if (mode === 'drained') {
+                clock = deadline + 1;
+                await oldDelivery.flush();
+                hang = true;
+                oldDelivery.start();
+                inFlight = oldDelivery.send(route, card('new status'), {
+                  key: 'status',
+                  replace: true,
+                });
+              } else {
+                if (mode === 'clock rollback') clock = deadline - 20;
+                else {
+                  clock = deadline + 1;
+                  hang = true;
+                  oldDelivery.start();
+                  await new Promise(setImmediate);
+                }
+                if (menuFirst) await menu(oldDelivery, '/queue');
+                if (mode === 'clock rollback' && menuFirst) clock--;
+                inFlight = oldDelivery.send(route, card('B'), { key: 'B' });
+                if (mode === 'clock rollback' && !menuFirst) clock--;
+                if (!menuFirst) await menu(oldDelivery, '/queue');
+              }
+              await new Promise(setImmediate);
+              const stored = old.db
+                .prepare(
+                  `SELECT value FROM settings WHERE key GLOB 'telegram.delivery:*'
+                 AND json_extract(value,'$.status') IN ('queued','sending') ORDER BY rowid`,
+                )
+                .all()
+                .map(({ value }) => JSON.parse(value));
+              if (mode === 'drained') {
+                assert.equal(stored.length, 1, name);
+                assert.equal(stored[0].messages[0].id, 101, name);
+              } else {
+                assert.deepEqual(
+                  stored.map(({ content }) => content.text),
+                  menuFirst ? ['/help', '/queue', 'B'] : ['/help', 'B', '/queue'],
+                  name,
+                );
+                assert.ok(
+                  stored.every(({ messages }) => messages.length === 0),
+                  name,
+                );
+              }
+              old.db.prepare('VACUUM INTO ?').run(snapshotPath);
+              await oldDelivery.stop();
+              await inFlight;
+              restored = new CurrentStore(snapshotPath);
+              const calls = [];
+              const holdEdit = new Promise((resolve) => {
+                releaseEdit = resolve;
+              });
+              let nativeId = 101;
+              next = new Reader(
+                restored,
+                {
+                  async call(method, body) {
+                    if (method === 'editMessageText') {
+                      assert.equal(body.message_id, 101);
+                      await holdEdit;
+                      return true;
+                    }
+                    calls.push([body.text, ++nativeId]);
+                    return { message_id: nativeId };
+                  },
+                },
+                'upgrade-fixture',
+                () => clock,
+              );
+              clock = Math.max(clock, deadline);
+              if (mode === 'drained') {
+                next.start();
+                await new Promise(setImmediate);
+                await menu(next, '/queue');
+                await new Promise(setImmediate);
+                assert.deepEqual(calls, [['/queue', 102]], '4792844946 ' + name);
+                releaseEdit();
+                await next.flush();
+              } else {
+                await next.flush();
+                const order = menuFirst ? ['/help', '/queue', 'B'] : ['/help', 'B', '/queue'];
+                assert.deepEqual(
+                  calls,
+                  order.map((text, index) => [text, 102 + index]),
+                  (mode === 'clock rollback' ? '4792851190 ' : '4792844946 ') + name,
+                );
+              }
+            } finally {
+              releaseEdit?.();
+              await next?.stop();
+              restored?.close();
+              await oldDelivery.stop();
+              await inFlight;
+              old.close();
+            }
+          }
         }
       }
     }

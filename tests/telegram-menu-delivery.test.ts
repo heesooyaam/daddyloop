@@ -420,7 +420,14 @@ it.each(
     [false, true].flatMap((restart) =>
       [false, true].flatMap((menuFirst) =>
         (
-          ['same time', 'both rejected', 'before deadline', 'at deadline', 'during retry'] as const
+          [
+            'same time',
+            'both rejected',
+            'before deadline',
+            'at deadline',
+            'during retry',
+            'clock rollback',
+          ] as const
         ).map((timing) => ({ route, restart, menuFirst, timing })),
       ),
     ),
@@ -561,8 +568,11 @@ it.each(
         await reopen();
         restored!.start();
       }
+      if (timing === 'clock rollback') vi.setSystemTime(deadline - 20);
       if (!menuFirst) await reply();
+      if (timing === 'clock rollback' && !menuFirst) vi.setSystemTime(deadline - 21);
       await bot.handle(command(2, '/queue'));
+      if (timing === 'clock rollback' && menuFirst) vi.setSystemTime(deadline - 21);
       if (restart && timing === 'at deadline' && menuFirst) {
         await reopen();
         restored!.start();
