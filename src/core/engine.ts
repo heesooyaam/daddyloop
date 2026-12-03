@@ -1,3 +1,4 @@
+import { sameTicketRequirements } from './ticket-workflow.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
@@ -4136,7 +4137,7 @@ export class Engine {
     return parent ? this.lock(parent.id, create) : create();
   }
   updateTicketRequirements(task: Task, requirements?: string) {
-    if (requirements === undefined || requirements === task.requirements) return;
+    if (requirements === undefined || sameTicketRequirements(task, requirements)) return;
     task.requirements = requirements;
     // Keep the historical answer in messages and prevent recovery from promoting it again.
     task.latestClarification = null;

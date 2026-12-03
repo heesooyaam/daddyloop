@@ -29,8 +29,9 @@ export function notificationAction(store: Store, action: string) {
   if (action === 'show') return notificationPreferences(store);
   if (action === 'mentions-on' || action === 'mentions-off')
     return setNotificationPreferences(store, { mentionOwner: action === 'mentions-on' });
+  if (action === 'off') return setNotificationPreferences(store, { enabled: false });
   return setNotificationPreferences(store, {
-    enabled: action !== 'off',
+    enabled: true,
     mode: action === 'all' ? 'all' : 'attention',
   });
 }

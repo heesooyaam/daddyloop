@@ -319,11 +319,17 @@ export class Daddy {
     return id ? this.store.getTask(id) : undefined;
   }
 
-  legacyQueuedTask(requestId: string, groupId?: string, notBefore?: string) {
+  legacyQueuedTask(
+    requestId: string,
+    groupId?: string,
+    notBefore?: string,
+    excludedTaskIds: string[] = [],
+  ) {
     const rows = this.store.db
       .prepare(
         `SELECT tasks.id FROM tasks
        WHERE (? IS NULL OR json_extract(tasks.data, '$.groupId') = ?)
+         AND tasks.id NOT IN (SELECT value FROM json_each(?))
          AND ((json_extract(tasks.data, '$.createdByAction') = ?
            AND (? IS NULL OR json_extract(tasks.data, '$.createdAt') >= ?)) OR EXISTS (
            SELECT 1 FROM jobs WHERE jobs.task_id = tasks.id
@@ -336,6 +342,7 @@ export class Daddy {
       .all(
         groupId ?? null,
         groupId ?? null,
+        JSON.stringify(excludedTaskIds),
         requestId,
         notBefore ?? null,
         notBefore ?? null,

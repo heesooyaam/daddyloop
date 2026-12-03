@@ -246,17 +246,17 @@ export class TelegramDelivery {
     const known = identities();
     return known.length && known.every(ours) ? 'current' : 'unknown';
   }
-  queuedTaskReceipt(destination: TelegramDestination, requestId: string) {
+  queuedTaskReceipts(destination: TelegramDestination, requestId: string) {
     const ownerId = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
-    if (ownerId === undefined) return;
+    if (ownerId === undefined) return { current: undefined, other: [] };
     const botId = this.store.setting<number>('telegram.botId');
     const rows = this.store.db
       .prepare(
-        `SELECT DISTINCT substr(button.value, 10) AS taskId
+        `SELECT DISTINCT substr(button.value, 10) AS taskId,
+         (json_extract(settings.value, '$.bot') = ?
+           OR json_extract(settings.value, '$.bot') LIKE '%:' || ?) AS currentBot
        FROM settings, json_tree(settings.value, '$.content.buttons') AS button
        WHERE settings.key GLOB 'telegram.delivery:*'
-         AND (json_extract(settings.value, '$.bot') = ?
-           OR json_extract(settings.value, '$.bot') LIKE '%:' || ?)
          AND json_extract(settings.value, '$.ownerId') = ?
          AND json_extract(settings.value, '$.destination.chatId') = ?
          AND (COALESCE(json_extract(settings.value, '$.destination.threadId'), 0) = ?
@@ -267,8 +267,7 @@ export class TelegramDelivery {
                AND json_extract(telegram_topics.data,'$.chatId')=json_extract(settings.value,'$.destination.chatId')
                AND json_extract(telegram_topics.data,'$.threadId')=json_extract(settings.value,'$.destination.threadId')))
          AND json_extract(settings.value, '$.options.key') = ?
-         AND button.key = 'callback_data' AND button.value GLOB 'dad:task:*'
-       LIMIT 2`,
+         AND button.key = 'callback_data' AND button.value GLOB 'dad:task:*'`,
       )
       .all(
         this.bot,
@@ -279,12 +278,16 @@ export class TelegramDelivery {
         ownerId,
         requestId,
       );
-    if (rows.length > 1)
+    const current = rows.filter((row) => row.currentBot);
+    if (current.length > 1)
       throw new AppError(
         'ambiguous_queue_result',
         'Telegram receipts identify multiple tasks for the same command.',
       );
-    if (rows.length === 1) return String(rows[0]!.taskId);
+    return {
+      current: current[0] && String(current[0].taskId),
+      other: rows.filter((row) => row.currentBot === 0).map((row) => String(row.taskId)),
+    };
   }
 
   async send(

@@ -37,8 +37,13 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
       address.kind === 'github_issue' &&
       address.host === workspace.host &&
       address.repo.toLowerCase() === workspace.repo.toLowerCase()
-    )
-      return { url: address.url, sourceOnly: !declared || declared[0].trim() === text.trim() };
+    ) {
+      const before = declared?.index ?? 0;
+      const body = declared
+        ? text.slice(0, before) + text.slice(before + declared[0].length).replace(/^\r?\n|^\r/, '')
+        : '';
+      return { url: address.url, sourceOnly: !body.trim(), body };
+    }
   } catch {
     /* Free-form tasks need no native ticket. */
   }
@@ -49,6 +54,15 @@ export function githubTaskIssue(
   workspace: Pick<Workspace, 'host' | 'provider' | 'repo'>,
 ) {
   return githubTaskSource(text, workspace)?.url;
+}
+
+export function sameTicketRequirements(task: Task, requirements: string) {
+  const content = (text: string) => {
+    const normalized = text.replace(/\r\n?/g, '\n').trim();
+    const source = githubTaskSource(normalized, task.ref);
+    return source && source.url === task.source?.url ? source.body.trim() : normalized;
+  };
+  return content(requirements) === content(task.requirements);
 }
 
 const oldLinkFailure =

@@ -329,16 +329,10 @@ export function registerDaddy(app: FastifyInstance, daddy: Daddy) {
         action: z.enum(['approve-plan', 'waive-checks', 'verify-merge', 'resume-review-limit']),
         reason: z.string().trim().max(checkWaiverReasonLimit).optional(),
         expectedHead: z.string().max(128),
-        expectedRevision: z
-          .object({
-            head: z.string(),
-            base: z.string(),
-            start: z.string(),
-            revisionId: z.string().optional(),
-          })
-          .strict()
-          .optional(),
-        expectedGeneration: z.number().int().positive(),
+        expectedRevision: revision.optional(),
+        expectedGeneration: generation,
+        expectedGroupGeneration: generation.optional(),
+        expectedLimit: roundLimit.optional(),
       })
       .strict()
       .refine((value) => value.action === 'resume-review-limit' || value.expectedRevision, {
@@ -358,6 +352,22 @@ export function registerDaddy(app: FastifyInstance, daddy: Daddy) {
       generation: input.expectedGeneration,
       groupId: request.params.id,
     };
+    if (input.action === 'resume-review-limit') {
+      if (
+        !input.expectedRevision ||
+        input.expectedGroupGeneration === undefined ||
+        input.expectedLimit === undefined
+      )
+        throw new AppError(
+          'stale_task',
+          'The task changed. Refresh it before confirming this action.',
+        );
+      return daddy.resumeAfterReviewLimit(expected.groupId, task.id, {
+        task: expected,
+        groupGeneration: input.expectedGroupGeneration,
+        limit: input.expectedLimit,
+      });
+    }
     return daddy.engine.action(task.id, input.action, input.reason ?? '', expected);
   });
 }

@@ -1152,6 +1152,7 @@ it.each([
     f.store.saveTask({ ...task, round: 15, reviewRoundLimit: 15 });
     await f.engine.review(task.id);
     expect(f.store.getTask(task.id).state).toBe('paused');
+    const beforePause = f.daddy.group(group.id).generation;
     await f.daddy.pause(group.id);
     const expected = {
       task: {
@@ -1165,34 +1166,61 @@ it.each([
     const path = '/tasks/' + task.id + '/review-limit';
     expect((await controls.post(path, { limit: 16, expected })).statusCode).toBe(200);
     if (client === 'http-task-action') {
-      const request = {
+      const legacy = {
         taskId: task.id,
         action: 'resume-review-limit',
         expectedHead: expected.task.head,
         expectedGeneration: expected.task.generation,
+        expectedRevision: expected.task.revision,
       };
+      const request = {
+        ...legacy,
+        expectedGroupGeneration: beforePause,
+        expectedLimit: 16,
+      };
+      expect((await controls.post('/task-action', legacy)).statusCode).toBe(409);
+      await f.daddy.resume(group.id);
+      expect((await controls.post('/task-action', legacy)).statusCode).toBe(409);
       expect((await controls.post('/task-action', request)).statusCode).toBe(409);
       expect(f.store.getTask(task.id).state).toBe('paused');
-      await f.daddy.resume(group.id);
-      const stale = await controls.post('/task-action', {
-        ...request,
-        expectedRevision: { ...expected.task.revision, base: 'stale' },
-      });
-      expect(stale.statusCode).toBe(409);
-      expect(f.store.getTask(task.id).state).toBe('paused');
-      expect((await controls.post('/task-action', request)).statusCode).toBe(200);
-      expect(f.store.getTask(task.id).state).toBe('queued');
+      const current = { ...request, expectedGroupGeneration: f.daddy.group(group.id).generation };
+      expect(
+        (
+          await controls.post(path, {
+            limit: 30,
+            expected: { ...expected, groupGeneration: current.expectedGroupGeneration, limit: 16 },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect((await controls.post('/task-action', current)).statusCode).toBe(409);
+      expect(
+        (
+          await controls.post('/task-action', {
+            ...current,
+            expectedLimit: 30,
+            expectedRevision: { ...expected.task.revision, base: 'stale' },
+          })
+        ).statusCode,
+      ).toBe(409);
+      expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
+      expect(f.store.activeJobs(task.id)).toHaveLength(0);
+      expect(
+        (await controls.post('/task-action', { ...current, expectedLimit: 30 })).statusCode,
+      ).toBe(200);
+      await f.engine.review(task.id);
+      expect(f.store.getTask(task.id)).toMatchObject({ state: 'reviewing', round: 16 });
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'review' }]);
       return;
     }
-    const resumeTask = async () => {
-      if (client === 'http')
-        return (
-          await controls.post(path + '/resume', {
-            ...expected,
-            groupGeneration: f.daddy.group(group.id).generation,
-            limit: 16,
-          })
-        ).statusCode;
+    const prepareResume = async () => {
+      if (client === 'http') {
+        const snapshot = {
+          ...expected,
+          groupGeneration: f.daddy.group(group.id).generation,
+          limit: f.store.getTask(task.id).reviewRoundLimit!,
+        };
+        return async () => (await controls.post(path + '/resume', snapshot)).statusCode;
+      }
       await controls.confirm('dad:task:' + task.id);
       const button = controls.cards
         .at(-1)
@@ -1200,15 +1228,30 @@ it.each([
         .find(({ text }) => text === 'Resume task');
       if (!button || !('callback_data' in button) || !button.callback_data)
         throw new Error('Missing resume button');
-      await controls.confirm(button.callback_data);
+      return async () => {
+        await controls.confirm(button.callback_data!);
+      };
     };
-    const rejected = await resumeTask();
-    if (client === 'http') expect(rejected).toBe(409);
-    expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
-    expect(f.store.activeJobs(task.id)).toHaveLength(0);
+    const assertRejected = async (resume: Awaited<ReturnType<typeof prepareResume>>) => {
+      const result = await resume();
+      if (client === 'http') expect(result).toBe(409);
+      expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
+      expect(f.store.activeJobs(task.id)).toHaveLength(0);
+    };
+    await assertRejected(await prepareResume());
     await f.daddy.resume(group.id);
     expect(f.store.getTask(task.id).state).toBe('paused');
-    const accepted = await resumeTask();
+    const beforeLimitChange = await prepareResume();
+    expect(
+      (
+        await controls.post(path, {
+          limit: 30,
+          expected: { ...expected, groupGeneration: f.daddy.group(group.id).generation, limit: 16 },
+        })
+      ).statusCode,
+    ).toBe(200);
+    await assertRejected(beforeLimitChange);
+    const accepted = await (await prepareResume())();
     if (client === 'http') expect(accepted).toBe(200);
     expect(f.store.getTask(task.id)).toMatchObject({ state: 'queued', round: 15 });
     await f.engine.review(task.id);
@@ -1549,7 +1592,7 @@ it.each(['http', 'private', 'topic'] as const)(
         discussedBrief,
       });
     try {
-      const task = await local('Keep the audited constraint');
+      const task = await local('GitHub issue: ' + issue.source.url + '\nOnly patch the fixture');
       const start = async (description: string) => {
         if (route === 'http') {
           const response = await controls.post('/tasks', {
@@ -1586,23 +1629,32 @@ it.each(['http', 'private', 'topic'] as const)(
         expect(f.store.getTask(task.id).latestClarification?.text).toBe(oldAnswer);
         reset();
       };
-      await answerOldBrief();
-      await start('Тикет GitHub —\r\n' + issue.source.url);
-      expect(f.store.getTask(task.id).requirements).toBe('Keep the audited constraint');
-      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'implement' }]);
       f.agentRuntime.run.mockResolvedValue({
         status: 'needs_input',
         checkedHead: task.revision!.head,
         summary: 'Pause after checking the request',
       });
-      await f.worker.tick();
-      await vi.waitFor(() =>
-        expect(f.store.activeJobs(task.id).some((job) => job.status === 'running')).toBe(false),
-      );
-      const original = f.agentRuntime.run.mock.calls.at(-1)![0];
-      expect(original.job.kind).toBe('implement');
-      expect(original.prompt).toContain('"latestTaskClarification"');
-      expect(original.prompt).toContain(oldAnswer);
+      for (const [description, saveBrief] of [
+        [issue.source.url, false],
+        [task.requirements, false],
+        [task.requirements.replace('\n', '\r\n'), false],
+        ['Тикет GitHub —\n' + issue.source.url + '/\nOnly patch the fixture', false],
+        [task.requirements.replace('\n', '\r\n'), true],
+      ] as const) {
+        await answerOldBrief();
+        if (saveBrief) await local(description, true);
+        await start(saveBrief ? issue.source.url : description);
+        expect(f.store.getTask(task.id).requirements).toBe(task.requirements);
+        expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'implement' }]);
+        await f.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(task.id).some((job) => job.status === 'running')).toBe(false),
+        );
+        const original = f.agentRuntime.run.mock.calls.at(-1)![0];
+        expect(original.job.kind).toBe('implement');
+        expect(original.prompt).toContain('"latestTaskClarification"');
+        expect(original.prompt).toContain(oldAnswer);
+      }
 
       for (const savedDuringDiscussion of [false, true]) {
         await answerOldBrief();

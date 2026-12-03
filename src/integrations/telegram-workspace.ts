@@ -1090,6 +1090,18 @@ export class TelegramWorkspace {
     );
   }
 
+  private pendingTaskSelection(update: Update, destination: Destination) {
+    const pending = this.store.setting<{ update: Update; selected?: string; expiresAt: number }>(
+      this.creationKey(destination) + ':command',
+    );
+    if (
+      pending?.selected &&
+      pending.update.message &&
+      this.taskQueueKey(pending.update) === this.taskQueueKey(update)
+    )
+      return { ...pending, selected: pending.selected };
+  }
+
   private taskResult(update: Update, groupId?: string, notBefore?: string, selected = false) {
     const existing = this.daddy.queuedTask(this.taskQueueKey(update));
     if (existing) {
@@ -1101,28 +1113,35 @@ export class TelegramWorkspace {
     if (message.from?.id !== this.pair()?.userId) return;
     const original = this.legacyTaskRequestId(update);
     const destination = { chatId: message.chat.id, threadId: message.message_thread_id };
-    const receipt = this.api.delivery?.queuedTaskReceipt(destination, original);
-    if (receipt) {
-      const result = this.store.getTask(receipt);
+    const receipts = this.api.delivery?.queuedTaskReceipts(destination, original);
+    if (receipts?.current) {
+      const result = this.store.getTask(receipts.current);
       if (groupId && result.groupId !== groupId)
         throw new AppError('wrong_session', 'This action expired. Open a fresh card.');
       return result;
     }
 
-    const pending = this.store.setting<{ update: Update; selected?: string; expiresAt: number }>(
-      this.creationKey(destination) + ':command',
-    );
-    const recordedSession =
-      pending?.update.message && this.taskQueueKey(pending.update) === this.taskQueueKey(update)
-        ? pending.selected
-        : undefined;
+    const pending = this.pendingTaskSelection(update, destination);
+    const recordedSession = pending?.selected;
     if (recordedSession && groupId && groupId !== recordedSession)
       throw new AppError('wrong_session', 'This action expired. Open a fresh card.');
     const ownership = this.api.delivery?.legacyTaskOwner(original);
-    if (ownership === 'other') return;
     const route = this.daddy.queuedTask(this.taskQueueKey(update, true));
-    const selectedAt = recordedSession
-      ? new Date(pending!.expiresAt - taskChoiceLifetime).toISOString()
+    if (ownership === 'other') {
+      // Another bot's delivery accounts only for the task identified by that card.
+      const other = receipts?.other ?? [];
+      if (
+        (route && !other.includes(route.id)) ||
+        this.daddy.legacyQueuedTask(original, undefined, undefined, other)
+      )
+        throw new AppError(
+          'ambiguous_queue_result',
+          'The original Telegram request cannot be linked to this bot and owner.',
+        );
+      return;
+    }
+    const selectedAt = pending
+      ? new Date(pending.expiresAt - taskChoiceLifetime).toISOString()
       : undefined;
     const task = this.daddy.legacyQueuedTask(
       original,
@@ -3266,6 +3285,14 @@ export class TelegramWorkspace {
         if (completed) {
           await this.showQueuedResult(destination, completed);
           return true;
+        }
+        if (!this.update.getStore()?.queueKey) {
+          const pending = this.pendingTaskSelection(update, destination);
+          if (pending) {
+            if (pending.expiresAt <= Date.now()) await this.showSessionChoices(update, destination);
+            else await this.runSelected(pending.update, pending.selected, destination);
+            return true;
+          }
         }
       }
       const creation = this.store.setting<{ workspaceId?: string; expiresAt: string }>(
