@@ -30,11 +30,17 @@ export interface CleanupAction {
   run(signal: AbortSignal, shouldContinue: () => boolean): Promise<void | CleanupResult>;
 }
 type CleanupRun = { id: string; startedAt: number; before: Disk };
+type CleanupActionReport = CleanupResult & {
+  id: string;
+  error?: string;
+  freeSpaceChangeGiB?: number;
+  measurementError?: string;
+};
 export interface CleanupReport extends CleanupRun {
   finishedAt: number;
   after: Disk;
   status: 'cleared' | 'still_high' | 'failed' | 'interrupted';
-  actions: (CleanupResult & { id: string; error?: string; freeSpaceChangeGiB?: number })[];
+  actions: CleanupActionReport[];
   error?: string;
 }
 type ScheduleState = { lastCheckedAt?: number; run?: CleanupRun; report?: CleanupReport };
@@ -179,20 +185,20 @@ export class ScheduledCleanup {
         signal.throwIfAborted();
         const actionBefore = this.options.measure();
         if (actionBefore.diskUsedPercent <= this.policy.diskPercent) break;
+        const report: CleanupActionReport = { id: action.id };
         try {
-          const result = await action.run(signal, shouldContinue);
-          const freeSpaceChangeGiB =
-            result?.unitResult === 'completed'
-              ? this.options.measure().diskAvailableGiB - actionBefore.diskAvailableGiB
-              : undefined;
-          actions.push({
-            id: action.id,
-            ...result,
-            ...(freeSpaceChangeGiB === undefined ? {} : { freeSpaceChangeGiB }),
-          });
+          Object.assign(report, await action.run(signal, shouldContinue));
         } catch (failure) {
-          signal.throwIfAborted();
-          actions.push({ id: action.id, error: redact(String(failure)).slice(0, 500) });
+          report.error = redact(String(failure)).slice(0, 500);
+        }
+        actions.push(report);
+        if (!report.skipped) {
+          try {
+            report.freeSpaceChangeGiB =
+              this.options.measure().diskAvailableGiB - actionBefore.diskAvailableGiB;
+          } catch (failure) {
+            report.measurementError = redact(String(failure)).slice(0, 500);
+          }
         }
       }
     } catch (failure) {
@@ -203,7 +209,7 @@ export class ScheduledCleanup {
       ? 'interrupted'
       : after.diskUsedPercent <= this.policy.diskPercent
         ? 'cleared'
-        : error || actions.some((action) => action.error)
+        : error || actions.some((action) => action.error || action.measurementError)
           ? 'failed'
           : 'still_high';
     this.finish(state, run, status, actions, after, error);

@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { daddyFixture } from './daddy-fixture.js';
 import { profiles, ticketInput } from './planning-fixture.js';
 import type { AgentInput } from '../src/runtime/agent.js';
+import { DemoProvider } from '../src/providers/demo.js';
 
 function holdWorker(f: ReturnType<typeof daddyFixture>) {
   const runs: { input: AgentInput; finish: () => void }[] = [];
@@ -1708,6 +1709,7 @@ it.each(
       { when: 'after confirmation', field: 'start' },
       { when: 'during CI', field: 'base' },
       { when: 'unchanged', field: 'head' },
+      ...(route === 'http' ? [{ when: 'with included fix', field: 'head' }] : []),
     ].map(({ when, field }) => ({ route, when, field })),
   ),
 )(
@@ -1782,6 +1784,28 @@ it.each(
         expect((await controls.post(path + '/resume', partial)).statusCode).toBe(409);
       }
       const confirm = await prepare();
+      if (when === 'with included fix') {
+        const saved = displayed.task.revision;
+        const job = f.store.enqueue(task, 'author', 'fix', 'Earlier correction');
+        f.store.saveJob({ ...job, status: 'completed' });
+        f.store.event(
+          task.id,
+          'author.fixes_saved',
+          {
+            revision: { ...saved, head: 'e'.repeat(40) },
+            head: saved.head,
+            branch: original.branch,
+            targetBranch: original.targetBranch,
+          },
+          job.id,
+        );
+        f.store.event(task.id, 'author.submitted', { head: saved.head, pushed: true });
+        f.store.event(task.id, 'revision.changed', { revision: saved });
+        f.store.saveTask({ ...f.store.getTask(task.id), pendingAuthorHead: saved.head });
+        vi.spyOn(f.engine, 'provider').mockReturnValue(
+          Object.assign(new DemoProvider(f.store), { targetAdvanced: async () => true }),
+        );
+      }
       if (when === 'before confirmation') f.store.setSetting('demo-pr:42', advanced);
       const response = await confirm();
       if (when === 'before confirmation') {
@@ -1804,6 +1828,14 @@ it.each(
       if (when !== 'unchanged') {
         expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
         expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        if (when === 'with included fix') {
+          expect(f.store.getTask(task.id).pendingAuthorHead).toBeUndefined();
+          expect(
+            f.store
+              .events(task.id)
+              .filter((event) => event.type === 'author.confirmed_fix_included'),
+          ).toHaveLength(1);
+        }
         await (
           await prepare()
         )();

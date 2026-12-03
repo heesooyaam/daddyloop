@@ -320,6 +320,7 @@ export class Engine {
       if (waitingForCI && task.review) retry = true;
       if (task.draftStart?.retryAt && task.draftStart.retryAt > Date.now()) return task;
       const pr = await provider.getPR(prRef(task));
+      await this.retireIncludedFix(task, pr);
       const approval = task.reviewLimitResume;
       if (
         approval &&
@@ -1696,6 +1697,71 @@ export class Engine {
     );
   }
 
+  // The caller holds the task lock. Consume only an already-confirmed receipt
+  // whose commit is included in the live PR; keep the worktree and review intact.
+  async retireIncludedFix(task: Task, pr: PullRequest) {
+    const saved = task.pendingAuthorHead;
+    if (
+      !saved ||
+      saved === pr.head ||
+      task.pendingFix ||
+      task.state === 'awaiting_push' ||
+      task.state === 'paused' ||
+      task.ref.provider !== 'github' ||
+      isTicket(task) ||
+      !task.revision ||
+      (task.revision.head !== saved && task.revision.head !== pr.head) ||
+      !sameOpenTarget(task.pr, pr)
+    )
+      return;
+    const receipt = this.store.db
+      .prepare(
+        `SELECT e.id,e.data,j.status,json_extract(j.data,'$.kind') kind,json_extract(j.data,'$.role') role FROM events e LEFT JOIN jobs j
+      ON j.id=e.run_id AND j.task_id=e.task_id WHERE e.task_id=? AND e.type='author.fixes_saved'
+      ORDER BY e.id DESC LIMIT 1`,
+      )
+      .get(task.id);
+    if (
+      !receipt ||
+      receipt.status !== 'completed' ||
+      receipt.kind !== 'fix' ||
+      receipt.role !== 'author'
+    )
+      return;
+    const original = JSON.parse(String(receipt.data));
+    if (
+      !original.revision?.head ||
+      original.revision.head === saved ||
+      original.head !== saved ||
+      original.branch !== pr.branch ||
+      original.targetBranch !== pr.targetBranch
+    )
+      return;
+    const confirmed = this.store.db
+      .prepare(
+        `SELECT 1 FROM events sent
+      JOIN events observed ON observed.task_id=sent.task_id AND observed.id>sent.id
+      WHERE sent.task_id=? AND sent.id>? AND sent.type='author.submitted'
+        AND json_extract(sent.data,'$.head')=? AND json_extract(sent.data,'$.pushed')=1
+        AND observed.type='revision.changed' AND json_extract(observed.data,'$.revision.head')=? LIMIT 1`,
+      )
+      .get(task.id, receipt.id, saved, saved);
+    if (!confirmed) return;
+    const ref = prRef(task),
+      provider = this.provider(ref);
+    if ((await provider.targetAdvanced?.(ref, saved, pr.head)) !== true) return;
+    const fresh = await provider.getPR(ref);
+    if (!sameOpenTarget(pr, fresh) || !sameRevision(pr, fresh)) return;
+    this.store.transaction(() => {
+      delete task.pendingAuthorHead;
+      this.store.saveTask(task);
+      this.store.event(task.id, 'author.confirmed_fix_included', {
+        saved,
+        head: pr.head,
+        receipt: Number(receipt.id),
+      });
+    });
+  }
   async fixCanContinueOnAdvancedBase(task: Task, pr: PullRequest, resumeConflict = false) {
     const pinned = task.revision;
     if (
@@ -1822,13 +1888,14 @@ export class Engine {
           !hasReleasedReview(task) ||
           !task.review ||
           task.snapshot?.status !== 'published' ||
-          !sameRevision(task.review.revision, task.revision) ||
-          (task.pendingAuthorHead && task.pendingAuthorHead !== task.revision?.head)
+          !sameRevision(task.review.revision, task.revision)
         )
           return;
         const ref = prRef(task),
           provider = this.provider(ref);
         const pr = await provider.getPR(ref);
+        await this.retireIncludedFix(task, pr);
+        if (task.pendingAuthorHead && task.pendingAuthorHead !== task.revision?.head) return;
         const same =
           sameRevision(pr, task.revision) && sameOpenTarget(task.pr, pr) && pr.draft === false;
         if (!(restarted && same) && !(await this.fixCanContinueOnAdvancedBase(task, pr))) return;
@@ -1950,6 +2017,7 @@ export class Engine {
     const provider = this.provider(prRef(task)),
       pr = await provider.getPR(prRef(task));
     task = this.store.getTask(id);
+    await this.retireIncludedFix(task, pr);
     if (
       task.reviewLimitResume &&
       !this.matchesReviewLimitRevision(task, pr, task.reviewLimitResume.revision)
@@ -3013,6 +3081,8 @@ export class Engine {
       ) {
         const head = await saveFix(task);
         this.store.transaction(() => {
+          // Recovery can submit this commit even if the following PR read never finishes.
+          this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
           task.pendingAuthorHead = head;
           task.pendingFix = head === result.checkedHead ? undefined : { revision: task.revision! };
           this.store.saveTask(task);

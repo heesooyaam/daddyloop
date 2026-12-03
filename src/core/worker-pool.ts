@@ -88,7 +88,8 @@ export function reconcileWorkerPools(store: Store, configuredLimit = 1) {
     group.workerLimit = limit;
     store.transaction(() => {
       saveWorkerSlots(store, group, pool.slots);
-      if (limit > pool.hostLimit) store.setSetting('worker.maxAgents', Math.min(8, limit));
+      if (pool.target > pool.limit && pool.target > pool.hostLimit)
+        store.setSetting('worker.maxAgents', Math.min(8, pool.target));
       if (limit !== pool.limit)
         store.event(group.id, 'daddy.pool_applied', {
           limit,
