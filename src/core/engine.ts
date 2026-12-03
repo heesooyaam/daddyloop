@@ -3012,6 +3012,8 @@ export class Engine {
       ) {
         const head = await saveFix(task);
         this.store.transaction(() => {
+          // Recovery can submit this commit even if the following PR read never finishes.
+          this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
           task.pendingAuthorHead = head;
           task.pendingFix = head === result.checkedHead ? undefined : { revision: task.revision! };
           this.store.saveTask(task);
