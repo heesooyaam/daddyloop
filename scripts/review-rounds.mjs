@@ -60,6 +60,8 @@ function countTask(taskId, events, creations, jobs) {
       case 'revision.changed': {
         baseAdvance = undefined;
         if (activeDraft?.head && activeDraft.head !== event.revisionHead) activeDraft = undefined;
+        if (pendingDraft?.head && pendingDraft.head !== event.revisionHead)
+          pendingDraft = undefined;
         if (
           pendingDraft?.head &&
           pendingDraft?.base &&
@@ -71,20 +73,24 @@ function countTask(taskId, events, creations, jobs) {
         break;
       }
       case 'task.state': {
-        // A confirmed carry selects the draft even when CI delays queueing past a pause.
-        if (
-          pendingDraft &&
-          event.generation === baseAdvance &&
-          event.head === pendingDraft.head &&
+        const afterBaseAdvance = event.generation === baseAdvance;
+        baseAdvance = undefined;
+        if (!pendingDraft?.head || event.head !== pendingDraft.head) break;
+
+        // A done receipt can be reused after a pause has advanced the task's generation.
+        const resumed =
+          event.state === 'reviewing' &&
+          event.reason === `Independent review, round ${pendingDraft.round}`;
+        const carried =
+          afterBaseAdvance &&
           ((event.state === 'reviewing' &&
             event.reason === 'The target branch advanced. Reviewing the updated change.') ||
             (event.state === 'awaiting_review_checks' &&
-              event.reason === 'Waiting for CI results before review'))
-        ) {
+              event.reason === 'Waiting for CI results before review'));
+        if (resumed || carried) {
           activeDraft = pendingDraft;
           pendingDraft = undefined;
         }
-        baseAdvance = undefined;
         break;
       }
       case 'job.queued': {

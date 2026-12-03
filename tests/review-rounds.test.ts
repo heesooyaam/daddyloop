@@ -57,6 +57,8 @@ async function reviewFixture(engineName: 'codex' | 'claude') {
 
 it.each([
   { advanceBase: false, waitForChecks: false, startReview: true, pauseBeforeQueue: false },
+  { advanceBase: false, waitForChecks: false, startReview: true, pauseBeforeQueue: true },
+  { advanceBase: false, waitForChecks: false, startReview: false, pauseBeforeQueue: true },
   { advanceBase: true, waitForChecks: false, startReview: true, pauseBeforeQueue: false },
   { advanceBase: true, waitForChecks: true, startReview: true, pauseBeforeQueue: false },
   { advanceBase: true, waitForChecks: true, startReview: true, pauseBeforeQueue: true },
@@ -90,6 +92,12 @@ it.each([
       const reopened = new Store(f.file);
       try {
         const resumed = new Engine(reopened, () => new DemoProvider(reopened));
+        if (pauseBeforeQueue && !advanceBase) {
+          await resumed.action(f.task.id, 'pause');
+          await resumed.action(f.task.id, 'resume');
+          expect(reopened.jobs(f.task.id)).toHaveLength(0);
+          expect(f.report()).toMatchObject({ roundNumbers: [], fullReviews: 0, partialReviews: 0 });
+        }
         await resumed.review(f.task.id, true);
       } finally {
         reopened.close();
@@ -99,7 +107,10 @@ it.each([
       );
       const recovered = f.store.getTask(f.task.id);
       expect(recovered.review).toMatchObject({ id: draft.id, marker: draft.marker });
-      expect(recovered.generation).toBe(before.generation + Number(advanceBase));
+      expect(recovered.generation).toBe(
+        before.generation + Number(advanceBase || pauseBeforeQueue),
+      );
+      if (!advanceBase) expect(recovered.revision).toEqual(draft.revision);
       expect(f.report().roundNumbers).toEqual([]);
       if (waitForChecks) {
         expect(f.store.getTask(f.task.id).state).toBe('awaiting_review_checks');
@@ -119,7 +130,7 @@ it.each([
         f.store.setSetting('demo-pr:1', { ...pr, checks: 'passing' });
         await f.engine.review(f.task.id);
       }
-      if (!pauseBeforeQueue) {
+      if (!pauseBeforeQueue || !startReview) {
         const cancelled = f.store.claim()!;
         f.store.saveJob({ ...cancelled, status: 'cancelled', nativeReviewMarker: undefined });
       }
@@ -141,7 +152,7 @@ it.each([
       expect(f.report()).toMatchObject({ roundNumbers: [1], fullReviews: 0 });
 
       f.store.saveJob({ ...job, nativeReviewMarker: undefined });
-      expect(f.report().roundNumbers).toEqual([1]);
+      expect(f.report()).toMatchObject({ roundNumbers: [1], fullReviews: 0, partialReviews: 0 });
       await f.engine.action(f.task.id, 'pause');
       expect(f.store.getTask(f.task.id).generation).toBe(job.generation + 1);
       expect(f.store.jobs(f.task.id).at(-1)).toMatchObject({
@@ -344,6 +355,7 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
         summary: 'PRIVATE_TASK_SUMMARY',
       });
       insert('tasks', 'empty', { groupId: 'sample', state: 'implementing' });
+      insert('tasks', 'replaced', { groupId: 'sample', state: 'reviewing', round: 2 });
       insert('tasks', 'reviewing', { groupId: 'sample', state: 'reviewing', round: 1 });
       insert('tasks', 'limit', {
         groupId: 'open-only',
@@ -354,14 +366,21 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
       });
       store.message('done', 'author', 'user', 'PRIVATE_CONVERSATION');
 
-      const draft = (taskId: string, round: number, reviewId: string, recovered = false) => {
+      const draft = (
+        taskId: string,
+        round: number,
+        reviewId: string,
+        eventType = 'operation.completed',
+      ) => {
         const marker = `daddyloop:${taskId}:0:${round}`;
         store.db
           .prepare("INSERT INTO operations VALUES (?, ?, 'done', '', ?)")
-          .run(marker, taskId, JSON.stringify({ id: reviewId, marker }));
-        store.event(taskId, recovered ? 'operation.recovered' : 'operation.completed', {
-          operationId: marker,
-        });
+          .run(
+            marker,
+            taskId,
+            JSON.stringify({ id: reviewId, marker, revision: { head: 'a', base: 'b' } }),
+          );
+        store.event(taskId, eventType, { operationId: marker });
       };
       const job = (
         taskId: string,
@@ -411,10 +430,19 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
       attach('done', 'claude-fix', 'claude');
       attach('done', 'claude-fix', 'claude');
 
-      draft('reviewing', 1, 'in-progress', true);
+      draft('replaced', 1, 'superseded', 'operation.started');
+      store.event('replaced', 'review.draft_archived', { reviewId: 'superseded' });
+      draft('replaced', 2, 'replacement');
+      job('replaced', 'review', 'replacement-review', 'running');
+      attach('replaced', 'replacement-review', 'codex', 'replacement-turn');
+
+      draft('reviewing', 1, 'in-progress', 'operation.recovered');
       job('reviewing', 'review', 'started-review', 'cancelled');
       attach('reviewing', 'started-review', 'codex', 'review-turn');
-      store.event('reviewing', 'revision.changed', { generation: 1 });
+      store.event('reviewing', 'revision.changed', {
+        generation: 1,
+        revision: { head: 'a', base: 'c' },
+      });
       job('reviewing', 'review', 'carried-review', 'running');
       attach('reviewing', 'carried-review', 'codex', 'carried-turn');
       // Equal native IDs in two tasks belong to separate review histories.
@@ -450,6 +478,15 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           state: 'implementing',
           heldAtReviewLimit: false,
           roundNumbers: [],
+          fullReviews: 0,
+          partialReviews: 0,
+          fixRuns: 0,
+        },
+        {
+          taskId: 'replaced',
+          state: 'reviewing',
+          heldAtReviewLimit: false,
+          roundNumbers: [2],
           fullReviews: 0,
           partialReviews: 0,
           fixRuns: 0,
