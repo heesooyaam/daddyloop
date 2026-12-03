@@ -6,6 +6,7 @@ import {
   type Revision,
   type ReviewComment,
   type ReviewFixAttempt,
+  type ReviewHandle,
   type ReviewRecovery,
   type ReviewSnapshot,
   type Task,
@@ -97,10 +98,21 @@ export function legacyConflictFeedback(store: Store, task: Task): Task['conflict
   if (!target) return null;
   const row = store.db
     .prepare(
-      `SELECT id,type,data FROM events WHERE task_id=?
-      AND type IN ('review.published','review.findings_published') ORDER BY id DESC LIMIT 1`,
+      `WITH repair AS (
+        SELECT id,data FROM events WHERE task_id=? AND type='revision.changed' ORDER BY id DESC LIMIT 1
+      )
+      SELECT publication.id, publication.type, publication.data
+      FROM repair JOIN events publication ON publication.id=(
+        SELECT max(id) FROM events WHERE task_id=? AND id<repair.id
+      )
+      WHERE json_extract(repair.data,'$.revision.head')=?
+        AND EXISTS (SELECT 1 FROM events queued WHERE queued.task_id=publication.task_id
+          AND queued.id>repair.id AND queued.type='task.state'
+          AND json_extract(queued.data,'$.generation')=json_extract(repair.data,'$.generation')
+          AND json_extract(queued.data,'$.previousState')='awaiting_publication'
+          AND json_extract(queued.data,'$.reason')='Worker assigned to resolve the GitHub merge conflict')`,
     )
-    .get(task.id);
+    .get(task.id, task.id, feedback.revision.head);
   if (row?.type !== 'review.published') return null;
   const { reviewId, snapshot } = JSON.parse(String(row.data)) as {
     reviewId?: string;
@@ -127,6 +139,34 @@ export function legacyConflictFeedback(store: Store, task: Task): Task['conflict
   )
     return null;
   return { reviewId, snapshot };
+}
+
+export function fullConflictReview(
+  store: Store,
+  task: Task,
+  feedback: NonNullable<Task['conflictFeedback']>,
+): ReviewHandle | undefined {
+  const marker = feedback.snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
+  if (!marker?.startsWith('daddyloop:' + task.id + ':')) return;
+  const published = store.db
+    .prepare(
+      `SELECT json_extract(data,'$.snapshot') AS snapshot FROM events
+      WHERE task_id=? AND type='review.published' AND json_extract(data,'$.reviewId')=?
+      ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id, feedback.reviewId);
+  if (typeof published?.snapshot !== 'string') return;
+  const original: ReviewSnapshot | null = JSON.parse(published.snapshot);
+  if (
+    original?.status === 'published' &&
+    sameRevision(original.revision, feedback.snapshot.revision)
+  )
+    return {
+      id: feedback.reviewId,
+      marker,
+      revision: original.revision,
+      authorId: original.authorId,
+    };
 }
 
 // The live PR check has already succeeded. Recover the save that produced the pending head.
@@ -194,19 +234,49 @@ function confirmedFix(
     )
     .get(task.id, savedId, cursor, savedId, receipt.head);
   if (direct || receipt.target !== undefined) return direct;
-  // Older receipts record the push separately. Require the first revision change
-  // after saving to adopt that head, with a successful push and the expected generation.
-  return store.db
+  // Older receipts record a successful push and the first subsequent provider observation.
+  const target = reviewTarget(task)!;
+  const legacy = store.db
     .prepare(
-      `SELECT observed.id FROM events observed WHERE observed.id=(
-      SELECT min(id) FROM events WHERE task_id=? AND type='revision.changed' AND id>? AND id<?
-    ) AND json_extract(observed.data,'$.generation')=?
-      AND json_extract(observed.data,'$.revision.head')=?
-      AND EXISTS (SELECT 1 FROM events sent WHERE sent.task_id=observed.task_id
-        AND sent.id>? AND sent.id<observed.id AND sent.type='author.submitted'
-        AND json_extract(sent.data,'$.head')=? AND json_extract(sent.data,'$.pushed')=1)`,
+      `SELECT observed.id, json_extract(observed.data,'$.generation') AS generation,
+        (SELECT min(sent.id) FROM events sent WHERE sent.task_id=observed.task_id
+          AND sent.id>? AND sent.id<observed.id AND sent.type='author.submitted'
+          AND json_extract(sent.data,'$.head')=? AND json_extract(sent.data,'$.pushed')=1) AS sent
+      FROM events observed WHERE observed.id=(
+        SELECT min(id) FROM events WHERE task_id=? AND type='revision.changed' AND id>? AND id<?
+      ) AND json_extract(observed.data,'$.revision.head')=?
+        AND coalesce(json_extract(observed.data,'$.target'),?)=?`,
     )
-    .get(task.id, savedId, cursor, generation + 1, receipt.head, savedId, receipt.head);
+    .get(savedId, receipt.head, task.id, savedId, cursor, receipt.head, target, target);
+  if (typeof legacy?.sent !== 'number' || typeof legacy.generation !== 'number') return;
+  const gap = legacy.generation - generation - 1;
+  if (gap === 0) return legacy;
+  if (gap < 0) return;
+  // Only paused and resumed submissions explain a generation gap in the old journal.
+  const pauses = store.db
+    .prepare(
+      `SELECT count(DISTINCT json_extract(p.data,'$.generation')) AS count
+      FROM events p JOIN events r ON r.task_id=p.task_id AND r.id>p.id AND r.id<?
+        AND r.type='task.state' AND json_extract(r.data,'$.state')='awaiting_push'
+        AND json_extract(r.data,'$.previousState')='paused'
+        AND json_extract(r.data,'$.generation')=json_extract(p.data,'$.generation')
+        AND json_extract(r.data,'$.head')=?
+      WHERE p.task_id=? AND p.id>? AND p.type='task.state'
+        AND json_extract(p.data,'$.state')='paused'
+        AND json_extract(p.data,'$.previousState')='awaiting_push'
+        AND json_extract(p.data,'$.head')=?
+        AND json_extract(p.data,'$.generation')>? AND json_extract(p.data,'$.generation')<?`,
+    )
+    .get(
+      legacy.sent,
+      receipt.revision.head,
+      task.id,
+      savedId,
+      receipt.revision.head,
+      generation,
+      legacy.generation,
+    );
+  if (pauses?.count === gap) return legacy;
 }
 
 /** Follow confirmed saves back to two corrections. Conflict resolution can connect them. */
@@ -214,18 +284,21 @@ export function repeatedReviewFindings(
   store: Store,
   task: Task,
   snapshot: ReviewSnapshot,
+  conflictReview?: ReviewHandle,
 ): Omit<ReviewRecovery, 'runId'> | undefined {
+  const review = conflictReview ?? task.review;
   if (
     task.kind !== 'code' ||
     task.reportOnly ||
     isTicket(task) ||
     task.partialReview ||
-    !task.review ||
+    !review ||
     !task.pr ||
-    task.fixingMergeConflict ||
     snapshot.status !== 'published' ||
-    !sameRevision(snapshot.revision, task.revision) ||
-    !sameRevision(snapshot.revision, task.review.revision)
+    !sameRevision(snapshot.revision, review.revision) ||
+    (conflictReview
+      ? snapshot.revision.head !== task.revision?.head
+      : task.fixingMergeConflict || !sameRevision(snapshot.revision, task.revision))
   )
     return;
   const last = task.reviewRecovery;
@@ -233,7 +306,7 @@ export function repeatedReviewFindings(
   // with the same evidence must not elect a different subset of its findings.
   if (
     last &&
-    last.reviewId === task.review.id &&
+    last.reviewId === review.id &&
     sameRevision(last.revision, snapshot.revision) &&
     last.branch === task.pr.branch &&
     last.targetBranch === task.pr.targetBranch &&
@@ -306,7 +379,7 @@ export function repeatedReviewFindings(
     keys = keys.filter((k) => !last.criteria.includes(k));
   if (!keys.length) return;
   return {
-    reviewId: task.review.id,
+    reviewId: review.id,
     revision: snapshot.revision,
     branch: task.pr.branch,
     targetBranch: task.pr.targetBranch,

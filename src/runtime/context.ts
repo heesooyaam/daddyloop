@@ -91,6 +91,9 @@ export function buildContext(
     recovery?.plan &&
     task.pr?.branch === recovery.branch &&
     task.pr.targetBranch === recovery.targetBranch &&
+    (job.kind !== 'fix' ||
+      !task.fixingMergeConflict ||
+      task.conflictFeedback?.reviewId === recovery.reviewId) &&
     (recovery.revision.head === task.revision?.head ||
       recovery.revision.head === task.feedback?.revision.head);
   const material = {

@@ -169,6 +169,8 @@ When a published criterion still fails after two confirmed corrections, the task
 
 A confirmed merge from the target branch can connect two fixes on the same PR. The merge counts as a correction only when its worker run received the published findings and the service confirmed its saved commit on that PR. Older records with missing proof do not establish a correction.
 
+The review stays pinned to its original revision when the target branch advances during publication. The architect’s plan and the current merge base are checked separately, and the worker rereads the published findings before applying an accepted plan.
+
 The service records each automatic request to the architect with its revision and published findings. A repeated request recovers the confirmed handoff. If the evidence is missing, the service pauses this task and notifies the owner in Telegram.
 
 To retain a verified lesson the service first attests the reviewer’s summary annotation on the pinned revision. Shared memory takes the paragraph from its matching published review after the task completes. Paths and terms are indexed locally. Retrieval excludes the source task, superseded revisions and other source scopes. See [retention and retrieval](../../src/core/review-lessons.ts) and the [memory boundary tests](../../tests/review-lessons.test.ts).

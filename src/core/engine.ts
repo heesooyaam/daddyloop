@@ -1,6 +1,8 @@
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
+  fullConflictReview,
+  legacyConflictFeedback,
   legacySavedFixReceipt,
   reviewTarget,
   repeatedReviewFindings,
@@ -1606,16 +1608,18 @@ export class Engine {
       sameRevision(review.revision, feedback.revision) &&
       feedback.revision.head === pr.head
         ? { reviewId: review.id, snapshot: feedback }
-        : action.preparation === 'preserve-checkpoint' &&
-            task.conflictFeedback?.snapshot.revision.head === pr.head
-          ? task.conflictFeedback
+        : action.preparation === 'preserve-checkpoint'
+          ? task.conflictFeedback === undefined
+            ? legacyConflictFeedback(this.store, task)
+            : task.conflictFeedback
           : undefined;
     this.store.transaction(() => {
       if (action.preparation !== 'resume') {
         this.invalidate(task, pr, !options.finishingRun);
         task.pendingFix = undefined;
         task.conflictCheckpoint = checkpoint;
-        task.conflictFeedback = conflictFeedback ?? null;
+        task.conflictFeedback =
+          conflictFeedback?.snapshot.revision.head === pr.head ? conflictFeedback : null;
         if (feedback?.status === 'published' && feedback.revision.head === pr.head)
           task.feedback = feedback;
       }
@@ -2313,8 +2317,18 @@ export class Engine {
     recovery.runId = job.id;
     this.store.saveTask(task);
   }
-  private scheduleReviewRecovery(task: Task, snapshot: ReviewSnapshot, displaced?: Job) {
-    const evidence = repeatedReviewFindings(this.store, task, snapshot);
+  private scheduleReviewRecovery(
+    task: Task,
+    snapshot: ReviewSnapshot,
+    displaced?: Job,
+    repair?: { pr: PullRequest; review: ReviewHandle },
+  ) {
+    if (
+      repair &&
+      (!sameOpenTarget(task.pr, repair.pr) || snapshot.revision.head !== repair.pr.head)
+    )
+      return false;
+    const evidence = repeatedReviewFindings(this.store, task, snapshot, repair?.review);
     if (!evidence) return false;
     const admissionKey = createHash('sha256')
       .update(
@@ -2329,6 +2343,16 @@ export class Engine {
       .digest('hex');
     this.store.transaction(() => {
       if (displaced) this.retireRecoveryJob(displaced);
+      if (repair) {
+        if (!sameRevision(task.revision, repair.pr)) this.invalidate(task, repair.pr, false);
+        task.pr = repair.pr;
+        task.review = repair.review;
+        task.reviewFinished = true;
+        task.snapshot = snapshot;
+        task.feedback = snapshot;
+        task.conflictFeedback = { reviewId: repair.review.id, snapshot };
+        delete task.fixingMergeConflict;
+      }
       task.noProgress = 0;
       // The journal survives replacement of mutable task state. An automated
       // scheduler may not charge for the same diagnosis twice.
@@ -2404,7 +2428,7 @@ export class Engine {
         recovery &&
         !recovery.plan &&
         recovery.reviewId === task.review?.id &&
-        sameRevision(recovery.revision, task.revision)
+        sameRevision(recovery.revision, task.review.revision)
       )
         return false;
       if (
@@ -2414,27 +2438,15 @@ export class Engine {
         await this.reconcileLocked(task.id);
         return false;
       }
-      if (job.kind === 'plan' && !sameRevision(task.revision, snapshot.revision)) {
-        this.invalidate(task, pr, false);
-        this.state(
-          task,
-          'queued',
-          'Published findings changed. Independent review will check the current evidence.',
-        );
-        return false;
-      }
       if (
-        recovery &&
-        task.review?.id === recovery.reviewId &&
-        sameRevision(task.revision, recovery.revision) &&
-        feedbackFingerprint(snapshot) !== recovery.fingerprint
+        (job.kind === 'plan' && !sameRevision(recovery?.revision, snapshot.revision)) ||
+        (recovery &&
+          task.review?.id === recovery.reviewId &&
+          sameRevision(task.review.revision, recovery.revision) &&
+          (!sameRevision(snapshot.revision, recovery.revision) ||
+            feedbackFingerprint(snapshot) !== recovery.fingerprint))
       ) {
-        this.invalidate(task, pr, false);
-        this.state(
-          task,
-          'queued',
-          'Published findings changed. Independent review will check the current evidence.',
-        );
+        this.recheckChangedFeedback(task, pr);
         return false;
       }
       task.feedback = snapshot;
@@ -2480,6 +2492,66 @@ export class Engine {
       return true;
     });
   }
+  async admitConflictWork(job: Job, pr: PullRequest) {
+    return this.lock(job.taskId, async () => {
+      const task = this.store.getTask(job.taskId);
+      if (
+        task.generation !== job.generation ||
+        task.state !== 'fixing' ||
+        !task.fixingMergeConflict ||
+        !sameOpenTarget(task.pr, pr)
+      )
+        return false;
+      let feedback =
+        task.conflictFeedback === undefined
+          ? legacyConflictFeedback(this.store, task)
+          : task.conflictFeedback;
+      const recovery = task.reviewRecovery;
+      if (feedback?.snapshot.revision.head !== pr.head) feedback = null;
+      if (feedback) {
+        const review =
+          task.review?.id === feedback.reviewId
+            ? task.review
+            : fullConflictReview(this.store, task, feedback);
+        if (review) {
+          const native = await this.provider(prRef(task)).getReview(prRef(task), review);
+          if (
+            native.status !== 'published' ||
+            !sameRevision(native.revision, feedback.snapshot.revision) ||
+            (recovery?.reviewId === review.id &&
+              (!sameRevision(native.revision, recovery.revision) ||
+                feedbackFingerprint(native) !== recovery.fingerprint))
+          ) {
+            this.recheckChangedFeedback(task, pr);
+            return false;
+          }
+          if (recovery?.reviewId === review.id && !recovery.plan) return false;
+          if (this.scheduleReviewRecovery(task, native, job, { pr: task.pr!, review }))
+            return false;
+          feedback = { reviewId: review.id, snapshot: native };
+        }
+      }
+      this.store.transaction(() => {
+        task.conflictFeedback = feedback ?? null;
+        this.store.saveTask(task);
+        if (feedback) this.store.event(task.id, 'author.conflict_feedback', feedback, job.id);
+      });
+      return true;
+    });
+  }
+
+  private recheckChangedFeedback(task: Task, pr: PullRequest) {
+    this.store.transaction(() => {
+      delete task.reviewRecovery;
+      this.invalidate(task, pr, false);
+      this.state(
+        task,
+        'queued',
+        'Published findings changed. Independent review will check the current evidence.',
+      );
+    });
+  }
+
   private retireRecoveryJob(job: Job) {
     job.status = 'cancelled';
     job.errorCode = 'recovery_handoff';
@@ -2493,8 +2565,8 @@ export class Engine {
     const instruction =
       'Apply the task architect’s revised plan to the published findings. Test the recorded failing and passing paths through their final consumer.';
     if (
-      task.pr?.mergeConflict === true &&
-      task.pr.draft === false &&
+      (task.conflictFeedback?.reviewId === recovery.reviewId || task.pr?.mergeConflict === true) &&
+      task.pr?.draft === false &&
       autoMergeEnabled(this.store, task) &&
       task.feedback?.status === 'published' &&
       sameRevision(task.feedback.revision, recovery.revision)
@@ -2514,16 +2586,16 @@ export class Engine {
       recovery.plan ||
       task.state !== 'fixing' ||
       task.review?.id !== recovery.reviewId ||
-      !sameRevision(task.revision, recovery.revision)
+      !sameRevision(task.review?.revision, recovery.revision)
     )
       return;
-    if (!sameOpenTarget(task.pr, pr) || !sameRevision(recovery.revision, pr)) {
+    if (!sameOpenTarget(task.pr, pr) || !sameRevision(task.revision, pr)) {
       await this.reconcileLocked(task.id);
       return;
     }
     const native = await this.provider(prRef(task)).getReview(prRef(task), task.review);
     const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
-    if (!sameOpenTarget(task.pr, confirmed) || !sameRevision(recovery.revision, confirmed)) {
+    if (!sameOpenTarget(task.pr, confirmed) || !sameRevision(task.revision, confirmed)) {
       await this.reconcileLocked(task.id);
       return;
     }
@@ -2660,8 +2732,7 @@ export class Engine {
       case 'repair':
         if (
           task.reviewFinished &&
-          sameRevision(task.revision, pr) &&
-          this.scheduleReviewRecovery(task, snapshot)
+          this.scheduleReviewRecovery(task, snapshot, undefined, { pr, review: task.review! })
         )
           return;
         await this.applyRepair(task, pr, action, { snapshot });
@@ -2979,7 +3050,7 @@ export class Engine {
           task.reviewRecovery?.coordination &&
           !task.reviewRecovery.plan &&
           task.reviewRecovery.reviewId === task.review?.id &&
-          sameRevision(task.reviewRecovery.revision, task.revision)
+          sameRevision(task.reviewRecovery.revision, task.review?.revision)
         ) {
           this.enqueueArchitect(task, task.reviewRecovery, text, actionId);
           return;
@@ -3486,7 +3557,7 @@ export class Engine {
           task.reviewRecovery &&
           !task.reviewRecovery.plan &&
           task.reviewRecovery.reviewId === task.review?.id &&
-          sameRevision(task.reviewRecovery.revision, task.revision)
+          sameRevision(task.reviewRecovery.revision, task.review?.revision)
         ) {
           this.store.transaction(() =>
             this.enqueueArchitect(task, task.reviewRecovery!, reason || undefined),
