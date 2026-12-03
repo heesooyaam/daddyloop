@@ -1599,3 +1599,128 @@ it.each([false, true])(
     }
   },
 );
+
+it('delivers a queued question without its old mention or raw username after opt-out and restart', async () => {
+  const f = fixture();
+  try {
+    f.call.mockRejectedValueOnce(Object.assign(new Error('Flood wait'), { retryAfter: 1 }));
+    const text = new TelegramText()
+      .add('@Owner', 'text_link', { url: 'tg://user?id=7' })
+      .add(' · Your reply is needed\n\n')
+      .add('Which branch?', 'bold');
+    await f.queue.send({ chatId: 7 }, text, {
+      key: 'standalone',
+      notificationId: 'telegram:dialog:7:0:final:final',
+    });
+    expect(f.queue.status().pending).toBe(1);
+    f.store.setSetting('notifications.telegram', {
+      enabled: true,
+      mode: 'attention',
+      mentionOwner: false,
+    });
+    await f.queue.stop();
+    const restored = new TelegramDelivery(f.store, f.transport, 'test_bot', f.clock);
+    try {
+      f.advance(60_000);
+      await restored.flush();
+      const last = f.call.mock.calls.at(-1)![1];
+      expect(last.text).toBe('Your reply is needed\n\nWhich branch?');
+      expect(last.entities).toEqual([
+        { type: 'bold', offset: 'Your reply is needed\n\n'.length, length: 'Which branch?'.length },
+      ]);
+      expect(restored.status().pending).toBe(0);
+    } finally {
+      await restored.stop();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(['new reply', 'promoted reply'] as const)(
+  'respects mention opt-out during 429 for a %s after restart',
+  async (kind) => {
+    const f = daddyFixture();
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const target = { chatId: 7 };
+    f.store.setSetting('telegram.pairing', { ...target, userId: 7 });
+    f.store.setSetting('notifications.telegram', { enabled: true, mode: 'all' });
+    f.store.saveGroup({ ...group, daddyState: 'needs_input' });
+    let clock = 1000;
+    const call = vi.fn(async (_method: string, _body: unknown) => ({ message_id: 77 }));
+    const open = () =>
+      new TelegramDelivery(f.store, { call } as unknown as TelegramApi, 'test_bot', () => clock);
+    let queue = open();
+    try {
+      const content = new TelegramText().add('Which branch?', 'bold');
+      const progress =
+        kind === 'promoted reply'
+          ? f.store.daddyMessage(group.id, 'agent', content.text, 'turn', undefined, {
+              phase: 'progress',
+            })
+          : undefined;
+      const options = {
+        groupId: group.id,
+        sessionRoute: true,
+        replace: true,
+      };
+      if (progress) await queue.send(target, content, { ...options, key: dialogKey(progress.id) });
+      const question = f.store.finishDaddyReply(group.id, content.text, 'turn', true);
+      if (progress) expect(question.id).toBe(progress.id);
+      call.mockRejectedValueOnce(Object.assign(new Error('Flood wait'), { retryAfter: 1 }));
+      await queue.send(target, content, {
+        ...options,
+        key: dialogKey(question.id),
+        final: true,
+        notificationId: `telegram:dialog:7:0:${question.id}:final`,
+        mention: {
+          question: { groupId: group.id, messageId: question.id },
+          text: new TelegramText()
+            .add('@Owner', 'text_link', { url: 'tg://user?id=7' })
+            .add(' · Your reply is needed\n\n'),
+        },
+      });
+      await queue.flush();
+      expect(queue.status().pending).toBe(1);
+      expect(call.mock.calls.at(-1)?.[1]).toMatchObject({
+        text: expect.stringContaining('@Owner'),
+      });
+      await queue.stop();
+      f.store.setSetting('notifications.telegram', {
+        enabled: true,
+        mode: 'all',
+        mentionOwner: false,
+      });
+
+      queue = open();
+      call.mockResolvedValueOnce({ message_id: 78 });
+      clock += 1000;
+      const before = call.mock.calls.length;
+      await queue.flush();
+      expect(call.mock.calls.slice(before)).toEqual([
+        [
+          'sendMessage',
+          expect.objectContaining(
+            progress
+              ? {
+                  text: 'Your reply is needed\n\n',
+                  entities: [],
+                  reply_parameters: expect.objectContaining({ message_id: 77 }),
+                }
+              : {
+                  text: 'Your reply is needed\n\nWhich branch?',
+                  entities: [
+                    { type: 'bold', offset: 'Your reply is needed\n\n'.length, length: 13 },
+                  ],
+                },
+          ),
+          expect.anything(),
+        ],
+      ]);
+      expect(queue.status().pending).toBe(0);
+    } finally {
+      await queue.stop();
+      await f.close();
+    }
+  },
+);

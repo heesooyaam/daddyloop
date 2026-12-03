@@ -164,3 +164,47 @@ it('a 15-round task limit permits round 15, blocks the new 16th draft, and leave
     f.store.close();
   }
 });
+
+it('admits only a raised task budget at the observed head and generation in an active session', async () => {
+  const { daddyFixture } = await import('./daddy-fixture.js');
+  const f = daddyFixture(true);
+  try {
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const task = await f.engine.create({
+      groupId: group.id,
+      repoPath: f.dir,
+      requirements: 'Verify one revision',
+      ref: {
+        provider: 'demo',
+        host: 'demo.local',
+        repo: 'test/repo',
+        number: 31,
+        url: 'https://demo.local/pull/31',
+      },
+    });
+    f.store.saveTask({ ...task, round: 15, reviewRoundLimit: 15 });
+    await f.engine.review(task.id);
+    const held = f.store.getTask(task.id);
+    const expected = { head: held.revision!.head, generation: held.generation, groupId: group.id };
+    await expect(
+      f.engine.action(task.id, 'resume-review-limit', '', expected),
+    ).rejects.toMatchObject({ code: 'review_limit_held' });
+    await f.daddy.taskReviewLimit(group.id, task.id, 16);
+    await expect(
+      f.engine.action(task.id, 'resume-review-limit', '', { ...expected, head: 'stale' }),
+    ).rejects.toThrow();
+    await f.daddy.pause(group.id);
+    await expect(
+      f.engine.action(task.id, 'resume-review-limit', '', expected),
+    ).rejects.toMatchObject({ code: 'review_limit_held' });
+    await f.daddy.resume(group.id);
+    expect((await f.engine.action(task.id, 'resume-review-limit', '', expected)).state).toBe(
+      'queued',
+    );
+    await expect(
+      f.engine.action(task.id, 'resume-review-limit', '', expected),
+    ).rejects.toMatchObject({ code: 'review_limit_held' });
+  } finally {
+    await f.close();
+  }
+});

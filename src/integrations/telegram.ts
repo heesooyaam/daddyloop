@@ -10,7 +10,7 @@ import type { Store } from '../core/store.js';
 import type { Engine } from '../core/engine.js';
 import { AppError, now, type Event } from '../core/types.js';
 import { rememberSecret, redact } from '../core/security.js';
-import { notificationPreferences, setNotificationMode } from './notifications.js';
+import { notificationAction, notificationPreferences } from './notifications.js';
 import {
   splitTelegramText,
   TelegramText,
@@ -656,7 +656,7 @@ export class Telegram {
         const mode = text.split(/\s+/)[1] as 'on' | 'off' | 'all' | undefined;
         const value = mode
           ? this.api.applyUpdateEffect(store, 'notifications', () =>
-              setNotificationMode(store, mode),
+              notificationAction(store, mode),
             )
           : notificationPreferences(store);
         await this.api.send(chat.id, notificationsCard(value, this.locale()));
@@ -766,14 +766,14 @@ export class Telegram {
       return true;
     }
 
-    const prefs = data.match(/^notifications:(show|on|off|all)$/);
+    const prefs = data.match(/^notifications:(show|on|off|all|mentions-on|mentions-off)$/);
     if (prefs) {
       const store = this.engine.store;
       const value =
         prefs[1] === 'show'
           ? notificationPreferences(store)
           : this.api.applyUpdateEffect(store, 'notifications', () =>
-              setNotificationMode(store, prefs[1] as 'on' | 'off' | 'all'),
+              notificationAction(store, prefs[1]),
             );
       await this.api.send(chatId, notificationsCard(value, this.locale()));
       return true;

@@ -1,3 +1,4 @@
+import { notificationPreferences } from './notifications.js';
 import {
   privateAgentReplyAllowed,
   reminderOpen,
@@ -117,10 +118,11 @@ const partBody = (
   content: TelegramCard,
   chunks: FormattedText[],
   index: number,
+  chunk = chunks[index],
 ) => ({
   chat_id: destination.chatId,
-  text: chunks[index].text,
-  entities: chunks[index].entities,
+  text: chunk.text,
+  entities: chunk.entities,
   link_preview_options: { is_disabled: true },
   reply_markup:
     index === chunks.length - 1
@@ -1533,6 +1535,30 @@ export class TelegramDelivery {
       error: values.find((value) => value.error)?.error ?? null,
     };
   }
+  private noticeChunk(value: Delivery, chunk: FormattedText) {
+    const id = value.options.notificationId;
+    if (
+      !value.options.reminder &&
+      !value.options.mention &&
+      !/^telegram:(question|dialog):/.test(id ?? '')
+    )
+      return chunk;
+    const stopped =
+      id?.startsWith('telegram:question:') && /:(review-limit|architecture-stop):/.test(id);
+    if (!stopped && notificationPreferences(this.store).mentionOwner !== false) return chunk;
+    const owner = chunk.entities.find(
+      (e) => e.offset === 0 && e.type === 'text_link' && e.url === `tg://user?id=${value.ownerId}`,
+    );
+    if (!owner || !chunk.text.startsWith(' · ', owner.length)) return chunk;
+    // Keep already confirmed chunk boundaries, including after a flood wait or restart.
+    const start = owner.length + ' · '.length;
+    return {
+      text: chunk.text.slice(start),
+      entities: chunk.entities
+        .filter((e) => e.offset >= start)
+        .map((e) => ({ ...e, offset: e.offset - start })),
+    };
+  }
   async flush(limit = 10) {
     await Promise.all([this.flushLane('ordered', limit), this.flushLane('menu', limit)]);
   }
@@ -1723,7 +1749,8 @@ export class TelegramDelivery {
           this.save(key, value);
           return true;
         }
-        const body = partBody(value.destination, content, chunks, i);
+        const chunk = i === 0 ? this.noticeChunk(value, chunks[i]) : chunks[i];
+        const body = partBody(value.destination, content, chunks, i, chunk);
         const fingerprint = digest(body);
         const existing = value.messages[i];
         if (existing?.fingerprint === fingerprint) continue;

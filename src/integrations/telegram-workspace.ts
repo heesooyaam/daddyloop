@@ -31,7 +31,7 @@ import {
 } from './daddy-cards.js';
 import { TelegramProgress } from './telegram-progress.js';
 import { translator, type Locale } from '../i18n/index.js';
-import { notificationPreferences, setNotificationMode } from './notifications.js';
+import { notificationAction, notificationPreferences } from './notifications.js';
 import type { Workspace } from '../core/types.js';
 import type { RepositorySelection } from '../core/workspace-registry.js';
 import type { UsageBackend, ResetPlan } from '../core/usage.js';
@@ -1344,9 +1344,9 @@ export class TelegramWorkspace {
       await this.api.send(destination, languageCard(locale));
       return true;
     }
-    const notification = data.match(/^notifications:(show|on|off|all)$/);
+    const notification = data.match(/^notifications:(show|on|off|all|mentions-on|mentions-off)$/);
     if (notification) {
-      const apply = () => setNotificationMode(this.store, notification[1] as 'on' | 'off' | 'all');
+      const apply = () => notificationAction(this.store, notification[1]);
       const value =
         notification[1] === 'show'
           ? notificationPreferences(this.store)
@@ -2638,23 +2638,25 @@ export class TelegramWorkspace {
           .prepare('INSERT OR IGNORE INTO notifications VALUES(?,?,?)')
           .run(id, 'pending', now());
         const text = new TelegramText();
-        const mention = ping
-          ? new TelegramText()
-              .append(await this.ownerMention(pair))
-              .add(
-                ' · ' +
-                  this.t(
-                    architectureStop
-                      ? 'Repeated architecture planning stopped'
-                      : budgetStop
-                        ? 'Review round limit reached'
-                        : reminder
-                          ? 'Reminder: your reply is still needed'
-                          : 'Your reply is needed',
-                  ) +
-                  '\n\n',
-              )
-          : undefined;
+        const mention = ping ? new TelegramText() : undefined;
+        if (mention) {
+          if (!stoppedTask && prefs.mentionOwner !== false) {
+            const owner = await this.ownerMention(pair);
+            if (notificationPreferences(this.store).mentionOwner !== false)
+              mention.append(owner).add(' · ');
+          }
+          mention.add(
+            this.t(
+              architectureStop
+                ? 'Repeated architecture planning stopped'
+                : budgetStop
+                  ? 'Review round limit reached'
+                  : reminder
+                    ? 'Reminder: your reply is still needed'
+                    : 'Your reply is needed',
+            ) + '\n\n',
+          );
+        }
         const currentRoom = this.room();
         const currentTopic = currentRoom && this.topic(currentRoom, group.id);
         if (

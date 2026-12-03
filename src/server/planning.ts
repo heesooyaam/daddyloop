@@ -3,7 +3,11 @@ import { z } from 'zod';
 import type { Engine } from '../core/engine.js';
 import { profileSchema, profilesSchema } from '../core/agents.js';
 import { type AgentProfiles } from '../core/types.js';
-import { notificationPreferences, notificationsSchema } from '../integrations/notifications.js';
+import {
+  notificationPreferences,
+  notificationsSchema,
+  setNotificationPreferences,
+} from '../integrations/notifications.js';
 import { redact } from '../core/security.js';
 export type { AgentCatalogue as Catalogue } from '../modules/contracts.js';
 import type { AgentCatalogue as Catalogue } from '../modules/contracts.js';
@@ -75,7 +79,7 @@ export function registerPlanning(
   }));
   app.post('/api/notifications', async (request) => {
     const input = notificationsSchema.parse(request.body);
-    engine.store.setSetting('notifications.telegram', input);
+    setNotificationPreferences(engine.store, input);
     return {
       telegram: notificationPreferences(engine.store),
       paired: !!engine.store.setting('telegram.pairing'),
