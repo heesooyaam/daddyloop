@@ -3,13 +3,65 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { dynamicTools } from '../src/core/broker.js';
+import { Engine } from '../src/core/engine.js';
 import { reviewDecisionTool } from '../src/core/review-decisions.js';
+import { Store } from '../src/core/store.js';
 import { codexInputLimit, taskSession } from '../src/runtime/agent.js';
 import { prRef, type Decision, type Job, type Task } from '../src/core/types.js';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { buildContext } from '../src/runtime/context.js';
+import { DemoProvider } from '../src/providers/demo.js';
 import { fixture } from './helpers.js';
 import { daddyFixture } from './daddy-fixture.js';
+
+it('hands off the ordering evidence only for the confirmed correction after reopening the store', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-correction-report-'));
+  const path = join(dir, 'state.sqlite');
+  let store = new Store(path);
+  try {
+    const f = await fixture({}, store);
+    await f.engine.review(f.task.id);
+    const review = store.claim()!;
+    const finding = (await f.engine.broker.call(review, 'add_comment', {
+      key: 'retry-order',
+      body: 'Preserve FIFO after reopening the queue.',
+    })) as { id: string };
+    await f.engine.completeJob(review, f.result());
+    store.saveJob({ ...review, status: 'completed' });
+    await f.engine.publish(f.task.id);
+    const fix = store.claim()!;
+    expect(fix.kind).toBe('fix');
+    const savedHead = 'f'.repeat(40);
+    const summary = `${finding.id} — retry order expected A,B,C. Observed A,B,C with and without restart.`;
+    await f.engine.completeJob(fix, f.result({ summary }), async () => savedHead);
+    store.saveJob({ ...fix, status: 'completed' });
+    await expect(f.engine.review(f.task.id, true)).rejects.toMatchObject({ code: 'fix_pending' });
+    store.message(f.task.id, 'author', 'agent', 'Unrelated worker chat');
+
+    store.close();
+    store = new Store(path);
+    const provider = new DemoProvider(store);
+    const engine = new Engine(store, () => provider);
+    const pr = await provider.getPR(prRef(f.task));
+    await engine.submitSavedFix(f.task.id, async () => {
+      store.setSetting(`demo-pr:${f.task.ref.number}`, { ...pr, head: savedHead });
+    });
+    await engine.review(f.task.id);
+    const task = store.getTask(f.task.id);
+    const next = store.claim()!;
+    expect(next.kind).toBe('review');
+    expect(task.review?.revision.head).toBe(savedHead);
+    const context = buildContext(store, task, next);
+    expect(context).toContain(`"correctionReport": ${JSON.stringify(summary)}`);
+    expect(context).not.toContain('Unrelated worker chat');
+    expect(
+      buildContext(store, { ...task, revision: { ...task.revision!, head: pr.base } }, next),
+    ).not.toContain('"correctionReport"');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it.each([3, 2968])('prepares a Codex review with %i recorded decisions', async (count) => {
   const f = await fixture();
