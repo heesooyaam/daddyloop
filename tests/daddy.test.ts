@@ -417,6 +417,73 @@ it('creates one daddy conversation idempotently and lets him split and dispatch 
     await f.close();
   }
 });
+it('preserves host concurrency when freeing a slot and raises it for explicit pool growth', async () => {
+  const f = daddyFixture();
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  f.agentRuntime.run.mockImplementation(async (input) => {
+    await held;
+    return { status: 'completed', summary: 'Done', checkedHead: input.task.revision!.head };
+  });
+  try {
+    const group = f.daddy.create({ workspaceId: f.workspace.id, workerLimit: 3 });
+    await f.daddy.settings(group.id, { workerLimit: 3 });
+    const tasks = [];
+    for (const title of ['Finished', 'First queued', 'Second queued']) {
+      tasks.push(
+        await f.tickets.local({
+          workspace: f.workspace,
+          groupId: group.id,
+          groupGeneration: group.generation,
+          title,
+          requirements: 'Independent change',
+          createdByAction: title,
+        }),
+      );
+    }
+    const [completed, first, second] = tasks;
+    completed.state = 'complete';
+    f.store.saveTask(completed);
+    const saved = f.store.getGroup(group.id);
+    saved.workerSlots = [{ number: 3, taskId: completed.id }];
+    saved.workerTasks = [completed.id];
+    f.store.saveGroup(saved);
+    f.store.setSetting('worker.maxAgents', 1);
+    await f.engine.implement(first.id);
+    await f.engine.implement(second.id);
+
+    await f.worker.tick();
+    expect(f.daddy.board(group.id).workers).toMatchObject({
+      limit: 3,
+      target: 3,
+      hostLimit: 1,
+      active: 1,
+    });
+    expect(f.store.getGroup(group.id).workerTasks).toEqual([first.id]);
+    expect(f.store.activeJobs(second.id)).toMatchObject([{ status: 'queued' }]);
+
+    await f.daddy.settings(group.id, { workerLimit: 3 });
+    await f.worker.tick();
+    expect(f.daddy.board(group.id).workers).toMatchObject({ hostLimit: 1, active: 1 });
+    expect(f.store.activeJobs(second.id)).toMatchObject([{ status: 'queued' }]);
+
+    const requested = await f.daddy.settings(group.id, { workerLimit: 4 });
+    expect(requested.workers).toMatchObject({ limit: 3, target: 4, hostLimit: 1 });
+    await f.worker.tick();
+    expect(f.daddy.board(group.id).workers).toMatchObject({
+      limit: 4,
+      target: 4,
+      hostLimit: 4,
+      active: 2,
+    });
+    expect(f.store.activeJobs(second.id)).toMatchObject([{ status: 'running' }]);
+  } finally {
+    finish();
+    await f.close();
+  }
+});
 it('drains whole tasks through review and fixes before retiring worker slots', async () => {
   const f = daddyFixture(),
     pending: { input: AgentInput; done: () => void }[] = [];
@@ -425,8 +492,8 @@ it('drains whole tasks through review and fixes before retiring worker slots', a
     return { status: 'completed', summary: 'Done', checkedHead: input.task.revision!.head };
   });
   try {
-    const group = f.daddy.create({ workspaceId: f.workspace.id, workerLimit: 2 });
-    for (let i = 0; i < 3; i++) {
+    const group = f.daddy.create({ workspaceId: f.workspace.id, workerLimit: 3 });
+    for (let i = 0; i < 4; i++) {
       const task = await f.tickets.local({
         workspace: f.workspace,
         groupId: group.id,
@@ -438,22 +505,37 @@ it('drains whole tasks through review and fixes before retiring worker slots', a
       await f.engine.implement(task.id);
     }
     await f.worker.tick();
-    await vi.waitFor(() => expect(pending).toHaveLength(2));
-    const a = pending[0].input.task.id,
-      b = pending[1].input.task.id;
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    const [a, b, c] = pending.map(({ input }) => input.task.id);
+    f.store.setSetting('worker.maxAgents', 1);
     const requested = await f.daddy.settings(group.id, { workerLimit: 1 });
     expect(requested.workers).toMatchObject({
-      limit: 2,
+      limit: 3,
       target: 1,
       pending: true,
-      active: 2,
-      occupied: 2,
+      active: 3,
+      occupied: 3,
+      hostLimit: 1,
     });
+    expect(pending.every(({ input }) => !input.signal.aborted)).toBe(true);
     pending.splice(0).forEach((run) => run.done());
     await vi.waitFor(() => expect(f.daddy.board(group.id).workers.active).toBe(0));
     await f.worker.tick();
-    expect(pending).toHaveLength(0); // Both tasks still owe review; the queued third task waits.
-    expect(f.daddy.board(group.id).workers).toMatchObject({ limit: 2, occupied: 2, retiring: 1 });
+    expect(pending).toHaveLength(0);
+    const completedC = f.store.getTask(c);
+    completedC.state = 'complete';
+    f.store.saveTask(completedC);
+    await f.worker.tick();
+    expect(f.daddy.board(group.id).workers).toMatchObject({
+      limit: 2,
+      occupied: 2,
+      retiring: 1,
+      hostLimit: 1,
+      slots: [
+        { number: 1, taskId: a },
+        { number: 2, taskId: b },
+      ],
+    });
     const fixing = f.store.getTask(a);
     fixing.state = 'fixing';
     f.store.saveTask(fixing);
@@ -488,7 +570,7 @@ it('drains whole tasks through review and fixes before retiring worker slots', a
     f.store.saveTask(completedB);
     await f.worker.tick();
     await vi.waitFor(() => expect(pending).toHaveLength(1));
-    expect([a, b]).not.toContain(pending[0].input.task.id);
+    expect([a, b, c]).not.toContain(pending[0].input.task.id);
   } finally {
     pending.forEach((run) => run.done());
     await f.close();
