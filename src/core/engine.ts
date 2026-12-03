@@ -3281,7 +3281,14 @@ export class Engine {
   }
   async action(
     id: string,
-    action: 'pause' | 'resume' | 'approve-plan' | 'waive-checks' | 'reopen' | 'verify-merge',
+    action:
+      | 'pause'
+      | 'resume'
+      | 'resume-review-limit'
+      | 'approve-plan'
+      | 'waive-checks'
+      | 'reopen'
+      | 'verify-merge',
     reason = '',
     expected?: ExpectedTask,
   ) {
@@ -3293,6 +3300,22 @@ export class Engine {
           throw new AppError('session_deleting', 'This session is being deleted');
       }
       assertTaskVersion(task, expected);
+      if (action === 'resume-review-limit') {
+        if (
+          !expected ||
+          !task.groupId ||
+          this.store.getGroup(task.groupId).daddyState !== 'active' ||
+          task.state !== 'paused' ||
+          task.reason !== reviewLimitReason ||
+          task.resumeState !== 'queued' ||
+          (task.reviewRoundLimit !== undefined && task.round >= task.reviewRoundLimit)
+        )
+          throw new AppError(
+            'review_limit_held',
+            'Resume requires an active session and a task whose review budget was increased.',
+          );
+        action = 'resume';
+      }
       if (action === 'verify-merge') {
         const pr = await this.provider(prRef(task)).getPR(prRef(task));
         return this.queueMergeVerification(task, pr);
