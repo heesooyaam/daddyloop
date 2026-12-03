@@ -297,17 +297,24 @@ export class TelegramDelivery {
       `SELECT MIN(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
        AND json_extract(data,'$.messageId')=?`,
     );
+    const finalEvent = this.store.db.prepare(
+      `SELECT MAX(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
+       AND json_extract(data,'$.messageId')=?`,
+    );
     const notified = this.store.db.prepare('SELECT at FROM notifications WHERE id=?');
     for (const row of rows) {
       const value = JSON.parse(String(row.value)) as Delivery;
       const groupId = value.options.groupId;
       if (!groupId) continue;
       if (!value.options.key?.startsWith('turn:')) {
-        // Standalone replies, including questions, had their own stable queue row.
-        const messageId = value.options.notificationId?.match(legacyDialog)?.[1];
+        // A final question can have a separate row created by promotion,
+        // after the first event for its Message.id.
+        const notice = value.options.notificationId;
+        const messageId = notice?.match(legacyDialog)?.[1];
         const message = messageId && this.store.messageById(groupId, messageId);
-        if (message && message.sender === 'agent') {
-          const event = firstEvent.get(groupId, message.id)?.id;
+        if (message && (message.sender === 'agent' || message.sender === 'user')) {
+          const source = notice?.endsWith(':final') ? finalEvent : firstEvent;
+          const event = source.get(groupId, message.id)?.id;
           if (event != null)
             slots.push({ slot: Number(row.position), event: Number(event), value });
         }
@@ -599,7 +606,7 @@ export class TelegramDelivery {
       return null;
     };
 
-    const previousResponse = new Map<string, number>();
+    let previousResponse: number | undefined;
     const observationsBySlot = new Map(
       recorded.map(({ slot, menu }) => [
         slot,
@@ -608,17 +615,10 @@ export class TelegramDelivery {
     );
     const confirmations = recorded.flatMap((card): LegacyCardEvidence[] => {
       const { menu, slot } = card;
-      const route = JSON.stringify([menu.destination.chatId, menu.destination.threadId]);
-      // The released poller awaited each command, including enqueueing its response.
-      // Agent replies could be queued while a command was still in progress.
-      const choices = this.legacyConfirmationEvents(
-        menu,
-        events,
-        subjectOf,
-        previousResponse.get(route),
-      );
-      if (choices.length || observationsBySlot.get(slot)!.length)
-        previousResponse.set(route, menu.createdAt);
+      // One bot poller awaited command responses across all of the owner's chats.
+      // Unsolicited dialog rows are outside this sequence.
+      const choices = this.legacyConfirmationEvents(menu, events, subjectOf, previousResponse);
+      if (choices.length || observationsBySlot.get(slot)!.length) previousResponse = menu.createdAt;
       return choices.length
         ? [
             {
@@ -738,7 +738,7 @@ export class TelegramDelivery {
       .prepare(
         `SELECT id,at,task_id,type,data FROM events WHERE at<=? AND type IN (
         'daddy.renamed','daddy.worker_configured','daddy.settings','preferences.changed',
-        'automerge.setting','daddy.paused','daddy.resumed','daddy.created','ticket.imported'
+        'automerge.setting','daddy.paused','daddy.resumed','daddy.created','ticket.imported','task.state'
       ) ORDER BY id`,
       )
       .all(time)
@@ -829,17 +829,41 @@ export class TelegramDelivery {
     const buttons = (menu.content as TelegramCard).buttons?.flat() ?? [];
     const group = this.legacyCardGroup(menu);
     const locales = ['ru', 'en'] as const;
-    const instructionLocale = locales.find((locale) =>
-      menu.content.text.startsWith(translator(locale)('Instructions for this session') + '\n'),
-    );
-    if (instructionLocale)
-      observations.push({ subject: '_system', field: 'locale', value: instructionLocale });
-    if (!group) return observations;
     const { text, entities } = menu.content;
     const first = entities.find(({ offset, type }) => offset === 0 && type === 'bold');
-    if (!first) return observations;
-    const heading = text.slice(0, first.length);
-    const body = text.slice(first.length);
+    if (!buttons.length) {
+      const language = locales.find(
+        (locale) =>
+          (entities.length === 0 &&
+            text.startsWith(translator(locale)('Instructions for this session') + '\n')) ||
+          (first &&
+            entities.some(({ type }) => type === 'bot_command') &&
+            text.slice(0, first.length) === (locale === 'ru' ? 'Команды daddy' : 'daddy commands')),
+      );
+      if (language) observations.push({ subject: '_system', field: 'locale', value: language });
+      return observations;
+    }
+    const notifications = ['on', 'off', 'all'].every((mode) =>
+      buttons.some((button) => button.callback_data === `notifications:${mode}`),
+    );
+    if (notifications) {
+      const language = locales.find((locale) =>
+        buttons.some(
+          (button) =>
+            button.callback_data === 'dad:settings' && button.text === translator(locale)('Back'),
+        ),
+      );
+      if (language) observations.push({ subject: '_system', field: 'locale', value: language });
+      return observations;
+    }
+    if (!group) return observations;
+    const detail =
+      entities.some(({ offset, type }) => offset === 0 && type === 'code') &&
+      buttons.some(({ callback_data }) => /^dad:queue:[^:]+(?::\d+)?$/.test(callback_data ?? '')) &&
+      buttons.some(({ callback_data }) => callback_data === `dad:workers:${group}`);
+    if (!first && !detail) return observations;
+    const heading = first ? text.slice(0, first.length) : '';
+    const body = text.slice(heading.length);
     const has = (callback: string) =>
       buttons.some(({ callback_data }) => callback_data === callback);
     const pool =
@@ -867,12 +891,20 @@ export class TelegramDelivery {
             button.text === translator(locale)('Back')) ||
           (board &&
             button.callback_data === `dad:status:${group}` &&
-            button.text === translator(locale)('Status')),
+            button.text === translator(locale)('Status')) ||
+          (detail &&
+            button.callback_data?.startsWith(`dad:queue:${group}`) &&
+            button.text === translator(locale)('Task queue')),
       ),
     );
     if (language) {
       observations.push({ subject: '_system', field: 'locale', value: language });
       const t = translator(language);
+      const queue = heading === t('Task queue') && has(`dad:open:${group}`);
+      if (queue || status || board || detail)
+        observations.push(
+          ...this.legacyTaskStates(menu, group, t, queue ? 'queue' : status ? 'status' : 'details'),
+        );
       if (
         heading === t('Workers') &&
         body.endsWith(t('Change a model with /worker NUMBER MODEL [EFFORT].'))
@@ -899,6 +931,33 @@ export class TelegramDelivery {
     const title = pool ? body.split('\n\n')[1] : settings ? body.split('\n')[1] : heading;
     if (title) observations.push({ subject: group, field: 'title', value: title });
     return observations;
+  }
+  private legacyTaskStates(
+    menu: Delivery,
+    group: string,
+    t: ReturnType<typeof translator>,
+    layout: 'queue' | 'status' | 'details',
+  ): LegacyObservation[] {
+    const { text, entities } = menu.content;
+    return entities.flatMap(({ type, offset, length }) => {
+      if (type !== 'code') return [];
+      const reference = /^DADDY-([0-9a-f]{8})$/i.exec(text.slice(offset, offset + length))?.[1];
+      if (!reference) return [];
+      const [tail, nextLine] = text.slice(offset + length).split('\n', 2);
+      const label =
+        layout === 'queue'
+          ? tail.split(' · ')[1]
+          : layout === 'status'
+            ? tail.split(' · ').at(-1)
+            : nextLine;
+      if (label !== t('Paused')) return [];
+      const matching = this.store
+        .tasks(group)
+        .filter(({ id }) => id.toLowerCase().startsWith(reference.toLowerCase()));
+      return matching.length === 1
+        ? [{ subject: matching[0].id, field: 'taskPaused', value: true }]
+        : [];
+    });
   }
   private legacyObservation(
     menu: Delivery,
@@ -930,7 +989,11 @@ export class TelegramDelivery {
       if (settled) return { subject, field: 'pool', value: Number(settled[1]) };
     }
     for (const locale of ['ru', 'en'] as const) {
-      if (!menu.content.text.startsWith(translator(locale)('Instructions for this session') + '\n'))
+      if (
+        buttons.length ||
+        menu.content.entities.length ||
+        !menu.content.text.startsWith(translator(locale)('Instructions for this session') + '\n')
+      )
         continue;
       // Private instruction cards lack an ID. Use a session only when the
       // topic identifies it or when it is the sole orchestrated session.
@@ -958,21 +1021,24 @@ export class TelegramDelivery {
     const types =
       worker !== null
         ? ['daddy.worker_configured', 'daddy.settings']
-        : field === 'title'
-          ? ['daddy.renamed']
-          : field === 'locale'
-            ? ['preferences.changed']
-            : field === 'mode'
-              ? ['automerge.setting']
-              : field === 'paused'
-                ? ['daddy.created', 'daddy.paused', 'daddy.resumed']
-                : ['daddy.settings'];
+        : field === 'taskPaused'
+          ? ['task.state']
+          : field === 'title'
+            ? ['daddy.renamed']
+            : field === 'locale'
+              ? ['preferences.changed']
+              : field === 'mode'
+                ? ['automerge.setting']
+                : field === 'paused'
+                  ? ['daddy.created', 'daddy.paused', 'daddy.resumed']
+                  : ['daddy.settings'];
     const valueOf = (type: string, data: Record<string, unknown>) => {
       if (worker !== null)
         return type === 'daddy.worker_configured' && data.profile
           ? profileText(data.profile as AgentProfile)
           : undefined;
       if (field === 'paused') return type === 'daddy.paused';
+      if (field === 'taskPaused') return data.state === 'paused';
       if (field === 'pool') return data.requestedWorkerLimit ?? data.workerLimit;
       return data[field];
     };
@@ -995,6 +1061,8 @@ export class TelegramDelivery {
       )
       .get(subject, JSON.stringify(types), time, worker, worker);
     let initial = prior && valueOf(String(prior.type), JSON.parse(String(prior.data)) ?? {});
+    if (field === 'taskPaused' && typeof changes[0].data.previousState === 'string')
+      initial = changes[0].data.previousState === 'paused';
     // The most recent earlier card is another snapshot. Later journal
     // entries supersede it, including entries without a recorded value.
     const tick = Date.parse(time);
@@ -1015,8 +1083,7 @@ export class TelegramDelivery {
           (anchor) =>
             anchor.slot < cards[i].slot &&
             anchor.event >= Number(prior.id) &&
-            anchor.value.ownerId === earlier.ownerId &&
-            sameDestination(anchor.value.destination, earlier.destination),
+            anchor.value.ownerId === earlier.ownerId,
         )
       )
         initial = seen.value;
@@ -1561,6 +1628,8 @@ export class TelegramDelivery {
   }
   async flush(limit = 10) {
     await Promise.all([this.flushLane('ordered', limit), this.flushLane('menu', limit)]);
+    // Finishing a predecessor can start a drain in the other lane.
+    while (this.running.size) await Promise.all(this.running.values());
   }
   private flushLane(lane: Lane, limit: number): Promise<void> {
     const active = this.running.get(lane);
@@ -1573,6 +1642,7 @@ export class TelegramDelivery {
           if (this.clock() < this.rateLimitUntil) break;
           const seen = new Set<string>();
           const activationReplies = new Set<string>();
+          const earlierFloodWait = new Map<string, boolean>();
           const selection = this.store.setting<GroupSelectionIdentity | null>(groupSelectionKey);
           const ready = [...this.pending.entries()]
             .sort(
@@ -1583,8 +1653,14 @@ export class TelegramDelivery {
             .find(([key, value]) => {
               const route = isIndependent(value) ? key : digest(value.destination);
               if (laneFor(value.options) !== lane) {
-                // Bot setup has an established order in this destination,
-                // including when the earlier message is awaiting its first ID.
+                // Two already attempted sends can retry independently across lanes.
+                // Keep the recorded order when either is still awaiting its first attempt.
+                if (this.waitedForFloodLimit(value))
+                  earlierFloodWait.set(
+                    route,
+                    earlierFloodWait.get(route) === true || !this.startedDelivery(value),
+                  );
+                // The first status card and bot setup always precede the menu.
                 if (lane === 'menu' && this.precedesRequestedMenu(value))
                   activationReplies.add(route);
                 return false;
@@ -1592,6 +1668,12 @@ export class TelegramDelivery {
               if (seen.has(route)) return false;
               seen.add(route);
               if (activationReplies.has(route)) return false;
+              if (
+                this.waitedForFloodLimit(value) &&
+                earlierFloodWait.has(route) &&
+                (earlierFloodWait.get(route) || !this.startedDelivery(value))
+              )
+                return false;
               if (
                 selection &&
                 value.options.groupSelectionHold === groupSelectionHold(selection) &&
@@ -1605,9 +1687,12 @@ export class TelegramDelivery {
           const heldMenu = lane === 'ordered' && this.precedesRequestedMenu(ready[1]);
           const retry = await this.attempt(...ready);
           if (retry) attempted.delete(ready[0]);
-          if (heldMenu && (!this.pending.has(ready[0]) || !this.precedesRequestedMenu(ready[1]))) {
-            if (this.running.has('menu')) this.wake.add('menu');
-            else void this.flushLane('menu', limit);
+          const removed = !this.pending.has(ready[0]);
+          const released = heldMenu && (removed || !this.precedesRequestedMenu(ready[1]));
+          if (released || (removed && this.waitedForFloodLimit(ready[1]))) {
+            const other = lane === 'ordered' ? 'menu' : 'ordered';
+            if (this.running.has(other)) this.wake.add(other);
+            else void this.flushLane(other, limit);
           }
         }
       })
@@ -1618,6 +1703,14 @@ export class TelegramDelivery {
       });
     this.running.set(lane, sending);
     return sending;
+  }
+  private startedDelivery(value: Delivery) {
+    return value.attempts > 0 || value.messages.some(Boolean);
+  }
+  private waitedForFloodLimit(value: Delivery) {
+    // The durable deadline also identifies the pending deliveries that shared
+    // the wait after reopening. Normal in-flight sends still use separate lanes.
+    return !isIndependent(value) && value.createdAt < this.rateLimitUntil;
   }
   private precedesRequestedMenu(value: Delivery) {
     return (

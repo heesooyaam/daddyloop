@@ -379,3 +379,159 @@ it('keeps the first status ahead of requested menus in a new topic', async () =>
     await f.close();
   }
 });
+
+it.each(
+  (['topic', 'private'] as const).flatMap((route) =>
+    [false, true].flatMap((restart) =>
+      [false, true].map((menuFirst) => ({ route, restart, menuFirst })),
+    ),
+  ),
+)(
+  'keeps native /queue and reply order after a shared 429 ($route, restart=$restart, menuFirst=$menuFirst)',
+  async ({ route, restart, menuFirst }) => {
+    const f = daddyFixture(true);
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const target = route === 'topic' ? { chatId: -10042, threadId: 17 } : { chatId: 7 };
+    f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+    if (route === 'topic') f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
+    f.store.setSetting('telegram.currentDaddy', group.id);
+    f.store.setSetting('notifications.telegram', { enabled: true, mode: 'all' });
+    setLocale(f.store, 'en');
+    f.store.db.prepare('INSERT INTO telegram_topics VALUES(?,?,?)').run(
+      '7:-10042:' + group.id,
+      group.id,
+      JSON.stringify({
+        chatId: -10042,
+        threadId: 17,
+        ownerId: 7,
+        groupId: group.id,
+        title: group.title,
+      }),
+    );
+
+    const confirmed: [string, number][] = [];
+    let messageId = 101;
+    let attempts = 0;
+    const transport = async (url: string | URL | Request, init?: RequestInit) => {
+      if (!String(url).endsWith('/sendMessage')) return Response.json({ ok: true, result: true });
+      const body = JSON.parse(String(init?.body));
+      expect(body.chat_id).toBe(target.chatId);
+      expect(body.message_thread_id).toBe(target.threadId);
+      attempts++;
+      if (
+        body.text.startsWith('daddy commands') &&
+        !f.store.setting('telegram.deliveryLimit:fixture_bot:local')
+      )
+        return Response.json({
+          ok: false,
+          error_code: 429,
+          description: 'Flood wait',
+          parameters: { retry_after: 10 },
+        });
+      const label = body.text.endsWith('Reply B')
+        ? 'B'
+        : body.text.startsWith('Task queue')
+          ? '/queue'
+          : '/help';
+      confirmed.push([label, ++messageId]);
+      return Response.json({ ok: true, result: { message_id: messageId } });
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const open = () => {
+      const api = new TelegramApi('123456:abcdefghijklmnopqrstuvwxyz123456', transport);
+      const bot = new Telegram(f.engine, api, 'fixture_bot');
+      bot.configure({
+        catalogue,
+        daddy: f.daddy,
+        updates: new UpdateMonitor(f.store, { agents: [] }),
+      });
+      return { bot, api };
+    };
+    const command = (update_id: number, text: string): Update => ({
+      update_id,
+      message: {
+        message_id: update_id,
+        from: { id: 7 },
+        text,
+        chat: { id: target.chatId, type: route === 'topic' ? 'supergroup' : 'private' },
+        message_thread_id: target.threadId,
+      },
+    });
+    let { bot, api } = open();
+    let reopened: Store | undefined;
+    let restored: TelegramDelivery | undefined;
+    try {
+      if (route === 'topic') {
+        await bot['workspace']!.ensureTopic(group);
+        await api.delivery!.flush();
+        confirmed.length = 0;
+        attempts = 0;
+        messageId = 101;
+      }
+      await bot.handle(command(1, '/help'));
+      await api.delivery!.flush();
+      expect(attempts).toBe(1);
+      const deadline = Date.now() + 10_000;
+      const reply = async () => {
+        f.store.finishDaddyReply(group.id, 'Reply B', 'turn');
+        bot['onEvent'](f.store.events(group.id).at(-1)!);
+        await bot['workspace']!['pending'];
+      };
+      if (!menuFirst) await reply();
+      await bot.handle(command(2, '/queue'));
+      if (menuFirst) await reply();
+      const rows = f.store.db
+        .prepare(
+          "SELECT value FROM settings WHERE key GLOB 'telegram.delivery:*' AND json_extract(value,'$.status')='queued' ORDER BY rowid",
+        )
+        .all()
+        .map(({ value }) => JSON.parse(String(value)));
+      expect(
+        rows.map(({ content }) =>
+          content.text.endsWith('Reply B')
+            ? 'B'
+            : content.text.startsWith('Task queue')
+              ? '/queue'
+              : '/help',
+        ),
+      ).toEqual(menuFirst ? ['/help', '/queue', 'B'] : ['/help', 'B', '/queue']);
+      expect(new Set(rows.map(({ createdAt }) => createdAt)).size).toBe(1);
+      expect(
+        rows.find(({ content }) => content.text.startsWith('Task queue')).options.requestedMenu,
+      ).toBe(true);
+      expect(rows.slice(1).map(({ attempts }) => attempts)).toEqual([0, 0]);
+
+      if (restart) {
+        await bot.stop();
+        reopened = new Store(join(f.dir, 'state.sqlite'));
+        restored = new TelegramDelivery(reopened, api, 'fixture_bot:local');
+      }
+      const delivery = restored ?? api.delivery!;
+      vi.setSystemTime(deadline - 1);
+      await delivery.flush();
+      expect(confirmed).toEqual([]);
+      vi.setSystemTime(deadline);
+      await delivery.flush();
+      await vi.waitFor(() => expect(delivery.status().pending).toBe(0));
+      expect(confirmed).toEqual(
+        menuFirst
+          ? [
+              ['/help', 102],
+              ['/queue', 103],
+              ['B', 104],
+            ]
+          : [
+              ['/help', 102],
+              ['B', 103],
+              ['/queue', 104],
+            ],
+      );
+    } finally {
+      await restored?.stop();
+      reopened?.close();
+      await bot.stop();
+      await f.close();
+      vi.useRealTimers();
+    }
+  },
+);

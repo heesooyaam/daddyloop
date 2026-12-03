@@ -340,6 +340,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       };
       const commands = {
         rename: '/rename Recovered title',
+        help: '/help',
+        notifications: privateChat ? '/notifications' : 'notifications:show',
         worker: '/worker 1 example max',
         forcedWorker: '/worker 1 example max --force',
         taskDetails: '/task DADDY-' + taskId.slice(0, 8),
@@ -424,7 +426,17 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           createTask,
           beforeNextSend,
           reply,
-          menu: (action) => menu(privateChat, action),
+          menu: (action, inPrivate = privateChat) => menu(inPrivate, action),
+          promote: async () => {
+            const message = store.finishDaddyReply(group, 'Reply C', 'next', true);
+            assert.equal(message.id, 'C');
+            await notify(store.events(group).at(-1));
+          },
+          ownerReply: async () => {
+            store.daddyMessage(group, 'user', 'Web reply');
+            await notify(store.events(group).at(-1));
+          },
+          pauseTask: () => engine.action(taskId, 'pause'),
           advance: () => {
             clock++;
           },
@@ -604,6 +616,7 @@ function sentLabel(body) {
     buttons.some(({ text, callback_data }) => callback_data === callback && text.startsWith('✓ '));
   const reply = /Reply ([ABCD])$/.exec(body.text)?.[1];
   if (reply) return reply;
+  if (body.text.endsWith('Web reply')) return 'owner';
   if (body.text.includes('Legacy task')) return '/task';
   if (/^(Session renamed|Сессия переименована):/.test(body.text)) return '/rename';
   if (body.text.includes('example')) return '/worker';
@@ -616,7 +629,7 @@ function sentLabel(body) {
   if (poolTarget) return 'pool:' + poolTarget;
   if (has('dad:resume:' + group)) return 'pause';
   if (has('dad:pause:' + group)) return 'resume';
-  if (/^(Instructions for this session|Инструкции этой сессии)/.test(body.text))
+  if (!buttons.length && /^(Instructions for this session|Инструкции этой сессии)/.test(body.text))
     return body.text.includes('Recovered instructions') ? 'instructions' : 'instructions:old';
   if (body.text.includes('Recovered preset')) return 'preset';
   if (has('dad:sm:' + group + ':off')) return 'session merge';
@@ -1004,6 +1017,163 @@ try {
           );
         }
       }
+    }
+  }
+  for (const privateChat of [false, true]) {
+    const check = async (id, name, history, expected, prepare) => {
+      if (!matches(id, name)) return;
+      const path = join(directory, name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', {
+        privateChat,
+        history,
+        prepare,
+        splitRoute: true,
+      });
+      assert.deepEqual(
+        await replay(path, 'A', true),
+        expected.map((value) => (privateChat ? 'private ' + value : value)),
+        id + ' ' + name,
+      );
+    };
+    const b = (reply) => reply('B', 'Reply B', 'final');
+    for (const commandFirst of [false, true]) {
+      for (const [view, otherChat] of [
+        ['help', false],
+        ['notifications', false],
+        ['status', false],
+        ['status', true],
+      ]) {
+        if (otherChat && privateChat) continue;
+        await check(
+          '4790988790',
+          'previous-' + view + '-' + otherChat + '-' + commandFirst,
+          async ({ daddy, menu, reply, advance }) => {
+            daddy.rename(group, 'Recovered title');
+            daddy.rename(group, 'Session');
+            advance();
+            await menu(view, otherChat || privateChat);
+            advance();
+            if (!commandFirst) await b(reply);
+            await menu('rename');
+            if (commandFirst) await b(reply);
+          },
+          [
+            otherChat ? 'private /status' : '/status',
+            ...(commandFirst ? ['/rename', 'B'] : ['B', '/rename']),
+          ],
+        );
+      }
+      if (!privateChat) {
+        for (const command of ['task', 'rename', 'worker']) {
+          await check(
+            '4790991649',
+            'cross-chat-' + command + '-' + commandFirst,
+            async ({ daddy, menu, reply, advance }) => {
+              await daddy.settings(group, {
+                instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+              });
+              await menu(command, true);
+              await menu('instructionList');
+              advance();
+              if (!commandFirst) await b(reply);
+              await menu('instructions');
+              if (commandFirst) await b(reply);
+            },
+            [
+              'private /' + command,
+              'instructions:old',
+              ...(commandFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+            ],
+          );
+        }
+      }
+      for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
+        await check(
+          '4790997795',
+          'task-pause-' + view + '-' + commandFirst,
+          async ({ pauseTask, menu, reply }) => {
+            if (!commandFirst) await b(reply);
+            await pauseTask();
+            await menu(view);
+            if (commandFirst) await b(reply);
+          },
+          (commandFirst ? [view, 'B'] : ['B', view]).map(
+            (value) =>
+              ({
+                queueList: '/status',
+                status: '/status',
+                board: 'resume',
+                taskDetails: 'task merge:old',
+              })[value] ?? value,
+          ),
+          (_daddy, _store, createTask) =>
+            createTask(group, {
+              requirements: 'Existing task',
+              requestId: 'earlier-task',
+              startImplementation: false,
+            }),
+        );
+      }
+      for (const [from, to, title] of [
+        ['en', 'ru', 'Instructions for this session'],
+        ['ru', 'en', 'Инструкции этой сессии'],
+      ]) {
+        for (const view of ['status', 'board', 'help', 'notifications', 'taskDetails']) {
+          await check(
+            '4790997795',
+            'locale-' + view + '-' + from + '-' + commandFirst,
+            async ({ store, menu, reply }) => {
+              if (!commandFirst) await b(reply);
+              setLocale(store, to);
+              await menu(view);
+              if (commandFirst) await b(reply);
+            },
+            (commandFirst ? [view, 'B'] : ['B', view]).map(
+              (value) =>
+                ({
+                  status: '/status',
+                  board: 'resume',
+                  help: '/status',
+                  notifications: '/status',
+                  taskDetails: 'task merge:old',
+                })[value] ?? value,
+            ),
+            async (daddy, store, createTask) => {
+              setLocale(store, from);
+              daddy.rename(group, title);
+              if (view === 'taskDetails')
+                await createTask(group, {
+                  requirements: 'Existing task',
+                  requestId: 'earlier-task',
+                  startImplementation: false,
+                });
+            },
+          );
+        }
+      }
+    }
+    for (const view of ['status', 'rename']) {
+      await check(
+        '4790994481',
+        'promoted-' + view,
+        async ({ reply, menu, promote }) => {
+          await reply('C', 'Reply C', 'progress', 'next');
+          await b(reply);
+          await promote();
+          await menu(view);
+        },
+        ['C', 'B', '/' + view],
+      );
+      await check(
+        '4790994481',
+        'owner-' + view,
+        async ({ reply, menu, ownerReply }) => {
+          await b(reply);
+          await ownerReply();
+          await menu(view);
+        },
+        ['B', 'owner', '/' + view],
+      );
     }
   }
   const menuFirst = join(directory, 'menu-then-b.sqlite');
