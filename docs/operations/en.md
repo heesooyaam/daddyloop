@@ -58,7 +58,7 @@ daddy restart
 daddy cache schedule
 ```
 
-The status shows the next check and the last cleanup result. The service measures usage and free space before and after cleanup. It stops when usage reaches the configured threshold. The report goes to the paired Telegram chat when notifications are enabled. `daddy cache schedule --disable` disables the schedule after restart. The global `daddy cache auto off` setting disables automatic cache cleanup, including scheduled cleanup.
+The status shows the next check and the last cleanup result. The service measures usage and free space before and after cleanup. For each operation that ran, the report shows its outcome and the signed change in free space on the filesystem holding the service data, including after an error. Other activity on the shared host can affect this measurement. The report also shows the operation’s own count of removed bytes when available. Cleanup stops when usage reaches the configured threshold. The report goes to the paired Telegram chat when notifications are enabled. `daddy cache schedule --disable` disables the schedule after restart. The global `daddy cache auto off` setting disables automatic cache cleanup, including scheduled cleanup.
 
 Choose a Markdown file or a folder containing `SKILL.md` for a dedicated skill. The service saves a copy of the text and gives the agent a list of approved operations. The agent can order or skip operations. The service verifies and executes the selected operations. If the agent fails to return a valid plan, the status reports the failure.
 
@@ -78,7 +78,7 @@ daddy restart
 
 For native garbage collection of a large host cache, an administrator can install a system service such as daddyloop-cleanup-example.service with Type=oneshot and RemainAfterExit=no. Set DADDYLOOP_CLEANUP_UNITS to the comma-separated allowed names in the daddy service environment. After restart, cleanup settings list these services and the skill can select their IDs without the .service suffix. The service user needs permission to run sudo -n /usr/bin/systemctl start for each exact name. The unit defines the commands, cache owner and busy checks. Exit status 75 with SuccessExitStatus=75 indicates a skip. daddy checks the threshold again before the next operation.
 
-To retain the exit information for an inactive oneshot, list its unit name in After= in the [Unit] section of the running daddy service. This orders the units; the schedule still starts cleanup only above the threshold. Use the host name from uname -n in AssertHost=. The report distinguishes a skipped condition from an unconfirmed execution when process metadata is unavailable. It shows the change in free volume space during each confirmed run.
+To retain the exit information for an inactive oneshot, list its unit name in After= in the [Unit] section of the running daddy service. This orders the units; the schedule still starts cleanup only above the threshold. Use the host name from uname -n in AssertHost=. The report distinguishes a skipped condition from an unconfirmed execution when process metadata is unavailable.
 
 ### Recovery instead of a silent queue
 

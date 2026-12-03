@@ -642,6 +642,24 @@ export class Worker {
           'repair_target_changed',
           'The PR branches, repository or open state changed before the queued fix started. The author copy was preserved.',
         );
+      if (
+        startingPR &&
+        task.pendingAuthorHead &&
+        task.pendingAuthorHead !== startingPR.head &&
+        !task.pendingFix
+      ) {
+        const observed = startingPR;
+        task = await this.engine.lock(task.id, async () => {
+          const latest = store.getTask(job.taskId);
+          if (latest.generation === job.generation && latest.state !== 'paused')
+            await this.engine.retireIncludedFix(latest, observed);
+          return latest;
+        });
+        if (task.generation !== job.generation || task.state === 'paused') {
+          job.status = 'cancelled';
+          return;
+        }
+      }
       const revisingPlan = job.kind === 'plan' && !isTicket(task);
       if (job.kind === 'review' && startingPR && !sameOpenTarget(task.pr, startingPR)) {
         await this.engine.reconcile(task.id);

@@ -206,6 +206,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
       try {
         const provider = engine.provider(ref);
         const pr = await provider.getPR(ref);
+        await engine.retireIncludedFix(task, pr);
         if (pr.state === 'merged') {
           if (!sameRevision(pr, revision) || !samePullRequestTarget(task.pr, pr) || !pr.mergeCommit)
             return record(
