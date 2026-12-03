@@ -63,6 +63,7 @@ type Delivery = {
   mentionOnPromotion?: boolean;
   mentionDelivered?: boolean;
   queuePosition?: number;
+  floodRecovery?: boolean;
   queuePositionTie?: number;
   pinPermissionDenied?: boolean;
   nextAttemptAt: number;
@@ -153,6 +154,7 @@ export class TelegramDelivery {
     private clock = Date.now,
   ) {
     this.migrateDialogDeliveries();
+    this.rateLimitUntil = store.setting<number>(`telegram.deliveryLimit:${bot}`) ?? 0;
     for (const row of store.db
       .prepare(
         `SELECT key,value FROM settings WHERE key GLOB 'telegram.delivery:*'
@@ -163,12 +165,14 @@ export class TelegramDelivery {
       const value = JSON.parse(String(row.value)) as Delivery;
       if (!value || value.bot !== bot || !['queued', 'sending'].includes(value.status)) continue;
       value.status = 'queued';
+      // Pre-upgrade rows identify their recovery window by the saved deadline.
+      value.floodRecovery ??=
+        this.rateLimitUntil > 0 && !isIndependent(value) && value.createdAt <= this.rateLimitUntil;
       const adopted = this.adoptLegacyRoute(value);
       if (!adopted) value.status = 'cancelled';
       const key = adopted ? this.restoreChildDestination(String(row.key), value) : String(row.key);
       this.save(key, value);
     }
-    this.rateLimitUntil = store.setting<number>(`telegram.deliveryLimit:${bot}`) ?? 0;
   }
   private migrateDialogDeliveries() {
     const rows = this.store.db
@@ -297,9 +301,10 @@ export class TelegramDelivery {
       `SELECT MIN(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
        AND json_extract(data,'$.messageId')=?`,
     );
-    const finalEvent = this.store.db.prepare(
-      `SELECT MAX(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
-       AND json_extract(data,'$.messageId')=?`,
+    const laterEvents = this.store.db.prepare(
+      `SELECT MIN(id) AS first, MAX(id) AS last FROM events
+       WHERE task_id=? AND type='daddy.message' AND json_extract(data,'$.messageId')=?
+       AND at<=? AND id>?`,
     );
     const notified = this.store.db.prepare('SELECT at,status FROM notifications WHERE id=?');
     for (const row of rows) {
@@ -316,12 +321,18 @@ export class TelegramDelivery {
           let event = Number(first);
           let lastEvent = event;
           if (notice?.endsWith(':final')) {
-            lastEvent = Number(finalEvent.get(groupId, message.id)?.id ?? first);
+            const later = laterEvents.get(
+              groupId,
+              message.id,
+              new Date(value.createdAt).toISOString(),
+              first,
+            );
+            lastEvent = Number(later?.last ?? first);
             // The first event may already have read the final message. Only
-            // a recorded progress delivery proves the question used the later event.
+            // a recorded progress delivery excludes the first event.
             const progress = notified.get(this.legacyDialogId(value, message, 'progress'));
             if (progress && ['queued', 'sent', 'superseded'].includes(String(progress.status)))
-              event = lastEvent;
+              event = Number(later?.first ?? first);
           }
           slots.push({ slot: Number(row.position), event, lastEvent, value });
         }
@@ -613,6 +624,24 @@ export class TelegramDelivery {
       return null;
     };
 
+    const questionAnchors = recorded.flatMap(({ slot, menu }): LegacyReplySlot[] => {
+      const match = /^telegram:question:(\d+):([^:]+):([^:]+)$/.exec(
+        menu.options.notificationId ?? '',
+      );
+      if (!match || Number(match[1]) !== menu.ownerId) return [];
+      const job = this.store.jobs(match[2]).find(({ id }) => id === match[3]);
+      if (!job) return [];
+      const event = events.find(
+        (event) =>
+          event.subject === job.taskId &&
+          event.type === 'task.state' &&
+          event.data.state === 'needs_input' &&
+          event.data.generation === job.generation &&
+          event.at >= job.createdAt &&
+          Date.parse(event.at) <= menu.createdAt,
+      );
+      return event ? [{ slot, value: menu, event: event.id }] : [];
+    });
     let previousResponse: number | undefined;
     const observationsBySlot = new Map(
       recorded.map(({ slot, menu }) => [
@@ -625,7 +654,12 @@ export class TelegramDelivery {
       // One bot poller awaited command responses across all of the owner's chats.
       // Unsolicited dialog rows are outside this sequence.
       const choices = this.legacyConfirmationEvents(menu, events, subjectOf, previousResponse);
-      if (choices.length || observationsBySlot.get(slot)!.length) previousResponse = menu.createdAt;
+      if (
+        choices.length ||
+        observationsBySlot.get(slot)!.length ||
+        this.legacyUtilityResponse(menu)
+      )
+        previousResponse = menu.createdAt;
       return choices.length
         ? [
             {
@@ -642,6 +676,7 @@ export class TelegramDelivery {
     const confirmationFloor = this.legacyCardBounds(boundedConfirmations, 1);
     const anchors = [
       ...slots,
+      ...questionAnchors,
       ...boundedConfirmations.map(({ card, choices }) => ({
         slot: card.slot,
         event: confirmationFloor?.get(card.slot) ?? choices[0].earliest,
@@ -749,7 +784,7 @@ export class TelegramDelivery {
       .prepare(
         `SELECT id,at,task_id,type,data FROM events WHERE at<=? AND type IN (
         'daddy.renamed','daddy.worker_configured','daddy.settings','preferences.changed',
-        'automerge.setting','daddy.paused','daddy.resumed','daddy.created','ticket.imported','task.state'
+        'automerge.setting','daddy.paused','daddy.resumed','daddy.created','ticket.imported','task.state','job.queued'
       ) ORDER BY id`,
       )
       .all(time)
@@ -829,6 +864,20 @@ export class TelegramDelivery {
       })
       .find(Boolean);
   }
+  private legacyUtilityResponse(menu: Delivery): { locale?: 'en' | 'ru' } | undefined {
+    if (menu.options.key || menu.options.notificationId) return;
+    const buttons = (menu.content as TelegramCard).buttons?.flat() ?? [];
+    const modules =
+      buttons.some((button) => button.callback_data === 'dad:add-workspace') &&
+      buttons.some((button) => button.callback_data === 'dad:workspaces');
+    const { text } = menu.content;
+    const locale = (['en', 'ru'] as const).find((locale) => {
+      const t = translator(locale);
+      if (modules) return text.startsWith('🧩 ' + t('Modules on this server') + '\n');
+      return !buttons.length && text === t('Using workspace defaults');
+    });
+    if (modules || locale) return { locale };
+  }
   private legacyObservations(
     menu: Delivery,
     groupId: string,
@@ -837,6 +886,9 @@ export class TelegramDelivery {
     const state = this.legacyObservation(menu, groupId, subjectOf);
     const observations = state ? [state] : [];
     if (menu.options.key) return observations;
+    const utility = this.legacyUtilityResponse(menu);
+    if (utility?.locale)
+      observations.push({ subject: '_system', field: 'locale', value: utility.locale });
     const buttons = (menu.content as TelegramCard).buttons?.flat() ?? [];
     const group = this.legacyCardGroup(menu);
     const locales = ['ru', 'en'] as const;
@@ -1014,9 +1066,18 @@ export class TelegramDelivery {
       const matching = this.store
         .tasks(group)
         .filter(({ id }) => id.toLowerCase().startsWith(reference.toLowerCase()));
-      return matching.length === 1
-        ? [{ subject: matching[0].id, field: 'taskPaused', value: label === t('Paused') }]
-        : [];
+      if (matching.length !== 1) return [];
+      const subject = matching[0].id;
+      const state: LegacyObservation[] = [
+        { subject, field: 'taskPaused', value: label === t('Paused') },
+      ];
+      const waiting = [
+        t('Waiting for a worker'),
+        t('Assigned worker is waiting to start'),
+      ].includes(label);
+      if (waiting || label === t('Waiting for assignment'))
+        state.push({ subject, field: 'taskWaitingForWorker', value: waiting });
+      return state;
     });
   }
   private legacyObservation(
@@ -1081,17 +1142,19 @@ export class TelegramDelivery {
     const types =
       worker !== null
         ? ['daddy.worker_configured', 'daddy.settings']
-        : field === 'taskPaused'
-          ? ['task.state']
-          : field === 'title'
-            ? ['daddy.renamed']
-            : field === 'locale'
-              ? ['preferences.changed']
-              : field === 'mode'
-                ? ['automerge.setting']
-                : field === 'paused'
-                  ? ['daddy.created', 'daddy.paused', 'daddy.resumed']
-                  : ['daddy.settings'];
+        : field === 'taskWaitingForWorker'
+          ? ['task.state', 'job.queued']
+          : field === 'taskPaused'
+            ? ['task.state']
+            : field === 'title'
+              ? ['daddy.renamed']
+              : field === 'locale'
+                ? ['preferences.changed']
+                : field === 'mode'
+                  ? ['automerge.setting']
+                  : field === 'paused'
+                    ? ['daddy.created', 'daddy.paused', 'daddy.resumed']
+                    : ['daddy.settings'];
     const valueOf = (type: string, data: Record<string, unknown>) => {
       if (worker !== null)
         return type === 'daddy.worker_configured' && data.profile
@@ -1099,6 +1162,11 @@ export class TelegramDelivery {
           : undefined;
       if (field === 'paused') return type === 'daddy.paused';
       if (field === 'taskPaused') return data.state === 'paused';
+      if (field === 'taskWaitingForWorker') {
+        if (type === 'job.queued') return true;
+        if (data.state === 'discussing') return false;
+        return undefined;
+      }
       if (field === 'pool') return data.requestedWorkerLimit ?? data.workerLimit;
       return data[field];
     };
@@ -1107,6 +1175,9 @@ export class TelegramDelivery {
         event.at === time &&
         event.subject === subject &&
         types.includes(event.type) &&
+        (event.type !== 'job.queued' ||
+          (event.data.role === 'author' &&
+            ['implement', 'plan', 'fix'].includes(String(event.data.kind)))) &&
         (worker === null ||
           event.type !== 'daddy.worker_configured' ||
           event.data.worker === worker),
@@ -1117,12 +1188,16 @@ export class TelegramDelivery {
         `SELECT id,type,data,at FROM events WHERE task_id=?
        AND type IN (SELECT value FROM json_each(?)) AND at<?
        AND (? IS NULL OR type!='daddy.worker_configured' OR json_extract(data,'$.worker')=?)
+       AND (type!='job.queued' OR (json_extract(data,'$.role')='author'
+         AND json_extract(data,'$.kind') IN ('implement','plan','fix')))
        ORDER BY at DESC,id DESC LIMIT 1`,
       )
       .get(subject, JSON.stringify(types), time, worker, worker);
     let initial = prior && valueOf(String(prior.type), JSON.parse(String(prior.data)) ?? {});
     if (field === 'taskPaused' && typeof changes[0].data.previousState === 'string')
       initial = changes[0].data.previousState === 'paused';
+    if (field === 'taskWaitingForWorker' && changes[0].data.previousState === 'discussing')
+      initial = false;
     // The most recent earlier card is another snapshot. Later journal
     // entries supersede it, including entries without a recorded value.
     const tick = Date.parse(time);
@@ -1394,8 +1469,16 @@ export class TelegramDelivery {
     this.timer.unref();
     void this.flush();
   }
-  private save(key: string, value: Delivery) {
-    this.store.setSetting(key, value);
+  private save(key: string, value: Delivery, rescheduled = false) {
+    if (rescheduled) {
+      this.store.transaction(() => {
+        this.store.db
+          .prepare('UPDATE settings SET rowid=(SELECT MAX(rowid)+1 FROM settings) WHERE key=?')
+          .run(key);
+        this.store.setSetting(key, value);
+      });
+      this.pending.delete(key);
+    } else this.store.setSetting(key, value);
     if (['queued', 'sending'].includes(value.status)) this.pending.set(key, value);
     else this.pending.delete(key);
   }
@@ -1509,6 +1592,7 @@ export class TelegramDelivery {
       options,
       revision: 1,
       createdAt: this.clock(),
+      floodRecovery: this.joinsFloodRecovery(destination, options),
       status: 'queued',
       attempts: 0,
       nextAttemptAt: this.clock(),
@@ -1574,6 +1658,7 @@ export class TelegramDelivery {
     };
     const key = deliveryKey(this.bot, destination, options.key ?? randomUUID());
     let value = this.pending.get(key) ?? this.store.setting<Delivery>(key);
+    let rescheduled = false;
     if (value) {
       if (
         value.status !== 'cancelled' &&
@@ -1618,11 +1703,22 @@ export class TelegramDelivery {
         menuTopicGroupId: value.options.menuTopicGroupId,
         deletePrevious: value.options.deletePrevious ?? options.deletePrevious,
       };
+      if (value.status === 'sent') {
+        value.floodRecovery = this.joinsFloodRecovery(destination, value.options);
+        // Old turn rows retain their slot when replaced. Current deliveries
+        // enqueue a fresh operation when editing a confirmed message.
+        rescheduled = !value.options.key?.startsWith('turn:');
+        if (rescheduled) {
+          value.createdAt = this.clock();
+          value.queuePosition = undefined;
+          value.queuePositionTie = undefined;
+        }
+      }
       value.revision++;
       value.status = 'queued';
       value.nextAttemptAt = this.clock();
     } else value = this.createDelivery(destination, content, options);
-    this.save(key, value);
+    this.save(key, value, rescheduled);
     const lane = laneFor(value.options);
     // A new reply can wake earlier entries in its own stream without retrying unrelated agent output.
     for (const [otherKey, other] of this.pending)
@@ -1713,7 +1809,7 @@ export class TelegramDelivery {
             .find(([key, value]) => {
               const route = isIndependent(value) ? key : digest(value.destination);
               if (laneFor(value.options) !== lane) {
-                if (this.waitedForFloodLimit(value)) earlierFloodWait.add(route);
+                if (value.floodRecovery) earlierFloodWait.add(route);
                 // The first status card and bot setup always precede the menu.
                 if (lane === 'menu' && this.precedesRequestedMenu(value))
                   activationReplies.add(route);
@@ -1738,7 +1834,7 @@ export class TelegramDelivery {
           if (retry) attempted.delete(ready[0]);
           const removed = !this.pending.has(ready[0]);
           const released = heldMenu && (removed || !this.precedesRequestedMenu(ready[1]));
-          if (released || (removed && this.waitedForFloodLimit(ready[1]))) {
+          if (released || (removed && ready[1].floodRecovery)) {
             const other = lane === 'ordered' ? 'menu' : 'ordered';
             if (this.running.has(other)) this.wake.add(other);
             else void this.flushLane(other, limit);
@@ -1753,11 +1849,13 @@ export class TelegramDelivery {
     this.running.set(lane, sending);
     return sending;
   }
-  private waitedForFloodLimit(value: Delivery) {
-    // Older pending rows fence later sends on this route until they drain.
-    // The durable deadline also identifies them when reopening at expiry.
+  private joinsFloodRecovery(destination: TelegramDestination, options: DeliveryOptions) {
+    if (options.operation === 'pin' || options.operation === 'reaction') return false;
     return (
-      !isIndependent(value) && this.rateLimitUntil > 0 && value.createdAt <= this.rateLimitUntil
+      this.clock() < this.rateLimitUntil ||
+      [...this.pending.values()].some(
+        (value) => value.floodRecovery && sameDestination(value.destination, destination),
+      )
     );
   }
   private precedesRequestedMenu(value: Delivery) {
@@ -1782,7 +1880,17 @@ export class TelegramDelivery {
           this.rateLimitUntil,
           Math.min(8.64e15, this.clock() + seconds * 1000),
         );
-        this.store.setSetting(`telegram.deliveryLimit:${this.bot}`, this.rateLimitUntil);
+        this.store.transaction(() => {
+          this.store.setSetting(`telegram.deliveryLimit:${this.bot}`, this.rateLimitUntil);
+          for (const [key, value] of this.pending)
+            if (
+              !isIndependent(value) &&
+              (value.status === 'queued' || value.status === 'sending')
+            ) {
+              value.floodRecovery = true;
+              this.save(key, value);
+            }
+        });
       }
       throw error;
     }

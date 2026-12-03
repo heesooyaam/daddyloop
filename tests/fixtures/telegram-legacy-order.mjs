@@ -263,6 +263,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       group: (id = group) => store.getGroup(id),
       createTask,
       catalogue: { validate: async () => {} },
+      workspaces: { modules: () => [] },
       running: new Map(),
       maintenance: new Map(),
       ...(!needsEngine && { board: (id = group) => ({ group: store.getGroup(id) }) }),
@@ -347,6 +348,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         helpUnknown: '/help nonexistent-command',
         sessions: '/sessions',
         presets: '/presets',
+        repoDefault: '/repo default',
+        modules: '/modules',
         notifications: privateChat ? '/notifications' : 'notifications:show',
         worker: '/worker 1 example max',
         forcedWorker: '/worker 1 example max --force',
@@ -445,6 +448,20 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             store.daddyMessage(group, 'user', 'Web reply');
             await notify(store.events(group).at(-1));
           },
+          taskQuestion: async () => {
+            const job = store.jobs(taskId).find(({ kind }) => kind === 'implement');
+            assert.ok(job);
+            await engine.completeJob(job, {
+              status: 'needs_input',
+              summary: 'Which fixture?',
+              question: 'Which fixture?',
+              checkedHead: store.getTask(taskId).revision.head,
+            });
+            const event = store.events(taskId).findLast(({ type }) => type === 'task.state');
+            assert.equal(event.data.state, 'needs_input');
+            await notify(event);
+          },
+          implementTask: () => engine.implement(taskId),
           pauseTask: () => engine.action(taskId, 'pause'),
           resumeTask: () => engine.action(taskId, 'resume'),
           advance: () => {
@@ -627,6 +644,7 @@ function sentLabel(body) {
   const reply = /Reply ([ABCD])$/.exec(body.text)?.[1];
   if (reply) return reply;
   if (body.text.endsWith('Web reply')) return 'owner';
+  if (body.text.endsWith('Which fixture?')) return 'question';
   if (body.text.includes('Legacy task')) return '/task';
   if (/^(Session renamed|Сессия переименована):/.test(body.text)) return '/rename';
   if (body.text.includes('example')) return '/worker';
@@ -1347,6 +1365,148 @@ try {
               if (commandFirst) await b(reply);
             },
             commandFirst ? ['/status', 'B'] : ['B', '/status'],
+          );
+        }
+      }
+    }
+  }
+  for (const privateChat of [false, true]) {
+    const runCase = async (name, history, expected, prepare) => {
+      const path = join(directory, 'round-18-' + name + '-' + privateChat);
+      const state = await run(path, false, 0, 'recorded history', {
+        privateChat,
+        history,
+        prepare,
+        splitRoute: true,
+      });
+      return { path, state, expected };
+    };
+    const checkReplay = async (id, name, { path, expected }) => {
+      assert.deepEqual(
+        await replay(path, 'A', true),
+        expected.map((value) => (privateChat ? 'private ' + value : value)),
+        id + ' ' + name,
+      );
+    };
+    const check = async (id, name, history, expected, prepare) => {
+      if (matches(id, name))
+        await checkReplay(id, name, await runCase(name, history, expected, prepare));
+    };
+    const b = (reply) => reply('B', 'Reply B', 'final');
+    const prepTask = (startImplementation) => (_daddy, _store, createTask) =>
+      createTask(group, {
+        requirements: 'Existing task',
+        requestId: 'earlier-task',
+        startImplementation,
+      });
+
+    for (const repeat of [true, false]) {
+      const name = 'question-final-' + (repeat ? 'repeated' : 'once');
+      if (!matches('4792197512', name)) continue;
+      const pair = [];
+      for (const menuFirst of [true, false]) {
+        pair.push(
+          await runCase(
+            name + '-' + menuFirst,
+            async ({ reply, menu, promote }) => {
+              await reply('C', 'Reply C', 'progress', 'next');
+              await promote();
+              if (menuFirst) await menu('status');
+              await b(reply);
+              if (!menuFirst) await menu('status');
+              if (repeat) await promote();
+            },
+            ['C', '/status', 'B'],
+          ),
+        );
+      }
+      assert.equal(Object.keys(pair[0].state).length, 18);
+      assert.deepEqual(pair[0].state, pair[1].state);
+      for (const example of pair) {
+        const menu = example.state.settings.find(({ value }) =>
+          value?.content?.buttons
+            ?.flat()
+            .some(({ callback_data }) => callback_data === 'dad:open:' + group),
+        );
+        assert.equal(menu?.value.attempts, 0);
+        assert.ok(example.state.notifications.some(({ id }) => id.endsWith(':C:progress')));
+        clock = at + 1;
+        await checkReplay('4792197512', name, example);
+      }
+    }
+
+    for (const menuFirst of [false, true]) {
+      for (const prior of ['repoDefault', 'modules', 'helpTask']) {
+        await check(
+          '4792216913',
+          'confirm-after-' + prior + '-' + menuFirst,
+          async ({ menu, daddy, reply, advance }) => {
+            daddy.rename(group, 'Recovered title');
+            daddy.rename(group, 'Session');
+            advance();
+            await menu(prior);
+            advance();
+            if (!menuFirst) await b(reply);
+            await menu('rename');
+            if (menuFirst) await b(reply);
+          },
+          ['/status', ...(menuFirst ? ['/rename', 'B'] : ['B', '/rename'])],
+        );
+      }
+      await check(
+        '4792218571',
+        'instruction-bridge-question-' + menuFirst,
+        async ({ daddy, menu, reply, taskQuestion, advance }) => {
+          await daddy.settings(group, {
+            instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+          });
+          await taskQuestion();
+          await menu('instructionList');
+          advance();
+          if (!menuFirst) await b(reply);
+          await menu('instructions');
+          if (menuFirst) await b(reply);
+        },
+        [
+          'question',
+          'instructions:old',
+          ...(menuFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+        ],
+        prepTask(true),
+      );
+      for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
+        const label =
+          view === 'board' ? 'resume' : view === 'taskDetails' ? 'task merge:old' : '/status';
+        await check(
+          '4792221081',
+          'implement-' + view + '-' + menuFirst,
+          async ({ implementTask, menu, reply }) => {
+            if (!menuFirst) await b(reply);
+            await implementTask();
+            await menu(view);
+            if (menuFirst) await b(reply);
+          },
+          menuFirst ? [label, 'B'] : ['B', label],
+          prepTask(false),
+        );
+      }
+      for (const view of ['repoDefault', 'modules']) {
+        for (const [from, to] of [
+          ['en', 'ru'],
+          ['ru', 'en'],
+        ]) {
+          await check(
+            '4792221081',
+            'locale-' + view + '-' + from + '-' + menuFirst,
+            async ({ store, advance, menu, reply }) => {
+              setLocale(store, from);
+              advance();
+              if (!menuFirst) await b(reply);
+              setLocale(store, to);
+              await menu(view);
+              if (menuFirst) await b(reply);
+            },
+            menuFirst ? ['/status', 'B'] : ['B', '/status'],
           );
         }
       }

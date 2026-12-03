@@ -18,19 +18,36 @@ function gate() {
 }
 const text = (v: string) => new TelegramText().add(v);
 
-it.each(['topic', 'private'] as const)(
-  'delivers /queue and the status button in a %s while an earlier agent send is in flight',
-  async (kind) => {
+it.each(
+  (['topic', 'private'] as const).flatMap((kind) =>
+    [false, true].map((afterFlood) => ({ kind, afterFlood })),
+  ),
+)(
+  'delivers /queue and status during an in-flight reply ($kind, drained 429=$afterFlood)',
+  async ({ kind, afterFlood }) => {
     const f = daddyFixture(true),
       started = gate(),
       release = gate(),
       confirmed: string[] = [];
     let sequence = 100;
+    let rateLimited = false;
+    let blockedEditId: number | undefined;
+    if (afterFlood) vi.useFakeTimers({ toFake: ['Date'] });
     const api = new TelegramApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, options) => {
       const body = JSON.parse(String(options?.body));
       const method = String(url).split('/').at(-1)!;
-      if (method === 'sendMessage') {
+      if (method === 'sendMessage' && body.text === 'Trigger 429' && !rateLimited) {
+        rateLimited = true;
+        return Response.json({
+          ok: false,
+          error_code: 429,
+          description: 'Flood wait',
+          parameters: { retry_after: 10 },
+        });
+      }
+      if (method === 'sendMessage' || method === 'editMessageText') {
         if (body.text === 'Agent A') {
+          if (method === 'editMessageText') blockedEditId = body.message_id;
           started.open();
           await release.promise;
         }
@@ -92,9 +109,22 @@ it.each(['topic', 'private'] as const)(
       }),
     );
     const before = f.store.jobs().length + f.store.daddyJobs().length;
-    const first = api.delivery!.send(dest, text('Agent A'), { key: 'first', groupId: group.id });
+    const options = { key: 'first', groupId: group.id, replace: afterFlood };
+    let first: Promise<unknown> | undefined;
     try {
+      if (afterFlood) {
+        await api.delivery!.send(dest, text('Old status'), options);
+        await api.delivery!.send(dest, text('Trigger 429'), { key: 'flood' });
+        vi.setSystemTime(Date.now() + 20_000);
+        await api.delivery!.flush();
+        expect(api.delivery!.status().pending).toBe(0);
+        confirmed.length = 0;
+        await api.delivery!.stop();
+        api.delivery = new TelegramDelivery(f.store, api, 'fixture_bot:local');
+      }
+      first = api.delivery!.send(dest, text('Agent A'), options);
       await started.promise;
+      if (afterFlood) expect(blockedEditId).toBe(101);
       await api.delivery!.send(dest, text('Agent B'), { key: 'second', groupId: group.id });
       const command = msg(2, kind === 'topic' ? '/queue@fixture_bot' : '/queue');
       await bot.handle(command);
@@ -129,6 +159,7 @@ it.each(['topic', 'private'] as const)(
       await first;
       await bot.stop();
       await f.close();
+      vi.useRealTimers();
     }
   },
 );
@@ -388,9 +419,9 @@ it.each(
   (['topic', 'private'] as const).flatMap((route) =>
     [false, true].flatMap((restart) =>
       [false, true].flatMap((menuFirst) =>
-        (['same time', 'both rejected', 'before deadline', 'at deadline'] as const).map(
-          (timing) => ({ route, restart, menuFirst, timing }),
-        ),
+        (
+          ['same time', 'both rejected', 'before deadline', 'at deadline', 'during retry'] as const
+        ).map((timing) => ({ route, restart, menuFirst, timing })),
       ),
     ),
   ),
@@ -517,6 +548,15 @@ it.each(
         await bot['workspace']!['pending'];
       };
       rejectBoth = both;
+      if (timing === 'during retry') {
+        if (restart) {
+          await reopen();
+          restored!.start();
+        }
+        vi.setSystemTime(deadline + 1);
+        void api.delivery!.flush();
+        await vi.waitFor(() => expect(attempts).toBe(2));
+      }
       if (restart && timing === 'at deadline' && !menuFirst) {
         await reopen();
         restored!.start();
@@ -562,12 +602,12 @@ it.each(
 
       if (restart && !restored) await reopen();
       const delivery = api.delivery!;
-      if (timing !== 'at deadline') {
+      if (timing !== 'at deadline' && timing !== 'during retry') {
         vi.setSystemTime(deadline - 1);
         await delivery.flush();
         expect(confirmed).toEqual([]);
       }
-      vi.setSystemTime(deadline);
+      if (timing !== 'during retry') vi.setSystemTime(deadline);
       beforeRetry.open();
       await delivery.flush();
       await vi.waitFor(() => expect(delivery.status().pending).toBe(0));
