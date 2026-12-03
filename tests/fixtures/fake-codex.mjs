@@ -51,6 +51,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     }, 40);
   }
   if (m.method === 'turn/start') {
+    if (mode === 'reject-turn') {
+      send({ id: m.id, error: { code: -32602, message: 'Fixture rejected turn/start' } });
+      return;
+    }
     if (
       ['input-limit', 'published-review-history'].includes(mode) &&
       m.params.input[0].text.length > 1_048_576
@@ -61,7 +65,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       });
       return;
     }
-    if (mode.startsWith('compact-') && (!compacted || mode === 'compact-overflows-again')) {
+    if (
+      (mode.startsWith('compact-') || mode === 'review-compact') &&
+      (!compacted || mode === 'compact-overflows-again')
+    ) {
       send({ id: m.id, result: { turn: { id: turnId } } });
       send({
         method: 'turn/completed',
@@ -82,7 +89,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     result = JSON.stringify({
       status: 'completed',
       summary: 'Verified callback ordering',
-      checkedHead: 'a'.repeat(40),
+      checkedHead:
+        mode === 'review-turn' || mode === 'review-compact' ? process.argv[4] : 'a'.repeat(40),
       question: null,
       verifiedCommentIds: [],
       disputedCommentIds: [],

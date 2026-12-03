@@ -135,7 +135,7 @@ export class Workspaces {
     await this.verifyCopy(cwd, bare, signal);
     if (
       (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== task.revision?.head ||
-      (await git(['status', '--porcelain'], cwd, {}, signal))
+      (await git(['status', '--porcelain', '--untracked-files=all'], cwd, {}, signal))
     )
       throw new AppError(
         'review_workspace_changed',

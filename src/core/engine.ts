@@ -12,6 +12,7 @@ import {
   completionGate,
   hasReleasedReview,
   sameOpenTarget,
+  sameMergedRevision,
   samePullRequestTarget,
   staleConflictPreparation,
   type PrAction,
@@ -543,10 +544,22 @@ export class Engine {
         (!sameRevision(task.ciRepairRevision, pr) &&
           !(advancedBase && task.ciRepairRevision?.head === pr.head)) ||
         !sameOpenTarget(task.pr, pr) ||
-        pr.checks === 'failing' ||
-        job.firstAttemptId
+        pr.checks === 'failing'
       )
         return false;
+      // Session resume gives even an unclaimed job a firstAttemptId.
+      // Keep genuine retries available so earlier author work can be recovered.
+      if (job.firstAttemptId) {
+        const family = this.store
+          .jobs(task.id)
+          .filter(
+            (prior) =>
+              prior.id !== job.id &&
+              (prior.id === job.firstAttemptId || prior.firstAttemptId === job.firstAttemptId),
+          );
+        if (!family.length || family.some((prior) => prior.firstStartedAt || prior.startedAt))
+          return false;
+      }
       this.store.transaction(() => {
         if (sameRevision(task.revision, pr)) task.pr = pr;
         delete task.ciRepairRevision;
@@ -1552,7 +1565,7 @@ export class Engine {
       ? `Resolve the local save for run ${task.fixSave.runId} before review.`
       : `Resume submission of saved fix ${task.pendingAuthorHead} before review.`;
   }
-  private queueMergeVerification(task: Task, pr: PullRequest) {
+  private async queueMergeVerification(task: Task, pr: PullRequest) {
     if (task.state !== 'needs_input' || this.store.busy(task.id))
       throw new AppError('task_busy', 'Choose an idle task that needs attention');
     if (
@@ -1569,6 +1582,7 @@ export class Engine {
         'merge_unconfirmed',
         'The provider must confirm the merge of this task head',
       );
+    pr = (await this.retireIncludedFix(task, pr)) ?? pr;
     if (task.pendingAuthorHead && task.pendingAuthorHead !== pr.head)
       throw new AppError(
         'unsubmitted_changes',
@@ -1679,6 +1693,7 @@ export class Engine {
   // whose commit is included in the live PR; keep the worktree and review intact.
   async retireIncludedFix(task: Task, pr: PullRequest) {
     const saved = task.pendingAuthorHead;
+    const merged = pr.state === 'merged' && !!pr.mergeCommit;
     if (
       !saved ||
       saved === pr.head ||
@@ -1690,7 +1705,7 @@ export class Engine {
       isTicket(task) ||
       !task.revision ||
       (task.revision.head !== saved && task.revision.head !== pr.head) ||
-      !sameOpenTarget(task.pr, pr)
+      !(merged ? samePullRequestTarget(task.pr, pr) : sameOpenTarget(task.pr, pr))
     )
       return;
     const receipt = this.store.db
@@ -1730,7 +1745,12 @@ export class Engine {
       provider = this.provider(ref);
     if ((await provider.targetAdvanced?.(ref, saved, pr.head)) !== true) return;
     const fresh = await provider.getPR(ref);
-    if (!sameOpenTarget(pr, fresh) || !sameRevision(pr, fresh)) return;
+    if (
+      merged
+        ? !sameMergedRevision(pr, fresh)
+        : !sameOpenTarget(pr, fresh) || !sameRevision(pr, fresh)
+    )
+      return;
     this.store.transaction(() => {
       delete task.pendingAuthorHead;
       this.store.saveTask(task);
@@ -1740,6 +1760,7 @@ export class Engine {
         receipt: Number(receipt.id),
       });
     });
+    return fresh;
   }
   async fixCanContinueOnAdvancedBase(task: Task, pr: PullRequest, resumeConflict = false) {
     const pinned = task.revision;
@@ -1993,6 +2014,48 @@ export class Engine {
       hadUnpublished ? staleNativeDraft : 'New revision is ready for review',
     );
   }
+  // The caller holds the task lock. Re-read PR metadata after the review evidence.
+  async recheckReviewedMerge(
+    task: Task,
+    observed: PullRequest,
+  ): Promise<{ pr: PullRequest } | { reason: string }> {
+    if (
+      observed.state !== 'merged' ||
+      !observed.mergeCommit ||
+      !sameRevision(task.revision, observed) ||
+      !samePullRequestTarget(task.pr, observed) ||
+      (task.pr?.state === 'merged' && task.pr.mergeCommit !== observed.mergeCommit)
+    )
+      return { reason: 'GitHub has not confirmed a merge of the reviewed revision and target' };
+    if (
+      task.fixSave ||
+      task.pendingFix ||
+      (task.pendingAuthorHead && task.pendingAuthorHead !== observed.head)
+    )
+      return { reason: 'The merged PR has not accounted for the saved worker changes' };
+    if (
+      !task.reviewFinished ||
+      task.snapshot?.status !== 'published' ||
+      task.snapshot.comments.length ||
+      !sameRevision(task.snapshot.revision, task.revision)
+    )
+      return { reason: 'Waiting for published review on the merged revision' };
+    const published =
+      task.review && (await this.provider(prRef(task)).getReview(prRef(task), task.review));
+    if (
+      published?.status !== 'published' ||
+      published.comments.length ||
+      !sameRevision(published.revision, task.revision)
+    )
+      return { reason: 'Waiting for published review on the merged revision' };
+    if (!(await this.completedReviewFindingsCurrent(task)))
+      return { reason: 'Published findings changed. Retry review before completing.' };
+    const pr = await this.provider(prRef(task)).getPR(prRef(task));
+    if (!sameMergedRevision(observed, pr))
+      return { reason: 'The merged revision or target changed during verification' };
+    return { pr };
+  }
+
   private async reconcileLocked(id: string, publication?: ReviewSnapshot): Promise<Task> {
     let task = this.store.getTask(id);
     if (task.fixSave) return task;
@@ -2000,10 +2063,10 @@ export class Engine {
     if (task.state === 'paused' || isTicket(task) || this.reviewWaitingForResources(task))
       return task;
     if (task.state === 'awaiting_publication' && task.partialReview) return task;
-    const provider = this.provider(prRef(task)),
-      pr = await provider.getPR(prRef(task));
+    const provider = this.provider(prRef(task));
+    let pr = await provider.getPR(prRef(task));
     task = this.store.getTask(id);
-    await this.retireIncludedFix(task, pr);
+    pr = (await this.retireIncludedFix(task, pr)) ?? pr;
     if (
       task.pendingFix ||
       (task.state === 'awaiting_push' &&
@@ -2014,28 +2077,15 @@ export class Engine {
       return task;
     }
     if (pr.state === 'merged') {
-      if (
-        task.state === 'awaiting_merge' &&
-        pr.mergeCommit &&
-        (!task.pendingAuthorHead || task.pendingAuthorHead === pr.head) &&
-        sameRevision(task.revision, pr) &&
-        samePullRequestTarget(task.pr, pr) &&
-        task.reviewFinished &&
-        task.snapshot?.status === 'published' &&
-        !task.snapshot.comments.length
-      ) {
-        const published = task.review && (await provider.getReview(prRef(task), task.review));
-        if (
-          published?.status === 'published' &&
-          !published.comments.length &&
-          sameRevision(published.revision, task.revision) &&
-          pr.checks === 'passing' &&
-          (await this.completedReviewFindingsCurrent(task))
-        ) {
-          task.pr = pr;
-          this.finishReviewedTask(task, 'Merged on GitHub');
-          return task;
+      if (task.state === 'awaiting_merge') {
+        const confirmed = await this.recheckReviewedMerge(task, pr);
+        if ('reason' in confirmed) this.state(task, 'needs_input', confirmed.reason);
+        else {
+          task.pr = confirmed.pr;
+          if (confirmed.pr.checks === 'passing') this.finishReviewedTask(task, 'Merged on GitHub');
+          else this.store.saveTask(task);
         }
+        return task;
       }
       if (
         task.state === 'complete' ||
@@ -2392,8 +2442,6 @@ export class Engine {
           checkingMerge ? 'published_review_unavailable' : 'feedback_unconfirmed',
           `Could not confirm the recorded findings in review ${handle.id}. Its last snapshot was preserved.`,
         );
-      if (native.status === 'published')
-        this.broker.rememberPublishedFindings(task, handle, native);
       return native;
     };
     const read = new Map<string, ReviewSnapshot>();
@@ -2531,17 +2579,30 @@ export class Engine {
 
   private async finish(task: Task) {
     const gate = completionGate(task);
-    if (gate) this.state(task, gate.state, gate.reason);
-    else if (
-      (await this.checkMergedFindings(task)) &&
-      (task.verifiedMerge || (await this.confirmCompletedReview(task)))
-    ) {
-      if (task.kind === 'plan') task.approvedAt = now();
-      this.finishReviewedTask(
-        task,
-        task.verifiedMerge ? 'daddy verified the merged result' : undefined,
-      );
+    if (gate) {
+      this.state(task, gate.state, gate.reason);
+      return;
     }
+    if (!(await this.checkMergedFindings(task))) return;
+    if (task.verifiedMerge) {
+      const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
+      if (!task.pr || !sameMergedRevision(task.pr, confirmed)) {
+        delete task.verifiedMerge;
+        this.state(task, 'needs_input', 'The merged revision changed during verification');
+        return;
+      }
+      task.pr = confirmed;
+      const updatedGate = completionGate(task);
+      if (updatedGate) {
+        this.state(task, updatedGate.state, updatedGate.reason);
+        return;
+      }
+    } else if (!(await this.confirmCompletedReview(task))) return;
+    if (task.kind === 'plan') task.approvedAt = now();
+    this.finishReviewedTask(
+      task,
+      task.verifiedMerge ? 'daddy verified the merged result' : undefined,
+    );
   }
   private async checkMergedFindings(task: Task) {
     const verified = task.verifiedMerge;

@@ -244,6 +244,8 @@ it.each([
   'restart with GitLab diff lag',
   'restart with reviewer moved during last read',
   'restart with reviewer edited during last read',
+  'restart with reviewer untracked file and default status',
+  'restart with reviewer untracked file and hidden status',
 ])(
   'recovers the exact Git save after %s and independently reviews the pushed object',
   async (scenario) => {
@@ -403,6 +405,7 @@ it.each([
       if (scenario.includes('reviewer')) {
         const getPR = restarted.provider.getPR.bind(restarted.provider);
         const tracked = scenario.includes('edited');
+        const untracked = scenario.includes('untracked file');
         let changedCopy: string | undefined;
         vi.spyOn(restarted.provider, 'getPR').mockImplementation(async (ref) => {
           const pr = await getPR(ref);
@@ -410,7 +413,12 @@ it.each([
           if (!changedCopy && path && store.getTask(task.id).state === 'reviewing') {
             changedCopy = path;
             if (tracked) writeFileSync(join(path, 'tracked'), 'unverified contents');
-            else await git(['checkout', '--detach', h1], path);
+            else if (untracked) {
+              if (scenario.includes('hidden')) {
+                await git(['config', 'status.showUntrackedFiles', 'no'], path);
+              }
+              writeFileSync(join(path, 'new-source.js'), 'unreviewed source');
+            } else await git(['checkout', '--detach', h1], path);
           }
           return pr;
         });
@@ -418,9 +426,13 @@ it.each([
         await vi.waitFor(() => expect(store.getTask(task.id).state).toBe('needs_input'));
         expect(runtime.run).not.toHaveBeenCalled();
         expect(send).toHaveBeenCalledOnce();
-        expect(await git(['rev-parse', 'HEAD'], changedCopy!)).toBe(tracked ? h2 : h1);
+        expect(await git(['rev-parse', 'HEAD'], changedCopy!)).toBe(tracked || untracked ? h2 : h1);
         if (tracked)
           expect(readFileSync(join(changedCopy!, 'tracked'), 'utf8')).toBe('unverified contents');
+        if (untracked)
+          expect(readFileSync(join(changedCopy!, 'new-source.js'), 'utf8')).toBe(
+            'unreviewed source',
+          );
         expect(store.getTask(task.id).reason).toContain('reviewer copy changed');
         return;
       }

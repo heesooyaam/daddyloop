@@ -21,6 +21,16 @@ export function sameOpenTarget(expected: PullRequest | undefined, current: PullR
   return current.state === 'open' && samePullRequestTarget(expected, current);
 }
 
+export function sameMergedRevision(expected: PullRequest, current: PullRequest) {
+  return (
+    expected.state === 'merged' &&
+    current.state === 'merged' &&
+    current.mergeCommit === expected.mergeCommit &&
+    samePullRequestTarget(expected, current) &&
+    sameRevision(expected, current)
+  );
+}
+
 export function hasReleasedReview(task: Task) {
   return (
     task.reviewFinished ||

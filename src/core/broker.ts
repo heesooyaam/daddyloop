@@ -644,8 +644,14 @@ export class Broker {
     return !!handle.marker && !!marker?.startsWith(`<!-- ${handle.marker}:comment:`);
   }
 
-  rememberPublishedFindings(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
-    if (!snapshot.comments.length) return;
+  private rememberPublishedFindings(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+    if (
+      snapshot.status !== 'published' ||
+      !snapshot.comments.length ||
+      !sameRevision(snapshot.revision, handle.revision) ||
+      this.hasUnmatchedReviewLink(task, snapshot, handle.id)
+    )
+      return;
     const known = new Set(this.recordedFindings(task, handle).known);
     const ids = snapshot.comments.map(({ id }) => id).filter((id) => !known.has(id));
     if (ids.length) this.store.event(task.id, 'review.findings_observed', { handle, ids });
@@ -769,6 +775,8 @@ export class Broker {
       publishedEvidence: true,
       knownCommentIds: known,
     });
+    // Keep positively attributed IDs even if other known findings are missing.
+    this.rememberPublishedFindings(task, handle, native);
     const ids = new Set(native.comments.map((comment) => comment.id));
     if (
       native.status !== 'published' ||
@@ -781,7 +789,6 @@ export class Broker {
         'feedback_unconfirmed',
         `Could not confirm the recorded findings in review ${handle.id}. Its last snapshot was preserved.`,
       );
-    this.rememberPublishedFindings(task, handle, native);
     return native;
   }
 
@@ -819,8 +826,11 @@ export class Broker {
     if (!handle) throw new AppError('review_missing', 'No native review to read');
     const ref = prRef(task);
     const provider = this.provider(ref);
-    if (!['gitlab', 'arcadia', 'github'].includes(ref.provider))
-      return provider.getReview(ref, handle);
+    if (!['gitlab', 'arcadia', 'github'].includes(ref.provider)) {
+      const native = await provider.getReview(ref, handle);
+      this.rememberPublishedFindings(task, handle, native);
+      return native;
+    }
 
     // A snapshot is evidence only for its own review and revision.
     const snapshots = [
@@ -832,9 +842,8 @@ export class Broker {
         sameRevision(snapshot.revision, handle.revision) &&
         (snapshot.status === 'draft' || snapshot.status === 'published'),
     );
-    const hasPublishedSnapshot =
-      confirmedPublishedIds.length > 0 ||
-      snapshots.some((snapshot) => snapshot.status === 'published');
+    const confirmedPublication = snapshots.some((snapshot) => snapshot.status === 'published');
+    const hasPublishedSnapshot = confirmedPublishedIds.length > 0 || confirmedPublication;
     const nativeIds = new Set(confirmedPublishedIds);
     const draftNotes = new Map<string, ReviewComment>();
     for (const snapshot of snapshots) {
@@ -847,6 +856,9 @@ export class Broker {
     const requestedIds =
       ref.provider === 'arcadia' ? [...nativeIds, ...draftNotes.keys()] : [...nativeIds];
     const native = await provider.getReview(ref, handle, { knownCommentIds: requestedIds });
+    // A prior publication identifies the review even when the response loses
+    // some findings. Before the first publication, still account for every draft note.
+    if (confirmedPublication) this.rememberPublishedFindings(task, handle, native);
     const hold = () => {
       throw new AppError(
         'feedback_unconfirmed',
@@ -898,6 +910,7 @@ export class Broker {
       if (candidates.length !== 1 || matched.has(candidates[0].id)) hold();
       matched.add(candidates[0].id);
     }
+    if (!confirmedPublication) this.rememberPublishedFindings(task, handle, native);
     return native;
   }
 

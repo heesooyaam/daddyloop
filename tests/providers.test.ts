@@ -1,10 +1,11 @@
+import { pauseSessionWork, restoreSessionWork } from '../src/core/session-pause.js';
 import { backup } from 'node:sqlite';
 import { Engine } from '../src/core/engine.js';
 import { ArcadiaProvider } from '../src/providers/arcadia.js';
 import { ArcBridge } from '../src/integrations/arcadia.js';
 import { DemoRuntime } from '../src/runtime/demo.js';
 import { Worker } from '../src/runtime/worker.js';
-import { prRef } from '../src/core/types.js';
+import { now, prRef, type ReviewGroup } from '../src/core/types.js';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -826,6 +827,7 @@ async function publicationFixture(provider: string) {
     edited: false,
     editOnly: undefined as number | undefined,
     omitted: -1,
+    discovered: false,
     omitOnce: false,
     remapArc: false,
     sends: 0,
@@ -894,7 +896,9 @@ async function publicationFixture(provider: string) {
         ]
       : [];
   const readNotes = (indices: number[]) => {
-    const result = indices.filter((index) => index !== nativeState.omitted).map(note);
+    const result = indices
+      .filter((index) => index !== nativeState.omitted && (index !== 3 || nativeState.discovered))
+      .map(note);
     if (nativeState.omitOnce && indices.includes(nativeState.omitted)) nativeState.omitted = -1;
     return result;
   };
@@ -906,7 +910,7 @@ async function publicationFixture(provider: string) {
         return {};
       }
       expect(method).toBe('GET');
-      if (path.includes('/reviews/10/comments')) return readNotes([1, 2]);
+      if (path.includes('/reviews/10/comments')) return readNotes([1, 2, 3]);
       expect(path).toMatch(/\/reviews\/10$/);
       return {
         id: 10,
@@ -924,7 +928,7 @@ async function publicationFixture(provider: string) {
     expect(method).toBe('GET');
     if (path.includes('draft_notes') && nativeState.published) return draftNotes();
     if (!path.includes('draft_notes') && !nativeState.published) return [];
-    return readNotes([0, 1, 2]);
+    return readNotes([0, 1, 2, 3]);
   });
   const bridge = new ArcBridge();
   vi.spyOn(bridge, 'api').mockImplementation(async <T>(args: string[]) => {
@@ -938,7 +942,7 @@ async function publicationFixture(provider: string) {
     expect(args[1]).toBe('comments');
     return (
       args[0] === 'pr'
-        ? [...readNotes([0, 1]), ...draftNotes()]
+        ? [...readNotes([0, 1, 3]), ...draftNotes()]
         : args.includes('8')
           ? []
           : readNotes([2])
@@ -1291,6 +1295,7 @@ it.each(
         'reviewer only omitted',
         'report evidence',
         'report interrupted',
+        'report incomplete list',
         'PR snapshot',
         'PR count',
         'PR snapshot edited',
@@ -1310,7 +1315,8 @@ it.each(
   'requires all known findings from a legacy publication during $entry (provider=$provider, evidence=$evidence)',
   async ({ entry, evidence, provider }) => {
     const reviewerOnly = evidence.startsWith('reviewer only');
-    const interruptReport = evidence === 'report interrupted';
+    const incompleteReport = evidence === 'report incomplete list';
+    const interruptReport = evidence === 'report interrupted' || incompleteReport;
     const atReport = evidence === 'report evidence' || interruptReport;
     const journalMarker = evidence.startsWith('PR journal marker');
     const reviewerEvidence = evidence === 'reviewer evidence' || reviewerOnly || atReport;
@@ -1389,7 +1395,9 @@ it.each(
           ? listed.filter((id) => !omit || id !== missingId)
           : handle.id === '20'
             ? added
-              ? [21, 22]
+              ? incompleteReport && acceptingReport
+                ? [22]
+                : [21, 22]
               : [21]
             : [];
       return ids
@@ -1596,7 +1604,7 @@ it.each(
     const pendingOldReview = new Promise<void>((resolve) => {
       finishOldReview = resolve;
     });
-    if (interruptReport)
+    if (interruptReport && !incompleteReport)
       vi.mocked(f.provider.getReview).mockImplementation(async (...args) => {
         if (acceptingReport && args[1].id === old.id) {
           readingOldReview = true;
@@ -1649,8 +1657,13 @@ it.each(
     try {
       if (interruptReport) {
         await queue(false);
-        await worker.tick();
-        await vi.waitFor(() => expect(readingOldReview).toBe(true));
+        if (incompleteReport) {
+          await runQueued();
+          expect(store.getTask(task.id).state).toBe('needs_input');
+        } else {
+          await worker.tick();
+          await vi.waitFor(() => expect(readingOldReview).toBe(true));
+        }
         backupDir = mkdtempSync(join(tmpdir(), 'daddyloop-read-interrupted-'));
         const path = join(backupDir, 'state.sqlite');
         await backup(store.db, path);
@@ -1982,6 +1995,19 @@ it.each(
           phase,
         })),
       ),
+    )
+    .concat(
+      ['github', 'gitlab', 'arcadia'].flatMap((provider) =>
+        [
+          'passing',
+          'pending',
+          'missing',
+          'unchanged',
+          ...(provider === 'github'
+            ? ['advance passing', 'advance pending', 'advance missing', 'advance']
+            : []),
+        ].map((change) => ({ provider, ci: true, change, phase: 'session resume' })),
+      ),
     ),
 )(
   'checks the $provider PR destination before preparing a repair (ci=$ci, change=$change, phase=$phase)',
@@ -2009,6 +2035,29 @@ it.each(
         });
         await engine.reconcile(task.id);
         await engine.review(task.id);
+      }
+      if (phase === 'session resume') {
+        const current = store.getTask(task.id);
+        const first = store.activeJobs(task.id)[0];
+        const group: ReviewGroup = {
+          id: task.id,
+          title: 'CI session',
+          requirements: '',
+          rootTaskId: task.id,
+          daddy: { engine: 'codex' },
+          generation: 1,
+          createdAt: now(),
+          updatedAt: now(),
+        };
+        current.groupId = group.id;
+        store.saveGroup(group);
+        store.saveTask(current);
+        store.transaction(() => pauseSessionWork(store, group, [current]));
+        group.generation++;
+        store.saveGroup(group);
+        store.transaction(() => restoreSessionWork(store, group));
+        expect(first.startedAt).toBeUndefined();
+        expect(store.activeJobs(task.id)[0]?.firstAttemptId).toBe(first.id);
       }
       const queued = store.getTask(task.id);
       expect(queued.state).toBe('fixing');
@@ -2040,7 +2089,7 @@ it.each(
             return true;
           }),
         });
-      let changed = phase === 'initial';
+      let changed = phase === 'initial' || phase === 'session resume';
       if (phase === 'prepare')
         vi.mocked(f.workspaces.prepare).mockImplementation(async () => {
           changed = true;
@@ -2228,6 +2277,153 @@ it.each(['initial', 'prepare', 'findings'] as const)(
       expect(store.getTask(task.id).review?.id).toBe(task.review!.id);
       await worker.tick();
       await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    } finally {
+      await worker.stop();
+      store.close();
+    }
+  },
+);
+
+it.each(
+  ['github', 'gitlab', 'arcadia'].flatMap((provider) =>
+    [false, true].flatMap((manual) => [false, true].map((ci) => ({ provider, manual, ci }))),
+  ),
+)(
+  'retains the $provider finding first seen by read_review (manual=$manual, ci=$ci)',
+  async ({ provider, manual, ci }) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine, nativeState } = f;
+    const h2 = 'e'.repeat(40);
+    const ids = provider === 'arcadia' ? ['pr:11', 'diff:12', 'pr:13'] : ['11', '12', '13'];
+    const toolRejected = vi.fn();
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      if (input.job.kind === 'fix') {
+        nativeState.discovered = true;
+        const snapshot = await input.onTool('read_review', {});
+        expect(snapshot).toMatchObject({
+          comments: expect.arrayContaining(ids.map((id) => expect.objectContaining({ id }))),
+        });
+        nativeState.discovered = false;
+        await Promise.resolve(input.onTool('read_review', {})).catch(toolRejected);
+        return {
+          status: 'needs_input' as const,
+          summary: 'Author stopped',
+          checkedHead: input.task.revision!.head,
+        };
+      }
+      const seen = Object.values(input.job.reviewFindingIds ?? {}).flat();
+      return {
+        status: 'completed' as const,
+        summary: 'Verified published findings',
+        checkedHead: input.task.revision!.head,
+        verifiedCommentIds: seen,
+      };
+    });
+    const worker = f.worker(run);
+    try {
+      if (manual) {
+        f.markPublished();
+        await engine.reconcile(task.id);
+      } else await engine.publish(task.id);
+      if (ci) {
+        const job = store.claim()!;
+        await engine.completeJob(job, f.result(), async () => h2);
+        store.saveJob({ ...job, status: 'completed' });
+        store.setSetting('demo-pr:1', {
+          ...task.pr,
+          head: h2,
+          checks: 'failing',
+          ...(provider === 'arcadia' && { revisionId: '8', diffHead: h2 }),
+        });
+        await engine.reconcile(task.id);
+        await engine.review(task.id);
+      }
+      await worker.tick();
+      await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+      const current = store.getTask(task.id);
+      expect(current.reason).toBe('Author stopped');
+      expect(toolRejected).toHaveBeenCalledOnce();
+      store.setSetting('demo-pr:1', {
+        ...current.pr,
+        state: 'merged',
+        mergeCommit: 'merge',
+        checks: 'passing',
+      });
+      await engine.action(task.id, 'verify-merge');
+      await worker.tick();
+      await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(store.getTask(task.id).state).toBe('needs_input');
+      nativeState.discovered = true;
+      await engine.action(task.id, 'verify-merge');
+      await worker.tick();
+      await vi.waitFor(() => expect(store.getTask(task.id).state).toBe('complete'));
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(Object.values(run.mock.calls[1][0].job.reviewFindingIds ?? {}).flat()).toEqual(
+        expect.arrayContaining(ids),
+      );
+    } finally {
+      await worker.stop();
+      store.close();
+    }
+  },
+);
+
+it.each(
+  ['github', 'gitlab', 'arcadia'].flatMap((provider) =>
+    [false, true].map((pending) => ({ provider, pending })),
+  ),
+)(
+  'rechecks the merged $provider PR after reading findings (pending=$pending)',
+  async ({ provider, pending }) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine } = f;
+    const ids = f.expected.map(({ id }) => id);
+    const merged = {
+      ...task.pr!,
+      state: 'merged',
+      mergeCommit: 'merged',
+      checks: 'passing',
+    } as const;
+    let acceptingReport = false;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      acceptingReport = true;
+      return {
+        status: 'completed' as const,
+        summary: 'Verified merged findings',
+        checkedHead: input.task.revision!.head,
+        verifiedCommentIds: ids,
+      };
+    });
+    const worker = f.worker(run);
+    try {
+      await engine.publish(task.id);
+      const queued = store.claim()!;
+      store.saveJob({ ...queued, status: 'cancelled' });
+      const current = store.getTask(task.id);
+      current.state = 'needs_input';
+      store.saveTask(current);
+      store.setSetting('demo-pr:1', merged);
+      vi.mocked((f.provider as ReviewProvider).getReview).mockImplementation(async (...args) => {
+        const snapshot = await f.native.getReview(...args);
+        if (acceptingReport && pending)
+          store.setSetting('demo-pr:1', { ...merged, checks: 'pending' });
+        return snapshot;
+      });
+      await engine.action(task.id, 'verify-merge');
+      await worker.tick();
+      await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+      expect(run).toHaveBeenCalledOnce();
+      expect(store.getTask(task.id)).toMatchObject({
+        state: pending ? 'awaiting_checks' : 'complete',
+        pr: { mergeCommit: 'merged', checks: pending ? 'pending' : 'passing' },
+      });
+      if (pending) {
+        acceptingReport = false;
+        store.setSetting('demo-pr:1', merged);
+        await engine.reconcile(task.id);
+        expect(store.getTask(task.id).state).toBe('complete');
+      }
     } finally {
       await worker.stop();
       store.close();
