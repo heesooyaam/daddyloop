@@ -4,25 +4,32 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const mode = process.argv[2] ?? 'happy';
+const sharedAbort = mode.startsWith('shared-usage-abort');
+const resumedUsage = mode.startsWith('resumed-usage-');
+const reviewCompaction = mode.startsWith('compact-usage-') || mode === 'compact-success';
 const threadId = 'thread-fixture',
-  turnId = mode === 'shared-usage-abort' ? 'turn-second' : 'turn-fixture';
-const usage = (id, count, last = 1, thread = threadId) => {
-  const counts = (n) => ({
-    inputTokens: 100 * n,
-    cachedInputTokens: 25 * n,
-    outputTokens: 30 * n,
-    reasoningOutputTokens: 5 * n,
-    totalTokens: 131 * n,
-  });
+  turnId = sharedAbort || resumedUsage ? 'turn-second' : 'turn-fixture';
+const counts = (n, totalTokens = 131 * n) => ({
+  inputTokens: 100 * n,
+  cachedInputTokens: 25 * n,
+  outputTokens: 30 * n,
+  reasoningOutputTokens: 5 * n,
+  totalTokens,
+});
+const sendUsage = (id, tokenUsage, thread = threadId) => {
   send({
     method: 'thread/tokenUsage/updated',
     params: {
       threadId: thread,
       turnId: id,
-      tokenUsage: { total: counts(count), last: counts(last) },
+      tokenUsage,
     },
   });
 };
+const usage = (id, count, last = 1, thread = threadId) =>
+  sendUsage(id, { total: counts(count), last: counts(last) }, thread);
+const fullWindow = (id) =>
+  sendUsage(id, { modelContextWindow: 8192, total: counts(0, 8192), last: counts(0, 8192) });
 let result;
 let compacted = false;
 let historyConfig;
@@ -38,7 +45,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (m.method === 'thread/start' || m.method === 'thread/resume') {
     historyConfig = m.params.config?.mcp_servers?.daddyloop_history;
     send({ id: m.id, result: { thread: { id: threadId } } });
-    if (m.method === 'thread/resume' && mode === 'shared-usage-abort') usage('turn-fixture', 2);
+    if (m.method === 'thread/resume' && (sharedAbort || resumedUsage)) {
+      if (mode === 'shared-usage-abort-stale') usage('turn-fixture', 1);
+      usage('turn-fixture', 2);
+    }
   }
   if (m.method === 'thread/inject_items')
     send(
@@ -64,12 +74,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         method: 'item/completed',
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
-      if (mode === 'compact-success') usage(id, 5);
+      if (mode.startsWith('compact-usage-window')) fullWindow(id);
+      else if (reviewCompaction) usage(id, 5);
+      if (mode === 'compact-usage-stale') usage(id, 4);
       send({ method: 'turn/completed', params: { threadId, turn: { id, status } } });
     }, 40);
   }
   if (m.method === 'turn/start') {
-    if (mode === 'shared-usage-abort') {
+    if (sharedAbort) {
       usage(turnId, 2); // An unchanged counter can be emitted for the new turn.
       usage(turnId, 3);
       send({ id: m.id, result: { turn: { id: turnId } } });
@@ -77,6 +89,21 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       usage(turnId, 9, 1, 'another-thread');
       usage(turnId, 3);
       setTimeout(() => usage(turnId, 5), 25);
+      return;
+    }
+    if (mode.startsWith('early-usage-')) {
+      usage(turnId, 1);
+      usage(turnId, 2);
+      if (mode === 'early-usage-finished')
+        send({
+          method: 'turn/completed',
+          params: { threadId, turn: { id: turnId, status: 'completed' } },
+        });
+      send(
+        mode === 'early-usage-rejected'
+          ? { id: m.id, error: { code: -32602, message: 'Fixture rejected turn/start' } }
+          : { id: m.id, result: { turn: { id: turnId } } },
+      );
       return;
     }
     if (mode === 'reject-turn') {
@@ -95,19 +122,9 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       (!compacted || mode === 'compact-overflows-again')
     ) {
       send({ id: m.id, result: { turn: { id: turnId } } });
-      if (mode === 'compact-success') {
-        usage(turnId, 1);
-        send({
-          method: 'thread/tokenUsage/updated',
-          params: {
-            threadId,
-            turnId,
-            tokenUsage: {
-              modelContextWindow: 8192,
-              total: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 8192 },
-            },
-          },
-        });
+      if (reviewCompaction) {
+        if (mode !== 'compact-usage-only-second') usage(turnId, 1);
+        fullWindow(turnId);
       }
       send({
         method: 'turn/completed',
@@ -181,8 +198,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       });
     } else {
       // Notifications may be delivered before the turn/start response.
-      const id = mode === 'compact-success' ? 'turn-after-compact' : turnId;
-      if (mode === 'compact-success') usage(id, 6);
+      const id = reviewCompaction ? 'turn-after-compact' : turnId;
+      if (mode.startsWith('compact-usage-window')) {
+        if (mode.endsWith('-repeat')) fullWindow(id);
+        sendUsage(id, { modelContextWindow: 8192, total: counts(1, 8323), last: counts(1) });
+      } else if (reviewCompaction && mode !== 'compact-usage-only-first') usage(id, 6);
       complete(id);
       send({ id: m.id, result: { turn: { id } } });
     }
@@ -198,6 +218,8 @@ function complete(id = turnId) {
     for (const count of [1, 2, 1, 2]) usage(turnId, count);
   }
   if (mode === 'zero-usage') usage(turnId, 0, 0);
+  if (mode === 'resumed-usage-zero') usage(turnId, 2, 0);
+  if (mode === 'resumed-usage-echo') usage(turnId, 2);
   if (mode === 'usage-without-baseline') {
     for (const count of [7, 7, 8]) usage(turnId, count);
   }

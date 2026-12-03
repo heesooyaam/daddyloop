@@ -5,6 +5,8 @@ import { backup, DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
 import { Store } from '../src/core/store.js';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
+import { codexModule } from '../src/modules/agents/codex/index.js';
+import { AgentRegistry } from '../src/modules/agents/registry.js';
 import { Worker } from '../src/runtime/worker.js';
 import { Workspaces } from '../src/runtime/workspaces.js';
 import { fixture } from './helpers.js';
@@ -26,97 +28,103 @@ const runtime = (mode: string) =>
     timeoutMs: 12000,
   });
 
-it('keeps cancelled usage by run in a database copy when a shared reviewer switches tasks', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-review-usage-'));
-  const path = join(dir, 'daddyloop.sqlite');
-  const legacy = new Store(path);
-  // Simulate a schema 7 database created before usage collection.
-  legacy.db.exec('DROP TABLE IF EXISTS run_turn_usage');
-  legacy.close();
-  const f = await fixture({}, new Store(path));
-  const group = {
-    id: 'shared',
-    rootTaskId: f.task.id,
-    title: 'Shared reviewer',
-    requirements: '',
-    daddy: f.engine.effectiveAgents(f.task).daddy,
-    generation: 1,
-    createdAt: f.task.createdAt,
-    updatedAt: f.task.updatedAt,
-  };
-  f.store.saveGroup(group);
-  f.store.saveTask({ ...f.task, groupId: group.id });
-  const a = runtime('shared-usage-complete');
-  const b = runtime('shared-usage-abort');
-  const agent = {
-    run: vi.fn<typeof a.run>((input) => (input.task.id === f.task.id ? a : b).run(input)),
-  };
-  const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
-  try {
-    await worker.tick();
-    const first = f.store.jobs(f.task.id)[0];
-    await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
-    expect(f.store.db.prepare(query).get(first.id)).toMatchObject({
-      turn_id: 'turn-fixture',
-      input_tokens: 200,
-      cached_input_tokens: 50,
-      output_tokens: 60,
-      total_tokens: 262,
-      coverage: 'complete',
-    });
-    const child = await f.engine.create({
-      ...f.task,
-      ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
-      groupId: group.id,
-    });
-    await worker.tick();
-    const second = f.store.jobs(child.id)[0];
-    await vi.waitFor(() => {
-      expect(f.store.db.prepare(query).get(second.id)).toMatchObject({
-        status: 'running',
-        input_tokens: 300,
-        coverage: 'partial',
-      });
-    });
-    expect(agent.run.mock.calls.at(-1)?.[0].task.reviewerThreadId).toBe('thread-fixture');
-    await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
-    await worker.stop();
-    const copyPath = join(dir, 'copy.sqlite');
-    await backup(f.store.db, copyPath);
-    const copy = new DatabaseSync(copyPath, { readOnly: true });
+const registry = (store: Store, runtime: CodexRuntime) =>
+  new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
+
+it.each(['shared-usage-abort', 'shared-usage-abort-stale'])(
+  'keeps cancelled usage by run in a database copy when a shared reviewer switches tasks (%s)',
+  async (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-review-usage-'));
+    const path = join(dir, 'daddyloop.sqlite');
+    const legacy = new Store(path);
+    // Simulate a schema 7 database created before usage collection.
+    legacy.db.exec('DROP TABLE IF EXISTS run_turn_usage');
+    legacy.close();
+    const f = await fixture({}, new Store(path));
+    const group = {
+      id: 'shared',
+      rootTaskId: f.task.id,
+      title: 'Shared reviewer',
+      requirements: '',
+      daddy: f.engine.effectiveAgents(f.task).daddy,
+      generation: 1,
+      createdAt: f.task.createdAt,
+      updatedAt: f.task.updatedAt,
+    };
+    f.store.saveGroup(group);
+    f.store.saveTask({ ...f.task, groupId: group.id });
+    const a = runtime('shared-usage-complete');
+    const b = runtime(mode);
+    const runA = a.run.bind(a);
+    const run = vi
+      .spyOn(a, 'run')
+      .mockImplementation((input) => (input.task.id === f.task.id ? runA(input) : b.run(input)));
+    const agent = registry(f.store, a);
+    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
     try {
-      expect(copy.prepare(query).all(second.id)).toEqual([
-        {
-          id: second.id,
-          status: 'cancelled',
-          turn_id: 'turn-second',
-          input_tokens: 300,
-          cached_input_tokens: 75,
-          output_tokens: 90,
-          total_tokens: 393,
-          coverage: 'partial',
-        },
-      ]);
-      expect(copy.prepare(query).get(first.id)).toMatchObject({ total_tokens: 262 });
+      await worker.tick();
+      const first = f.store.jobs(f.task.id)[0];
+      await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+      expect(f.store.db.prepare(query).get(first.id)).toMatchObject({
+        turn_id: 'turn-fixture',
+        input_tokens: 200,
+        cached_input_tokens: 50,
+        output_tokens: 60,
+        total_tokens: 262,
+        coverage: 'complete',
+      });
+      const child = await f.engine.create({
+        ...f.task,
+        ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
+        groupId: group.id,
+      });
+      await worker.tick();
+      const second = f.store.jobs(child.id)[0];
+      await vi.waitFor(() => {
+        const row = f.store.db.prepare(query).get(second.id);
+        expect(row).toMatchObject({ status: 'running', coverage: 'partial' });
+        expect(row?.input_tokens).toBeGreaterThanOrEqual(300);
+      });
+      expect(run.mock.calls.at(-1)?.[0].task.reviewerThreadId).toBe('thread-fixture');
+      await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
+      await worker.stop();
+      const copyPath = join(dir, 'copy.sqlite');
+      await backup(f.store.db, copyPath);
+      const copy = new DatabaseSync(copyPath, { readOnly: true });
+      try {
+        expect(copy.prepare(query).all(second.id)).toEqual([
+          {
+            id: second.id,
+            status: 'cancelled',
+            turn_id: 'turn-second',
+            input_tokens: 300,
+            cached_input_tokens: 75,
+            output_tokens: 90,
+            total_tokens: 393,
+            coverage: 'partial',
+          },
+        ]);
+        expect(copy.prepare(query).get(first.id)).toMatchObject({ total_tokens: 262 });
+      } finally {
+        copy.close();
+      }
     } finally {
-      copy.close();
+      await worker.stop();
+      f.store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    await worker.stop();
-    f.store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  },
+);
 
 it.each([
   ['happy', null, 'unknown', undefined],
   ['zero-usage', 0, 'complete', undefined],
-  ['usage-without-baseline', 131, 'partial', 'thread-fixture'],
+  ['usage-without-baseline', 131, 'partial', 'codex:thread-fixture'],
 ] as const)(
   'reports only attributable usage (%s)',
   async (mode, total, coverage, reviewerThreadId) => {
     const f = await fixture({ reviewerThreadId });
-    const agent = runtime(mode);
+    const agent = registry(f.store, runtime(mode));
     const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
     try {
       await worker.tick();
@@ -133,9 +141,59 @@ it.each([
   },
 );
 
-it('keeps both review turns under one run across compaction', async () => {
+const measured = {
+  input_tokens: 100,
+  cached_input_tokens: 25,
+  output_tokens: 30,
+  total_tokens: 131,
+};
+const unknown = {
+  input_tokens: null,
+  cached_input_tokens: null,
+  output_tokens: null,
+  total_tokens: null,
+  coverage: 'unknown',
+};
+
+it.each(['zero', 'silent', 'echo'])(
+  'distinguishes resumed usage from silence and replay (%s)',
+  async (mode) => {
+    const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' });
+    const agent = registry(f.store, runtime('resumed-usage-' + mode));
+    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+    try {
+      await worker.tick();
+      const job = f.store.jobs(f.task.id)[0];
+      await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+      expect(f.store.db.prepare(query).get(job.id)).toMatchObject({
+        ...(mode === 'zero'
+          ? {
+              input_tokens: 0,
+              cached_input_tokens: 0,
+              output_tokens: 0,
+              total_tokens: 0,
+              coverage: 'complete',
+            }
+          : unknown),
+        turn_id: 'turn-second',
+      });
+    } finally {
+      await worker.stop();
+      f.store.close();
+    }
+  },
+);
+
+it.each([
+  'compact-success',
+  'compact-usage-stale',
+  'compact-usage-window',
+  'compact-usage-window-repeat',
+  'compact-usage-only-first',
+  'compact-usage-only-second',
+])('keeps both review turns under one run across compaction (%s)', async (mode) => {
   const f = await fixture();
-  const agent = runtime('compact-success');
+  const agent = registry(f.store, runtime(mode));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
     await worker.tick();
@@ -144,13 +202,115 @@ it('keeps both review turns under one run across compaction', async () => {
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
-        total_tokens: 131,
-        coverage: 'complete',
+        ...(mode === 'compact-usage-only-first' ? unknown : { ...measured, coverage: 'complete' }),
       }),
-      expect.objectContaining({ turn_id: 'turn-fixture', total_tokens: 131, coverage: 'partial' }),
+      expect.objectContaining({
+        turn_id: 'turn-fixture',
+        ...(mode === 'compact-usage-only-second' ? unknown : { ...measured, coverage: 'partial' }),
+      }),
     ]);
   } finally {
     await worker.stop();
     f.store.close();
+  }
+});
+
+it.each(['confirmed', 'finished', 'rejected'])(
+  'persists early usage only with an accepted turn (%s)',
+  async (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-early-usage-'));
+    const path = join(dir, 'daddyloop.sqlite');
+    const f = await fixture({}, new Store(path));
+    const event = f.store.event.bind(f.store);
+    const interrupted = vi.spyOn(f.store, 'event').mockImplementation((id, type, data, runId) => {
+      if (type === 'session.attached' && (data as { turnId?: string }).turnId) {
+        expect(f.store.jobs(id)[0].turnId).toBe('turn-fixture');
+        throw new Error('Interrupted before writing session.attached');
+      }
+      return event(id, type, data, runId);
+    });
+    const agent = registry(f.store, runtime('early-usage-' + mode));
+    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+    try {
+      await worker.tick();
+      const job = f.store.jobs(f.task.id)[0];
+      await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('failed'));
+      expect(f.store.jobs(f.task.id)[0].error).toContain(
+        mode === 'rejected'
+          ? 'Fixture rejected turn/start'
+          : 'Interrupted before writing session.attached',
+      );
+      const reopened = new DatabaseSync(path, { readOnly: true });
+      try {
+        expect(reopened.prepare(query).get(job.id)).toMatchObject(
+          mode !== 'rejected'
+            ? {
+                turn_id: 'turn-fixture',
+                input_tokens: 200,
+                cached_input_tokens: 50,
+                output_tokens: 60,
+                total_tokens: 262,
+                coverage: mode === 'finished' ? 'complete' : 'partial',
+              }
+            : { ...unknown, turn_id: null },
+        );
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      interrupted.mockRestore();
+      await worker.stop();
+      f.store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it('preserves measured rows when opening a schema 7 database with a measured-only usage table', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-measured-only-'));
+  const path = join(dir, 'daddyloop.sqlite');
+  try {
+    const legacy = new Store(path);
+    const f = await fixture({}, legacy);
+    let id: string;
+    try {
+      await f.engine.review(f.task.id);
+      id = legacy.claim()!.id;
+      legacy.db.exec(`
+        DROP TABLE run_turn_usage;
+        CREATE TABLE run_turn_usage (
+          run_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          thread_id TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          input_tokens INTEGER NOT NULL,
+          cached_input_tokens INTEGER NOT NULL,
+          output_tokens INTEGER NOT NULL,
+          total_tokens INTEGER NOT NULL,
+          coverage TEXT NOT NULL CHECK(coverage IN ('partial','complete')),
+          PRIMARY KEY(run_id,thread_id,turn_id)
+        );
+      `);
+      legacy.db
+        .prepare('INSERT INTO run_turn_usage VALUES(?,?,?,?,?,?,?,?)')
+        .run(id, 'thread-fixture', 'first', 100, 25, 30, 131, 'partial');
+    } finally {
+      legacy.close();
+    }
+    const reopened = new Store(path);
+    try {
+      reopened.saveTurnUsage(id, {
+        threadId: 'thread-fixture',
+        turnId: 'second',
+        coverage: 'unknown',
+      });
+      expect(reopened.db.prepare(query).all(id)).toEqual([
+        expect.objectContaining({ ...measured, turn_id: 'first', coverage: 'partial' }),
+        expect.objectContaining({ ...unknown, turn_id: 'second' }),
+      ]);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

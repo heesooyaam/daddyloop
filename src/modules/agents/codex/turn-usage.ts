@@ -8,8 +8,13 @@ const counts = z.object({
   outputTokens: count,
   totalTokens: count,
 });
+const lastCounts = counts.extend({
+  reasoningOutputTokens: count.optional(),
+  cacheWriteInputTokens: count.optional(),
+});
 const usage = z.object({
   total: counts,
+  last: z.unknown(),
   modelContextWindow: count.nullish(),
 });
 type Counts = z.infer<typeof counts>;
@@ -20,6 +25,7 @@ export function parseUsage(value: unknown) {
   const parsed = usage.safeParse(value);
   if (!parsed.success) return;
   const { total, modelContextWindow } = parsed.data;
+  const last = lastCounts.safeParse(parsed.data.last);
   // Codex fills the context window counter after an overflow, clearing the breakdown.
   // This changes the origin of the cumulative series.
   const contextFull =
@@ -28,17 +34,41 @@ export function parseUsage(value: unknown) {
     total.inputTokens === 0 &&
     total.cachedInputTokens === 0 &&
     total.outputTokens === 0;
-  return { total, contextFull };
+  return {
+    total,
+    contextFull,
+    lastIsZero: last.success && Object.values(last.data).every((count) => count === 0),
+  };
 }
 
 export type UsageSnapshot = NonNullable<ReturnType<typeof parseUsage>>;
+
+const sameCounts = (a: Counts, b: Counts) =>
+  a.totalTokens === b.totalTokens &&
+  a.inputTokens === b.inputTokens &&
+  a.cachedInputTokens === b.cachedInputTokens &&
+  a.outputTokens === b.outputTokens;
+
+const countsRegressed = (received: Counts, previous: Counts) =>
+  received.totalTokens < previous.totalTokens ||
+  received.inputTokens < previous.inputTokens ||
+  received.cachedInputTokens < previous.cachedInputTokens ||
+  received.outputTokens < previous.outputTokens;
+
+export function mostAdvancedUsage(previous: UsageSnapshot | undefined, received: UsageSnapshot) {
+  // Both sources describe a cumulative total at the start of the work turn.
+  // Delivery order can differ from the order in which the counter advanced.
+  if (!previous) return received;
+  if (received.contextFull || previous.contextFull)
+    return received.total.totalTokens >= previous.total.totalTokens ? received : previous;
+  return countsRegressed(received.total, previous.total) ? previous : received;
+}
 
 export function trackUsage(
   threadId: string,
   turnId: string,
   startingUsage: UsageSnapshot | undefined,
   fresh: boolean,
-  publish: (usage: TurnUsage) => void,
 ) {
   let baseline = fresh ? zero : startingUsage?.total;
   const coveredFromStart = baseline !== undefined;
@@ -46,10 +76,11 @@ export function trackUsage(
   let snapshot: TurnUsage | undefined;
   let closed = false;
   return {
-    observe({ total, contextFull }: UsageSnapshot) {
+    observe({ total, contextFull, lastIsZero }: UsageSnapshot): TurnUsage | undefined {
       if (closed) return;
       if (contextFull) {
-        closed = true;
+        // A subsequent turn may re-emit the full-window total that it inherited.
+        if (!startingUsage?.contextFull || !sameCounts(total, startingUsage.total)) closed = true;
         return;
       }
       if (!baseline || !latest) {
@@ -58,21 +89,11 @@ export function trackUsage(
         baseline = latest = total;
         return;
       }
-      if (
-        total.totalTokens < latest.totalTokens ||
-        total.inputTokens < latest.inputTokens ||
-        total.cachedInputTokens < latest.cachedInputTokens ||
-        total.outputTokens < latest.outputTokens
-      )
-        return;
-      if (
-        !(fresh && !snapshot) &&
-        total.totalTokens === latest.totalTokens &&
-        total.inputTokens === latest.inputTokens &&
-        total.cachedInputTokens === latest.cachedInputTokens &&
-        total.outputTokens === latest.outputTokens
-      )
-        return;
+      if (countsRegressed(total, latest)) return;
+      if (sameCounts(total, latest)) {
+        const measuredZero = lastIsZero && startingUsage && !startingUsage.lastIsZero;
+        if (snapshot || !(fresh || measuredZero)) return;
+      }
       latest = total;
       snapshot = {
         threadId,
@@ -83,12 +104,15 @@ export function trackUsage(
         totalTokens: total.totalTokens - baseline.totalTokens,
         coverage: 'partial',
       };
-      publish(snapshot);
+      return snapshot;
     },
-    finish(completed: boolean) {
-      if (!closed && completed && coveredFromStart && snapshot)
-        publish({ ...snapshot, coverage: 'complete' });
+    finish(completed: boolean): TurnUsage | undefined {
+      const final =
+        !closed && completed && coveredFromStart && snapshot
+          ? { ...snapshot, coverage: 'complete' as const }
+          : undefined;
       closed = true;
+      return final;
     },
   };
 }
