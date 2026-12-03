@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { dynamicTools } from '../src/core/broker.js';
 import { Engine } from '../src/core/engine.js';
+import { InstructionPresets } from '../src/core/instruction-presets.js';
 import { reviewDecisionTool } from '../src/core/review-decisions.js';
 import { Store } from '../src/core/store.js';
 import { codexInputLimit, taskSession } from '../src/runtime/agent.js';
@@ -13,55 +14,158 @@ import { buildContext } from '../src/runtime/context.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { fixture } from './helpers.js';
 import { daddyFixture } from './daddy-fixture.js';
+import { dequeueThroughBoundary } from './fixtures/restart-order.js';
 
-it('hands off the ordering evidence only for the confirmed correction after reopening the store', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-correction-report-'));
-  const path = join(dir, 'state.sqlite');
-  let store = new Store(path);
-  try {
-    const f = await fixture({}, store);
-    await f.engine.review(f.task.id);
-    const review = store.claim()!;
-    const finding = (await f.engine.broker.call(review, 'add_comment', {
-      key: 'retry-order',
-      body: 'Preserve FIFO after reopening the queue.',
-    })) as { id: string };
-    await f.engine.completeJob(review, f.result());
-    store.saveJob({ ...review, status: 'completed' });
-    await f.engine.publish(f.task.id);
-    const fix = store.claim()!;
-    expect(fix.kind).toBe('fix');
-    const savedHead = 'f'.repeat(40);
-    const summary = `${finding.id} — retry order expected A,B,C. Observed A,B,C with and without restart.`;
-    await f.engine.completeJob(fix, f.result({ summary }), async () => savedHead);
-    store.saveJob({ ...fix, status: 'completed' });
-    await expect(f.engine.review(f.task.id, true)).rejects.toMatchObject({ code: 'fix_pending' });
-    store.message(f.task.id, 'author', 'agent', 'Unrelated worker chat');
+it.each([
+  { pilot: false, interrupted: false },
+  { pilot: true, interrupted: false },
+  { pilot: true, interrupted: true },
+])(
+  'delivers FIFO correction evidence with pilot=$pilot and interrupted=$interrupted',
+  async ({ pilot, interrupted }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-correction-report-'));
+    const path = join(dir, 'state.sqlite');
+    let store = new Store(path);
+    try {
+      const instructions = readFileSync(
+        new URL('../docs/instructions/en.md', import.meta.url),
+        'utf8',
+      );
+      const pilotPrompt = instructions
+        .split('\n')
+        .find((line) => line.startsWith('> If a correction concerns'))!
+        .slice(2);
+      const preset = new InstructionPresets(store).save({
+        name: 'Operation order pilot',
+        instructions: { daddy: {}, worker: { prompt: pilotPrompt } },
+      });
+      const workerPrompt = 'Run the usual regression checks.';
+      const reviewerPrompt = 'Verify the full contract independently.';
+      const groupId = 'order-pilot-session';
+      const f = await fixture({ groupId }, store);
+      store.saveGroup({
+        id: groupId,
+        rootTaskId: f.task.id,
+        title: 'FIFO corrections',
+        requirements: '',
+        daddy: { engine: 'codex' },
+        generation: 1,
+        createdAt: f.task.createdAt,
+        updatedAt: f.task.createdAt,
+        instructions: {
+          daddy: { prompt: reviewerPrompt },
+          worker: { prompt: workerPrompt },
+          presets: pilot ? [{ preset, enabled: true, omit: [] }] : [],
+        },
+      });
+      const session = (task: Task, job: Job) =>
+        taskSession({
+          task,
+          job,
+          cwd: dir,
+          prompt: buildContext(store, task, job),
+          signal: new AbortController().signal,
+          onSession: vi.fn(),
+          onEvent: vi.fn(),
+          onTool: vi.fn(),
+        });
+      await f.engine.review(f.task.id);
+      const review = store.claim()!;
+      const finding = (await f.engine.broker.call(review, 'add_comment', {
+        key: 'retry-order',
+        body: 'Preserve FIFO after reopening the queue.',
+      })) as { id: string };
+      await f.engine.completeJob(review, f.result());
+      store.saveJob({ ...review, status: 'completed' });
+      await f.engine.publish(f.task.id);
+      const fix = store.claim()!;
+      expect(fix.kind).toBe('fix');
+      const fixSession = session(store.getTask(f.task.id), fix);
+      expect(fixSession.prompt).toContain('Preserve FIFO after reopening the queue.');
+      expect(fixSession.instructions).toContain(workerPrompt);
+      expect(fixSession.instructions).not.toContain(reviewerPrompt);
+      const twoRuns = 'Run it continuously and repeat it with a save and resume';
+      expect(pilotPrompt).toContain(twoRuns);
+      const hasPilotCheck = fixSession.instructions.includes(twoRuns);
+      expect(hasPilotCheck).toBe(pilot);
+      const evidence = [`${finding.id} — FIFO after reopening SQLite`];
+      const command = 'Command: npm test -- tests/restart-order-pilot.test.ts';
+      const boundary = 'Resume point: reopen SQLite after A, with B requeued and C waiting';
+      if (hasPilotCheck) {
+        expect(fixSession.instructions).toContain(pilotPrompt);
+        const continuous = await dequeueThroughBoundary(false, false);
+        const resumed = await dequeueThroughBoundary(true, false);
+        evidence.push(
+          command,
+          boundary,
+          'Expected: A, B, C',
+          `Continuous: ${continuous.join(', ')}`,
+          `Resumed: ${resumed.join(', ')}`,
+        );
+      }
+      const savedHead = 'f'.repeat(40);
+      const result = f.result({ summary: evidence.join('\n') });
+      if (interrupted) {
+        const providerRead = new Error('Stopped before reading the PR');
+        vi.spyOn(f.provider, 'getPR').mockRejectedValueOnce(providerRead);
+        await expect(f.engine.completeJob(fix, result, async () => savedHead)).rejects.toBe(
+          providerRead,
+        );
+        expect(store.events(f.task.id)).toContainEqual(
+          expect.objectContaining({ type: 'author.fixes_saved', runId: fix.id }),
+        );
+      } else {
+        await f.engine.completeJob(fix, result, async () => savedHead);
+        store.saveJob({ ...fix, status: 'completed' });
+      }
+      store.message(f.task.id, 'author', 'agent', 'Unrelated worker chat');
 
-    store.close();
-    store = new Store(path);
-    const provider = new DemoProvider(store);
-    const engine = new Engine(store, () => provider);
-    const pr = await provider.getPR(prRef(f.task));
-    await engine.submitSavedFix(f.task.id, async () => {
-      store.setSetting(`demo-pr:${f.task.ref.number}`, { ...pr, head: savedHead });
-    });
-    await engine.review(f.task.id);
-    const task = store.getTask(f.task.id);
-    const next = store.claim()!;
-    expect(next.kind).toBe('review');
-    expect(task.review?.revision.head).toBe(savedHead);
-    const context = buildContext(store, task, next);
-    expect(context).toContain(`"correctionReport": ${JSON.stringify(summary)}`);
-    expect(context).not.toContain('Unrelated worker chat');
-    expect(
-      buildContext(store, { ...task, revision: { ...task.revision!, head: pr.base } }, next),
-    ).not.toContain('"correctionReport"');
-  } finally {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+      store.close();
+      store = new Store(path);
+      const provider = new DemoProvider(store);
+      const engine = new Engine(store, () => provider);
+      if (interrupted) {
+        engine.recoverInterruptedJobs();
+        await engine.action(f.task.id, 'resume');
+      }
+      await expect(engine.review(f.task.id, true)).rejects.toMatchObject({ code: 'fix_pending' });
+      const pr = await provider.getPR(prRef(f.task));
+      await engine.submitSavedFix(f.task.id, async () => {
+        store.setSetting(`demo-pr:${f.task.ref.number}`, { ...pr, head: savedHead });
+      });
+      await engine.review(f.task.id);
+      const task = store.getTask(f.task.id);
+      const next = store.claim()!;
+      expect(next.kind).toBe('review');
+      expect(task.review?.revision.head).toBe(savedHead);
+      const reviewer = session(task, next);
+      expect(reviewer.readOnly).toBe(true);
+      expect(reviewer.instructions).toContain(reviewerPrompt);
+      expect(reviewer.instructions).not.toContain(workerPrompt);
+      expect(reviewer.instructions).not.toContain(twoRuns);
+      const context = reviewer.prompt;
+      expect(context).not.toContain(twoRuns);
+      expect(context).toContain(`"correctionReport": ${JSON.stringify(result.summary)}`);
+      if (pilot) {
+        expect(result.summary.split('\n')).toEqual([
+          `${finding.id} — FIFO after reopening SQLite`,
+          command,
+          boundary,
+          'Expected: A, B, C',
+          'Continuous: A, B, C',
+          'Resumed: A, B, C',
+        ]);
+      }
+      expect(context).not.toContain('Unrelated worker chat');
+      expect(
+        buildContext(store, { ...task, revision: { ...task.revision!, head: pr.base } }, next),
+      ).not.toContain('"correctionReport"');
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it.each([3, 2968])('prepares a Codex review with %i recorded decisions', async (count) => {
   const f = await fixture();
