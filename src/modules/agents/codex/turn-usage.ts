@@ -37,6 +37,7 @@ export function parseUsage(value: unknown) {
   return {
     total,
     contextFull,
+    last: last.success ? last.data : undefined,
     lastIsZero: last.success ? Object.values(last.data).every((count) => count === 0) : undefined,
   };
 }
@@ -49,7 +50,7 @@ const sameCounts = (a: Counts, b: Counts) =>
   a.cachedInputTokens === b.cachedInputTokens &&
   a.outputTokens === b.outputTokens;
 
-const countsRegressed = (received: Counts, previous: Counts) =>
+export const countsRegressed = (received: Counts, previous: Counts) =>
   received.totalTokens < previous.totalTokens ||
   received.inputTokens < previous.inputTokens ||
   received.cachedInputTokens < previous.cachedInputTokens ||
@@ -57,21 +58,50 @@ const countsRegressed = (received: Counts, previous: Counts) =>
 
 export interface UsageBaseline {
   latest: UsageSnapshot;
+  first?: UsageSnapshot;
   reset?: Counts;
+  seen?: Set<string>;
+}
+
+const countsKey = (counts: Counts) =>
+  JSON.stringify([
+    counts.inputTokens,
+    counts.cachedInputTokens,
+    counts.outputTokens,
+    counts.totalTokens,
+  ]);
+
+function followsReset(sample: UsageSnapshot | undefined, reset: Counts) {
+  const last = sample?.last;
+  return (
+    sample &&
+    last &&
+    sample.total.inputTokens - last.inputTokens === reset.inputTokens &&
+    sample.total.cachedInputTokens - last.cachedInputTokens === reset.cachedInputTokens &&
+    sample.total.outputTokens - last.outputTokens === reset.outputTokens &&
+    sample.total.totalTokens - last.totalTokens === reset.totalTokens
+  );
 }
 
 export function advanceUsageBaseline(
   previous: UsageBaseline | undefined,
   received: UsageSnapshot,
 ): UsageBaseline {
+  const seen = previous?.seen ?? new Set<string>();
   if (received.contextFull) {
     // Codex assigns the window size on overflow, even if the old total was higher.
     // Replaying the same reset must not discard growth since it was observed.
     if (previous?.reset && sameCounts(received.total, previous.reset)) return previous;
-    return { latest: received, reset: received.total };
+    if (previous && followsReset(previous.first ?? previous.latest, received.total))
+      return { ...previous, reset: received.total, seen };
+    return { latest: received, reset: received.total, seen };
   }
+  const key = countsKey(received.total);
+  if (previous && seen.has(key) && !sameCounts(received.total, previous.latest.total))
+    return previous;
+  seen.add(key);
   if (previous && countsRegressed(received.total, previous.latest.total)) return previous;
-  return { latest: received, reset: previous?.reset };
+  return { latest: received, first: previous?.first ?? received, reset: previous?.reset, seen };
 }
 
 export function trackUsage(
@@ -81,11 +111,13 @@ export function trackUsage(
   fresh: boolean,
 ) {
   let baseline = fresh ? zero : startingUsage?.latest.total;
-  const coveredFromStart = baseline !== undefined;
+  let coveredFromStart = baseline !== undefined;
   let latest = startingUsage?.latest;
   let inheritedReset = startingUsage?.reset;
+  let firstMeasured: UsageSnapshot | undefined;
   let snapshot: TurnUsage | undefined;
   let closed = false;
+  const measured = new Set<string>();
   return {
     observe(received: UsageSnapshot): TurnUsage | undefined {
       if (closed) return;
@@ -94,15 +126,30 @@ export function trackUsage(
         // A resumed turn can replay a reset before emitting any measured usage.
         // Without a baseline, anchor on the first measured total.
         if (inheritedReset && sameCounts(total, inheritedReset)) return;
-        if (baseline) closed = true;
-        else inheritedReset = total;
+        if (
+          !followsReset(firstMeasured, total) &&
+          !followsReset(startingUsage?.first, total) &&
+          !followsReset(latest, total)
+        ) {
+          coveredFromStart = false;
+          baseline = undefined;
+          latest = undefined;
+          firstMeasured = undefined;
+        }
+        inheritedReset = total;
         return;
       }
+      const key = countsKey(total);
+      if (inheritedReset) {
+        if (measured.has(key) && (!latest || !sameCounts(total, latest.total))) return;
+        if (startingUsage?.seen?.has(key) && !sameCounts(total, startingUsage.latest.total)) return;
+      }
+      measured.add(key);
       if (!baseline) {
         // A replay can be absent, and a rate limit update can re-emit the previous
         // turn's last sample under this turn ID. Compare against later samples to establish usage.
         baseline = total;
-        latest = received;
+        latest = firstMeasured = received;
         return;
       }
       const previousTotal = latest?.total ?? baseline;
@@ -110,7 +157,8 @@ export function trackUsage(
       const measuredZero = lastIsZero === true && latest?.lastIsZero === false;
       latest = received;
       if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
-      snapshot = {
+      firstMeasured ??= received;
+      const observed: TurnUsage = {
         threadId,
         turnId,
         inputTokens: total.inputTokens - baseline.inputTokens,
@@ -119,7 +167,12 @@ export function trackUsage(
         totalTokens: total.totalTokens - baseline.totalTokens,
         coverage: 'partial',
       };
+      if (snapshot && observed.totalTokens < snapshot.totalTokens) return;
+      snapshot = observed;
       return snapshot;
+    },
+    boundary(): UsageBaseline | undefined {
+      if (firstMeasured && latest) return { latest, first: firstMeasured, reset: inheritedReset };
     },
     finish(completed: boolean): TurnUsage | undefined {
       const final =

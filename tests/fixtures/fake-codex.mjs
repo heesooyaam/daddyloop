@@ -5,13 +5,15 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const mode = process.argv[2] ?? 'happy';
 const sharedAbort = mode.startsWith('shared-usage-abort');
+const sharedOrder = mode.split(':')[1];
 const resumedUsage = mode.startsWith('resumed-usage-');
 const resumedWithoutBaseline = mode.startsWith('resumed-usage-no-baseline-');
 const reviewCompaction = mode.startsWith('compact-usage-') || mode === 'compact-success';
 const windowWithoutBaseline = mode.startsWith('compact-usage-window-no-baseline');
+const resumedWindow = mode.startsWith('window-resume-');
 const replayAfterWindowGrowth = mode === 'compact-usage-window-reset-repeat';
 const threadId = 'thread-fixture',
-  turnId = sharedAbort || resumedUsage ? 'turn-second' : 'turn-fixture';
+  turnId = sharedAbort || resumedUsage || resumedWindow ? 'turn-second' : 'turn-fixture';
 const counts = (n, totalTokens = 131 * n) => ({
   inputTokens: 100 * n,
   cachedInputTokens: 25 * n,
@@ -58,8 +60,22 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       m.method === 'thread/resume' &&
       (sharedAbort || (resumedUsage && !resumedWithoutBaseline))
     ) {
-      if (mode !== 'shared-usage-abort' && sharedAbort) usage('turn-fixture', 1);
-      if (mode !== 'shared-usage-abort-in-flight') usage('turn-fixture', 2);
+      if (
+        mode === 'shared-usage-abort-stale' ||
+        mode === 'shared-usage-abort-in-flight' ||
+        mode.endsWith(':stale')
+      )
+        usage('turn-fixture', 1);
+      if (
+        (!sharedOrder || sharedOrder === 'before-request') &&
+        mode !== 'shared-usage-abort-in-flight'
+      )
+        usage('turn-fixture', 2);
+    }
+    if (m.method === 'thread/resume' && resumedWindow) {
+      if (mode === 'window-resume-forward') fullWindow('turn-fixture');
+      windowUsage('turn-fixture', 1);
+      if (mode === 'window-resume-reverse') fullWindow('turn-fixture');
     }
   }
   if (m.method === 'thread/inject_items')
@@ -89,6 +105,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
       if (mode.startsWith('compact-usage-window')) {
         if (!windowWithoutBaseline) fullWindow(id);
+        if (mode === 'compact-usage-window-reset-old-replay') usage(id, 100);
         if (replayAfterWindowGrowth) {
           windowUsage(id, 1);
           fullWindow(id);
@@ -100,6 +117,21 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   }
   if (m.method === 'turn/start') {
     if (sharedAbort) {
+      if (sharedOrder) {
+        if (sharedOrder === 'in-flight') usage('turn-fixture', 2);
+        usage(turnId, mode.includes(':echo:') ? 2 : 3);
+        if (sharedOrder === 'after-sample') usage('turn-fixture', 2);
+        send({ id: m.id, result: { turn: { id: turnId } } });
+        usage('turn-fixture', 9);
+        usage('unrelated-turn', 3);
+        if (!mode.includes(':echo:')) usage(turnId, 5);
+        if (sharedOrder === 'after-response') usage('turn-fixture', 2);
+        send({
+          method: 'item/agentMessage/delta',
+          params: { threadId, turnId, delta: 'samples sent' },
+        });
+        return;
+      }
       if (mode === 'shared-usage-abort-in-flight') usage('turn-fixture', 2);
       usage(turnId, 2); // An unchanged counter can be emitted for the new turn.
       usage(turnId, 3);
@@ -218,12 +250,21 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     } else {
       // Notifications may be delivered before the turn/start response.
       const id = reviewCompaction ? 'turn-after-compact' : turnId;
+      if (resumedWindow) {
+        windowUsage(id, 2);
+        windowUsage(id, 3);
+      }
       if (mode.startsWith('compact-usage-window')) {
         if (mode.endsWith('-repeat')) fullWindow(id);
         if (!replayAfterWindowGrowth) windowUsage(id, 1);
-        if (mode === 'compact-usage-window-no-baseline-repeat') fullWindow(id);
+        if (
+          mode === 'compact-usage-window-no-baseline-repeat' ||
+          mode.startsWith('compact-usage-window-no-baseline-late')
+        )
+          fullWindow(id);
         if (mode.startsWith('compact-usage-window-reset') || windowWithoutBaseline)
           windowUsage(id, 2);
+        if (mode === 'compact-usage-window-no-baseline-late-more') windowUsage(id, 3);
       } else if (reviewCompaction && mode !== 'compact-usage-only-first') usage(id, 6);
       complete(id);
       send({ id: m.id, result: { turn: { id } } });

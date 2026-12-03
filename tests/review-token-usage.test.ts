@@ -21,17 +21,29 @@ const query = `
   ORDER BY u.thread_id, u.turn_id
 `;
 
-const runtime = (mode: string) =>
+const runtime = (mode: string, usageStore?: Store) =>
   new CodexRuntime({
     executable: process.execPath,
     args: [resolve('tests/fixtures/fake-codex.mjs'), mode],
     timeoutMs: 12000,
+    usageStore,
   });
 
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
-it.each(['shared-usage-abort', 'shared-usage-abort-stale', 'shared-usage-abort-in-flight'])(
+it.each([
+  'shared-usage-abort',
+  'shared-usage-abort-stale',
+  'shared-usage-abort-in-flight',
+  ...['before-request', 'in-flight', 'after-sample', 'after-response'].flatMap((order) => [
+    `shared-usage-abort:${order}`,
+    `shared-usage-abort:${order}:stale`,
+  ]),
+  'shared-usage-abort:after-response:legacy:stale',
+  'shared-usage-abort:after-response:legacy:echo:stale',
+  'shared-usage-abort:no-replay',
+])(
   'keeps cancelled usage by run in a database copy when a shared reviewer switches tasks (%s)',
   async (mode) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-review-usage-'));
@@ -53,8 +65,8 @@ it.each(['shared-usage-abort', 'shared-usage-abort-stale', 'shared-usage-abort-i
     };
     f.store.saveGroup(group);
     f.store.saveTask({ ...f.task, groupId: group.id });
-    const a = runtime('shared-usage-complete');
-    const b = runtime(mode);
+    const a = runtime('shared-usage-complete', mode.includes(':legacy:') ? undefined : f.store);
+    const b = runtime(mode, f.store);
     const runA = a.run.bind(a);
     const run = vi
       .spyOn(a, 'run')
@@ -82,8 +94,12 @@ it.each(['shared-usage-abort', 'shared-usage-abort-stale', 'shared-usage-abort-i
       const second = f.store.jobs(child.id)[0];
       await vi.waitFor(() => {
         const row = f.store.db.prepare(query).get(second.id);
-        expect(row).toMatchObject({ status: 'running', coverage: 'partial' });
-        expect(row?.input_tokens).toBeGreaterThanOrEqual(300);
+        expect(row).toMatchObject({ status: 'running' });
+        if (mode.includes(':'))
+          expect(f.store.events(child.id).some((event) => event.type === 'runtime.text')).toBe(
+            true,
+          );
+        else expect(row?.input_tokens).toBeGreaterThanOrEqual(300);
       });
       expect(run.mock.calls.at(-1)?.[0].task.reviewerThreadId).toBe('thread-fixture');
       await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
@@ -97,11 +113,15 @@ it.each(['shared-usage-abort', 'shared-usage-abort-stale', 'shared-usage-abort-i
             id: second.id,
             status: 'cancelled',
             turn_id: 'turn-second',
-            input_tokens: 300,
-            cached_input_tokens: 75,
-            output_tokens: 90,
-            total_tokens: 393,
-            coverage: 'partial',
+            ...(mode.includes(':echo:')
+              ? unknown
+              : {
+                  input_tokens: 300,
+                  cached_input_tokens: 75,
+                  output_tokens: 90,
+                  total_tokens: 393,
+                  coverage: 'partial',
+                }),
           },
         ]);
         expect(copy.prepare(query).get(first.id)).toMatchObject({ total_tokens: 262 });
@@ -193,9 +213,12 @@ it.each([
   'compact-usage-window',
   'compact-usage-window-repeat',
   'compact-usage-window-reset',
+  'compact-usage-window-reset-old-replay',
   'compact-usage-window-reset-repeat',
   'compact-usage-window-no-baseline',
   'compact-usage-window-no-baseline-repeat',
+  'compact-usage-window-no-baseline-late',
+  'compact-usage-window-no-baseline-late-more',
   'compact-usage-only-first',
   'compact-usage-only-second',
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
@@ -206,19 +229,22 @@ it.each([
     await worker.tick();
     const job = f.store.jobs(f.task.id)[0];
     await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
-    const continuation =
-      mode === 'compact-usage-window-reset'
-        ? {
-            input_tokens: 200,
-            cached_input_tokens: 50,
-            output_tokens: 60,
-            total_tokens: 262,
-            coverage: 'complete',
-          }
-        : {
-            ...measured,
-            coverage: mode.startsWith('compact-usage-window-no-baseline') ? 'partial' : 'complete',
-          };
+    const continuation = [
+      'compact-usage-window-reset',
+      'compact-usage-window-reset-old-replay',
+      'compact-usage-window-no-baseline-late-more',
+    ].includes(mode)
+      ? {
+          input_tokens: 200,
+          cached_input_tokens: 50,
+          output_tokens: 60,
+          total_tokens: 262,
+          coverage: mode.endsWith('-late-more') ? 'partial' : 'complete',
+        }
+      : {
+          ...measured,
+          coverage: mode.startsWith('compact-usage-window-no-baseline') ? 'partial' : 'complete',
+        };
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
@@ -234,6 +260,31 @@ it.each([
     f.store.close();
   }
 });
+
+it.each(['forward', 'reverse'])(
+  'reports the same spend for a resumed window (%s)',
+  async (mode) => {
+    const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' });
+    const agent = registry(f.store, runtime('window-resume-' + mode));
+    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+    try {
+      await worker.tick();
+      const job = f.store.jobs(f.task.id)[0];
+      await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+      expect(f.store.db.prepare(query).get(job.id)).toMatchObject({
+        turn_id: 'turn-second',
+        coverage: 'complete',
+        input_tokens: 200,
+        cached_input_tokens: 50,
+        output_tokens: 60,
+        total_tokens: 262,
+      });
+    } finally {
+      await worker.stop();
+      f.store.close();
+    }
+  },
+);
 
 it.each(['confirmed', 'finished', 'rejected'])(
   'persists early usage only with an accepted turn (%s)',
