@@ -243,7 +243,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         createdByAction: input.requestId,
         repoPath: directory,
         repository: { baseHead: 'a'.repeat(40) },
-        startImplementation: true,
+        startImplementation: input.startImplementation ?? true,
         ref: {
           kind: 'ticket',
           provider: 'github',
@@ -318,6 +318,14 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       );
       await notify(store.event(group, 'daddy.message', { messageId: id }, runId ?? undefined));
     };
+    const beforeNextSend = (callback) => {
+      const send = api.send.bind(api);
+      api.send = async (...args) => {
+        api.send = send;
+        await callback();
+        return send(...args);
+      };
+    };
     let nextUpdate = 17;
     const menu = async (privateChat = false, action = kind, thread = topic.threadId) => {
       const chat = privateChat
@@ -333,6 +341,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       const commands = {
         rename: '/rename Recovered title',
         worker: '/worker 1 example max',
+        forcedWorker: '/worker 1 example max --force',
+        taskDetails: '/task DADDY-' + taskId.slice(0, 8),
         task: '/task Legacy task',
         'text language': '/language ru',
         pool: '/pool ' + poolSize,
@@ -366,7 +376,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         store.setSetting('telegram.offsetAt', Date.now());
       });
     };
-    if (options.prepare) await options.prepare(daddy, store);
+    if (options.prepare) await options.prepare(daddy, store, createTask);
     if (renamedView) daddy.rename(group, 'Old name');
     if (beforeFirstReply) {
       // Pause between applying the command and enqueueing the confirmation.
@@ -412,6 +422,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           daddy,
           store,
           createTask,
+          beforeNextSend,
           reply,
           menu: (action) => menu(privateChat, action),
           advance: () => {
@@ -812,6 +823,187 @@ try {
         },
         ['B', 'C', '/status'],
       );
+    }
+  }
+  // The same old writer and the same consumer are used on both revisions.
+  const selected = process.env.DADDYLOOP_LEGACY_ORDER_CASE;
+  const matches = (id, name) => !selected || selected === id || selected === id + ' ' + name;
+  for (const privateChat of [false, true]) {
+    const pathFor = (name) => join(directory, name + '-' + privateChat + '.sqlite');
+    const check = async (id, name, setup, expected, prepare) => {
+      if (!matches(id, name)) return;
+      const path = pathFor(name);
+      const state = await run(path, false, 0, 'recorded history', {
+        privateChat,
+        history: setup,
+        prepare,
+      });
+      assert.deepEqual(
+        await replay(path, 'A', true),
+        expected.map((value) => (privateChat ? 'private ' : '') + value),
+        id + ' ' + name,
+      );
+      return state;
+    };
+    const occupy = async (_daddy, store, createTask) => {
+      await createTask(group, {
+        requirements: 'Occupied slot',
+        requestId: 'occupied',
+        startImplementation: false,
+      });
+      const task = store.getTask(taskId);
+      store.saveTask({
+        ...task,
+        agents: { ...task.agents, worker: { engine: 'codex', model: 'active', effort: 'low' } },
+      });
+      store.saveGroup({ ...store.getGroup(group), workerSlots: [{ number: 1, taskId }] });
+    };
+    const profile = { engine: 'codex', model: 'example', effort: 'max' };
+    const final = (reply) => reply('B', 'Reply B', 'final');
+    const matching = '4790216511';
+    if (matches(matching, 'delayed confirmation')) {
+      const states = [];
+      for (const earlyCommand of [false, true]) {
+        const path = pathFor('delayed-worker-' + earlyCommand);
+        states.push(
+          await run(path, false, 0, 'recorded history', {
+            privateChat,
+            prepare: occupy,
+            history: async ({ daddy, beforeNextSend, reply, menu }) => {
+              const configure = () => daddy.configureWorker(group, 1, profile, { force: true });
+              const nextReply = () => reply('C', 'Reply C', 'final', 'next');
+              if (earlyCommand) {
+                beforeNextSend(nextReply);
+                await menu('forcedWorker');
+                await final(reply);
+                await configure();
+              } else {
+                await configure();
+                await nextReply();
+                await final(reply);
+                await menu('forcedWorker');
+              }
+            },
+          }),
+        );
+      }
+      assert.equal(Object.keys(states[0]).length, 18);
+      for (const table of Object.keys(states[0]))
+        assert.deepEqual(states[0][table], states[1][table], table);
+      assert.equal(
+        states[0].settings.find(({ value }) => value?.options?.key?.startsWith('telegram:worker:'))
+          .value.attempts,
+        0,
+      );
+      for (const earlyCommand of [false, true]) {
+        clock = at + 1;
+        assert.deepEqual(
+          await replay(pathFor('delayed-worker-' + earlyCommand), 'A', true),
+          ['C', '/worker', 'B'].map((value) => (privateChat ? 'private ' : '') + value),
+          matching + ' delayed confirmation',
+        );
+      }
+    }
+    for (const menuFirst of [false, true]) {
+      for (const command of ['rename', 'worker']) {
+        await check(
+          matching,
+          'status-before-' + command + '-' + menuFirst,
+          async ({ daddy, advance, menu, reply }) => {
+            if (command === 'rename') {
+              daddy.rename(group, 'Recovered title');
+              daddy.rename(group, 'Session');
+            } else {
+              await daddy.configureWorker(group, 1, profile);
+              await daddy.configureWorker(group, 1, { ...profile, model: 'previous' });
+            }
+            advance();
+            await menu('status');
+            advance();
+            if (!menuFirst) await final(reply);
+            await menu(command);
+            if (menuFirst) await final(reply);
+          },
+          ['/status', ...(menuFirst ? ['/' + command, 'B'] : ['B', '/' + command])],
+        );
+      }
+      for (const command of ['rename', 'worker', 'task']) {
+        await check(
+          '4790219542',
+          'instruction-after-' + command + '-' + menuFirst,
+          async ({ daddy, advance, menu, reply }) => {
+            await daddy.settings(group, {
+              instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+            });
+            await menu(command);
+            await menu('instructionList');
+            advance();
+            if (!menuFirst) await final(reply);
+            await menu('instructions');
+            if (menuFirst) await final(reply);
+          },
+          [
+            '/' + command,
+            'instructions:old',
+            ...(menuFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+          ],
+        );
+      }
+      for (const runId of ['next', null]) {
+        await check(
+          '4790221943',
+          'question-and-turn-' + runId + '-' + menuFirst,
+          async ({ reply, menu }) => {
+            await final(reply);
+            await reply('C', 'Reply C', 'final', runId, true);
+            if (menuFirst) await menu('status');
+            await reply('D', 'Reply D', 'final', 'next');
+            if (!menuFirst) await menu('status');
+          },
+          ['B', 'C', ...(menuFirst ? ['/status', 'D'] : ['D', '/status'])],
+        );
+      }
+      for (const card of [
+        'queueList',
+        'taskDetails',
+        'workerList',
+        'status',
+        'instructionList',
+        'board',
+      ]) {
+        for (const occupied of card === 'workerList' ? [false, true] : [false]) {
+          await check(
+            '4790225049',
+            'visible-' + card + '-' + occupied + '-' + menuFirst,
+            async ({ daddy, store, createTask, advance, reply, menu }) => {
+              if (card === 'workerList')
+                await daddy.configureWorker(group, 1, { ...profile, model: 'previous' });
+              else setLocale(store, 'en');
+              advance();
+              if (!menuFirst) await final(reply);
+              if (card === 'queueList' || card === 'taskDetails')
+                await createTask(group, { requirements: 'Visible task', requestId: 'web-import' });
+              else if (card === 'workerList')
+                await daddy.configureWorker(group, 1, { ...profile, model: 'next-selection' });
+              else setLocale(store, 'ru');
+              await menu(card);
+              if (menuFirst) await final(reply);
+            },
+            (menuFirst ? [card, 'B'] : ['B', card]).map(
+              (value) =>
+                ({
+                  queueList: '/status',
+                  taskDetails: 'task merge:old',
+                  workerList: '/status',
+                  status: '/status',
+                  instructionList: 'instructions:old',
+                  board: 'resume',
+                })[value] ?? value,
+            ),
+            occupied ? occupy : undefined,
+          );
+        }
+      }
     }
   }
   const menuFirst = join(directory, 'menu-then-b.sqlite');
