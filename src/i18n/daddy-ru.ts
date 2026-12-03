@@ -509,6 +509,9 @@ export const daddyRu: Record<string, string> = {
   'Automatic planning repeated on the same published review without a recoverable plan':
     'Сервис повторно запросил план по тем же замечаниям. Подтверждённый план восстановить не удалось. Задача на паузе.',
   'Paused at the review round limit': 'На паузе по лимиту ревью',
+  'Enable personal mentions': 'Включить личные упоминания',
+  'Disable personal mentions': 'Выключить личные упоминания',
+  'Mention me when a decision needs my reply': 'Упоминать меня, когда требуется моё решение',
   'Review round limit reached': 'Достигнут лимит раундов ревью',
   'Paused before review round {next}. Task limit: {limit}.':
     'Следующий раунд — {next}. Задача остановлена на лимите {limit}.',

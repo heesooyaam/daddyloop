@@ -210,6 +210,19 @@ it('serves formatted navigation and preference buttons only to the paired privat
     });
     await bot.handle(click(7, 'notifications:on'));
     expect(f.store.setting('notifications.telegram')).toEqual({ enabled: true, mode: 'attention' });
+    await bot.handle(click(8, 'notifications:mentions-off'));
+    await bot.handle(click(9, 'notifications:all'));
+    expect(f.store.setting('notifications.telegram')).toEqual({
+      enabled: true,
+      mode: 'all',
+      mentionOwner: false,
+    });
+    await bot.handle(click(10, 'notifications:mentions-on'));
+    expect(f.store.setting('notifications.telegram')).toEqual({
+      enabled: true,
+      mode: 'all',
+      mentionOwner: true,
+    });
   } finally {
     f.store.close();
   }

@@ -782,6 +782,7 @@ export class Daddy {
         );
       },
       onCommit,
+      { allowPausedSession: true },
     );
   }
 

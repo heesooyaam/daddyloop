@@ -400,3 +400,40 @@ it('does not shorten a Telegram flood wait longer than one day', async () => {
     await f.close();
   }
 });
+
+it('delivers a queued question without its old mention or raw username after opt-out and restart', async () => {
+  const f = fixture();
+  try {
+    f.call.mockRejectedValueOnce(Object.assign(new Error('Flood wait'), { retryAfter: 1 }));
+    const text = new TelegramText()
+      .add('@Owner', 'text_link', { url: 'tg://user?id=7' })
+      .add(' · Your reply is needed\n\n')
+      .add('Which branch?', 'bold');
+    await f.queue.send({ chatId: 7 }, text, {
+      key: 'standalone',
+      notificationId: 'telegram:dialog:7:0:final:final',
+    });
+    expect(f.queue.status().pending).toBe(1);
+    f.store.setSetting('notifications.telegram', {
+      enabled: true,
+      mode: 'attention',
+      mentionOwner: false,
+    });
+    await f.queue.stop();
+    const restored = new TelegramDelivery(f.store, f.transport, 'test_bot', f.clock);
+    try {
+      f.advance(60_000);
+      await restored.flush();
+      const last = f.call.mock.calls.at(-1)![1];
+      expect(last.text).toBe('Your reply is needed\n\nWhich branch?');
+      expect(last.entities).toEqual([
+        { type: 'bold', offset: 'Your reply is needed\n\n'.length, length: 'Which branch?'.length },
+      ]);
+      expect(restored.status().pending).toBe(0);
+    } finally {
+      await restored.stop();
+    }
+  } finally {
+    await f.close();
+  }
+});

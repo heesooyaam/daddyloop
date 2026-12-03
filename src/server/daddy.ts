@@ -326,7 +326,7 @@ export function registerDaddy(app: FastifyInstance, daddy: Daddy) {
     const input = z
       .object({
         taskId: id,
-        action: z.enum(['approve-plan', 'waive-checks', 'verify-merge']),
+        action: z.enum(['approve-plan', 'waive-checks', 'verify-merge', 'resume-review-limit']),
         reason: z.string().trim().max(checkWaiverReasonLimit).optional(),
         expectedHead: z.string().max(128),
         expectedRevision: z
@@ -336,10 +336,15 @@ export function registerDaddy(app: FastifyInstance, daddy: Daddy) {
             start: z.string(),
             revisionId: z.string().optional(),
           })
-          .strict(),
+          .strict()
+          .optional(),
         expectedGeneration: z.number().int().positive(),
       })
       .strict()
+      .refine((value) => value.action === 'resume-review-limit' || value.expectedRevision, {
+        message: 'A task revision is required',
+        path: ['expectedRevision'],
+      })
       .parse(request.body);
     const task = daddy.task(id.parse(request.params.id), input.taskId);
     if (task.revision?.head !== input.expectedHead || task.generation !== input.expectedGeneration)

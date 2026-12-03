@@ -3299,6 +3299,7 @@ export class Engine {
     expected?: ExpectedTask,
     check?: () => void,
     onCommit?: () => void,
+    options?: { allowPausedSession?: boolean },
   ) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
@@ -3321,9 +3322,16 @@ export class Engine {
         this.onCancel(id);
         this.state(task, 'paused', reason || 'Paused by the user');
       } else if (action === 'resume-review-limit') {
-        if (!canResumeAfterReviewLimit(task))
+        if (
+          !expected ||
+          !task.groupId ||
+          (!options?.allowPausedSession &&
+            this.store.getGroup(task.groupId).daddyState !== 'active') ||
+          !canResumeAfterReviewLimit(task) ||
+          task.resumeState !== 'queued'
+        )
           throw new AppError(
-            'cannot_resume',
+            'review_limit_held',
             'This task is not ready to resume after reaching its review round limit',
           );
         if (this.store.busy(id))

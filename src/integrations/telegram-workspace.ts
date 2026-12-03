@@ -46,7 +46,7 @@ import {
 } from './daddy-cards.js';
 import { TelegramProgress } from './telegram-progress.js';
 import { translator, type Locale } from '../i18n/index.js';
-import { notificationPreferences } from './notifications.js';
+import { notificationAction, notificationPreferences } from './notifications.js';
 import type { Workspace } from '../core/types.js';
 import type { RepositorySelection } from '../core/workspace-registry.js';
 import type { UsageBackend, ResetPlan } from '../core/usage.js';
@@ -2052,18 +2052,12 @@ export class TelegramWorkspace {
       await this.api.send(destination, languageCard(this.locale()));
       return true;
     }
-    const notification = data.match(/^notifications:(show|on|off|all)$/);
+    const notification = data.match(/^notifications:(show|on|off|all|mentions-on|mentions-off)$/);
     if (notification) {
-      const before = notificationPreferences(this.store);
       const value =
         notification[1] === 'show'
-          ? before
-          : {
-              enabled: notification[1] !== 'off',
-              mode: notification[1] === 'all' ? ('all' as const) : ('attention' as const),
-            };
-      if (notification[1] !== 'show')
-        this.mutate(() => this.store.setSetting('notifications.telegram', value));
+          ? notificationPreferences(this.store)
+          : this.mutate(() => notificationAction(this.store, notification[1]));
       await this.api.send(destination, notificationsCard(value, this.locale()));
       return true;
     }
@@ -3914,22 +3908,24 @@ export class TelegramWorkspace {
           .prepare('INSERT OR IGNORE INTO notifications VALUES(?,?,?)')
           .run(id, 'pending', now());
         const text = new TelegramText();
-        if (ping)
-          text
-            .append(await this.ownerMention(pair))
-            .add(
-              ' · ' +
-                this.t(
-                  architectureStop
-                    ? 'Repeated architecture planning stopped'
-                    : budgetStop
-                      ? 'Review round limit reached'
-                      : reminder
-                        ? 'Reminder: your reply is still needed'
-                        : 'Your reply is needed',
-                ) +
-                '\n\n',
-            );
+        if (ping) {
+          if (!stoppedTask && notificationPreferences(this.store).mentionOwner !== false) {
+            const owner = await this.ownerMention(pair);
+            if (notificationPreferences(this.store).mentionOwner !== false)
+              text.append(owner).add(' · ');
+          }
+          text.add(
+            this.t(
+              architectureStop
+                ? 'Repeated architecture planning stopped'
+                : budgetStop
+                  ? 'Review round limit reached'
+                  : reminder
+                    ? 'Reminder: your reply is still needed'
+                    : 'Your reply is needed',
+            ) + '\n\n',
+          );
+        }
         if (this.pair()?.userId !== pair.userId || (topic && this.room()?.chatId !== topic.chatId))
           return;
         if (

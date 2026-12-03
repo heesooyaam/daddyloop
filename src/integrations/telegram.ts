@@ -15,7 +15,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Engine } from '../core/engine.js';
 import { AppError, now, type Event } from '../core/types.js';
 import { rememberSecret, redact } from '../core/security.js';
-import { notificationPreferences } from './notifications.js';
+import { notificationAction, notificationPreferences } from './notifications.js';
 import {
   splitTelegramText,
   TelegramText,
@@ -819,17 +819,10 @@ export class Telegram {
       return true;
     }
 
-    const prefs = data.match(/^notifications:(show|on|off|all)$/);
+    const prefs = data.match(/^notifications:(show|on|off|all|mentions-on|mentions-off)$/);
     if (prefs) {
-      if (prefs[1] !== 'show')
-        this.engine.store.setSetting('notifications.telegram', {
-          enabled: prefs[1] !== 'off',
-          mode: prefs[1] === 'all' ? 'all' : 'attention',
-        });
-      await this.api.send(
-        chatId,
-        notificationsCard(notificationPreferences(this.engine.store), this.locale()),
-      );
+      const next = notificationAction(this.engine.store, prefs[1]);
+      await this.api.send(chatId, notificationsCard(next, this.locale()));
       return true;
     }
     return false;

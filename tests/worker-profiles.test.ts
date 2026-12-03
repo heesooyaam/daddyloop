@@ -1130,6 +1130,7 @@ it.each([
   { provider: 'gitlab', client: 'telegram' },
   { provider: 'arcanum', client: 'http' },
   { provider: 'github', client: 'http' },
+  { provider: 'github', client: 'http-task-action' },
 ])('keeps review work paused for $provider through $client', async ({ provider, client }) => {
   const f = daddyFixture();
   const group = f.daddy.create({ workspaceId: f.workspace.id });
@@ -1163,6 +1164,26 @@ it.each([
     };
     const path = '/tasks/' + task.id + '/review-limit';
     expect((await controls.post(path, { limit: 16, expected })).statusCode).toBe(200);
+    if (client === 'http-task-action') {
+      const request = {
+        taskId: task.id,
+        action: 'resume-review-limit',
+        expectedHead: expected.task.head,
+        expectedGeneration: expected.task.generation,
+      };
+      expect((await controls.post('/task-action', request)).statusCode).toBe(409);
+      expect(f.store.getTask(task.id).state).toBe('paused');
+      await f.daddy.resume(group.id);
+      const stale = await controls.post('/task-action', {
+        ...request,
+        expectedRevision: { ...expected.task.revision, base: 'stale' },
+      });
+      expect(stale.statusCode).toBe(409);
+      expect(f.store.getTask(task.id).state).toBe('paused');
+      expect((await controls.post('/task-action', request)).statusCode).toBe(200);
+      expect(f.store.getTask(task.id).state).toBe('queued');
+      return;
+    }
     if (client === 'http') {
       expect((await controls.post(path + '/resume', { ...expected, limit: 16 })).statusCode).toBe(
         200,
@@ -1186,6 +1207,28 @@ it.each([
     await f.engine.review(task.id);
     expect(f.store.getTask(task.id)).toMatchObject({ state: 'reviewing', round: 16 });
     expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'review' }]);
+  } finally {
+    await controls.close();
+    await f.close();
+  }
+});
+
+it('keeps the workspace notification preference and callback receipt in one transaction', async () => {
+  const f = daddyFixture();
+  const group = f.daddy.create({ workspaceId: f.workspace.id });
+  const controls = confirmWorker(f, group.id);
+  try {
+    await controls.confirm('notifications:mentions-off');
+    await controls.confirm('notifications:all');
+    expect(f.store.setting('notifications.telegram')).toEqual({
+      enabled: true,
+      mode: 'all',
+      mentionOwner: false,
+    });
+    expect(f.store.db.prepare('SELECT id FROM bot_receipts ORDER BY id').all()).toEqual([
+      { id: 1 },
+      { id: 2 },
+    ]);
   } finally {
     await controls.close();
     await f.close();

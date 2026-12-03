@@ -1,4 +1,5 @@
 import { AppError } from '../core/types.js';
+import { notificationPreferences } from './notifications.js';
 import { reminderOpen, type OwnerQuestion } from './telegram-reminders.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Store } from '../core/store.js';
@@ -369,6 +370,25 @@ export class TelegramDelivery {
       error: values.find((value) => value.error)?.error ?? null,
     };
   }
+  private noticeChunk(value: Delivery, chunk: FormattedText) {
+    const id = value.options.notificationId;
+    if (!id || !/^telegram:(question|dialog):/.test(id)) return chunk;
+    const stopped =
+      id.startsWith('telegram:question:') && /:(review-limit|architecture-stop):/.test(id);
+    if (!stopped && notificationPreferences(this.store).mentionOwner !== false) return chunk;
+    const owner = chunk.entities.find(
+      (e) => e.offset === 0 && e.type === 'text_link' && e.url === `tg://user?id=${value.ownerId}`,
+    );
+    if (!owner || !chunk.text.startsWith(' · ', owner.length)) return chunk;
+    // Keep already confirmed chunk boundaries, including after a flood wait or restart.
+    const start = owner.length + ' · '.length;
+    return {
+      text: chunk.text.slice(start),
+      entities: chunk.entities
+        .filter((e) => e.offset >= start)
+        .map((e) => ({ ...e, offset: e.offset - start })),
+    };
+  }
   async flush(limit = 10) {
     await Promise.all([this.flushLane('ordered', limit), this.flushLane('menu', limit)]);
   }
@@ -491,7 +511,7 @@ export class TelegramDelivery {
       const chunks = splitTelegramText(content);
       for (let i = 0; i < chunks.length; i++) {
         if (value.revision !== revision || !this.valid(value)) break;
-        const chunk = chunks[i];
+        const chunk = i === 0 ? this.noticeChunk(value, chunks[i]) : chunks[i];
         const body = {
           chat_id: value.destination.chatId,
           text: chunk.text,
