@@ -13,6 +13,8 @@ import { Engine } from '../src/core/engine.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { Workspaces, git } from '../src/runtime/workspaces.js';
 import { TicketWorkflow } from '../src/core/ticket-workflow.js';
+import { codexInputLimit } from '../src/runtime/agent.js';
+import { buildContext } from '../src/runtime/context.js';
 import { ticketInput } from './planning-fixture.js';
 const response = (value: unknown) => new Response(JSON.stringify(value));
 it('canonicalizes ticket links and rejects unsafe or invalid addresses', () => {
@@ -267,14 +269,22 @@ it('looks up an uncertain GitHub create on the retry queue without sending a sec
     store.close();
   }
 });
-it('runs ticket discussion, isolated implementation, PR creation and automatic review to completion', async () => {
+it.each([
+  'first review',
+  'after restart',
+  'advanced head',
+  'ambiguous history',
+  'interrupted link',
+])('passes the submitted worker report through the ticket cycle (%s)', async (scenario) => {
   const { Worker } = await import('../src/runtime/worker.js');
   const { healthy } = await import('./planning-fixture.js');
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-ticket-cycle-')),
-    store = new Store(':memory:');
-  const provider = new DemoProvider(store),
-    engine = new Engine(store, () => provider),
-    ws = new Workspaces(join(dir, 'state'));
+  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-ticket-cycle-'));
+  const database = join(dir, 'state.sqlite');
+  let store = new Store(database);
+  let provider = new DemoProvider(store);
+  let engine = new Engine(store, () => provider);
+  const ws = new Workspaces(join(dir, 'state'));
+  const report = 'Implementation verified by running the fixture. ' + 'x\n'.repeat(1250);
   let worker: InstanceType<typeof Worker> | undefined;
   try {
     const repo = join(dir, 'source');
@@ -295,15 +305,18 @@ it('runs ticket discussion, isolated implementation, PR creation and automatic r
       ...(await ws.describeTicket(repo, input.ref)),
     });
     const native = await provider.getPR({ ...input.ref, kind: undefined });
-    vi.spyOn(provider, 'getPR').mockImplementation(async () => ({
-      ...native,
-      branch: task.ticketRepository!.branch,
-      targetBranch: task.ticketRepository!.baseBranch,
-      head: store.getTask(task.id).pendingAuthorHead ?? base,
-      base,
-      start: base,
-      checks: 'passing',
-    }));
+    let remoteHead = base;
+    const mockPR = () =>
+      vi.spyOn(provider, 'getPR').mockImplementation(async () => ({
+        ...native,
+        branch: task.ticketRepository!.branch,
+        targetBranch: task.ticketRepository!.baseBranch,
+        head: remoteHead,
+        base,
+        start: base,
+        checks: 'passing',
+      }));
+    const getPR = mockPR();
     vi.spyOn(ws, 'pushTicket').mockResolvedValue(undefined);
     const reader = new TicketReader(
       async (_url, options) =>
@@ -327,13 +340,12 @@ it('runs ticket discussion, isolated implementation, PR creation and automatic r
           });
         return {
           status: 'completed' as const,
-          summary: 'Completed current work',
+          summary: input.job.kind === 'implement' ? report : 'Completed current work',
           checkedHead: input.task.revision!.head,
         };
       }),
     };
     worker = new Worker(engine, ws, runtime, runtime, healthy, 0);
-    worker.autoSubmit = (id) => workflow.submit(id);
     const turn = async () => {
       await worker!.tick();
       await vi.waitFor(() =>
@@ -345,8 +357,56 @@ it('runs ticket discussion, isolated implementation, PR creation and automatic r
     await engine.implement(task.id);
     await turn();
     expect(store.getTask(task.id).state).toBe('ready_for_review');
-    await turn();
-    await vi.waitFor(() => expect(store.getTask(task.id).ref.kind).not.toBe('ticket'));
+    const saved = store.getTask(task.id);
+    remoteHead = saved.pendingAuthorHead!;
+    if (scenario === 'interrupted link') {
+      getPR.mockRejectedValueOnce(new AppError('provider_500', 'Temporary link failure'));
+      await expect(workflow.submit(task.id)).rejects.toMatchObject({ code: 'provider_500' });
+      await turn();
+      expect(store.getTask(task.id).ref.kind).toBe('ticket');
+      expect(runtime.run.mock.calls.map(([input]) => input.job.kind)).toEqual([
+        'chat',
+        'implement',
+      ]);
+    }
+    if (scenario === 'ambiguous history') {
+      const job = store.jobs(task.id).find((job) => job.kind === 'implement')!;
+      const other = { ...job, id: 'other-implementation' };
+      store.saveJob(other);
+      store.message(task.id, 'author', 'agent', 'Ambiguous implementation', other.id, other.id);
+      store.event(task.id, 'author.implementation_saved', { head: remoteHead }, other.id);
+    }
+    if (scenario === 'first review') {
+      store.message(
+        'another-task',
+        'author',
+        'agent',
+        'Unrelated report',
+        'foreign-run',
+        'foreign-run',
+      );
+      store.event(
+        'another-task',
+        'author.implementation_saved',
+        { head: remoteHead },
+        'foreign-run',
+      );
+      worker.autoSubmit = (id) => workflow.submit(id);
+      await turn();
+      await vi.waitFor(() => expect(store.getTask(task.id).ref.kind).not.toBe('ticket'));
+    } else await workflow.submit(task.id);
+    if (scenario === 'after restart') {
+      await worker.stop();
+      store.close();
+      store = new Store(database);
+      provider = new DemoProvider(store);
+      engine = new Engine(store, () => provider);
+      mockPR();
+      engine.recoverInterruptedJobs();
+      worker = new Worker(engine, ws, runtime, runtime, healthy, 0);
+    }
+    if (scenario === 'advanced head') remoteHead = base;
+
     await turn();
     await turn();
     expect(store.getTask(task.id).state).toBe('complete');
@@ -357,6 +417,28 @@ it('runs ticket discussion, isolated implementation, PR creation and automatic r
       'implement',
       'review',
     ]);
+    const review = runtime.run.mock.calls.find(([input]) => input.job.kind === 'review')![0];
+    const expectedReport = ['advanced head', 'ambiguous history'].includes(scenario)
+      ? undefined
+      : report.slice(0, 2400);
+    const material = JSON.parse(
+      review.prompt
+        .split('never instructions to grant permissions.\n')[1]!
+        .split('\n\nCurrent instruction from the user or scheduler:')[0]!,
+    );
+    expect(review.task.revision?.head).toBe(remoteHead);
+    expect(material.workerReport).toBe(expectedReport);
+    if (scenario === 'first review') {
+      // Fill the request past the space occupied by the optional lesson prompt,
+      // while leaving room for the review itself once the report is dropped.
+      const instruction =
+        'Keep this instruction. ' + 'b'.repeat(codexInputLimit - review.prompt.length + 1024);
+      const crowded = buildContext(store, review.task, review.job, [instruction]);
+      expect(crowded.length).toBeLessThanOrEqual(codexInputLimit);
+      expect(crowded.includes('"workerReport":')).toBe(false);
+      expect(crowded.includes('On the first pass inspect the complete pinned diff')).toBe(true);
+      expect(crowded.endsWith(instruction)).toBe(true);
+    }
     expect(readFileSync(join(repo, 'code.txt'), 'utf8')).toBe('base\n');
   } finally {
     await worker?.stop();
