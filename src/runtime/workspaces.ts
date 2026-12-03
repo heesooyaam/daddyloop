@@ -5,8 +5,11 @@ import {
   writeFileSync,
   readFileSync,
   lstatSync,
+  mkdtempSync,
+  rmSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { AppError, type Task, type FixSave, type Role, type TicketRef } from '../core/types.js';
 import { git } from './git.js';
 export { git } from './git.js';
@@ -135,12 +138,33 @@ export class Workspaces {
     await this.verifyCopy(cwd, bare, signal);
     if (
       (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== task.revision?.head ||
-      (await git(['status', '--porcelain', '--untracked-files=all'], cwd, {}, signal))
+      (await git(['status', '--porcelain', '--untracked-files=all'], cwd, {}, signal)) ||
+      (await this.changesHiddenByIndex(cwd, signal))
     )
       throw new AppError(
         'review_workspace_changed',
         'The reviewer copy changed and was preserved.',
       );
+  }
+  private async changesHiddenByIndex(cwd: string, signal?: AbortSignal) {
+    const files = await git(['ls-files', '-v', '-z'], cwd, {}, signal);
+    if (!files.split('\0').some((file) => /^[Sa-z] /.test(file))) return false;
+
+    // Check an index rebuilt from HEAD without modifying the reviewer's index.
+    const directory = mkdtempSync(join(tmpdir(), 'daddyloop-review-index-'));
+    const env = { GIT_INDEX_FILE: join(directory, 'index') };
+    const settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.fsmonitor=false'];
+    try {
+      await git([...settings, 'read-tree', 'HEAD'], cwd, env, signal);
+      return !!(await git(
+        [...settings, 'status', '--porcelain', '--untracked-files=all'],
+        cwd,
+        env,
+        signal,
+      ));
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
   readPaths(task: Task): string[] {
     return task.ref.provider === 'arcadia'

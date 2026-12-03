@@ -1,3 +1,4 @@
+import { canVerifyMerge } from './pr-routing.js';
 import { pauseSessionWork, restoreSessionWork } from './session-pause.js';
 import { githubBackoff } from '../providers/github-quota.js';
 import type { ResourceRecovery } from './resource-recovery.js';
@@ -245,6 +246,7 @@ export class Daddy {
           id: task.id,
           title: task.title,
           state: task.state,
+          canVerifyMerge: canVerifyMerge(task),
           statusLabel: activityStatus({
             ...item,
             mergeStatus: githubActivityStatus(

@@ -244,6 +244,10 @@ it.each([
   'restart with GitLab diff lag',
   'restart with reviewer moved during last read',
   'restart with reviewer edited during last read',
+  'restart with reviewer edited and assume-unchanged',
+  'restart with reviewer edited and skip-worktree',
+  'restart with reviewer clean and assume-unchanged',
+  'restart with reviewer clean and skip-worktree',
   'restart with reviewer untracked file and default status',
   'restart with reviewer untracked file and hidden status',
 ])(
@@ -406,29 +410,47 @@ it.each([
         const getPR = restarted.provider.getPR.bind(restarted.provider);
         const tracked = scenario.includes('edited');
         const untracked = scenario.includes('untracked file');
+        const indexFlag = scenario.includes('assume-unchanged')
+          ? '--assume-unchanged'
+          : scenario.includes('skip-worktree')
+            ? '--skip-worktree'
+            : undefined;
+        const clean = scenario.includes('clean');
         let changedCopy: string | undefined;
         vi.spyOn(restarted.provider, 'getPR').mockImplementation(async (ref) => {
           const pr = await getPR(ref);
           const path = store.getTask(task.id).reviewerWorktree;
           if (!changedCopy && path && store.getTask(task.id).state === 'reviewing') {
             changedCopy = path;
+            if (indexFlag) await git(['update-index', indexFlag, 'tracked'], path);
             if (tracked) writeFileSync(join(path, 'tracked'), 'unverified contents');
             else if (untracked) {
               if (scenario.includes('hidden')) {
                 await git(['config', 'status.showUntrackedFiles', 'no'], path);
               }
               writeFileSync(join(path, 'new-source.js'), 'unreviewed source');
-            } else await git(['checkout', '--detach', h1], path);
+            } else if (!clean) await git(['checkout', '--detach', h1], path);
           }
           return pr;
         });
         await worker.tick();
-        await vi.waitFor(() => expect(store.getTask(task.id).state).toBe('needs_input'));
+        await vi.waitFor(() =>
+          expect(store.getTask(task.id).state).toBe(clean ? 'awaiting_publication' : 'needs_input'),
+        );
+        if (clean) {
+          expect(runtime.run).toHaveBeenCalledOnce();
+          expect(send).toHaveBeenCalledOnce();
+          return;
+        }
         expect(runtime.run).not.toHaveBeenCalled();
         expect(send).toHaveBeenCalledOnce();
         expect(await git(['rev-parse', 'HEAD'], changedCopy!)).toBe(tracked || untracked ? h2 : h1);
         if (tracked)
           expect(readFileSync(join(changedCopy!, 'tracked'), 'utf8')).toBe('unverified contents');
+        if (indexFlag)
+          expect(await git(['ls-files', '-v', '--', 'tracked'], changedCopy!)).toBe(
+            indexFlag === '--assume-unchanged' ? 'h tracked' : 'S tracked',
+          );
         if (untracked)
           expect(readFileSync(join(changedCopy!, 'new-source.js'), 'utf8')).toBe(
             'unreviewed source',

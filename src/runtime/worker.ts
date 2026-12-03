@@ -598,6 +598,7 @@ export class Worker {
       delete job.errorCode;
       delete job.notBefore;
       delete job.finishedAt;
+      if (job.kind === 'fix') job.agentDispatched ??= false;
       store.saveJob(job);
       if (job.deferredResult) {
         await this.engine.completeJob(
@@ -948,6 +949,10 @@ export class Worker {
           await this.workspaces.assertReviewerReady(task, cwd, abort.signal);
         if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed before the agent started');
+      }
+      if (job.kind === 'fix') {
+        job.agentDispatched = true;
+        store.saveJob(job);
       }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,

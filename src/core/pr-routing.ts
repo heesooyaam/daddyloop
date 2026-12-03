@@ -21,6 +21,12 @@ export function sameOpenTarget(expected: PullRequest | undefined, current: PullR
   return current.state === 'open' && samePullRequestTarget(expected, current);
 }
 
+export function canVerifyMerge(task: Pick<Task, 'state' | 'pr'>) {
+  return (
+    task.state === 'needs_input' || (task.state === 'awaiting_merge' && task.pr?.state === 'merged')
+  );
+}
+
 export function sameMergedRevision(expected: PullRequest, current: PullRequest) {
   return (
     expected.state === 'merged' &&

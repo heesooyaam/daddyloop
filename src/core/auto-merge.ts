@@ -213,9 +213,8 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
           if ('reason' in confirmed) return record('waiting', confirmed.reason);
           const fresh = confirmed.pr;
           if (fresh.checks !== 'passing') {
-            task.pr = fresh;
-            store.saveTask(task);
-            return record('waiting', 'Waiting for passing CI on the merged revision');
+            engine.waitForMergedChecks(task, fresh);
+            return record('waiting', task.reason);
           }
           if (
             fresh.mergeCommit &&
@@ -281,7 +280,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         const send = await provider.prepareMerge(ref);
         const [fresh, review] = await Promise.all([
           provider.getPR(ref),
-          provider.getReview(ref, task.review!),
+          engine.broker.readCurrentReview(task, [], provider),
         ]);
         const final = await observe(fresh, review);
         if (final !== 'merge') return final === 'refresh';

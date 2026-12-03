@@ -932,6 +932,9 @@ Object.assign(ru, {
   'Review round limit reached; inspect the remaining published findings':
     'Достигнут лимит раундов; проверь оставшиеся замечания',
   'Author is addressing the published review': 'Автор исправляет опубликованные замечания',
+  'Waiting for CI on the merged revision': 'Ждём CI на слитой ревизии',
+  'The PR is merged, but CI results are missing. Verify the merged result before waiving checks.':
+    'PR слит, но результатов CI нет. Проверьте результат слияния перед исключением для проверок.',
   'No CI results for this revision. Add checks or record a human waiver.':
     'Для этой ревизии нет результатов CI. Добавь проверки или зафиксируй исключение.',
   'CI is {v0} on the reviewed revision': 'Статус CI проверенной ревизии: {v0}',

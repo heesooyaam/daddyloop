@@ -2006,7 +2006,14 @@ it.each(
           ...(provider === 'github'
             ? ['advance passing', 'advance pending', 'advance missing', 'advance']
             : []),
-        ].map((change) => ({ provider, ci: true, change, phase: 'session resume' })),
+        ].flatMap((change) =>
+          ['session resume', 'session resume during first read'].map((phase) => ({
+            provider,
+            ci: true,
+            change,
+            phase,
+          })),
+        ),
       ),
     ),
 )(
@@ -2020,7 +2027,8 @@ it.each(
       summary: 'Author received the pinned repair',
       checkedHead: ci ? h2 : task.revision!.head,
     }));
-    const worker = f.worker(run);
+    let worker = f.worker(run);
+    let finishRead: (() => void) | undefined;
     try {
       await engine.publish(task.id);
       if (ci) {
@@ -2036,7 +2044,7 @@ it.each(
         await engine.reconcile(task.id);
         await engine.review(task.id);
       }
-      if (phase === 'session resume') {
+      if (phase.startsWith('session resume')) {
         const current = store.getTask(task.id);
         const first = store.activeJobs(task.id)[0];
         const group: ReviewGroup = {
@@ -2052,7 +2060,37 @@ it.each(
         current.groupId = group.id;
         store.saveGroup(group);
         store.saveTask(current);
+        const duringRead = phase.endsWith('first read');
+        if (duringRead) {
+          const original = f.provider.getPR.bind(f.provider);
+          let reading = false;
+          const pausedRead = new Promise<void>((resolve) => {
+            finishRead = resolve;
+          });
+          vi.spyOn(f.provider, 'getPR').mockImplementation(async (ref) => {
+            if (
+              store.jobs(task.id).some((job) => job.id === first.id && job.status === 'running')
+            ) {
+              reading = true;
+              await pausedRead;
+            }
+            return original(ref);
+          });
+          await worker.tick();
+          await vi.waitFor(() => expect(reading).toBe(true));
+          expect(f.workspaces.prepare).not.toHaveBeenCalled();
+          expect(run).not.toHaveBeenCalled();
+        }
         store.transaction(() => pauseSessionWork(store, group, [current]));
+        if (duringRead) {
+          engine.onCancel(task.id);
+          finishRead?.();
+          await worker.stop();
+          vi.mocked(f.provider.getPR).mockRestore();
+          expect(f.workspaces.prepare).not.toHaveBeenCalled();
+          expect(run).not.toHaveBeenCalled();
+          worker = f.worker(run);
+        }
         group.generation++;
         store.saveGroup(group);
         store.transaction(() => restoreSessionWork(store, group));
@@ -2089,7 +2127,7 @@ it.each(
             return true;
           }),
         });
-      let changed = phase === 'initial' || phase === 'session resume';
+      let changed = phase === 'initial' || phase.startsWith('session resume');
       if (phase === 'prepare')
         vi.mocked(f.workspaces.prepare).mockImplementation(async () => {
           changed = true;
@@ -2141,6 +2179,7 @@ it.each(
         expect(store.getTask(task.id).pr).toEqual(pr);
       }
     } finally {
+      finishRead?.();
       await worker.stop();
       store.close();
     }
@@ -2427,6 +2466,66 @@ it.each(
     } finally {
       await worker.stop();
       store.close();
+    }
+  },
+);
+
+it.each(['github', 'gitlab', 'arcadia'])(
+  'retains a %s finding from the first incomplete publication across SQLite reopen',
+  async (provider) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine, nativeState } = f;
+    const directory = mkdtempSync(join(tmpdir(), 'daddyloop-first-publication-'));
+    const path = join(directory, 'state.sqlite');
+    let reopened: Store | undefined;
+    let worker: Worker | undefined;
+    const priorIds = f.expected.map(({ id }) => id);
+    const discoveredId = provider === 'arcadia' ? 'pr:13' : '13';
+    let verifyDiscovered = false;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => ({
+      status: 'completed' as const,
+      summary: 'Verified published findings',
+      checkedHead: input.task.revision!.head,
+      verifiedCommentIds: verifyDiscovered ? [...priorIds, discoveredId] : priorIds,
+    }));
+    try {
+      f.markPublished();
+      nativeState.discovered = true;
+      nativeState.omitted = 2;
+      await engine.reconcile(task.id);
+      const held = store.getTask(task.id);
+      expect(held.state).toBe('needs_input');
+      expect(held.snapshot?.status).toBe('draft');
+      await backup(store.db, path);
+      reopened = new Store(path);
+      const recovered = new Engine(reopened, () => f.provider);
+      worker = f.worker(run, recovered);
+      store.setSetting('demo-pr:1', { ...held.pr, state: 'merged', mergeCommit: 'merge' });
+      nativeState.omitted = -1;
+      nativeState.discovered = false;
+      const attempt = async () => {
+        await recovered.action(task.id, 'verify-merge');
+        await worker!.tick();
+        await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+      };
+      await attempt();
+      expect(run).not.toHaveBeenCalled();
+      expect(reopened.getTask(task.id).state).toBe('needs_input');
+      nativeState.discovered = true;
+      await attempt();
+      expect(run).toHaveBeenCalledOnce();
+      expect(reopened.getTask(task.id).state).toBe('needs_input');
+      expect(Object.values(run.mock.calls[0][0].job.reviewFindingIds ?? {}).flat()).toContain(
+        discoveredId,
+      );
+      verifyDiscovered = true;
+      await attempt();
+      expect(reopened.getTask(task.id).state).toBe('complete');
+    } finally {
+      await worker?.stop();
+      reopened?.close();
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
     }
   },
 );

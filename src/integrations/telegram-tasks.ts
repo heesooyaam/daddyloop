@@ -1,3 +1,4 @@
+import { canVerifyMerge } from '../core/pr-routing.js';
 import { parseArgs } from 'node:util';
 import { redact } from '../core/security.js';
 import { clipTitle } from '../core/session-title.js';
@@ -337,7 +338,7 @@ export function taskCard(
       })),
     );
   }
-  if (task.state === 'needs_input' && task.ref.kind !== 'ticket' && task.revision)
+  if (canVerifyMerge(task) && task.ref.kind !== 'ticket' && task.revision)
     buttons.unshift([
       {
         text: t('Verify merge'),

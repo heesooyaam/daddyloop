@@ -1,3 +1,4 @@
+import { canVerifyMerge } from '../core/pr-routing.js';
 import { VoiceInput, appendDictation } from './voice-input.js';
 import { sameAgentProfile } from '../core/types.js';
 import { RepositoryModuleField } from './repository-module.js';
@@ -2053,7 +2054,7 @@ function TaskReport({
               <ArrowUpRight size={15} />
             </a>
           )}
-          {prUrl && (live?.state ?? value.task.state) === 'needs_input' && (
+          {prUrl && (live?.canVerifyMerge ?? canVerifyMerge(value.task)) && (
             <button
               className="daddy-button outline"
               disabled={busy}

@@ -455,6 +455,7 @@ export interface Job {
   error?: string;
   startedAt?: string;
   firstStartedAt?: string;
+  agentDispatched?: boolean;
   finishedAt?: string;
   createdAt: string;
   actionId?: string;

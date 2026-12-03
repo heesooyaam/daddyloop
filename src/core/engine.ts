@@ -10,6 +10,7 @@ import {
   nextPrAction,
   needsReviewChecks,
   completionGate,
+  canVerifyMerge,
   hasReleasedReview,
   sameOpenTarget,
   sameMergedRevision,
@@ -544,11 +545,12 @@ export class Engine {
         (!sameRevision(task.ciRepairRevision, pr) &&
           !(advancedBase && task.ciRepairRevision?.head === pr.head)) ||
         !sameOpenTarget(task.pr, pr) ||
-        pr.checks === 'failing'
+        pr.checks === 'failing' ||
+        job.agentDispatched
       )
         return false;
-      // Session resume gives even an unclaimed job a firstAttemptId.
-      // Keep genuine retries available so earlier author work can be recovered.
+      // Queued or claimed work may be paused before the runtime is called.
+      // Older attempts without a dispatch record still need conservative recovery.
       if (job.firstAttemptId) {
         const family = this.store
           .jobs(task.id)
@@ -557,7 +559,12 @@ export class Engine {
               prior.id !== job.id &&
               (prior.id === job.firstAttemptId || prior.firstAttemptId === job.firstAttemptId),
           );
-        if (!family.length || family.some((prior) => prior.firstStartedAt || prior.startedAt))
+        if (
+          !family.length ||
+          family.some(
+            (prior) => prior.agentDispatched ?? !!(prior.firstStartedAt || prior.startedAt),
+          )
+        )
           return false;
       }
       this.store.transaction(() => {
@@ -1566,7 +1573,7 @@ export class Engine {
       : `Resume submission of saved fix ${task.pendingAuthorHead} before review.`;
   }
   private async queueMergeVerification(task: Task, pr: PullRequest) {
-    if (task.state !== 'needs_input' || this.store.busy(task.id))
+    if (!canVerifyMerge(task) || this.store.busy(task.id))
       throw new AppError('task_busy', 'Choose an idle task that needs attention');
     if (
       task.fixSave ||
@@ -2040,20 +2047,36 @@ export class Engine {
       !sameRevision(task.snapshot.revision, task.revision)
     )
       return { reason: 'Waiting for published review on the merged revision' };
-    const published =
-      task.review && (await this.provider(prRef(task)).getReview(prRef(task), task.review));
-    if (
-      published?.status !== 'published' ||
-      published.comments.length ||
-      !sameRevision(published.revision, task.revision)
-    )
-      return { reason: 'Waiting for published review on the merged revision' };
+    const provider = this.provider(prRef(task));
+    try {
+      const published = task.review && (await this.broker.readCurrentReview(task, [], provider));
+      if (
+        published?.status !== 'published' ||
+        published.comments.length ||
+        !sameRevision(published.revision, task.revision)
+      )
+        return { reason: 'Waiting for published review on the merged revision' };
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
+      return { reason: 'Published findings could not be confirmed. Retry review before merging.' };
+    }
     if (!(await this.completedReviewFindingsCurrent(task)))
       return { reason: 'Published findings changed. Retry review before completing.' };
     const pr = await this.provider(prRef(task)).getPR(prRef(task));
     if (!sameMergedRevision(observed, pr))
       return { reason: 'The merged revision or target changed during verification' };
     return { pr };
+  }
+
+  // The merged revision stays pinned while the owner can verify the result.
+  waitForMergedChecks(task: Task, pr: PullRequest) {
+    task.pr = pr;
+    const reason =
+      pr.checks === 'missing'
+        ? 'The PR is merged, but CI results are missing. Verify the merged result before waiving checks.'
+        : 'Waiting for CI on the merged revision';
+    if (task.state === 'awaiting_merge' && task.reason === reason) this.store.saveTask(task);
+    else this.state(task, 'awaiting_merge', reason);
   }
 
   private async reconcileLocked(id: string, publication?: ReviewSnapshot): Promise<Task> {
@@ -2080,10 +2103,10 @@ export class Engine {
       if (task.state === 'awaiting_merge') {
         const confirmed = await this.recheckReviewedMerge(task, pr);
         if ('reason' in confirmed) this.state(task, 'needs_input', confirmed.reason);
+        else if (confirmed.pr.checks !== 'passing') this.waitForMergedChecks(task, confirmed.pr);
         else {
           task.pr = confirmed.pr;
-          if (confirmed.pr.checks === 'passing') this.finishReviewedTask(task, 'Merged on GitHub');
-          else this.store.saveTask(task);
+          this.finishReviewedTask(task, 'Merged on GitHub');
         }
         return task;
       }

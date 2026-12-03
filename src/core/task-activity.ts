@@ -140,6 +140,7 @@ export function queueDetail(task: Task): string | undefined {
     return 'Checking GitHub for the result of the previous PR creation';
   if (task.prLink && task.state === 'submitting')
     return 'The PR already exists. daddy will connect it automatically.';
+  if (task.state === 'awaiting_merge' && task.pr?.state === 'merged') return task.reason;
   if (task.state !== 'needs_input') return;
   if (waitingForDaddy(task)) return activityReason(task);
   // Private reviewer reports are not group notifications. Show an explicit owner question or an operational error.
@@ -241,6 +242,8 @@ export function activityStatus({
     if (mergeStatus) return `${mergeabilityStatus} · ${mergeStatus}`;
     return localRetryStatus(task, job)?.label ?? mergeabilityStatus;
   }
+  if (task.state === 'awaiting_merge' && task.pr?.state === 'merged')
+    return 'Waiting for CI on the merged revision';
   if (mergeStatus) return mergeStatus;
   if (
     job?.kind === 'chat' &&

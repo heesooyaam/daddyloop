@@ -821,11 +821,11 @@ export class Broker {
   async readCurrentReview(
     task: Task,
     confirmedPublishedIds: readonly string[] = [],
+    provider = this.provider(prRef(task)),
   ): Promise<ReviewSnapshot> {
     const handle = task.review;
     if (!handle) throw new AppError('review_missing', 'No native review to read');
     const ref = prRef(task);
-    const provider = this.provider(ref);
     if (!['gitlab', 'arcadia', 'github'].includes(ref.provider)) {
       const native = await provider.getReview(ref, handle);
       this.rememberPublishedFindings(task, handle, native);
@@ -842,23 +842,32 @@ export class Broker {
         sameRevision(snapshot.revision, handle.revision) &&
         (snapshot.status === 'draft' || snapshot.status === 'published'),
     );
-    const confirmedPublication = snapshots.some((snapshot) => snapshot.status === 'published');
-    const hasPublishedSnapshot = confirmedPublishedIds.length > 0 || confirmedPublication;
-    const nativeIds = new Set(confirmedPublishedIds);
+    const confirmedPublication =
+      snapshots.some((snapshot) => snapshot.status === 'published') ||
+      this.publications(task).some(
+        (publication) =>
+          publication.reviewId === handle.id &&
+          sameRevision(publication.snapshot?.revision ?? publication.revision, handle.revision) &&
+          (publication.snapshot?.status === 'published' ||
+            (!publication.snapshot && publication.comments)),
+      );
+    const nativeIds = new Set([
+      ...confirmedPublishedIds,
+      ...this.recordedFindings(task, handle).known,
+    ]);
     const draftNotes = new Map<string, ReviewComment>();
     for (const snapshot of snapshots) {
       for (const comment of snapshot.comments) {
         // A confirmed publication supersedes its draft, whose IDs can differ.
         if (snapshot.status === 'published') nativeIds.add(comment.id);
-        else if (!hasPublishedSnapshot) draftNotes.set(comment.id, comment);
+        else if (!confirmedPublication) draftNotes.set(comment.id, comment);
       }
     }
     const requestedIds =
       ref.provider === 'arcadia' ? [...nativeIds, ...draftNotes.keys()] : [...nativeIds];
     const native = await provider.getReview(ref, handle, { knownCommentIds: requestedIds });
-    // A prior publication identifies the review even when the response loses
-    // some findings. Before the first publication, still account for every draft note.
-    if (confirmedPublication) this.rememberPublishedFindings(task, handle, native);
+    // A known published ID does not prove that the entire draft was published.
+    this.rememberPublishedFindings(task, handle, native);
     const hold = () => {
       throw new AppError(
         'feedback_unconfirmed',
@@ -883,7 +892,12 @@ export class Broker {
     }
     const ids = new Set(native.comments.map((comment) => comment.id));
     if (native.status === 'draft') {
-      if (hasPublishedSnapshot || [...draftNotes.keys()].some((id) => !ids.has(id))) hold();
+      if (
+        confirmedPublication ||
+        nativeIds.size ||
+        [...draftNotes.keys()].some((id) => !ids.has(id))
+      )
+        hold();
       return native;
     }
     if (
@@ -910,7 +924,6 @@ export class Broker {
       if (candidates.length !== 1 || matched.has(candidates[0].id)) hold();
       matched.add(candidates[0].id);
     }
-    if (!confirmedPublication) this.rememberPublishedFindings(task, handle, native);
     return native;
   }
 
