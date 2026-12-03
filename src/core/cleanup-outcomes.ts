@@ -23,19 +23,9 @@ export function cleanupReportLines(locale: Locale, report: CleanupReport): strin
         : 'Disk usage {before}% → {after}%. Free space gained {gain} GiB.';
   const lines = [t(movement, stats), t(cleanupOutcomes[report.status])];
   for (const action of report.actions) {
-    if (action.counts) {
-      lines.push(
-        t(
-          'Review copies and downloads checked: {checked}, eligible: {eligible}, removed: {removed}.',
-          { ...action.counts },
-        ),
-      );
-      if (action.counts.tooRecent)
-        lines.push(
-          t('Younger than the retention period: {count}.', { count: action.counts.tooRecent }),
-        );
-    }
-    if (action.id.startsWith('daddyloop-cleanup-') && !action.error) {
+    if (action.error) {
+      lines.push(action.id + ' · ' + t(action.error).slice(0, 300));
+    } else if (action.id.startsWith('daddyloop-cleanup-')) {
       const message =
         action.unitResult === 'completed'
           ? 'Host cleanup {unit} completed.'
@@ -49,16 +39,38 @@ export function cleanupReportLines(locale: Locale, report: CleanupReport): strin
                   ? 'Host cleanup {unit} was skipped.'
                   : 'The old report did not record whether {unit} ran.';
       lines.push(t(message, { unit: action.id }));
-      if (action.unitResult === 'completed' && action.freeSpaceChangeGiB !== undefined) {
-        const change = action.freeSpaceChangeGiB.toFixed(2);
-        lines.push(
-          t('Free space on the volume during this operation: {change} GiB.', {
-            change: action.freeSpaceChangeGiB > 0 ? '+' + change : change,
-          }),
-        );
-      }
+    } else if (!action.skipped) {
+      lines.push(t('{action} completed.', { action: action.id }));
     }
-    if (action.error) lines.push(action.id + ' · ' + t(action.error).slice(0, 300));
+    if (action.counts) {
+      lines.push(
+        t(
+          'Review copies and downloads checked: {checked}, eligible: {eligible}, removed: {removed}.',
+          { ...action.counts },
+        ),
+      );
+      if (action.counts.tooRecent)
+        lines.push(
+          t('Younger than the retention period: {count}.', { count: action.counts.tooRecent }),
+        );
+    }
+    if (action.removedBytes !== undefined) {
+      lines.push(t('Removed by this operation: {bytes} bytes.', { bytes: action.removedBytes }));
+    }
+    if (!action.skipped && action.freeSpaceChangeGiB !== undefined) {
+      const delta = action.freeSpaceChangeGiB;
+      lines.push(
+        t('Change in free space on the shared host during this operation: {change} GiB.', {
+          change: (delta > 0 ? '+' : '') + delta.toFixed(2),
+        }),
+      );
+    } else if (action.measurementError) {
+      lines.push(
+        t('Free space change unavailable: {error}', {
+          error: t(action.measurementError).slice(0, 300),
+        }),
+      );
+    }
   }
   if (report.error) lines.push(t(report.error).slice(0, 300));
   return lines;
