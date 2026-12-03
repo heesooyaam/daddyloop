@@ -414,6 +414,7 @@ export interface Job {
   generation: number;
   role: Role;
   kind: 'review' | 'fix' | 'chat' | 'plan' | 'implement' | 'verify_merge';
+  nativeReviewMarker?: string;
   freshContextRetry?: boolean;
   timeoutRetry?: boolean;
   deferredResult?: AgentResult;
