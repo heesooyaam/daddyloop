@@ -16,6 +16,14 @@ npm run test:e2e
 
 A PR should explain the user-visible change, relevant validation and limitations. For a module, test the common contract and its protocol adapter; see [modules](../module-development/en.md). Preserve exact native Markdown, revisions, generations and ambiguous-operation recovery.
 
+## Measure review rounds
+
+```bash
+node scripts/review-rounds.mjs /path/to/daddyloop.sqlite SESSION_ID
+```
+
+The command reads SQLite in read-only mode and prints JSON for the selected session. A native review enters the round list when its reviewer starts or its publication is recorded. Repeated reads of the same review count once. Full and partial publications have separate counts, and each author fix run with a confirmed start counts once. A missing historical round number is represented by `null`. The report lists completed and open tasks separately. `meanCompletedRounds` is `null` when the session has no completed tasks.
+
 ## Documentation is paired
 
 Start with the overall picture. Then use a focused diagram and a short explanation for each important flow: who calls whom, what is passed and what happens next. Explain rules through concrete examples before naming methods, locks or indexes. Link to the checks in code. Keep the technical substance, but remove repetition and avoid putting whole paragraphs in table cells.
