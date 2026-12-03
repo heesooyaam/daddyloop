@@ -1052,6 +1052,8 @@ Object.assign(ru, {
   'Removed by this operation: {bytes} bytes.': 'Операция удалила {bytes} байт.',
   'Change in free space on the shared host during this operation: {change} GiB.':
     'Изменение свободного места на общем хосте за время операции: {change} ГиБ.',
+  'Free space change unavailable: {error}':
+    'Не удалось измерить изменение свободного места: {error}',
   'Error: systemd did not retain a confirmed execution result for this cleanup.':
     'systemd не подтвердил выполнение процесса уборки.',
   'Host cleanup {unit} was skipped.': 'Обслуживание хоста {unit} пропущено.',

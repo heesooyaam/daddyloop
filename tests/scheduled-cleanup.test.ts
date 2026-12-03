@@ -314,14 +314,19 @@ it.each([false, true])('reports scheduled cleanup (host unit: %s)', async (hostU
         message: { message_id: id, chat: { id: 7, type: 'private' }, from: { id: user }, text },
       });
     if (hostUnit) {
-      expect(snapshot.lastReport.actions).toMatchObject([
+      expect(snapshot.lastReport.actions).toEqual([
         {
           id: 'daddyloop-cleanup-fixture',
           error: 'Error: Final systemd inspection failed',
           freeSpaceChangeGiB: 706 / 1024,
         },
         { id: 'run-caches', freeSpaceChangeGiB: 0 },
-        { id: 'review-caches', removedBytes: 9, freeSpaceChangeGiB: -1 },
+        {
+          id: 'review-caches',
+          counts: { checked: 1, eligible: 1, removed: 1, tooRecent: 0 },
+          removedBytes: 9,
+          freeSpaceChangeGiB: -1,
+        },
       ]);
       const event = f.store.events('_system').find((e) => e.type === 'cache.scheduled_finished');
       expect(event?.data).toEqual(snapshot.lastReport);
@@ -333,8 +338,14 @@ it.each([false, true])('reports scheduled cleanup (host unit: %s)', async (hostU
         expect(lines).toContain('on the shared host during this operation: +0.69 GiB');
         expect(lines).toContain('run-caches completed.');
         expect(lines).toContain('on the shared host during this operation: 0.00 GiB');
-        expect(lines).toContain('on the shared host during this operation: -1.00 GiB');
-        expect(lines).toContain('Removed by this operation: 9 bytes.');
+        expect(lines).toContain(
+          [
+            'review-caches completed.',
+            'Review copies and downloads checked: 1, eligible: 1, removed: 1.',
+            'Removed by this operation: 9 bytes.',
+            'Change in free space on the shared host during this operation: -1.00 GiB.',
+          ].join('\n'),
+        );
       }
       expect(sent).toHaveLength(2);
     } else {
@@ -534,3 +545,54 @@ it('shows a verified per-service space change and does not mark legacy starts as
     f.close();
   }
 });
+
+it.each([87, 82])(
+  'checks the next step after an unavailable disk sample at %i percent',
+  async (usage) => {
+    const f = fixture();
+    f.setUsage(87);
+    const measure = vi.spyOn(f.options, 'measure');
+    const run = unitRun(unloaded, completedUnit);
+    const next = vi.fn(async () => f.setUsage(80));
+    f.options.actions.push(
+      ...hostCleanupActions('daddyloop-cleanup-one.service', async (file, args) => {
+        const output = await run(file, args);
+        if (run.mock.calls.length === 3) {
+          f.setUsage(usage);
+          measure.mockImplementationOnce(() => {
+            throw new Error('Temporary statfs failure');
+          });
+        }
+        return output;
+      }),
+      { id: 'run-caches', description: 'Run caches', run: next },
+    );
+    const scheduler = new ScheduledCleanup(
+      f.store,
+      cacheScheduleSchema.parse({ enabled: true, diskPercent: 82 }),
+      f.options,
+    );
+    try {
+      await scheduler.tick();
+      expect(next).toHaveBeenCalledTimes(usage === 87 ? 1 : 0);
+      const report = scheduler.status().lastReport!;
+      expect(report.status).toBe('cleared');
+      expect(report.actions).toEqual([
+        {
+          id: 'daddyloop-cleanup-one',
+          unitResult: 'completed',
+          measurementError: 'Error: Temporary statfs failure',
+        },
+        ...(usage === 87 ? [{ id: 'run-caches', freeSpaceChangeGiB: 7 }] : []),
+      ]);
+      expect(
+        f.store.events('_system').find((e) => e.type === 'cache.scheduled_finished')?.data,
+      ).toEqual(report);
+      expect(cleanupReportLines('en', report).join('\n')).toContain(
+        'Host cleanup daddyloop-cleanup-one completed.\nFree space change unavailable: Error: Temporary statfs failure',
+      );
+    } finally {
+      f.close();
+    }
+  },
+);

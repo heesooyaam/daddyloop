@@ -64,6 +64,12 @@ export function cleanupReportLines(locale: Locale, report: CleanupReport): strin
           change: (delta > 0 ? '+' : '') + delta.toFixed(2),
         }),
       );
+    } else if (action.measurementError) {
+      lines.push(
+        t('Free space change unavailable: {error}', {
+          error: t(action.measurementError).slice(0, 300),
+        }),
+      );
     }
   }
   if (report.error) lines.push(t(report.error).slice(0, 300));

@@ -34,6 +34,7 @@ type CleanupActionReport = CleanupResult & {
   id: string;
   error?: string;
   freeSpaceChangeGiB?: number;
+  measurementError?: string;
 };
 export interface CleanupReport extends CleanupRun {
   finishedAt: number;
@@ -192,8 +193,12 @@ export class ScheduledCleanup {
         }
         actions.push(report);
         if (!report.skipped) {
-          report.freeSpaceChangeGiB =
-            this.options.measure().diskAvailableGiB - actionBefore.diskAvailableGiB;
+          try {
+            report.freeSpaceChangeGiB =
+              this.options.measure().diskAvailableGiB - actionBefore.diskAvailableGiB;
+          } catch (failure) {
+            report.measurementError = redact(String(failure)).slice(0, 500);
+          }
         }
       }
     } catch (failure) {
