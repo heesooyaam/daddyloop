@@ -1329,11 +1329,37 @@ describe('opt-in GitHub merging', () => {
     }
   });
 
-  it.each(['stale admission', 'restart on same base', 'restart with advanced base'] as const)(
+  it.each([
+    'stale admission',
+    'restart on same base',
+    'restart with advanced base',
+    'confirmed included fix',
+  ] as const)(
     'continues a published fix after %s while keeping its original head',
     async (cause) => {
       const f = await setup();
       try {
+        const confirmedHead = '9'.repeat(40);
+        if (cause === 'confirmed included fix') {
+          const t = f.store.getTask(f.task.id);
+          const author = f.store.enqueue(t, 'author', 'fix', 'Earlier correction');
+          f.store.saveJob({ ...author, status: 'completed' });
+          f.store.event(
+            t.id,
+            'author.fixes_saved',
+            {
+              head: confirmedHead,
+              revision: { ...t.revision, head: 'f'.repeat(40) },
+              branch: t.pr!.branch,
+              targetBranch: t.pr!.targetBranch,
+            },
+            author.id,
+          );
+          f.store.event(t.id, 'author.submitted', { head: confirmedHead, pushed: true });
+          f.store.event(t.id, 'revision.changed', {
+            revision: { ...t.revision, head: confirmedHead },
+          });
+        }
         await f.engine.review(f.task.id, true);
         const review = f.store.claim()!;
         const pinned = f.store.getTask(f.task.id).revision!;
@@ -1352,7 +1378,8 @@ describe('opt-in GitHub merging', () => {
         const target = 'd'.repeat(40);
         const advanced = vi.fn(
           async (_ref: unknown, before: string, after: string) =>
-            before === pinned.base && after === target,
+            (before === pinned.base && after === target) ||
+            (before === confirmedHead && after === pinned.head),
         );
         Object.assign(f.provider, { targetAdvanced: advanced });
         if (cause !== 'restart on same base') f.setRemote({ base: target, start: target });
@@ -1363,7 +1390,7 @@ describe('opt-in GitHub merging', () => {
           'stale_revision',
           'The PR changed before the queued job started. Reconcile and review the new revision.',
         );
-        if (cause === 'stale admission') {
+        if (cause === 'stale admission' || cause === 'confirmed included fix') {
           f.engine.failJob(job, error);
           f.store.saveJob({
             ...job,
@@ -1376,6 +1403,8 @@ describe('opt-in GitHub merging', () => {
         }
         f.setRemote({ head: 'e'.repeat(40) });
         const checkpoint = vi.fn();
+        if (cause === 'confirmed included fix')
+          f.store.saveTask({ ...f.store.getTask(f.task.id), pendingAuthorHead: confirmedHead });
         await f.engine.recoverInterruptedFix(f.task.id, checkpoint);
         expect(f.store.getTask(f.task.id).state).toBe('needs_input');
         f.setRemote({ head: pinned.head });
@@ -1625,3 +1654,56 @@ describe('opt-in GitHub merging', () => {
     }
   });
 });
+
+it.each([
+  'confirmed',
+  'unconfirmed',
+  'different target',
+  'diverged',
+  'newer receipt',
+  'pending write',
+  'raced head',
+] as const)(
+  'retires only the included saved head with matching publication evidence: %s',
+  async (caseName) => {
+    const f = await setup();
+    try {
+      const t = f.store.getTask(f.task.id),
+        saved = 'e'.repeat(40),
+        pr = await f.provider.getPR(prRef(t)),
+        before = { ...t.revision!, head: 'f'.repeat(40) };
+      const job = f.store.enqueue(t, 'author', 'fix', 'Earlier correction');
+      f.store.saveJob({ ...job, status: 'completed' });
+      f.store.event(
+        t.id,
+        'author.fixes_saved',
+        { revision: before, head: saved, branch: pr.branch, targetBranch: pr.targetBranch },
+        job.id,
+      );
+      f.store.event(t.id, 'author.submitted', { head: saved, pushed: true });
+      if (caseName !== 'unconfirmed')
+        f.store.event(t.id, 'revision.changed', { revision: { ...before, head: saved } });
+      if (caseName === 'newer receipt')
+        f.store.event(t.id, 'author.fixes_saved', { head: 'd'.repeat(40) }, 'missing-job');
+      t.pendingAuthorHead = saved;
+      if (caseName === 'pending write') t.pendingFix = { revision: before };
+      f.store.saveTask(t);
+      const fresh = { ...pr, ...(caseName === 'different target' && { targetBranch: 'another' }) };
+      Object.assign(f.provider, { targetAdvanced: vi.fn(async () => caseName !== 'diverged') });
+      if (caseName === 'raced head') f.setRemote({ head: 'a-different-head' });
+      await f.engine.lock(t.id, async () => f.engine.retireIncludedFix(t, fresh));
+      await f.engine.lock(t.id, async () => f.engine.retireIncludedFix(t, fresh));
+      expect(f.store.getTask(t.id).pendingAuthorHead).toBe(
+        caseName === 'confirmed' ? undefined : saved,
+      );
+      expect(
+        f.store.events(t.id).filter((e) => e.type === 'author.confirmed_fix_included'),
+      ).toHaveLength(caseName === 'confirmed' ? 1 : 0);
+      expect(f.store.getTask(t.id).review).toEqual(t.review);
+      expect(f.store.getTask(t.id).round).toBe(t.round);
+      expect(f.store.activeJobs(t.id)).toHaveLength(0);
+    } finally {
+      await f.close();
+    }
+  },
+);
