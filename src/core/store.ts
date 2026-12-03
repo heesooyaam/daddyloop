@@ -227,6 +227,8 @@ export class Store {
       generation: task.generation,
       role,
       kind,
+      nativeReviewMarker:
+        role === 'reviewer' && kind === 'review' ? task.review?.marker : undefined,
       input,
       status: 'queued',
       createdAt: now(),

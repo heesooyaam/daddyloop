@@ -1,12 +1,202 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { Engine } from '../src/core/engine.js';
 import { Store } from '../src/core/store.js';
+import { DemoProvider } from '../src/providers/demo.js';
+import { daddyFixture } from './daddy-fixture.js';
 
 const command = fileURLToPath(new URL('../scripts/review-rounds.mjs', import.meta.url));
+const runReport = (file: string, session: string) =>
+  execFileSync(process.execPath, [command, file, session], { encoding: 'utf8', stdio: 'pipe' });
+
+async function reviewFixture(engineName: 'codex' | 'claude') {
+  const f = daddyFixture(true);
+  const group = f.daddy.create({ workspaceId: f.workspace.id });
+  f.store.saveGroup({ ...group, daddy: { engine: engineName }, worker: { engine: engineName } });
+  const task = await f.engine.create({
+    ref: {
+      provider: 'github',
+      host: 'fixture.local',
+      repo: 'test/repo',
+      number: 1,
+      url: 'https://fixture.local/test/repo/pull/1',
+    },
+    repoPath: f.dir,
+    groupId: group.id,
+    requirements: 'Fixture review',
+    agents: { daddy: { engine: engineName }, worker: { engine: engineName } },
+  });
+  vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+  const file = join(f.dir, 'state.sqlite');
+  const report = () => JSON.parse(runReport(file, group.id)).open[0];
+  return { ...f, task, file, report };
+}
+
+it('counts a recovered draft only once a review run starts', async () => {
+  const f = await reviewFixture('codex');
+  try {
+    const record = f.store.event.bind(f.store);
+    const interruption = vi.spyOn(f.store, 'event').mockImplementation((id, type, data, run) => {
+      if (type === 'operation.completed') throw new Error('Lost draft receipt event');
+      return record(id, type, data, run);
+    });
+    await expect(f.engine.review(f.task.id)).rejects.toThrow('Lost draft receipt event');
+    interruption.mockRestore();
+    const reopened = new Store(f.file);
+    try {
+      const resumed = new Engine(reopened, () => new DemoProvider(reopened));
+      await resumed.review(f.task.id, true);
+    } finally {
+      reopened.close();
+    }
+    expect(f.store.events(f.task.id).some((event) => event.type === 'operation.completed')).toBe(
+      false,
+    );
+    expect(f.report().roundNumbers).toEqual([]);
+    const cancelled = f.store.claim()!;
+    f.store.saveJob({ ...cancelled, status: 'cancelled' });
+    expect(f.report().roundNumbers).toEqual([]);
+    await f.engine.review(f.task.id, true);
+    f.agentRuntime.run.mockImplementationOnce(async (input) => {
+      input.onSession('codex:thread', 'review-turn');
+      return { status: 'completed', checkedHead: input.task.revision!.head, summary: 'Reviewed' };
+    });
+    await f.worker.tick();
+    await vi.waitFor(() => expect(f.store.jobs(f.task.id).at(-1)?.status).toBe('completed'));
+    const job = f.store.jobs(f.task.id).at(-1)!;
+    expect(job.nativeReviewMarker).toBe(f.store.getTask(f.task.id).review?.marker);
+    expect(f.report()).toMatchObject({ roundNumbers: [1], fullReviews: 0 });
+
+    f.store.saveJob({ ...job, nativeReviewMarker: undefined });
+    expect(f.report().roundNumbers).toEqual([1]);
+    f.store.saveJob(job);
+    f.store.db
+      .prepare("DELETE FROM events WHERE task_id = ? AND type = 'operation.started'")
+      .run(f.task.id);
+    expect(f.report().roundNumbers).toEqual([1]);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([
+  ['codex', 'review'],
+  ['claude', 'review'],
+  ['codex', 'fix'],
+  ['claude', 'fix'],
+] as const)(
+  'counts a durable %s %s start before the attachment event',
+  async (engineName, kind) => {
+    const f = await reviewFixture(engineName);
+    try {
+      await f.engine.review(f.task.id);
+      if (kind === 'fix') {
+        const review = f.store.claim()!;
+        await f.engine.broker.call(review, 'add_comment', {
+          key: 'example',
+          body: 'Published finding',
+        });
+        await f.engine.completeJob(review, {
+          status: 'completed',
+          checkedHead: f.task.revision!.head,
+          summary: 'Reviewed',
+        });
+        f.store.saveJob({ ...review, status: 'completed' });
+        await f.engine.publish(f.task.id);
+      }
+
+      const record = f.store.event.bind(f.store);
+      const interruption = vi.spyOn(f.store, 'event');
+      const count = () => {
+        const row = f.report();
+        return kind === 'fix' ? row.fixRuns : row.roundNumbers.length;
+      };
+      let threadOnlyCount: number | undefined;
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        const threadId = `${engineName}:thread`;
+        if (engineName === 'codex') {
+          input.onSession(threadId);
+          threadOnlyCount = count();
+        }
+        interruption.mockImplementation((id, type, data, run) => {
+          if (type === 'session.attached') throw new Error('Lost attachment event');
+          return record(id, type, data, run);
+        });
+        input.onSession(threadId, engineName === 'codex' ? 'confirmed-turn' : undefined);
+        throw new Error('The run must stop at the simulated interruption');
+      });
+      try {
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.store.jobs(f.task.id).at(-1)?.status).toBe('failed'));
+      } finally {
+        interruption.mockRestore();
+      }
+      const job = f.store.jobs(f.task.id).at(-1)!;
+      expect(job).toMatchObject({ kind, error: 'Error: Lost attachment event' });
+      if (engineName === 'codex') expect(threadOnlyCount).toBe(0);
+      expect(count()).toBe(1);
+      f.store.event(
+        job.taskId,
+        'session.attached',
+        {
+          threadId: job.threadId,
+          turnId: job.turnId,
+          profile: job.profile,
+        },
+        job.id,
+      );
+      expect(count()).toBe(1);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('reads a checkpointed snapshot without sidecars and sees committed rows in a live WAL', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddy-wal-report-'));
+  const file = join(dir, 'snapshot #?.sqlite');
+  try {
+    const store = new Store(file);
+    const liveReport = () => JSON.parse(runReport(file, 'session')).open;
+    try {
+      store.db.exec(`
+        INSERT INTO review_groups VALUES ('session', '{}');
+        PRAGMA wal_checkpoint(TRUNCATE);
+      `);
+      const checkpointed = readFileSync(file);
+      store.db.exec(`
+        INSERT INTO tasks VALUES ('new', '{"groupId":"session","state":"implementing"}');
+      `);
+      expect(readFileSync(file)).toEqual(checkpointed);
+      expect(statSync(file + '-wal').size).toBeGreaterThan(0);
+      expect(liveReport()).toMatchObject([{ taskId: 'new' }]);
+    } finally {
+      store.close();
+    }
+    expect(readdirSync(dir)).toEqual(['snapshot #?.sqlite']);
+    expect(liveReport()).toMatchObject([{ taskId: 'new' }]);
+    expect(readdirSync(dir)).toEqual(['snapshot #?.sqlite']);
+    chmodSync(file, 0o400);
+    chmodSync(dir, 0o555);
+    expect(liveReport()).toMatchObject([{ taskId: 'new' }]);
+    expect(readdirSync(dir)).toEqual(['snapshot #?.sqlite']);
+  } finally {
+    chmodSync(dir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it('reports confirmed review rounds and actual fix starts from a read-only session snapshot', () => {
   const dir = mkdtempSync(join(tmpdir(), 'daddy-review-rounds-'));
