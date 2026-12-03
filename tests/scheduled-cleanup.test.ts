@@ -79,6 +79,10 @@ it('persists the interval across restart and stops cleanup once disk usage reach
   const primary = vi.fn(async () => f.setUsage(80)),
     secondary = vi.fn(async () => {});
   f.options.actions.push(
+    ...hostCleanupActions(
+      'daddyloop-cleanup-busy.service',
+      unitRun(unloaded, { ...completedUnit, ExecMainStatus: '75' }),
+    ),
     { id: 'one', description: 'One', run: primary },
     { id: 'two', description: 'Two', run: secondary },
   );
@@ -100,8 +104,20 @@ it('persists the interval across restart and stops cleanup once disk usage reach
       status: 'cleared',
       before: { diskUsedPercent: 85 },
       after: { diskUsedPercent: 80 },
-      actions: [{ id: 'one' }],
+      actions: [
+        { id: 'daddyloop-cleanup-busy', skipped: true, unitResult: 'busy' },
+        { id: 'one', freeSpaceChangeGiB: 5 },
+      ],
     });
+    const report = restarted.status().lastReport!;
+    expect(report.actions[0]).not.toHaveProperty('freeSpaceChangeGiB');
+    const lines = cleanupReportLines('en', report);
+    expect(lines).toContain(
+      'Host cleanup daddyloop-cleanup-busy was skipped because the cache was busy.',
+    );
+    expect(lines.filter((line) => line.includes('on the shared host'))).toEqual([
+      'Change in free space on the shared host during this operation: +5.00 GiB.',
+    ]);
   } finally {
     f.close();
   }
@@ -208,8 +224,19 @@ it('requires explicit target approval and protects workspaces, fresh files, link
   }
 });
 
-it('cleans under pressure without a session and reports the measured result to Telegram', async () => {
+it.each([false, true])('reports scheduled cleanup (host unit: %s)', async (hostUnit) => {
   vi.stubEnv('DADDYLOOP_CLEANUP_UNITS', 'daddyloop-cleanup-fixture.service');
+  runHostCommand.mockClear();
+  let hostChange = 0;
+  if (hostUnit) {
+    runHostCommand
+      .mockResolvedValueOnce('LoadState=loaded\nRemainAfterExit=no\nType=oneshot')
+      .mockImplementationOnce(async () => {
+        hostChange = 706 / 1024;
+        return '';
+      })
+      .mockRejectedValueOnce(new Error('Final systemd inspection failed'));
+  }
   const f = fixture();
   const cacheDir = join(f.directory, 'cache');
   mkdirSync(cacheDir);
@@ -239,6 +266,7 @@ it('cleans under pressure without a session and reports the measured result to T
     store: f.store,
     token: 'fixture',
     startUpdateCheck: false,
+    hostCleanupUnits: hostUnit ? 'daddyloop-cleanup-fixture.service' : undefined,
     telegramFactory: async (engine) => (bot = new Telegram(engine, telegram, 'fixture_bot')),
     config: configSchema.parse({
       telegram: { enabled: true, tokenFile: '/fixture' },
@@ -252,8 +280,10 @@ it('cleans under pressure without a session and reports the measured result to T
     resourceCheck: () => ({
       ...healthy(),
       ...(existsSync(old)
-        ? { diskUsedPercent: 85, diskAvailableGiB: 15 }
-        : { diskUsedPercent: 81, diskAvailableGiB: 19 }),
+        ? { diskUsedPercent: 85, diskAvailableGiB: 15 + hostChange }
+        : hostUnit
+          ? { diskUsedPercent: 86, diskAvailableGiB: 14 + hostChange }
+          : { diskUsedPercent: 81, diskAvailableGiB: 19 }),
     }),
   });
   try {
@@ -267,20 +297,49 @@ it('cleans under pressure without a session and reports the measured result to T
         enabled: true,
         diskPercent: 82,
         pausePercent: 90,
-        lastReport: { status: 'cleared' },
+        lastReport: { status: hostUnit ? 'failed' : 'cleared' },
       }),
     );
-    expect(runHostCommand.mock.calls.map(([file, args]) => [file, ...args])).toEqual([]);
-    expect((await status()).json()).toMatchObject({ hostUnits: [] });
+    expect(
+      runHostCommand.mock.calls.map(([, args]) => (args.includes('start') ? 'start' : args[0])),
+    ).toEqual(hostUnit ? ['show', 'start', 'show'] : []);
+    const snapshot = (await status()).json();
+    expect(snapshot.hostUnits).toEqual(hostUnit ? ['daddyloop-cleanup-fixture.service'] : []);
     expect(f.store.groups()).toHaveLength(0);
     expect(existsSync(old)).toBe(false);
     await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toContain('Disk usage 85.0% → 81.0%. Free space gained 4.00 GiB.');
     const sendCommand = (id: number, user: number, text: string) =>
       bot.handle({
         update_id: id,
         message: { message_id: id, chat: { id: 7, type: 'private' }, from: { id: user }, text },
       });
+    if (hostUnit) {
+      expect(snapshot.lastReport.actions).toMatchObject([
+        {
+          id: 'daddyloop-cleanup-fixture',
+          error: 'Error: Final systemd inspection failed',
+          freeSpaceChangeGiB: 706 / 1024,
+        },
+        { id: 'run-caches', freeSpaceChangeGiB: 0 },
+        { id: 'review-caches', removedBytes: 9, freeSpaceChangeGiB: -1 },
+      ]);
+      const event = f.store.events('_system').find((e) => e.type === 'cache.scheduled_finished');
+      expect(event?.data).toEqual(snapshot.lastReport);
+      await sendCommand(9, 7, '/cleanup');
+      for (const lines of [cleanupReportLines('en', snapshot.lastReport).join('\n'), ...sent]) {
+        expect(lines).toContain(
+          'daddyloop-cleanup-fixture · Error: Final systemd inspection failed',
+        );
+        expect(lines).toContain('on the shared host during this operation: +0.69 GiB');
+        expect(lines).toContain('run-caches completed.');
+        expect(lines).toContain('on the shared host during this operation: 0.00 GiB');
+        expect(lines).toContain('on the shared host during this operation: -1.00 GiB');
+        expect(lines).toContain('Removed by this operation: 9 bytes.');
+      }
+      expect(sent).toHaveLength(2);
+    } else {
+      expect(sent[0]).toContain('Disk usage 85.0% → 81.0%. Free space gained 4.00 GiB.');
+    }
     await sendCommand(10, 77, '/cleanup off');
     expect((await status()).json().enabled).toBe(true);
     await sendCommand(11, 7, '/cleanup off');
@@ -468,9 +527,9 @@ it('shows a verified per-service space change and does not mark legacy starts as
       { id: 'daddyloop-cleanup-one', unitResult: 'completed', freeSpaceChangeGiB: 10 },
     ]);
     expect(cleanupReportLines('ru', r).join(' ')).toContain('+10.00 ГиБ');
-    expect(
-      cleanupReportLines('ru', { ...r, actions: [{ id: 'daddyloop-cleanup-one' }] }).join(' '),
-    ).toContain('нет подтверждения');
+    const legacy = cleanupReportLines('ru', { ...r, actions: [{ id: 'daddyloop-cleanup-one' }] });
+    expect(legacy.join(' ')).toContain('нет подтверждения');
+    expect(legacy.join(' ')).not.toContain('на общем хосте');
   } finally {
     f.close();
   }
