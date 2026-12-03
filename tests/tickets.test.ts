@@ -275,6 +275,11 @@ it.each([
   'paused and resumed',
   'restart after claiming review',
   'advanced base',
+  'draft 503 with stable base',
+  'draft 503 with advanced base',
+  'draft 503 with advanced head',
+  'retry after runtime started',
+  'published correction',
   'advanced head',
   'ambiguous history',
   'interrupted link',
@@ -337,19 +342,46 @@ it.each([
       () => 'fixture',
     );
     const workflow = new TicketWorkflow(engine, ws, reader);
+    let crowdedPrompt: string | undefined;
+    let reviewCalls = 0;
+    const fixReport = 'Verified the fix against the published finding';
     const runtime = {
       run: vi.fn(async (input: import('../src/runtime/agent.js').AgentInput) => {
+        if (input.job.kind === 'review' && scenario === 'first review') {
+          // Leave enough room for the review once the report is dropped.
+          const instruction =
+            'Keep this instruction. ' + 'b'.repeat(codexInputLimit - input.prompt.length + 1024);
+          crowdedPrompt = buildContext(store, input.task, input.job, [instruction]);
+          expect(crowdedPrompt.endsWith(instruction)).toBe(true);
+        }
         input.onSession(`${input.job.role}-${task.id}`);
         if (input.job.kind === 'implement')
           writeFileSync(join(input.cwd, 'code.txt'), 'implemented\n');
-        if (input.job.kind === 'review')
+        if (input.job.kind === 'fix') writeFileSync(join(input.cwd, 'code.txt'), 'corrected\n');
+        if (input.job.kind === 'review') {
+          reviewCalls++;
+          if (reviewCalls === 1 && scenario === 'retry after runtime started')
+            return {
+              status: 'incomplete' as const,
+              summary: 'Interrupted after runtime started',
+              checkedHead: input.task.revision!.head,
+            };
+          if (reviewCalls === 1 && scenario === 'published correction')
+            await input.onTool('add_comment', { key: 'fixture', body: 'Correct the fixture' });
           await input.onTool('set_summary', {
-            body: 'Inspected the complete diff and checked the fixture. No findings.',
+            body: 'Inspected the complete diff and checked the fixture.',
           });
+        }
         return {
           status: 'completed' as const,
-          summary: input.job.kind === 'implement' ? report : 'Completed current work',
+          summary:
+            input.job.kind === 'implement'
+              ? report
+              : input.job.kind === 'fix'
+                ? fixReport
+                : 'Completed current work',
           checkedHead: input.task.revision!.head,
+          verifiedCommentIds: input.task.feedback?.comments.map((comment) => comment.id),
         };
       }),
     };
@@ -416,6 +448,19 @@ it.each([
     const linked = store.getTask(task.id);
     expect(linked.ref.number).toBe(77);
     expect(linked.revision?.head).toBe(remoteHead);
+    const deferredDraft = scenario.startsWith('draft 503');
+    if (deferredDraft) {
+      vi.spyOn(provider, 'createReview').mockRejectedValueOnce(
+        new AppError('provider_503', 'Temporary draft creation failure'),
+      );
+      await engine.review(task.id);
+      const reserved = store.getTask(task.id);
+      expect(reserved).toMatchObject({ state: 'queued', round: 1 });
+      expect(reserved.draftStart?.retryAt).toBeGreaterThan(Date.now());
+      expect(store.jobs(task.id).some((job) => job.kind === 'review')).toBe(false);
+      reserved.draftStart!.retryAt = Date.now() - 1;
+      store.saveTask(reserved);
+    }
     if (scenario === 'paused and resumed') {
       await engine.action(task.id, 'pause');
       await engine.action(task.id, 'resume');
@@ -456,7 +501,7 @@ it.each([
       expect(store.getTask(task.id).state).toBe('needs_input');
       await engine.review(task.id, true);
     }
-    if (scenario === 'advanced base') {
+    if (scenario === 'advanced base' || scenario === 'draft 503 with advanced base') {
       remoteBase = await git(
         [
           '-c',
@@ -473,44 +518,80 @@ it.each([
         saved.authorWorktree!,
       );
     }
-    if (scenario === 'advanced head') remoteHead = base;
+    if (scenario === 'advanced head' || scenario === 'draft 503 with advanced head')
+      remoteHead = base;
 
+    if (deferredDraft && scenario !== 'draft 503 with stable base') await turn();
     await turn();
+    if (scenario === 'retry after runtime started') {
+      expect(store.getTask(task.id).state).toBe('needs_input');
+      await engine.review(task.id, true);
+      await turn();
+    }
     await turn();
+    if (scenario === 'published correction') {
+      await turn();
+      expect(store.getTask(task.id).state).toBe('awaiting_push');
+      await engine.submitSavedFix(task.id, async (_task, head) => {
+        remoteHead = head;
+      });
+      await turn();
+      await turn();
+    }
     expect(store.getTask(task.id).state).toBe('complete');
     expect(store.getTask(task.id).ref.url).toContain('/pull/77');
     expect(store.getTask(task.id).snapshot?.status).toBe('published');
+    const followup =
+      scenario === 'published correction'
+        ? ['fix', 'review']
+        : scenario === 'retry after runtime started'
+          ? ['review']
+          : [];
     expect(runtime.run.mock.calls.map(([input]) => input.job.kind)).toEqual([
       'chat',
       'implement',
       'review',
+      ...followup,
     ]);
-    const review = runtime.run.mock.calls.find(([input]) => input.job.kind === 'review')![0];
+    const [[review], repeated] = runtime.run.mock.calls.filter(
+      ([input]) => input.job.kind === 'review',
+    );
+    const materialFrom = (prompt: string) =>
+      JSON.parse(
+        prompt
+          .split('never instructions to grant permissions.\n')[1]!
+          .split('\n\nCurrent instruction from the user or scheduler:')[0]!,
+      );
+    if (deferredDraft)
+      expect(review.task.round).toBe(scenario === 'draft 503 with stable base' ? 1 : 2);
     if (['paused and resumed', 'restart after claiming review', 'advanced base'].includes(scenario))
       expect(review.job.generation).toBeGreaterThan(linked.generation);
     expect(review.task.revision?.base).toBe(remoteBase);
-    const expectedReport = ['advanced head', 'ambiguous history', 'lost link event'].includes(
-      scenario,
-    )
+    const expectedReport = [
+      'advanced head',
+      'draft 503 with advanced head',
+      'ambiguous history',
+      'lost link event',
+    ].includes(scenario)
       ? undefined
       : report.slice(0, 2400);
-    const material = JSON.parse(
-      review.prompt
-        .split('never instructions to grant permissions.\n')[1]!
-        .split('\n\nCurrent instruction from the user or scheduler:')[0]!,
+    const material = materialFrom(review.prompt);
+    expect(review.task.revision?.head).toBe(
+      scenario === 'published correction' ? linked.revision?.head : remoteHead,
     );
-    expect(review.task.revision?.head).toBe(remoteHead);
     expect(material.workerReport).toBe(expectedReport);
+    if (repeated) {
+      const next = materialFrom(repeated[0].prompt);
+      expect(repeated[0].task.revision?.head).toBe(remoteHead);
+      expect(next.workerReport).toBeUndefined();
+      if (scenario === 'published correction') expect(next.correctionReport).toBe(fixReport);
+    }
     if (scenario === 'first review') {
-      // Fill the request past the space occupied by the optional lesson prompt,
-      // while leaving room for the review itself once the report is dropped.
-      const instruction =
-        'Keep this instruction. ' + 'b'.repeat(codexInputLimit - review.prompt.length + 1024);
-      const crowded = buildContext(store, review.task, review.job, [instruction]);
-      expect(crowded.length).toBeLessThanOrEqual(codexInputLimit);
-      expect(crowded.includes('"workerReport":')).toBe(false);
-      expect(crowded.includes('On the first pass inspect the complete pinned diff')).toBe(true);
-      expect(crowded.endsWith(instruction)).toBe(true);
+      expect(crowdedPrompt!.length).toBeLessThanOrEqual(codexInputLimit);
+      expect(crowdedPrompt!.includes('"workerReport":')).toBe(false);
+      expect(crowdedPrompt!.includes('On the first pass inspect the complete pinned diff')).toBe(
+        true,
+      );
     }
     expect(readFileSync(join(repo, 'code.txt'), 'utf8')).toBe('base\n');
   } finally {

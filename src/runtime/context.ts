@@ -9,7 +9,6 @@ import { AppError, type Task, type Job } from '../core/types.js';
 function submittedWorkerReport(store: Store, task: Task, job: Job): string | undefined {
   if (
     task.kind !== 'code' ||
-    task.round !== 1 ||
     job.role !== 'reviewer' ||
     job.kind !== 'review' ||
     job.taskId !== task.id ||
@@ -21,6 +20,7 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
   // linkPR records the verified head in the state transition immediately before
   // ticket.pr_connected. The outbox receipt identifies the PR created by submit().
   // That proof belongs to the submitted commit and survives rescheduling the review.
+  // A reserved draft round or a claimed job can exist before a reviewer session attaches.
   const runs = store.db
     .prepare(
       `SELECT saved.run_id FROM events AS connected
@@ -37,6 +37,14 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
          AND json_extract(connected.data,'$.ref.url')=?
          AND linked.type='task.state' AND json_extract(linked.data,'$.state')='queued'
          AND json_extract(linked.data,'$.head')=?
+         AND NOT EXISTS (
+           SELECT 1 FROM events AS started
+           JOIN jobs AS review ON review.id=started.run_id AND review.task_id=started.task_id
+           WHERE started.task_id=connected.task_id AND started.id>connected.id
+             AND started.type='session.attached'
+             AND json_extract(started.data,'$.role')='reviewer'
+             AND json_extract(review.data,'$.kind')='review'
+         )
        LIMIT 2`,
     )
     .all(task.id, task.ref.url, task.revision.head);
