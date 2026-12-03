@@ -491,6 +491,10 @@ it.each([true, false])(
       const current = f.store.getTask(f.task.id);
       expect(current.state).toBe('needs_input');
       expect(current.pendingAuthorHead).toBeUndefined();
+      await expect(f.engine.action(f.task.id, 'reopen')).rejects.toMatchObject({
+        code: refused ? 'not_complete' : 'fix_save_pending',
+      });
+      expect(f.store.getTask(f.task.id).fixSave).toEqual(current.fixSave);
       if (refused) {
         expect(current.fixSave).toBeUndefined();
         expect(current.reason).toContain('Could not stage changes');

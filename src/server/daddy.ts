@@ -226,7 +226,7 @@ export function registerDaddy(app: FastifyInstance, daddy: Daddy) {
     const input = z
       .object({
         taskId: id,
-        action: z.enum(['approve-plan', 'waive-checks', 'verify-merge']),
+        action: z.enum(['approve-plan', 'waive-checks', 'verify-merge', 'resume-review-limit']),
         reason: z.string().trim().max(4000).optional(),
         expectedHead: z.string().max(128),
         expectedGeneration: z.number().int().positive(),
