@@ -205,6 +205,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
       try {
         const provider = engine.provider(ref);
         const pr = await provider.getPR(ref);
+        await engine.retireIncludedFix(task, pr);
         if (pr.state === 'merged') {
           if (pr.head !== revision.head)
             return record('waiting', 'GitHub merged a different revision');
