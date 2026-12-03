@@ -1,3 +1,4 @@
+import { staleConflictPreparationReason } from './pr-routing.js';
 import { createHash } from 'node:crypto';
 import type { Store } from './store.js';
 import {
@@ -89,32 +90,20 @@ interface SavedFix {
   conflict?: boolean;
 }
 
-// A queued repair from before conflictFeedback was stored can recover its exact publication.
+interface RepairEvent {
+  id: number;
+  type: string;
+  data: string;
+}
+
 export function legacyConflictFeedback(store: Store, task: Task): Task['conflictFeedback'] {
   const feedback = task.feedback;
-  if (feedback?.status !== 'published' || feedback.revision.head !== task.revision?.head)
-    return null;
   const target = reviewTarget(task);
-  if (!target) return null;
-  const row = store.db
-    .prepare(
-      `WITH repair AS (
-        SELECT id,data FROM events WHERE task_id=? AND type='revision.changed' ORDER BY id DESC LIMIT 1
-      )
-      SELECT publication.id, publication.type, publication.data
-      FROM repair JOIN events publication ON publication.id=(
-        SELECT max(id) FROM events WHERE task_id=? AND id<repair.id
-      )
-      WHERE json_extract(repair.data,'$.revision.head')=?
-        AND EXISTS (SELECT 1 FROM events queued WHERE queued.task_id=publication.task_id
-          AND queued.id>repair.id AND queued.type='task.state'
-          AND json_extract(queued.data,'$.generation')=json_extract(repair.data,'$.generation')
-          AND json_extract(queued.data,'$.previousState')='awaiting_publication'
-          AND json_extract(queued.data,'$.reason')='Worker assigned to resolve the GitHub merge conflict')`,
-    )
-    .get(task.id, task.id, feedback.revision.head);
-  if (row?.type !== 'review.published') return null;
-  const { reviewId, snapshot } = JSON.parse(String(row.data)) as {
+  if (!target || feedback?.status !== 'published' || feedback.revision.head !== task.revision?.head)
+    return null;
+  const publication = legacyRepairPublication(store, task);
+  if (!publication || publication.type !== 'review.published') return null;
+  const { reviewId, snapshot } = JSON.parse(publication.data) as {
     reviewId?: string;
     snapshot?: ReviewSnapshot;
   };
@@ -124,14 +113,11 @@ export function legacyConflictFeedback(store: Store, task: Task): Task['conflict
     !snapshot.comments?.length ||
     !sameRevision(snapshot.revision, feedback.revision) ||
     snapshot.url !== feedback.url ||
-    feedbackFingerprint(snapshot) !== feedbackFingerprint(feedback)
-  )
-    return null;
-  if (
+    feedbackFingerprint(snapshot) !== feedbackFingerprint(feedback) ||
     historyMoved(
       store,
       task.id,
-      Number(row.id),
+      publication.id,
       Number.MAX_SAFE_INTEGER,
       feedback.revision.head,
       target,
@@ -139,6 +125,97 @@ export function legacyConflictFeedback(store: Store, task: Task): Task['conflict
   )
     return null;
   return { reviewId, snapshot };
+}
+
+function legacyRepairPublication(store: Store, task: Task): RepairEvent | undefined {
+  const revisions = store.db.prepare(`SELECT id,type,data FROM events
+    WHERE task_id=? AND type='revision.changed' AND id<? ORDER BY id DESC LIMIT 1`);
+  const preceding = store.db.prepare(`SELECT id,type,data FROM events
+    WHERE task_id=? AND id<? ORDER BY id DESC LIMIT 1`);
+  const preparationState = store.db.prepare(`SELECT data FROM events
+    WHERE task_id=? AND id>? AND type='task.state' ORDER BY id LIMIT 1`);
+  let cursor = Number.MAX_SAFE_INTEGER;
+  for (;;) {
+    const row = revisions.get(task.id, cursor) as RepairEvent | undefined;
+    if (!row) return;
+    const { revision, generation } = JSON.parse(row.data);
+    if (revision?.head !== task.revision?.head) return;
+    const state = preparationState.get(task.id, row.id);
+    if (typeof state?.data !== 'string') return;
+    const queued = JSON.parse(state.data);
+    if (
+      queued.generation !== generation ||
+      queued.reason !== 'Worker assigned to resolve the GitHub merge conflict'
+    )
+      return;
+    if (queued.previousState === 'awaiting_publication')
+      return preceding.get(task.id, row.id) as RepairEvent | undefined;
+
+    const checkpoint = store.db
+      .prepare(
+        `SELECT data FROM events
+      WHERE task_id=? AND id>? AND id<? AND type='author.conflict_checkpoint'
+      ORDER BY id LIMIT 1`,
+      )
+      .get(task.id, row.id, cursor);
+    if (typeof checkpoint?.data === 'string') {
+      const saved = JSON.parse(checkpoint.data);
+      if (
+        !task.conflictCheckpoint ||
+        saved.head !== task.conflictCheckpoint ||
+        !sameRevision(saved.revision, revision)
+      )
+        return;
+      const admission = store.db
+        .prepare(
+          `SELECT admitted.id,admitted.data FROM events admitted
+        JOIN jobs j ON j.task_id=admitted.task_id AND j.id=admitted.run_id
+        WHERE admitted.task_id=? AND admitted.type='author.feedback_snapshot' AND admitted.id<?
+          AND json_extract(j.data,'$.role')='author' AND json_extract(j.data,'$.kind')='fix'
+          AND json_extract(j.data,'$.generation')=?
+          AND j.id=(
+            SELECT q.run_id FROM events q WHERE q.task_id=admitted.task_id AND q.type='job.queued'
+              AND q.id<? AND json_extract(q.data,'$.role')='author'
+              AND json_extract(q.data,'$.kind')='fix' ORDER BY q.id DESC LIMIT 1
+          ) ORDER BY admitted.id DESC LIMIT 1`,
+        )
+        .get(task.id, row.id, generation - 1, row.id);
+      if (typeof admission?.data !== 'string' || !task.feedback) return;
+      const admitted: ReviewSnapshot = JSON.parse(admission.data);
+      if (
+        admitted.status !== 'published' ||
+        !sameRevision(admitted.revision, task.feedback.revision) ||
+        feedbackFingerprint(admitted) !== feedbackFingerprint(task.feedback)
+      )
+        return;
+      return store.db
+        .prepare(
+          `SELECT id,type,data FROM events WHERE task_id=? AND id<?
+        AND type IN ('review.published','review.findings_published') ORDER BY id DESC LIMIT 1`,
+        )
+        .get(task.id, admission.id) as RepairEvent | undefined;
+    }
+
+    // Only a failed preparation of the same source can lead back to an earlier assignment.
+    if (queued.previousState !== 'needs_input') return;
+    const failed = store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND id<?
+      AND type='task.state' ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, row.id);
+    if (typeof failed?.data !== 'string') return;
+    const previous = JSON.parse(failed.data);
+    if (
+      previous.state !== 'needs_input' ||
+      previous.previousState !== 'fixing' ||
+      previous.generation !== generation - 1 ||
+      previous.head !== revision.head ||
+      !staleConflictPreparationReason(previous.reason)
+    )
+      return;
+    cursor = row.id;
+  }
 }
 
 export function fullConflictReview(
@@ -252,31 +329,67 @@ function confirmedFix(
   const gap = legacy.generation - generation - 1;
   if (gap === 0) return legacy;
   if (gap < 0) return;
-  // Only paused and resumed submissions explain a generation gap in the old journal.
-  const pauses = store.db
+  // The provider may still return the old head after a successful push.
+  const states = store.db
     .prepare(
-      `SELECT count(DISTINCT json_extract(p.data,'$.generation')) AS count
-      FROM events p JOIN events r ON r.task_id=p.task_id AND r.id>p.id AND r.id<?
-        AND r.type='task.state' AND json_extract(r.data,'$.state')='awaiting_push'
-        AND json_extract(r.data,'$.previousState')='paused'
-        AND json_extract(r.data,'$.generation')=json_extract(p.data,'$.generation')
-        AND json_extract(r.data,'$.head')=?
-      WHERE p.task_id=? AND p.id>? AND p.type='task.state'
-        AND json_extract(p.data,'$.state')='paused'
-        AND json_extract(p.data,'$.previousState')='awaiting_push'
-        AND json_extract(p.data,'$.head')=?
-        AND json_extract(p.data,'$.generation')>? AND json_extract(p.data,'$.generation')<?`,
+      `SELECT id,data FROM events WHERE task_id=? AND id>? AND id<?
+    AND type='task.state' ORDER BY id`,
     )
-    .get(
-      legacy.sent,
-      receipt.revision.head,
-      task.id,
-      savedId,
-      receipt.revision.head,
-      generation,
-      legacy.generation,
-    );
-  if (pauses?.count === gap) return legacy;
+    .all(task.id, savedId, legacy.id)
+    .map((row) => ({
+      id: Number(row.id),
+      ...JSON.parse(String(row.data)),
+    }));
+  const pauses = new Set<number>();
+  for (const [index, paused] of states.entries()) {
+    const resumed = states[index + 1];
+    if (
+      paused.state !== 'paused' ||
+      resumed?.state !== 'awaiting_push' ||
+      paused.generation !== resumed.generation ||
+      paused.generation <= generation ||
+      paused.generation >= legacy.generation
+    )
+      continue;
+    if (
+      paused.previousState === 'awaiting_push' &&
+      resumed.previousState === 'paused' &&
+      paused.head === receipt.revision.head &&
+      resumed.head === receipt.revision.head
+    ) {
+      pauses.add(paused.generation);
+    } else if (
+      task.groupId &&
+      paused.reason === 'Paused with the session' &&
+      states[index - 1]?.state === 'awaiting_push' &&
+      states[index - 1]?.generation === paused.generation - 1 &&
+      sessionPauseRestored(store, task.groupId, paused.id, resumed.id, Number(legacy.id))
+    ) {
+      pauses.add(paused.generation);
+    }
+  }
+  if (pauses.size === gap) return legacy;
+}
+
+function sessionPauseRestored(
+  store: Store,
+  groupId: string,
+  paused: number,
+  restored: number,
+  observed: number,
+) {
+  const [start, end] = store.db
+    .prepare(
+      `SELECT id,type FROM events WHERE task_id=? AND id>? AND id<?
+    AND type IN ('daddy.paused','daddy.resumed') ORDER BY id LIMIT 2`,
+    )
+    .all(groupId, paused, observed);
+  return (
+    start?.type === 'daddy.paused' &&
+    end?.type === 'daddy.resumed' &&
+    Number(start.id) < restored &&
+    restored < Number(end.id)
+  );
 }
 
 /** Follow confirmed saves back to two corrections. Conflict resolution can connect them. */

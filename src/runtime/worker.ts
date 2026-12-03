@@ -745,6 +745,13 @@ export class Worker {
         if (task.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed before the merge was prepared');
         preservedCopy = await this.workspaces.prepareConflict(task, abort.signal);
+        if (
+          abort.signal.aborted ||
+          !(await this.engine.admitConflictWork(job, startingPR!, true))
+        ) {
+          job.status = 'cancelled';
+          return;
+        }
         task = store.getTask(job.taskId);
         if (task.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while the merge was being prepared');

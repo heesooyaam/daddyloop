@@ -524,6 +524,11 @@ it.each([
   'paused legacy merge confirmed before upgrade',
   'legacy confirmation with undocumented generation change',
   'accepted conflict plan with edited feedback',
+  'accepted conflict plan edited during preparation',
+  'queued legacy checkpoint conflict',
+  'queued legacy conflict reprepared before upgrade',
+  'legacy confirmation paused after push',
+  'legacy confirmation with session pause',
   'target moves before the conflict plan starts',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const f = daddyFixture(true);
@@ -608,8 +613,13 @@ it.each([
       await f.engine.publish(task.id);
     };
     const undocumented = variant === 'legacy confirmation with undocumented generation change';
+    const pausedAfterSend = variant === 'legacy confirmation paused after push';
+    const sessionPause = variant === 'legacy confirmation with session pause';
     const confirmedBeforeUpgrade =
-      variant === 'paused legacy merge confirmed before upgrade' || undocumented;
+      variant === 'paused legacy merge confirmed before upgrade' ||
+      undocumented ||
+      pausedAfterSend ||
+      sessionPause;
     const savedLegacy = variant.startsWith('saved legacy merge') || confirmedBeforeUpgrade;
     const fix = async (value: string, delayed = false, feedback?: string) => {
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
@@ -646,7 +656,10 @@ it.each([
             "UPDATE events SET data=json_remove(data,'$.target') WHERE task_id=? AND type='author.fixes_saved' AND json_extract(data,'$.head')=?",
           )
           .run(task.id, saved);
-        if (!delayed) {
+        if (sessionPause) {
+          await f.daddy.pause(group.id);
+          await f.daddy.resume(group.id);
+        } else if (!delayed && !pausedAfterSend) {
           await f.engine.action(task.id, 'pause');
           await f.engine.action(task.id, 'resume');
         }
@@ -654,8 +667,16 @@ it.each([
       await f.engine.submitSavedFix(task.id, async (t, head) => {
         await f.checkouts.pushSavedFix(t, head);
         if (delayed) throw new Error('Connection lost after local push');
+        if (pausedAfterSend && value === 'merge resolution') return;
         update({ head, mergeConflict: false, mergeable: true });
       });
+      if (pausedAfterSend && value === 'merge resolution') {
+        expect(current().state).toBe('awaiting_push');
+        await f.engine.action(task.id, 'pause');
+        await f.engine.action(task.id, 'resume');
+        update({ head: saved, mergeConflict: false, mergeable: true });
+        await f.engine.reconcile(task.id);
+      }
       if (delayed) {
         expect(current().state).toBe('awaiting_push');
         expect(
@@ -683,13 +704,18 @@ it.each([
     };
 
     const queuedLegacy = variant.startsWith('queued legacy conflict');
-    const reprepare = variant === 'queued legacy conflict reprepared on a newer base';
+    const checkpoint = variant === 'queued legacy checkpoint conflict';
+    const oldReprepare = variant === 'queued legacy conflict reprepared before upgrade';
+    const reprepare =
+      oldReprepare || variant === 'queued legacy conflict reprepared on a newer base';
     const provenMixed =
-      variant === 'queued legacy conflict' || variant === 'mixed repair' || reprepare;
+      variant === 'queued legacy conflict' || variant === 'mixed repair' || reprepare || checkpoint;
     const mixed = queuedLegacy || provenMixed || variant === 'review count only';
     const movedAtPublication = variant === 'conflict with base advancing at publication';
     const thirdAlreadyQueued = variant === 'third review already queued as legacy conflict';
-    const editedFeedback = variant === 'accepted conflict plan with edited feedback';
+    const editedDuringPreparation = variant === 'accepted conflict plan edited during preparation';
+    const editedFeedback =
+      variant === 'accepted conflict plan with edited feedback' || editedDuringPreparation;
     const targetMovesDuringPlanning = variant === 'target moves before the conflict plan starts';
     const finalConflict =
       variant === 'conflict at third publication' ||
@@ -707,7 +733,23 @@ it.each([
       a = await fix('first fix');
       await review();
     }
-    if (mixed) {
+    if (checkpoint) {
+      await review('findings for the conflict worker');
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        expect(input.prompt).toContain('findings for the conflict worker');
+        writeFileSync(join(input.cwd, 'feature'), 'retained partial fix\n');
+        advance();
+        return {
+          status: 'incomplete',
+          summary: 'Stopped for target conflict',
+          checkedHead: pr.head,
+        };
+      });
+      await f.worker.tick();
+      await vi.waitFor(() => expect(current().fixingMergeConflict).toBe(true));
+      a = current().conflictCheckpoint!;
+      expect(a).toBeTruthy();
+    } else if (mixed) {
       await review('findings for the conflict worker', advance);
     } else {
       if (pureAfterNoOp) {
@@ -720,7 +762,7 @@ it.each([
       await f.engine.reconcile(task.id);
     }
     expect(current().fixingMergeConflict, current().state + ': ' + current().reason).toBe(true);
-    if (queuedLegacy || pureAfterNoOp) {
+    if ((queuedLegacy && !oldReprepare) || pureAfterNoOp || checkpoint) {
       const legacy = current();
       delete legacy.conflictFeedback;
       if (variant.endsWith('stale feedback')) legacy.feedback!.revision.head = 'f'.repeat(40);
@@ -750,6 +792,17 @@ it.each([
       await vi.waitFor(() => expect(current().state, current().reason).toBe('needs_input'));
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
       await f.engine.reconcile(task.id);
+    }
+    if (oldReprepare) {
+      const legacy = current();
+      delete legacy.conflictFeedback;
+      f.store.saveTask(legacy);
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        expect(reopened.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+      } finally {
+        reopened.close();
+      }
     }
     const merge = await fix(
       'merge resolution',
@@ -986,18 +1039,48 @@ it.each([
       restarted.close();
     }
     if (editedFeedback) {
-      const pinned = current();
-      const native = await provider.getReview(ref, pinned.review!);
-      native.comments[0] = { ...native.comments[0], body: 'Edited after the plan was accepted' };
-      f.store.setSetting('demo-review:' + pinned.review!.id, native);
+      const edit = async () => {
+        const pinned = current();
+        const native = await provider.getReview(ref, pinned.review!);
+        native.comments[0] = { ...native.comments[0], body: 'Edited after the plan was accepted' };
+        f.store.setSetting('demo-review:' + pinned.review!.id, native);
+      };
+      if (editedDuringPreparation) {
+        const prepare = f.checkouts.prepareConflict.bind(f.checkouts);
+        vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
+          const preserved = await prepare(...args);
+          await edit();
+          return preserved;
+        });
+      } else {
+        await edit();
+      }
       const calls = f.agentRuntime.run.mock.calls.length;
+      const admissions = () =>
+        f.store.events(task.id).filter((e) => e.type === 'author.conflict_feedback').length;
+      const previousAdmissions = admissions();
       await f.worker.tick();
       await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
-      expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
-      expect(current()).toMatchObject({
-        state: 'queued',
-        reason: expect.stringContaining('Independent review'),
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
+      } finally {
+        reopened.close();
+      }
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        return {
+          status: 'incomplete',
+          summary: 'Observed the updated finding',
+          checkedHead: input.task.revision!.head,
+        };
       });
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1));
+      const input = f.agentRuntime.run.mock.calls[calls][0];
+      expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+      expect(input.prompt).toContain('Edited after the plan was accepted');
+      expect(input.prompt).not.toContain('Revised plan for the same worker');
+      expect(admissions()).toBe(previousAdmissions);
       return;
     }
     if (finalConflict) {
