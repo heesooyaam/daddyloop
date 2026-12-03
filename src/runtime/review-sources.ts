@@ -1,7 +1,8 @@
 import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
 import { AppError, type ReviewSnapshot, type Task } from '../core/types.js';
 
-const query = z
+export const sourceReviewQuery = z
   .object({
     publication: z.number().int().positive(),
     commentId: z.string().min(1).optional(),
@@ -13,14 +14,20 @@ export const sourceReviewTool = {
   type: 'function',
   name: 'read_source_review',
   description:
-    'Read original Markdown from a published source of this merge verification. Omit commentId for the summary. Follow nextOffset until it is null.',
-  inputSchema: z.toJSONSchema(query, { target: 'draft-7' }),
+    'Read original Markdown from a published source of this review. Omit commentId for the summary. Follow nextOffset until it is null.',
+  inputSchema: z.toJSONSchema(sourceReviewQuery, { target: 'draft-7' }),
 };
 
 export function sourcePublications(task: Task) {
-  return [...(task.earlierPublishedFeedback ?? []), task.feedback].filter(
+  const publications = [...(task.earlierPublishedFeedback ?? []), task.feedback].filter(
     (snapshot): snapshot is ReviewSnapshot => snapshot?.status === 'published',
   );
+  if (
+    task.snapshot?.status === 'published' &&
+    !publications.some((publication) => isDeepStrictEqual(publication, task.snapshot))
+  )
+    publications.push(task.snapshot);
+  return publications;
 }
 
 export function sourceReviewIndex(publications: ReviewSnapshot[]) {
@@ -33,7 +40,7 @@ export function sourceReviewIndex(publications: ReviewSnapshot[]) {
 }
 
 export function readSourceReview(publications: ReviewSnapshot[], input: unknown) {
-  const { publication, commentId, offset } = query.parse(input);
+  const { publication, commentId, offset } = sourceReviewQuery.parse(input);
   const review = publications[publication - 1];
   const body =
     commentId === undefined

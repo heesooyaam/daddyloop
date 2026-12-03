@@ -2290,6 +2290,31 @@ export class Engine {
     return { pr: latest, snapshots };
   }
 
+  private async confirmOpenReviewSources(task: Task, pr: PullRequest) {
+    if (!task.previousPublishedReview || task.previousPublishedReview.revision.head !== pr.head)
+      return true;
+    const previous = await this.readPreviousPublication(task, pr);
+    const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+    if (
+      (!previous ||
+        isDeepStrictEqual(task.feedback, JSON.parse(JSON.stringify(previous.snapshot)))) &&
+      isDeepStrictEqual(
+        task.earlierPublishedFeedback ?? [],
+        JSON.parse(JSON.stringify(earlier.snapshots)),
+      )
+    )
+      return true;
+    if (previous) task.feedback = previous.snapshot;
+    task.earlierPublishedFeedback = earlier.snapshots;
+    task.reviewFinished = false;
+    this.state(
+      task,
+      'needs_input',
+      'The published review changed during verification. Retry with the current findings.',
+    );
+    return false;
+  }
+
   async readMergePublications(task: Task, pr: PullRequest) {
     const current = this.heldMergeReviewId(task)
       ? await this.readHeldPublication(task, pr)
@@ -3817,6 +3842,7 @@ export class Engine {
       );
       return true;
     }
+    if (!(await this.confirmOpenReviewSources(task, pr))) return true;
     task.snapshot = snapshot;
     task.feedback = snapshot;
     if (sameRevision(task.revision, pr)) task.pr = pr;
@@ -4058,6 +4084,14 @@ export class Engine {
         );
       if (task.publicationRetry && task.publicationRetry.retryAt > Date.now()) return task;
       try {
+        if (
+          task.previousPublishedReview &&
+          !(await this.confirmOpenReviewSources(
+            task,
+            await this.provider(prRef(task)).getPR(prRef(task)),
+          ))
+        )
+          return task;
         if (task.partialReview) return await this.releaseReviewFindings(task);
         const publication = await this.broker.publish(task);
         return await this.reconcileLocked(id, publication);
@@ -4488,6 +4522,7 @@ export class Engine {
           this.state(task, 'needs_input', 'Reviewer reported a different revision');
           return;
         }
+        if (!(await this.confirmOpenReviewSources(task, pr))) return;
         const snapshot = await this.broker.readCurrentReview(task, task.review!, task.snapshot);
         const verified = new Set(result.verifiedCommentIds ?? []);
         if (

@@ -907,13 +907,10 @@ export class Worker {
       }
       const readOnlyWork =
         job.kind === 'plan' || (task.reportOnly && isTicket(task) && job.kind === 'implement');
-      const publications = job.kind === 'verify_merge' ? sourcePublications(task) : [];
       const tools = readOnlyWork
         ? []
         : job.kind === 'verify_merge'
-          ? publications.length
-            ? [reviewDecisionTool, sourceReviewTool]
-            : [reviewDecisionTool]
+          ? [reviewDecisionTool]
           : isolatedReview
             ? []
             : isTicket(task)
@@ -942,6 +939,11 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
+      const publications =
+        job.kind === 'verify_merge' || (job.kind === 'review' && !isTicket(task))
+          ? sourcePublications(task)
+          : [];
+      const reviewTools = publications.length ? [...tools, sourceReviewTool] : tools;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -961,7 +963,7 @@ export class Worker {
             `The target branch advanced. Independently recheck each remaining draft finding (${task.draftRecheck.commentIds.join(', ')}). For every finding still valid, call edit_comment with its native ID and the verified text (omit the service marker). Remove obsolete findings with a reason. Call set_summary with your current assessment. Publication waits for these checks.`,
         ]),
         signal: abort.signal,
-        tools,
+        tools: reviewTools,
         onSession: (threadId, turnId) => {
           const current = store.getTask(job.taskId);
           if (current.generation !== job.generation || abort.signal.aborted) return;
@@ -1013,7 +1015,7 @@ export class Worker {
             if (name === sourceReviewTool.name) {
               const current = store.getTask(task.id);
               if (
-                !tools.includes(sourceReviewTool) ||
+                !reviewTools.includes(sourceReviewTool) ||
                 current.generation !== job.generation ||
                 current.state !== 'reviewing' ||
                 !sameRevision(current.revision, task.revision) ||

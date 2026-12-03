@@ -3,29 +3,35 @@ import Fastify from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { reviewDecisionQuery, reviewDecisionTool } from '../../../core/review-decisions.js';
+import { sourceReviewQuery, sourceReviewTool } from '../../../runtime/review-sources.js';
 import { redact, safeEqual } from '../../../core/security.js';
 import type { SessionInput } from '../../../runtime/agent.js';
 
 export async function startReviewHistory(input: SessionInput) {
   const authorization = 'Bearer ' + randomBytes(32).toString('hex');
   const mcp = new McpServer({ name: 'daddyloop_history', version: '1' });
-  mcp.registerTool(
-    reviewDecisionTool.name,
-    {
-      description: reviewDecisionTool.description,
-      inputSchema: reviewDecisionQuery,
-      annotations: { readOnlyHint: true },
-    },
-    async (args) => {
-      try {
-        input.signal.throwIfAborted();
-        const page = await input.onTool(reviewDecisionTool.name, args);
-        return { content: [{ type: 'text', text: JSON.stringify(page) }] };
-      } catch (error) {
-        return { isError: true, content: [{ type: 'text', text: redact(String(error)) }] };
-      }
-    },
-  );
+  for (const [tool, inputSchema] of [
+    [reviewDecisionTool, reviewDecisionQuery],
+    [sourceReviewTool, sourceReviewQuery],
+  ] as const) {
+    if (!input.tools?.some((granted) => granted.name === tool.name)) continue;
+    mcp.registerTool(
+      tool.name,
+      { description: tool.description, inputSchema, annotations: { readOnlyHint: true } },
+      async (args: unknown) => {
+        try {
+          input.signal.throwIfAborted();
+          const page = await input.onTool(tool.name, args);
+          return { content: [{ type: 'text' as const, text: JSON.stringify(page) }] };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [{ type: 'text' as const, text: redact(String(error)) }],
+          };
+        }
+      },
+    );
+  }
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
     sessionIdGenerator: randomUUID,

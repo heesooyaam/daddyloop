@@ -47,6 +47,7 @@ async function reviewFixture() {
   const posts: string[] = [];
   const comments: { id: number; body: string; html_url: string }[] = [];
   const secondComments: typeof comments = [];
+  const thirdComments: typeof comments = [];
   const writeAttempts: string[] = [];
   const options = {
     hidden: true,
@@ -85,7 +86,9 @@ async function reviewFixture() {
                   : comments
                 : pathname.endsWith('/124/comments')
                   ? secondComments
-                  : [],
+                  : pathname.endsWith('/125/comments')
+                    ? thirdComments
+                    : [],
           );
     if (init?.method === 'GET' && pathname.endsWith('/reviews')) {
       if (options.readFailure) return new Response(null, { status: 503 });
@@ -140,6 +143,7 @@ async function reviewFixture() {
     reviews,
     comments,
     secondComments,
+    thirdComments,
     posts,
     writeAttempts,
     options,
@@ -2213,17 +2217,419 @@ it.each([
   },
 );
 
-it('starts Codex with two long source publications and reads their full Markdown in pages', async () => {
+it.each(['open', 'merged with successor', 'merged before successor'] as const)(
+  'starts Codex and reads full source Markdown in pages (%s)',
+  async (route) => {
+    const f = await reviewFixture();
+    try {
+      await holdEarlyPublication(f);
+      const body = 'Long **finding** ' + 'x'.repeat(35000);
+      const merged = route !== 'open';
+      const successor = route !== 'merged before successor';
+      for (let id = 1000; id < (successor ? 1015 : 1031); id++)
+        f.comments.push({ id, body, html_url: f.task.ref.url });
+      f.comments[0].body = body + ' **first source**';
+      if (successor) {
+        await f.engine.review(f.task.id, true);
+        for (let id = 2000; id < 2016; id++)
+          f.secondComments.push({
+            id,
+            body: body + ' **second source**',
+            html_url: f.task.ref.url,
+          });
+        f.reviews[1].state = 'COMMENTED';
+        const wait = reviewer(f);
+        try {
+          await wait.worker.tick();
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+        } finally {
+          await wait.worker.stop();
+        }
+        await f.engine.review(f.task.id, true);
+      }
+      f.restart();
+      if (merged) Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+      const { worker, run } = reviewer(f);
+      let response: string | undefined;
+      const expected = (successor ? [f.comments, f.secondComments] : [f.comments]).flatMap(
+        (notes, index) =>
+          notes.map((comment) => ({
+            publication: index + 1,
+            commentId: String(comment.id),
+            digest: createHash('sha256').update(comment.body).digest('hex'),
+          })),
+      );
+      run.mockImplementationOnce(async (input) => {
+        const checkViaMcp = route !== 'merged with successor';
+        const runtime = new CodexRuntime({
+          executable: process.execPath,
+          args: [
+            resolve('tests/fixtures/fake-codex.mjs'),
+            checkViaMcp ? 'input-limit-sources' : 'input-limit',
+            '',
+            JSON.stringify(expected),
+          ],
+          timeoutMs: 12000,
+        });
+        // Open reviews can reuse a Codex thread that predates the source-reading tool.
+        const result = await runtime.run(
+          merged
+            ? input
+            : {
+                ...input,
+                job: { ...input.job, threadId: 'earlier-thread' },
+              },
+        );
+        if (!checkViaMcp) {
+          for (const { publication, commentId, digest } of expected) {
+            const hash = createHash('sha256');
+            let offset: number | null = 0;
+            while (offset !== null) {
+              const page = (await input.onTool('read_source_review', {
+                publication,
+                commentId,
+                offset,
+              })) as {
+                markdown: string;
+                nextOffset: number | null;
+              };
+              hash.update(page.markdown);
+              offset = page.nextOffset;
+            }
+            expect(hash.digest('hex')).toBe(digest);
+          }
+        }
+        response = result.summary;
+        expect(input.prompt.length).toBeLessThan(1048576);
+        expect(input.tools?.some(({ name }) => name === 'read_source_review')).toBe(true);
+        for (const { commentId } of expected) expect(input.prompt).toContain(commentId);
+        return {
+          ...result,
+          verifiedCommentIds: expected.map(({ commentId }) => commentId),
+        };
+      });
+      try {
+        if (merged && successor) {
+          await worker.tick();
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+        }
+        if (merged) await f.engine.action(f.task.id, 'verify-merge');
+        await worker.tick();
+        await vi.waitFor(
+          () =>
+            expect(f.store.getTask(f.task.id).state).toBe(
+              merged ? 'complete' : 'awaiting_publication',
+            ),
+          {
+            timeout: 12500,
+          },
+        );
+        expect(response).toBe('Verified callback ordering');
+        expect(run).toHaveBeenCalledTimes(1);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['COMMENTED', 'DISMISSED', 'PENDING'] as const)(
+  'honors the state from the paginated recovery match before starting (%s)',
+  async (state) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.options.pageTwo = true;
+      f.reviews[0].state = state;
+      f.due();
+      const native = f.github.getReview.bind(f.github);
+      vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => ({
+        ...(await native(...args)),
+        status: 'draft',
+        dismissed: undefined,
+      }));
+      await f.engine.review(f.task.id);
+      f.restart();
+      const { worker, run } = reviewer(f);
+      try {
+        await worker.tick();
+        if (state === 'PENDING') {
+          await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+          expect(run.mock.calls[0][0].task.review?.id).toBe('123');
+        } else {
+          expect(run).not.toHaveBeenCalled();
+          expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+          expect(f.store.getTask(f.task.id)).toMatchObject({ state: 'queued', round: 1 });
+        }
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['complete', 'incomplete'] as const)(
+  'keeps observed publication ahead of a stale draft when a %s response arrives',
+  async (kind) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const { worker, run } = reviewer(f);
+      let checked = false;
+      run.mockImplementationOnce(async (input) => {
+        f.comments.push({ id: 456, body: 'Owner **note**', html_url: f.task.ref.url });
+        await input.onTool('read_review', {}, 'draft');
+        f.reviews[0].state = 'COMMENTED';
+        f.options.incompleteComments = kind === 'incomplete';
+        const publication = input.onTool('read_review', {}, 'published');
+        if (kind === 'incomplete')
+          await expect(publication).rejects.toMatchObject({ code: 'github_read_unavailable' });
+        else await expect(publication).resolves.toMatchObject({ status: 'published' });
+        f.reviews[0].state = 'PENDING';
+        f.options.incompleteComments = false;
+        await expect(
+          input.onTool('set_summary', { body: 'Cannot replace this' }, 'stale-draft'),
+        ).rejects.toMatchObject({ code: 'github_read_unavailable' });
+        checked = true;
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Waiting' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(checked).toBe(true));
+        expect(f.writeAttempts).toEqual(['POST']);
+        expect(f.reviews[0].body).toBe(f.posts[0]);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['completed', 'recovered'] as const)(
+  'honors only confirmed legacy GitHub deletion during publication (%s)',
+  async (event) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const { worker, run } = reviewer(f);
+      let operationId: string | undefined;
+      run.mockImplementationOnce(async (input) => {
+        f.comments.push({ id: 456, body: 'Owner **note**', html_url: f.task.ref.url });
+        await input.onTool('read_review', {}, 'known');
+        operationId =
+          input.task.review!.marker + ':' + input.job.id + ':remove_comment:legacy:hash';
+        return { status: 'completed', checkedHead: f.remote.head, summary: 'Finished' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+        );
+      } finally {
+        await worker.stop();
+      }
+      // Older versions removed the ID from both saved snapshots even when
+      // their only evidence was a temporarily empty list.
+      const task = f.store.getTask(f.task.id);
+      task.snapshot!.comments = [];
+      f.store.saveTask(task);
+      const observation = f.store.db
+        .prepare(
+          "SELECT key FROM settings WHERE key GLOB 'review.observation:*' AND key NOT GLOB '*:seen:*'",
+        )
+        .get()!;
+      f.store.setSetting(String(observation.key), { snapshot: task.snapshot, version: 2 });
+      f.store.db
+        .prepare("INSERT INTO operations VALUES(?,?, 'done', '', ?)")
+        .run(operationId!, task.id, '{"id":"456"}');
+      if (event === 'recovered') f.store.event(task.id, 'operation.uncertain', { operationId });
+      f.store.event(task.id, 'operation.' + event, { operationId });
+      f.store.decision(task, { commentId: '456', outcome: 'withdrawn', reason: 'Obsolete' });
+      if (event === 'completed') f.comments.pop();
+      else f.options.incompleteComments = true;
+      f.restart();
+      await f.engine.publish(task.id);
+      if (event === 'completed') {
+        expect(f.store.getTask(task.id).state).toBe('complete');
+        expect(f.writeAttempts).toEqual(['POST', 'POST']);
+      } else {
+        expect(f.store.getTask(task.id)).toMatchObject({
+          state: 'awaiting_publication',
+          publicationRetry: expect.any(Object),
+        });
+        expect(f.writeAttempts).toEqual(['POST']);
+        expect(f.comments).toMatchObject([{ id: 456 }]);
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['set_summary', 'applied'],
+  ['set_summary', 'owner edit'],
+  ['edit_comment', 'applied'],
+  ['edit_comment', 'owner edit'],
+] as const)(
+  'reconciles a lost %s response (%s) without replaying the write',
+  async (tool, remote) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const { worker, run } = reviewer(f);
+      const failed = new AppError('provider_unreachable', 'Response lost');
+      const write =
+        tool === 'set_summary'
+          ? vi
+              .spyOn(f.github, 'updateSummary')
+              .mockImplementationOnce(async (_ref, handle, body) => {
+                f.reviews[0].body =
+                  (remote === 'applied' ? body : 'New **owner note**') +
+                  '\n\n' +
+                  tag(handle.marker);
+                throw failed;
+              })
+          : vi
+              .spyOn(f.github, 'updateComment')
+              .mockImplementationOnce(async (_ref, _handle, _id, body) => {
+                f.comments[0].body = remote === 'applied' ? body : 'New **owner note**';
+                throw failed;
+              });
+      let checked = false;
+      run.mockImplementationOnce(async (input) => {
+        f.comments.push({ id: 456, body: 'Original **note**', html_url: f.task.ref.url });
+        await input.onTool('read_review', {}, 'known');
+        const args = tool === 'set_summary' ? { body: 'Checked' } : { id: '456', body: 'Checked' };
+        await expect(input.onTool(tool, args, 'same-call')).rejects.toBe(failed);
+        const after = input.onTool(tool, args, 'same-call');
+        if (remote === 'applied') await expect(after).resolves.toBeDefined();
+        else await expect(after).rejects.toMatchObject({ code: 'draft_changed' });
+        checked = true;
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Checked replay' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(checked).toBe(true));
+        expect(write).toHaveBeenCalledOnce();
+        expect(
+          f.store.db
+            .prepare('SELECT status FROM operations WHERE id GLOB ?')
+            .get('*:' + tool + ':*'),
+        ).toEqual({ status: remote === 'applied' ? 'done' : 'pending' });
+        expect(tool === 'set_summary' ? f.reviews[0].body : f.comments[0].body).toContain(
+          remote === 'applied' ? 'Checked' : 'New **owner note**',
+        );
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  'unchanged',
+  'before report',
+  'before service publication',
+  'before manual publication',
+] as const)(
+  'refreshes both original publications before completing an open review (%s)',
+  async (phase) => {
+    const f = await reviewFixture();
+    try {
+      await holdEarlyPublication(f);
+      await f.engine.review(f.task.id, true);
+      f.reviews[1].state = 'COMMENTED';
+      f.secondComments.push({ id: 700, body: 'Second **note**', html_url: f.task.ref.url });
+      const wait = reviewer(f);
+      try {
+        await wait.worker.tick();
+        await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+      } finally {
+        await wait.worker.stop();
+      }
+      await f.engine.review(f.task.id, true);
+      const addNewNote = () =>
+        f.comments.push({ id: 789, body: 'Late **source note**', html_url: f.task.ref.url });
+      const { worker, run } = reviewer(f);
+      run.mockImplementationOnce(async () => {
+        if (phase === 'before report') addNewNote();
+        return {
+          status: 'completed',
+          checkedHead: f.remote.head,
+          summary: 'Verified',
+          verifiedCommentIds: ['456', '700'],
+        };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id)).toMatchObject({
+            state: phase === 'before report' ? 'needs_input' : 'awaiting_publication',
+          }),
+        );
+      } finally {
+        await worker.stop();
+      }
+      if (phase !== 'before report') {
+        f.restart();
+        if (phase !== 'unchanged') addNewNote();
+        if (phase === 'before manual publication') {
+          f.reviews[2].state = 'COMMENTED';
+          await f.engine.reconcile(f.task.id);
+        } else await f.engine.publish(f.task.id);
+      }
+      if (phase === 'unchanged') expect(f.store.getTask(f.task.id).state).toBe('complete');
+      else {
+        expect(f.store.getTask(f.task.id)).toMatchObject({
+          state: 'needs_input',
+          earlierPublishedFeedback: [
+            { comments: [{ id: '456' }, { id: '789', body: 'Late **source note**' }] },
+          ],
+        });
+        expect(f.writeAttempts).toEqual(['POST', 'POST', 'POST']);
+        await f.engine.review(f.task.id, true);
+        const next = reviewer(f);
+        try {
+          await next.worker.tick();
+          await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
+          expect(next.run.mock.calls[0][0].prompt).toContain('Late **source note**');
+        } finally {
+          await next.worker.stop();
+        }
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it('records decisions for applicable publications and the current draft', async () => {
   const f = await reviewFixture();
   try {
     await holdEarlyPublication(f);
-    const body = 'Long **finding** ' + 'x'.repeat(35000);
-    for (let id = 1000; id < 1015; id++) f.comments.push({ id, body, html_url: f.task.ref.url });
-    f.comments[0].body = body + ' **first source**';
     await f.engine.review(f.task.id, true);
-    for (let id = 2000; id < 2016; id++)
-      f.secondComments.push({ id, body: body + ' **second source**', html_url: f.task.ref.url });
     f.reviews[1].state = 'COMMENTED';
+    f.secondComments.push({ id: 700, body: 'Second **note**', html_url: f.task.ref.url });
     const wait = reviewer(f);
     try {
       await wait.worker.tick();
@@ -2233,55 +2639,44 @@ it('starts Codex with two long source publications and reads their full Markdown
     }
     await f.engine.review(f.task.id, true);
     f.restart();
-    Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
     const { worker, run } = reviewer(f);
-    let response: string | undefined;
+    let checked = false;
     run.mockImplementationOnce(async (input) => {
-      const runtime = new CodexRuntime({
-        executable: process.execPath,
-        args: [resolve('tests/fixtures/fake-codex.mjs'), 'input-limit'],
-        timeoutMs: 5000,
-      });
-      const result = await runtime.run(input);
-      response = result.summary;
-      expect(input.prompt.length).toBeLessThan(1048576);
-      expect(input.tools?.some(({ name }) => name === 'read_source_review')).toBe(true);
-      for (const [index, notes] of [f.comments, f.secondComments].entries()) {
-        for (const comment of notes) {
-          expect(input.prompt).toContain(String(comment.id));
-          let text = '';
-          let offset: number | null = 0;
-          while (offset !== null) {
-            const page = (await input.onTool(
-              'read_source_review',
-              {
-                publication: index + 1,
-                commentId: String(comment.id),
-                offset,
-              },
-              'source-page',
-            )) as { markdown: string; nextOffset: number | null };
-            text += page.markdown;
-            offset = page.nextOffset;
-          }
-          expect(text).toBe(comment.body);
-        }
+      f.thirdComments.push({ id: 800, body: 'Current note', html_url: f.task.ref.url });
+      for (const id of ['456', '700', '800']) {
+        const result = await input.onTool(
+          'record_decision',
+          {
+            commentId: id,
+            outcome: 'verified',
+            reason: 'Reviewed scope',
+          },
+          'decision-' + id,
+        );
+        expect(result).toMatchObject({ commentId: id });
       }
-      return {
-        ...result,
-        verifiedCommentIds: [...f.comments, ...f.secondComments].map(({ id }) => String(id)),
-      };
+      await expect(
+        input.onTool(
+          'record_decision',
+          {
+            commentId: '999',
+            outcome: 'verified',
+            reason: 'Outside scope',
+          },
+          'out-of-scope',
+        ),
+      ).rejects.toMatchObject({ code: 'comment_not_owned' });
+      checked = true;
+      return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Checked decisions' };
     });
     try {
       await worker.tick();
-      await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
-      await f.engine.action(f.task.id, 'verify-merge');
-      await worker.tick();
-      await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('complete'), {
-        timeout: 5000,
-      });
-      expect(response).toBe('Verified callback ordering');
-      expect(run).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(checked).toBe(true));
+      expect(f.store.decisions(f.task.id).map(({ commentId }) => commentId)).toEqual([
+        '456',
+        '700',
+        '800',
+      ]);
     } finally {
       await worker.stop();
     }

@@ -258,8 +258,15 @@ export class GitHubProvider implements ReviewProvider {
     const matches = ours.filter((review) => (review.body ?? '').trimEnd().endsWith(tag(marker)));
     if (matches.length > 1)
       throw new AppError('draft_changed', 'Multiple GitHub reviews carry the same draft marker.');
+    const review = matches[0];
+    const observedState =
+      !review || review.state === 'PENDING'
+        ? undefined
+        : review.state === 'DISMISSED'
+          ? ('dismissed' as const)
+          : ('published' as const);
     return {
-      match: matches[0] && this.handle(matches[0], marker),
+      match: review && { ...this.handle(review, marker), ...(observedState && { observedState }) },
       occupied: ours.some((review) => review.state === 'PENDING'),
     };
   }

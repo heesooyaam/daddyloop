@@ -204,6 +204,7 @@ export interface ReviewHandle {
   nodeId?: string;
   marker: string;
   revision: Revision;
+  observedState?: 'published' | 'dismissed';
   authorId?: string;
   createdAt?: string;
   baselineNoteId?: number;
