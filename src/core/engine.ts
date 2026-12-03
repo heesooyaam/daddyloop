@@ -3830,7 +3830,6 @@ export class Engine {
       finishedAt: undefined,
       threadId: undefined,
       turnId: undefined,
-      reviewTurnConfirmed: undefined,
       notBefore: undefined,
       error: undefined,
       createdAt: now(),

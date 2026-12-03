@@ -20,8 +20,6 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
   // linkPR records the verified head in the state transition immediately before
   // ticket.pr_connected. The outbox receipt identifies the PR created by submit().
   // That proof belongs to the submitted commit and survives rescheduling the review.
-  // Confirmation is saved with the review job before session.attached is journaled.
-  // Older jobs already carry the acknowledged Codex turn ID or Claude session handle.
   const runs = store.db
     .prepare(
       `SELECT saved.run_id FROM events AS connected
@@ -38,18 +36,6 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
          AND json_extract(connected.data,'$.ref.url')=?
          AND linked.type='task.state' AND json_extract(linked.data,'$.state')='queued'
          AND json_extract(linked.data,'$.head')=?
-         AND NOT EXISTS (
-           SELECT 1 FROM jobs AS review
-           WHERE review.task_id=connected.task_id
-             AND json_extract(review.data,'$.generation')>=json_extract(linked.data,'$.generation')
-             AND json_extract(review.data,'$.role')='reviewer'
-             AND json_extract(review.data,'$.kind')='review'
-             AND (
-               json_extract(review.data,'$.reviewTurnConfirmed')=1
-               OR json_extract(review.data,'$.turnId')<>''
-               OR json_extract(review.data,'$.threadId') GLOB 'claude:?*'
-             )
-         )
        LIMIT 2`,
     )
     .all(task.id, task.ref.url, task.revision.head);
@@ -98,8 +84,7 @@ export function buildContext(
     : undefined;
   if (reportReview && !report)
     throw new AppError('report_missing', 'The saved worker report could not be loaded');
-  const firstReviewReport =
-    !ticket && !correction ? submittedWorkerReport(store, task, job) : undefined;
+  const submittedReport = !ticket ? submittedWorkerReport(store, task, job) : undefined;
   const recovery = task.reviewRecovery;
   const revisingPlan = job.kind === 'plan' && !ticket && recovery;
   const relevantPlan =
@@ -140,7 +125,7 @@ export function buildContext(
         }
       : undefined,
     source: task.source,
-    workerReport: report?.text ?? firstReviewReport,
+    workerReport: report?.text ?? submittedReport,
     correctionReport:
       fixReport?.sender === 'agent' &&
       fixReport.role === 'author' &&
@@ -229,7 +214,7 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
   const remainingBudget = () =>
     limit - render({ ...material, decisions: [], moreDecisions: false }).length;
   let remaining = remainingBudget();
-  if (remaining < 0 && firstReviewReport) {
+  if (remaining < 0 && submittedReport) {
     material.workerReport = undefined;
     remaining = remainingBudget();
   }

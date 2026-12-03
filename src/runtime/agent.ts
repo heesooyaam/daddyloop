@@ -61,7 +61,6 @@ export interface AgentInput {
   job: Job;
   cwd: string;
   prompt: string;
-  rebuildPrompt?: () => string;
   signal: AbortSignal;
   onSession: (threadId: string, turnId?: string) => void;
   onEvent: (type: string, data: unknown) => void;

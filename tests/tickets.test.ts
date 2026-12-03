@@ -288,6 +288,7 @@ it.each([
   'Codex retries after compaction',
   'Claude confirms turn',
   'Claude confirms turn before journal failure',
+  'reopened clean review',
   'published correction',
   'advanced head',
   'ambiguous history',
@@ -621,12 +622,22 @@ it.each([
       await turn();
     }
     await turn();
+    if (scenario === 'reopened clean review') {
+      expect(store.getTask(task.id)).toMatchObject({
+        state: 'complete',
+        feedback: { status: 'published', comments: [] },
+      });
+      await engine.action(task.id, 'reopen');
+      await turn();
+      await turn();
+    }
     if (scenario === 'published correction') {
       await turn();
       expect(store.getTask(task.id).state).toBe('awaiting_push');
       await engine.submitSavedFix(task.id, async (_task, head) => {
         remoteHead = head;
       });
+      expect(remoteHead).not.toBe(linked.revision?.head);
       await turn();
       await turn();
     }
@@ -636,7 +647,7 @@ it.each([
     const followup =
       scenario === 'published correction'
         ? ['fix', 'review']
-        : turnBoundary && !compaction
+        : (turnBoundary && !compaction) || scenario === 'reopened clean review'
           ? ['review']
           : [];
     expect(runtime.run.mock.calls.map(([input]) => input.job.kind)).toEqual([
@@ -681,16 +692,19 @@ it.each([
             .map((line) => JSON.parse(line))
             .filter((packet) => packet.method === 'turn/start')
             .map((packet) => packet.params.input[0].text);
-      expect(prompts.map((prompt) => materialFrom(prompt).workerReport?.length)).toEqual([
-        2400,
-        rejectedTurn ? 2400 : undefined,
-      ]);
+      expect(prompts).toHaveLength(2);
+      for (const prompt of prompts)
+        expect(materialFrom(prompt).workerReport === expectedReport).toBe(true);
     }
     if (repeated) {
       const next = materialFrom(repeated[0].prompt);
       expect(repeated[0].task.revision?.head).toBe(remoteHead);
-      expect(next.workerReport).toBe(rejectedTurn ? expectedReport : undefined);
-      if (scenario === 'published correction') expect(next.correctionReport).toBe(fixReport);
+      expect(
+        next.workerReport === (scenario === 'published correction' ? undefined : expectedReport),
+      ).toBe(true);
+      expect(next.correctionReport).toBe(
+        scenario === 'published correction' ? fixReport : undefined,
+      );
     }
     if (scenario === 'first review') {
       expect(crowdedPrompt!.length).toBeLessThanOrEqual(codexInputLimit);
