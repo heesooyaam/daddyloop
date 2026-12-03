@@ -136,32 +136,40 @@ export class Workspaces {
     if (task.ref.provider === 'arcadia') return this.arc.assertReviewerReady(task, cwd, signal);
     const bare = join(this.dataDir, 'workspaces', task.id, 'objects.git');
     await this.verifyCopy(cwd, bare, signal);
+    const head = task.revision?.head;
+    const status = [
+      '-c',
+      'core.fileMode=true',
+      '-c',
+      'core.fsmonitor=false',
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+    ];
     if (
-      (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== task.revision?.head ||
-      (await git(['status', '--porcelain', '--untracked-files=all'], cwd, {}, signal)) ||
-      (await this.changesHiddenByIndex(cwd, signal))
+      !head ||
+      (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== head ||
+      (await git(status, cwd, {}, signal)) ||
+      (await this.changesHiddenByIndex(cwd, head, status, signal))
     )
       throw new AppError(
         'review_workspace_changed',
         'The reviewer copy changed and was preserved.',
       );
   }
-  private async changesHiddenByIndex(cwd: string, signal?: AbortSignal) {
-    const files = await git(['ls-files', '-v', '-z'], cwd, {}, signal);
-    if (!files.split('\0').some((file) => /^[Sa-z] /.test(file))) return false;
-
-    // Check an index rebuilt from HEAD without modifying the reviewer's index.
+  private async changesHiddenByIndex(
+    cwd: string,
+    head: string,
+    status: string[],
+    signal?: AbortSignal,
+  ) {
+    // Check an index rebuilt from the pinned commit without modifying the reviewer's index.
     const directory = mkdtempSync(join(tmpdir(), 'daddyloop-review-index-'));
     const env = { GIT_INDEX_FILE: join(directory, 'index') };
-    const settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.fsmonitor=false'];
+    const settings = ['-c', 'core.sparseCheckout=false'];
     try {
-      await git([...settings, 'read-tree', 'HEAD'], cwd, env, signal);
-      return !!(await git(
-        [...settings, 'status', '--porcelain', '--untracked-files=all'],
-        cwd,
-        env,
-        signal,
-      ));
+      await git([...settings, 'read-tree', head], cwd, env, signal);
+      return !!(await git([...settings, ...status], cwd, env, signal));
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

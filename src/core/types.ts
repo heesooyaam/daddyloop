@@ -214,6 +214,8 @@ export interface ReviewSnapshot {
   status: 'draft' | 'published' | 'missing' | 'partial';
   body: string;
   comments: ReviewComment[];
+  /** Identified published findings in a partial response. Draft IDs are excluded. */
+  publishedCommentIds?: string[];
   url: string;
   revision: Revision;
 }

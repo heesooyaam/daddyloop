@@ -24,6 +24,8 @@ import {
   draftInspectionRequired,
   draftSyncPending,
   reviewLimitReason,
+  mergedChecksWaiting,
+  mergedChecksMissing,
   repeatedArchitectureReason,
 } from './task-activity.js';
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
@@ -2025,7 +2027,7 @@ export class Engine {
   async recheckReviewedMerge(
     task: Task,
     observed: PullRequest,
-  ): Promise<{ pr: PullRequest } | { reason: string }> {
+  ): Promise<{ pr: PullRequest; reason?: string } | { pr?: undefined; reason: string }> {
     if (
       observed.state !== 'merged' ||
       !observed.mergeCommit ||
@@ -2034,47 +2036,44 @@ export class Engine {
       (task.pr?.state === 'merged' && task.pr.mergeCommit !== observed.mergeCommit)
     )
       return { reason: 'GitHub has not confirmed a merge of the reviewed revision and target' };
+    const reason = await this.reviewedMergeBlocker(task, observed);
+    const pr = await this.provider(prRef(task)).getPR(prRef(task));
+    if (!sameMergedRevision(observed, pr))
+      return { reason: 'The merged revision or target changed during verification' };
+    return { pr, reason };
+  }
+
+  private async reviewedMergeBlocker(task: Task, observed: PullRequest) {
     if (
       task.fixSave ||
       task.pendingFix ||
       (task.pendingAuthorHead && task.pendingAuthorHead !== observed.head)
     )
-      return { reason: 'The merged PR has not accounted for the saved worker changes' };
+      return 'The merged PR has not accounted for the saved worker changes';
     if (
       !task.reviewFinished ||
       task.snapshot?.status !== 'published' ||
       task.snapshot.comments.length ||
       !sameRevision(task.snapshot.revision, task.revision)
     )
-      return { reason: 'Waiting for published review on the merged revision' };
+      return 'Waiting for published review on the merged revision';
     const provider = this.provider(prRef(task));
     try {
       const published = task.review && (await this.broker.readCurrentReview(task, [], provider));
-      if (
-        published?.status !== 'published' ||
-        published.comments.length ||
-        !sameRevision(published.revision, task.revision)
-      )
-        return { reason: 'Waiting for published review on the merged revision' };
+      if (published?.status !== 'published' || !sameRevision(published.revision, task.revision))
+        return 'Waiting for published review on the merged revision';
+      if (published.comments.length || !(await this.completedReviewFindingsCurrent(task)))
+        return 'Published findings need verification on the merged revision.';
     } catch (error) {
       if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
-      return { reason: 'Published findings could not be confirmed. Retry review before merging.' };
+      return 'Published findings could not be confirmed. Verify the merged result.';
     }
-    if (!(await this.completedReviewFindingsCurrent(task)))
-      return { reason: 'Published findings changed. Retry review before completing.' };
-    const pr = await this.provider(prRef(task)).getPR(prRef(task));
-    if (!sameMergedRevision(observed, pr))
-      return { reason: 'The merged revision or target changed during verification' };
-    return { pr };
   }
 
   // The merged revision stays pinned while the owner can verify the result.
-  waitForMergedChecks(task: Task, pr: PullRequest) {
+  waitOnMergedRevision(task: Task, pr: PullRequest, blocker?: string) {
     task.pr = pr;
-    const reason =
-      pr.checks === 'missing'
-        ? 'The PR is merged, but CI results are missing. Verify the merged result before waiving checks.'
-        : 'Waiting for CI on the merged revision';
+    const reason = blocker ?? (pr.checks === 'missing' ? mergedChecksMissing : mergedChecksWaiting);
     if (task.state === 'awaiting_merge' && task.reason === reason) this.store.saveTask(task);
     else this.state(task, 'awaiting_merge', reason);
   }
@@ -2102,8 +2101,11 @@ export class Engine {
     if (pr.state === 'merged') {
       if (task.state === 'awaiting_merge') {
         const confirmed = await this.recheckReviewedMerge(task, pr);
-        if ('reason' in confirmed) this.state(task, 'needs_input', confirmed.reason);
-        else if (confirmed.pr.checks !== 'passing') this.waitForMergedChecks(task, confirmed.pr);
+        if (!confirmed.pr) this.state(task, 'needs_input', confirmed.reason);
+        else if (confirmed.reason) {
+          task.pr = confirmed.pr;
+          this.state(task, 'needs_input', confirmed.reason);
+        } else if (confirmed.pr.checks !== 'passing') this.waitOnMergedRevision(task, confirmed.pr);
         else {
           task.pr = confirmed.pr;
           this.finishReviewedTask(task, 'Merged on GitHub');

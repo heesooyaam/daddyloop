@@ -21,6 +21,10 @@ export function heldAtReviewLimit(task: Task) {
   );
 }
 
+export const mergedChecksWaiting = 'Waiting for CI on the merged revision';
+export const mergedChecksMissing =
+  'The PR is merged, but CI results are missing. Verify the merged result before waiving checks.';
+
 export const draftSyncPending =
   'Waiting to confirm the GitHub draft or its target branch before restarting review.';
 
@@ -243,7 +247,9 @@ export function activityStatus({
     return localRetryStatus(task, job)?.label ?? mergeabilityStatus;
   }
   if (task.state === 'awaiting_merge' && task.pr?.state === 'merged')
-    return 'Waiting for CI on the merged revision';
+    return task.reason === mergedChecksWaiting || task.reason === mergedChecksMissing
+      ? mergedChecksWaiting
+      : 'Merged result needs verification';
   if (mergeStatus) return mergeStatus;
   if (
     job?.kind === 'chat' &&

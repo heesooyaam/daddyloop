@@ -215,18 +215,16 @@ export class GitLabProvider implements ReviewProvider {
             !isComment(n) &&
             !known?.has(String(n.id)),
         ));
+    const partial =
+      unresolvedIdentity ||
+      unknown ||
+      (!!draft && published.length > 0) ||
+      (!draft && draftComments.length > 0);
     return {
-      status:
-        unresolvedIdentity ||
-        unknown ||
-        (draft && published.length > 0) ||
-        (!draft && draftComments.length > 0)
-          ? 'partial'
-          : !summary
-            ? 'missing'
-            : draft
-              ? 'draft'
-              : 'published',
+      status: partial ? 'partial' : !summary ? 'missing' : draft ? 'draft' : 'published',
+      ...(partial &&
+        summary &&
+        !draft && { publishedCommentIds: published.map((note) => String(note.id)) }),
       body: summary ? body(summary) : '',
       comments: [
         ...draftComments.map((n) => mapComment(ref, n, true)),

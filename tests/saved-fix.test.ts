@@ -1,6 +1,14 @@
 import { Worker } from '../src/runtime/worker.js';
 import { DemoRuntime } from '../src/runtime/demo.js';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/core/store.js';
@@ -244,6 +252,11 @@ it.each([
   'restart with GitLab diff lag',
   'restart with reviewer moved during last read',
   'restart with reviewer edited during last read',
+  'restart with reviewer executable bit changed and fileMode=true',
+  'restart with reviewer executable bit changed and fileMode=false',
+  'restart with reviewer clean and fileMode=false',
+  'restart with 100 long tracked paths',
+  'restart with 6500 long tracked paths',
   'restart with reviewer edited and assume-unchanged',
   'restart with reviewer edited and skip-worktree',
   'restart with reviewer clean and assume-unchanged',
@@ -295,10 +308,29 @@ it.each([
       await git(['init', '--bare'], remote);
       const commit = (cwd: string, subject: string) =>
         git(
-          ['-c', 'user.name=Fixture', '-c', 'user.email=test@localhost', 'commit', '-am', subject],
+          [
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=test@localhost',
+            'commit',
+            '--quiet',
+            '-am',
+            subject,
+          ],
           cwd,
         );
       writeFileSync(join(source, 'tracked'), 'original\n');
+      if (scenario.includes('fileMode=')) chmodSync(join(source, 'tracked'), 0o755);
+      const pathCount = Number(/(\d+) long tracked paths/.exec(scenario)?.[1]);
+      if (pathCount) {
+        const path = join(source, ...Array.from({ length: 10 }, (_, i) => i + 'a'.repeat(124)));
+        mkdirSync(path, { recursive: true });
+        for (let i = 0; i < pathCount; i++) writeFileSync(join(path, String(i)), '');
+        expect(pathCount * (path.slice(source.length).length + 5) > 8_000_000).toBe(
+          pathCount === 6500,
+        );
+      }
       await git(['add', '.'], source);
       await commit(source, 'H1');
       const h1 = await git(['rev-parse', 'HEAD'], source);
@@ -410,6 +442,8 @@ it.each([
         const getPR = restarted.provider.getPR.bind(restarted.provider);
         const tracked = scenario.includes('edited');
         const untracked = scenario.includes('untracked file');
+        const executeMode = scenario.includes('fileMode=');
+        const changedMode = scenario.includes('executable bit changed');
         const indexFlag = scenario.includes('assume-unchanged')
           ? '--assume-unchanged'
           : scenario.includes('skip-worktree')
@@ -423,7 +457,13 @@ it.each([
           if (!changedCopy && path && store.getTask(task.id).state === 'reviewing') {
             changedCopy = path;
             if (indexFlag) await git(['update-index', indexFlag, 'tracked'], path);
-            if (tracked) writeFileSync(join(path, 'tracked'), 'unverified contents');
+            if (executeMode) {
+              await git(
+                ['config', 'core.fileMode', scenario.endsWith('false') ? 'false' : 'true'],
+                path,
+              );
+              if (changedMode) chmodSync(join(path, 'tracked'), 0o644);
+            } else if (tracked) writeFileSync(join(path, 'tracked'), 'unverified contents');
             else if (untracked) {
               if (scenario.includes('hidden')) {
                 await git(['config', 'status.showUntrackedFiles', 'no'], path);
@@ -444,13 +484,19 @@ it.each([
         }
         expect(runtime.run).not.toHaveBeenCalled();
         expect(send).toHaveBeenCalledOnce();
-        expect(await git(['rev-parse', 'HEAD'], changedCopy!)).toBe(tracked || untracked ? h2 : h1);
+        expect(await git(['rev-parse', 'HEAD'], changedCopy!)).toBe(
+          tracked || untracked || changedMode ? h2 : h1,
+        );
         if (tracked)
           expect(readFileSync(join(changedCopy!, 'tracked'), 'utf8')).toBe('unverified contents');
         if (indexFlag)
           expect(await git(['ls-files', '-v', '--', 'tracked'], changedCopy!)).toBe(
             indexFlag === '--assume-unchanged' ? 'h tracked' : 'S tracked',
           );
+        if (changedMode)
+          expect(
+            await git(['-c', 'core.fileMode=true', 'diff', '--summary'], changedCopy!),
+          ).toContain('100755 => 100644');
         if (untracked)
           expect(readFileSync(join(changedCopy!, 'new-source.js'), 'utf8')).toBe(
             'unreviewed source',
@@ -459,7 +505,12 @@ it.each([
         return;
       }
       await worker.tick();
-      await vi.waitFor(() => expect(store.getTask(task.id).state).toBe('awaiting_publication'));
+      await vi.waitFor(() => expect(store.busy(task.id)).toBe(false), {
+        timeout: 10000,
+      });
+      expect(store.getTask(task.id).state, store.getTask(task.id).reason).toBe(
+        'awaiting_publication',
+      );
       expect(send).toHaveBeenCalledTimes(1);
       expect(runtime.run).toHaveBeenCalledTimes(1);
       const queued = store.getTask(task.id);
@@ -480,6 +531,7 @@ it.each([
       rmSync(root, { recursive: true, force: true });
     }
   },
+  60000,
 );
 
 it.each(['review', 'verify_merge'] as const)(

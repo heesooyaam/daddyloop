@@ -210,10 +210,10 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         const pr = (await engine.retireIncludedFix(task, observed)) ?? observed;
         if (pr.state === 'merged') {
           const confirmed = await engine.recheckReviewedMerge(task, pr);
-          if ('reason' in confirmed) return record('waiting', confirmed.reason);
+          if (!confirmed.pr) return record('waiting', confirmed.reason);
           const fresh = confirmed.pr;
-          if (fresh.checks !== 'passing') {
-            engine.waitForMergedChecks(task, fresh);
+          if (confirmed.reason || fresh.checks !== 'passing') {
+            engine.waitOnMergedRevision(task, fresh, confirmed.reason);
             return record('waiting', task.reason);
           }
           if (

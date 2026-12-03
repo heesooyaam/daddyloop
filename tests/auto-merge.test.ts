@@ -2295,3 +2295,113 @@ it.each(
     }
   },
 );
+
+it.each(
+  ['first poll', 'after CI wait'].flatMap((when) =>
+    ['web', 'telegram', 'retry'].map((entry) => ({ when, entry })),
+  ),
+)('preserves a merged PR with a new finding ($when, $entry)', async ({ when, entry }) => {
+  const f = await setup();
+  const app = Fastify();
+  registerDaddy(app, f.daddy);
+  const api = {
+    replaceCard: async (_callback: unknown, action: () => Promise<unknown>) => action(),
+    call: vi.fn(async () => true),
+    send: vi.fn(async () => ({ message_id: 1 })),
+  } as unknown as TelegramApi;
+  const telegram = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
+  try {
+    f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+    f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+    const before = f.store.getTask(f.task.id);
+    before.state = 'awaiting_merge';
+    f.store.saveTask(before);
+    f.setRemote({ state: 'merged', mergeCommit: 'external', checks: 'missing' });
+    const settings = 'autoMerge.result:' + before.id;
+    if (when === 'after CI wait') {
+      await f.poll();
+      expect(f.store.getTask(before.id).pr).toMatchObject({ state: 'merged', checks: 'missing' });
+      f.setRemote({ checks: 'passing' });
+      f.store.setSetting(settings, { ...f.store.setting<object>(settings), checkedAt: 0 });
+    }
+    const finding = await f.provider.createComment(
+      prRef(before),
+      before.review!,
+      'New finding',
+      'new',
+    );
+    await f.poll();
+    const waiting = f.store.getTask(before.id);
+    expect(waiting.state).not.toBe('complete');
+    expect(waiting.pr).toMatchObject({
+      state: 'merged',
+      mergeCommit: 'external',
+      checks: when === 'after CI wait' ? 'passing' : 'missing',
+    });
+    const [item] = taskActivity([waiting], []);
+    const board = f.daddy.board(f.group.id).tasks[0];
+    expect(board.canVerifyMerge).toBe(true);
+    expect(board.statusLabel).toBe('Merged result needs verification');
+    expect(board.reason).toBe('Published findings need verification on the merged revision.');
+    expect(queueCard('en', f.group.id, [item]).text).toContain('Merged result needs verification');
+    expect(queueCard('ru', f.group.id, [item]).text).toContain('Нужна проверка слитого результата');
+
+    if (entry === 'web') {
+      const result = await app.inject({
+        method: 'POST',
+        url: `/api/daddy/sessions/${f.group.id}/task-action`,
+        payload: {
+          taskId: waiting.id,
+          action: 'verify-merge',
+          expectedGeneration: waiting.generation,
+          expectedHead: waiting.revision!.head,
+        },
+      });
+      expect(result.statusCode).toBe(200);
+    } else if (entry === 'telegram') {
+      const button = taskCard('en', item)
+        .buttons?.flat()
+        .find((button) => button?.text === 'Verify merge');
+      expect(button).toBeDefined();
+      await telegram.handle({
+        update_id: 1,
+        callback_query: {
+          id: 'verify',
+          data: button!.callback_data,
+          from: { id: 7 },
+          message: { chat: { id: 7, type: 'private' } },
+        },
+      });
+    } else await f.engine.review(waiting.id, true);
+
+    const verify = async (verifiedCommentIds: string[]) => {
+      const job = f.store.claim()!;
+      expect(job.kind).toBe('verify_merge');
+      const current = f.store.getTask(waiting.id);
+      await f.engine.refreshFindingEvidence(current, job);
+      expect(Object.values(job.reviewFindingIds ?? {}).flat()).toContain(finding.id);
+      f.store.saveTask(current);
+      f.store.saveJob(job);
+      await f.engine.completeJob(job, {
+        status: 'completed',
+        summary: 'Checked the merge',
+        checkedHead: waiting.revision!.head,
+        verifiedCommentIds,
+      });
+      f.store.saveJob({ ...job, status: 'completed' });
+    };
+    await verify([]);
+    expect(f.store.getTask(waiting.id).state).toBe('needs_input');
+    await f.engine.action(waiting.id, 'verify-merge');
+    await verify([finding.id]);
+    expect(f.store.getTask(waiting.id)).toMatchObject({
+      state: when === 'after CI wait' ? 'complete' : 'awaiting_checks',
+      pr: { mergeCommit: 'external' },
+    });
+    expect(f.send).not.toHaveBeenCalled();
+  } finally {
+    await telegram.stop();
+    await app.close();
+    await f.close();
+  }
+});

@@ -293,6 +293,7 @@ export class Broker {
     const snapshot = await provider.getReview(prRef(task), task.review);
     if (tool === 'read_review') {
       schemas.read_review.parse(input);
+      this.rememberPublishedFindings(task, task.review, snapshot);
       return snapshot;
     }
     const current = await provider.getPR(prRef(task));
@@ -646,14 +647,19 @@ export class Broker {
 
   private rememberPublishedFindings(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
     if (
-      snapshot.status !== 'published' ||
-      !snapshot.comments.length ||
       !sameRevision(snapshot.revision, handle.revision) ||
       this.hasUnmatchedReviewLink(task, snapshot, handle.id)
     )
       return;
+    const published =
+      snapshot.status === 'published'
+        ? snapshot.comments.map(({ id }) => id)
+        : snapshot.status === 'partial'
+          ? snapshot.publishedCommentIds
+          : undefined;
+    if (!published?.length) return;
     const known = new Set(this.recordedFindings(task, handle).known);
-    const ids = snapshot.comments.map(({ id }) => id).filter((id) => !known.has(id));
+    const ids = published.filter((id) => !known.has(id));
     if (ids.length) this.store.event(task.id, 'review.findings_observed', { handle, ids });
   }
 
