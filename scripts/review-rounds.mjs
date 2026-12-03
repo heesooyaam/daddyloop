@@ -19,8 +19,7 @@ function hasConfirmedStart({ turnId, engine, threadId }) {
   return Boolean(turnId || (engine === 'claude' && threadId));
 }
 
-function countTask(task, events, creations, jobs) {
-  const { taskId, generation, reviewId, reviewMarker } = task;
+function countTask(taskId, events, creations, jobs) {
   const publications = new Map();
   const taskJobs = jobs.all(taskId);
   const jobsById = new Map(taskJobs.map((job) => [job.id, job]));
@@ -28,10 +27,10 @@ function countTask(task, events, creations, jobs) {
   const reviewsByRun = new Map();
   const draftsByMarker = new Map();
   const numbersByReview = new Map();
-  for (const { marker, reviewId } of creations.iterate(taskId)) {
+  for (const { marker, reviewId, head, base } of creations.iterate(taskId)) {
     const match = /^daddyloop:([^:]+):(\d+):(\d+)$/.exec(marker);
     if (!match || match[1] !== taskId || typeof reviewId !== 'string' || !reviewId) continue;
-    const draft = { marker, reviewId, generation: Number(match[2]), round: Number(match[3]) };
+    const draft = { reviewId, generation: Number(match[2]), round: Number(match[3]), head, base };
     draftsByMarker.set(marker, draft);
     if (!numbersByReview.has(reviewId)) numbersByReview.set(reviewId, draft);
   }
@@ -39,11 +38,17 @@ function countTask(task, events, creations, jobs) {
   // Older jobs lack a review marker. Replay the queue against the draft journal for those jobs.
   let activeReview;
   let pendingDraft;
+  let pendingGeneration;
+  let baseAdvance;
   for (const event of events.iterate(taskId)) {
     switch (event.type) {
       case 'operation.started': {
         const draft = draftsByMarker.get(event.operationId);
-        if (draft) pendingDraft = draft;
+        if (draft) {
+          pendingDraft = draft;
+          pendingGeneration = draft.generation;
+          baseAdvance = undefined;
+        }
         break;
       }
       case 'operation.completed':
@@ -53,15 +58,37 @@ function countTask(task, events, creations, jobs) {
         if (reviewId && !publications.has(reviewId)) activeReview = reviewId;
         break;
       }
+      case 'revision.changed': {
+        baseAdvance = undefined;
+        if (
+          pendingDraft?.head &&
+          pendingDraft?.base &&
+          event.revisionHead === pendingDraft.head &&
+          event.revisionBase &&
+          event.revisionBase !== pendingDraft.base
+        )
+          baseAdvance = event.generation;
+        break;
+      }
+      case 'task.state': {
+        // restartNativeReview records the carry before queueing or waiting for CI.
+        if (
+          pendingDraft &&
+          event.generation === baseAdvance &&
+          event.head === pendingDraft.head &&
+          ((event.state === 'reviewing' &&
+            event.reason === 'The target branch advanced. Reviewing the updated change.') ||
+            (event.state === 'awaiting_review_checks' &&
+              event.reason === 'Waiting for CI results before review'))
+        )
+          pendingGeneration = event.generation;
+        baseAdvance = undefined;
+        break;
+      }
       case 'job.queued': {
         const job = jobsById.get(event.runId);
         if (job?.kind !== 'review' || job.role !== 'reviewer') break;
-        // A recovered draft can cross generations when only the target branch advances.
-        const carriedDraft =
-          generation === job.generation &&
-          pendingDraft?.marker === reviewMarker &&
-          pendingDraft?.reviewId === reviewId;
-        if (pendingDraft && (pendingDraft.generation === job.generation || carriedDraft)) {
+        if (pendingDraft && pendingGeneration === job.generation) {
           activeReview = pendingDraft.reviewId;
           pendingDraft = undefined;
         }
@@ -124,9 +151,6 @@ function readReport(path, sessionId) {
       throw new Error('Session ID not found');
     const tasks = db.prepare(`
       SELECT id AS taskId, json_extract(data, '$.state') AS state,
-        json_extract(data, '$.generation') AS generation,
-        json_extract(data, '$.review.id') AS reviewId,
-        json_extract(data, '$.review.marker') AS reviewMarker,
         coalesce(json_extract(data, '$.state') = 'paused'
           AND json_extract(data, '$.reason') = 'This task reached its review round limit'
           AND json_extract(data, '$.round') >= json_extract(data, '$.reviewRoundLimit'),
@@ -134,7 +158,9 @@ function readReport(path, sessionId) {
       FROM tasks WHERE json_extract(data, '$.groupId') = ? ORDER BY id
     `);
     const creations = db.prepare(`
-      SELECT id AS marker, json_extract(result, '$.id') AS reviewId
+      SELECT id AS marker, json_extract(result, '$.id') AS reviewId,
+        json_extract(result, '$.revision.head') AS head,
+        json_extract(result, '$.revision.base') AS base
       FROM operations WHERE task_id = ? AND status = 'done' AND id GLOB 'daddyloop:*'
       ORDER BY rowid
     `);
@@ -142,13 +168,20 @@ function readReport(path, sessionId) {
       SELECT e.run_id AS runId, e.type,
         json_extract(e.data, '$.operationId') AS operationId,
         json_extract(e.data, '$.reviewId') AS reviewId,
+        json_extract(e.data, '$.generation') AS generation,
+        json_extract(e.data, '$.revision.head') AS revisionHead,
+        json_extract(e.data, '$.revision.base') AS revisionBase,
+        json_extract(e.data, '$.head') AS head,
+        json_extract(e.data, '$.state') AS state,
+        json_extract(e.data, '$.reason') AS reason,
         json_extract(e.data, '$.turnId') AS turnId,
         json_extract(e.data, '$.threadId') AS threadId,
         json_extract(e.data, '$.profile.engine') AS engine
       FROM events e
       WHERE e.task_id = ? AND e.type IN (
         'operation.started', 'operation.completed', 'operation.recovered', 'job.queued', 'session.attached',
-        'review.published', 'review.findings_published', 'review.draft_archived'
+        'review.published', 'review.findings_published', 'review.draft_archived',
+        'revision.changed', 'task.state'
       ) ORDER BY e.id
     `);
     const jobs = db.prepare(`
@@ -165,13 +198,12 @@ function readReport(path, sessionId) {
 
     const completed = [];
     const open = [];
-    for (const task of tasks.iterate(sessionId)) {
-      const { taskId, state, heldAtReviewLimit } = task;
+    for (const { taskId, state, heldAtReviewLimit } of tasks.iterate(sessionId)) {
       const row = {
         taskId,
         state,
         heldAtReviewLimit: Boolean(heldAtReviewLimit),
-        ...countTask(task, events, creations, jobs),
+        ...countTask(taskId, events, creations, jobs),
       };
       (state === 'complete' ? completed : open).push(row);
     }
