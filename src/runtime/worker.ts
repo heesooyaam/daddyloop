@@ -13,6 +13,7 @@ import type { AgentRuntime } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
 import { DemoProvider } from '../providers/demo.js';
 import { buildContext } from './context.js';
+import { legacyConflictFeedback } from '../core/review-recovery.js';
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
 import { join, sep } from 'node:path';
@@ -741,8 +742,14 @@ export class Worker {
         task = store.getTask(job.taskId);
         if (task.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while the merge was being prepared');
-        if (task.conflictFeedback)
-          store.event(task.id, 'author.conflict_feedback', task.conflictFeedback, job.id);
+        store.transaction(() => {
+          if (task.conflictFeedback === undefined) {
+            task.conflictFeedback = legacyConflictFeedback(store, task);
+            store.saveTask(task);
+          }
+          if (task.conflictFeedback)
+            store.event(task.id, 'author.conflict_feedback', task.conflictFeedback, job.id);
+        });
       } else if ((job.kind === 'fix' && !repairingCI) || revisingPlan) {
         const actual = await this.engine.provider(prRef(task)).getReview(prRef(task), task.review!);
         if (actual.status !== 'published')

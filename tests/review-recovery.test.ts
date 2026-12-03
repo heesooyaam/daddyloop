@@ -511,6 +511,12 @@ it.each([
   'external commit',
   'unconfirmed merge',
   'review count only',
+  'conflict at third publication',
+  'queued legacy conflict',
+  'queued legacy conflict with stale feedback',
+  'queued legacy conflict with count only',
+  'saved legacy merge with lost push response',
+  'saved legacy merge paused before push',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const f = daddyFixture(true);
   try {
@@ -584,20 +590,28 @@ it.each([
       });
       f.store.saveJob({ ...job, status: 'completed' });
       if (beforePublish) {
-        const handle = current().review!;
-        await provider.publish(ref, handle);
-        beforePublish();
-        await f.engine.reconcile(task.id);
-      } else {
-        await f.engine.publish(task.id);
+        const publish = f.engine.broker.publish.bind(f.engine.broker);
+        vi.spyOn(f.engine.broker, 'publish').mockImplementationOnce(async (pinned) => {
+          const snapshot = await publish(pinned);
+          beforePublish();
+          return snapshot;
+        });
       }
+      await f.engine.publish(task.id);
     };
+    const savedLegacy = variant.startsWith('saved legacy merge');
     const fix = async (value: string, delayed = false, feedback?: string) => {
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
         expect(input.job.kind).toBe('fix');
         if (input.task.fixingMergeConflict) {
           expect(input.prompt.includes('"publishedFeedback"')).toBe(!!feedback);
           if (feedback) expect(input.prompt).toContain(feedback);
+          if (value === 'third fix') {
+            expect(input.prompt).toContain('Revised plan for the same worker');
+            expect(
+              f.store.events(task.id).filter((e) => e.type === 'review.architect_requested'),
+            ).toHaveLength(1);
+          }
         }
         await git(['config', 'protocol.allow', 'never'], input.cwd);
         await git(['config', 'protocol.file.allow', 'always'], input.cwd);
@@ -608,6 +622,21 @@ it.each([
       await f.worker.tick();
       await vi.waitFor(() => expect(current().state, current().reason).toBe('awaiting_push'));
       const saved = current().pendingAuthorHead!;
+      if (savedLegacy && value === 'merge resolution') {
+        // Persist the pre-upgrade save format before submission or confirmation.
+        const old = current();
+        delete old.pendingFix!.receiptId;
+        f.store.saveTask(old);
+        f.store.db
+          .prepare(
+            "UPDATE events SET data=json_remove(data,'$.target') WHERE task_id=? AND type='author.fixes_saved' AND json_extract(data,'$.head')=?",
+          )
+          .run(task.id, saved);
+        if (!delayed) {
+          await f.engine.action(task.id, 'pause');
+          await f.engine.action(task.id, 'resume');
+        }
+      }
       await f.engine.submitSavedFix(task.id, async (t, head) => {
         await f.checkouts.pushSavedFix(t, head);
         if (delayed) throw new Error('Connection lost after local push');
@@ -639,7 +668,10 @@ it.each([
       return saved;
     };
 
-    const mixed = variant === 'mixed repair' || variant === 'review count only';
+    const queuedLegacy = variant.startsWith('queued legacy conflict');
+    const provenMixed = variant === 'queued legacy conflict' || variant === 'mixed repair';
+    const mixed = queuedLegacy || provenMixed || variant === 'review count only';
+    const finalConflict = variant === 'conflict at third publication';
     const onlyMerges = variant === 'merges only';
     const advance = () =>
       update({ base: advanced, start: advanced, mergeable: false, mergeConflict: true });
@@ -656,10 +688,32 @@ it.each([
       await f.engine.reconcile(task.id);
     }
     expect(current().fixingMergeConflict, current().state + ': ' + current().reason).toBe(true);
+    if (queuedLegacy) {
+      const legacy = current();
+      delete legacy.conflictFeedback;
+      if (variant.endsWith('stale feedback')) legacy.feedback!.revision.head = 'f'.repeat(40);
+      f.store.saveTask(legacy);
+      if (variant.endsWith('count only')) {
+        f.store.db
+          .prepare(
+            "UPDATE events SET type='review.findings_published', data=json_object('reviewId', json_extract(data,'$.reviewId'), 'comments', 1) WHERE task_id=? AND type='review.published'",
+          )
+          .run(task.id);
+      }
+      const restarted = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        new Engine(restarted, () => new DemoProvider(restarted)).recoverInterruptedJobs();
+        expect(restarted.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+      } finally {
+        restarted.close();
+      }
+    }
     const merge = await fix(
       'merge resolution',
-      variant === 'confirmed merge',
-      mixed ? 'findings for the conflict worker' : undefined,
+      variant === 'confirmed merge' || variant === 'saved legacy merge with lost push response',
+      provenMixed || variant === 'review count only'
+        ? 'findings for the conflict worker'
+        : undefined,
     );
     expect(await git(['show', '-s', '--format=%P', merge], remotePath)).toBe(a + ' ' + advanced);
     expect(await git(['rev-parse', 'refs/heads/feature'], remotePath)).toBe(merge);
@@ -737,9 +791,32 @@ it.each([
       await review('second failure');
       b = await fix('second fix');
     }
-    await review('third failure');
+    let preHandoff: ReturnType<typeof current> | undefined;
+    let lastBase: string | undefined;
+    if (finalConflict) {
+      await review();
+      writeFileSync(join(source, 'feature'), 'second upstream change\n');
+      await command('commit', '-am', 'second target change');
+      lastBase = await command('rev-parse', 'HEAD');
+      update({ base: lastBase, start: lastBase });
+      await f.engine.reconcile(task.id);
+    }
+    await review(
+      'third failure',
+      finalConflict
+        ? () => {
+            preHandoff = current();
+            update({ mergeable: false, mergeConflict: true });
+          }
+        : undefined,
+    );
 
-    if (!['confirmed merge', 'legacy merge', 'mixed repair'].includes(variant)) {
+    if (
+      !provenMixed &&
+      !finalConflict &&
+      !savedLegacy &&
+      !['confirmed merge', 'legacy merge'].includes(variant)
+    ) {
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
       expect(
         f.store.events(task.id).filter((e) => e.type === 'review.architect_requested'),
@@ -779,12 +856,19 @@ it.each([
       restarted.saveJob({ ...planner, status: 'completed' });
       restarted.cancelJobs(task.id);
       const replay = restarted.getTask(task.id);
-      delete replay.reviewRecovery;
-      restarted.saveTask(replay);
-      restarted.enqueue(replay, 'author', 'fix', 'Resume the same publication');
-      expect(await engine.admitReviewWork(restarted.claim()!, replay.snapshot!, replay.pr!)).toBe(
-        false,
-      );
+      if (preHandoff) {
+        expect(replay.fixingMergeConflict).toBe(true);
+        // Replay the publication from before its handoff, keeping the durable request.
+        restarted.saveTask(preHandoff);
+        await engine.reconcile(task.id);
+      } else {
+        delete replay.reviewRecovery;
+        restarted.saveTask(replay);
+        restarted.enqueue(replay, 'author', 'fix', 'Resume the same publication');
+        expect(await engine.admitReviewWork(restarted.claim()!, replay.snapshot!, replay.pr!)).toBe(
+          false,
+        );
+      }
       expect(restarted.getTask(task.id).reviewRecovery?.plan).toBe(
         'Revised plan for the same worker',
       );
@@ -795,7 +879,13 @@ it.each([
     } finally {
       restarted.close();
     }
-    await fix('third fix');
+    if (finalConflict) {
+      expect(current().conflictFeedback?.snapshot.comments[0]?.body).toContain('third failure');
+      const final = await fix('third fix', false, 'third failure');
+      expect(await git(['show', '-s', '--format=%P', final], remotePath)).toBe(b + ' ' + lastBase);
+    } else {
+      await fix('third fix');
+    }
     await review();
     expect(current().state).toBe('awaiting_merge');
   } finally {

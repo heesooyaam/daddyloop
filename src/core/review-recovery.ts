@@ -88,6 +88,96 @@ interface SavedFix {
   conflict?: boolean;
 }
 
+// A queued repair from before conflictFeedback was stored can recover its exact publication.
+export function legacyConflictFeedback(store: Store, task: Task): Task['conflictFeedback'] {
+  const feedback = task.feedback;
+  if (feedback?.status !== 'published' || feedback.revision.head !== task.revision?.head)
+    return null;
+  const target = reviewTarget(task);
+  if (!target) return null;
+  const row = store.db
+    .prepare(
+      `SELECT id,type,data FROM events WHERE task_id=?
+      AND type IN ('review.published','review.findings_published') ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id);
+  if (row?.type !== 'review.published') return null;
+  const { reviewId, snapshot } = JSON.parse(String(row.data)) as {
+    reviewId?: string;
+    snapshot?: ReviewSnapshot;
+  };
+  if (
+    !reviewId ||
+    snapshot?.status !== 'published' ||
+    !snapshot.comments?.length ||
+    !sameRevision(snapshot.revision, feedback.revision) ||
+    snapshot.url !== feedback.url ||
+    feedbackFingerprint(snapshot) !== feedbackFingerprint(feedback)
+  )
+    return null;
+  if (
+    historyMoved(
+      store,
+      task.id,
+      Number(row.id),
+      Number.MAX_SAFE_INTEGER,
+      feedback.revision.head,
+      target,
+    )
+  )
+    return null;
+  return { reviewId, snapshot };
+}
+
+// The live PR check has already succeeded. Recover the save that produced the pending head.
+export function legacySavedFixReceipt(store: Store, task: Task, original: Revision, head: string) {
+  if (!sameRevision(task.revision, original) || !task.pr) return;
+  const row = store.db
+    .prepare(
+      `SELECT e.id,e.data,j.data AS job FROM events e
+      LEFT JOIN jobs j ON j.task_id=e.task_id AND j.id=e.run_id
+      WHERE e.task_id=? AND e.type='author.fixes_saved' ORDER BY e.id DESC LIMIT 1`,
+    )
+    .get(task.id);
+  if (typeof row?.job !== 'string') return;
+  const job = JSON.parse(row.job);
+  const saved: SavedFix = JSON.parse(String(row.data));
+  const target = reviewTarget(task);
+  if (
+    job.role === 'author' &&
+    job.kind === 'fix' &&
+    Number.isInteger(job.generation) &&
+    job.generation <= task.generation &&
+    saved.head === head &&
+    sameRevision(saved.revision, original) &&
+    saved.branch === task.pr.branch &&
+    saved.targetBranch === task.pr.targetBranch &&
+    target &&
+    (saved.target === undefined || saved.target === target) &&
+    !historyMoved(store, task.id, Number(row.id), Number.MAX_SAFE_INTEGER, original.head, target)
+  )
+    return Number(row.id);
+}
+
+function historyMoved(
+  store: Store,
+  taskId: string,
+  after: number,
+  before: number,
+  head: string,
+  target: string,
+) {
+  return store.db
+    .prepare(
+      `SELECT 1 FROM events WHERE task_id=? AND id>? AND id<? AND
+      (type='ticket.pr_connected' OR (type='revision.changed' AND (
+        json_extract(data,'$.revision.head') IS NOT ? OR
+        coalesce(json_extract(data,'$.target'),?) != ?
+      ))) LIMIT 1`,
+    )
+    .get(taskId, after, before, head, target, target);
+}
+
 function confirmedFix(
   store: Store,
   task: Task,
@@ -186,16 +276,7 @@ export function repeatedReviewFindings(
       cursor,
     );
     if (!confirmed) return;
-    const changed = store.db
-      .prepare(
-        `SELECT 1 FROM events WHERE task_id=? AND id>? AND id<? AND
-        (type='ticket.pr_connected' OR (type='revision.changed' AND (
-          json_extract(data,'$.revision.head') IS NOT ? OR
-          coalesce(json_extract(data,'$.target'),?) != ?
-        ))) LIMIT 1`,
-      )
-      .get(task.id, confirmed.id, cursor, receipt.head, target, target);
-    if (changed) return;
+    if (historyMoved(store, task.id, Number(confirmed.id), cursor, receipt.head, target)) return;
     const attempt: ReviewFixAttempt = {
       runId: String(row.run_id),
       before: receipt.revision,

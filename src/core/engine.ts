@@ -1,6 +1,7 @@
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
+  legacySavedFixReceipt,
   reviewTarget,
   repeatedReviewFindings,
   completedArchitectPlan,
@@ -1614,18 +1615,11 @@ export class Engine {
         this.invalidate(task, pr, !options.finishingRun);
         task.pendingFix = undefined;
         task.conflictCheckpoint = checkpoint;
-        task.conflictFeedback = conflictFeedback;
+        task.conflictFeedback = conflictFeedback ?? null;
         if (feedback?.status === 'published' && feedback.revision.head === pr.head)
           task.feedback = feedback;
       }
-      task.fixingMergeConflict = true;
-      this.state(task, 'fixing', 'Worker assigned to resolve the GitHub merge conflict');
-      this.store.enqueue(
-        task,
-        'author',
-        'fix',
-        'Resolve the merge conflicts in the prepared working copy. Preserve the intended behavior of both branches and verify the result.',
-      );
+      this.queueConflictRepair(task);
       if (action.preparation === 'checkpoint')
         this.store.event(task.id, 'author.conflict_checkpoint', {
           head: checkpoint,
@@ -1633,6 +1627,15 @@ export class Engine {
         });
     });
     return true;
+  }
+
+  private queueConflictRepair(
+    task: Task,
+    instruction = 'Resolve the merge conflicts in the prepared working copy. Preserve the intended behavior of both branches and verify the result.',
+  ) {
+    task.fixingMergeConflict = true;
+    this.state(task, 'fixing', 'Worker assigned to resolve the GitHub merge conflict');
+    this.store.enqueue(task, 'author', 'fix', instruction);
   }
 
   private async handOffIncompleteFix(
@@ -2143,7 +2146,8 @@ export class Engine {
           ? await this.provider(prRef(task)).getReview(prRef(task), old)
           : undefined;
       this.store.transaction(() => {
-        const receiptId = task.pendingFix?.receiptId;
+        const receiptId =
+          task.pendingFix?.receiptId ?? legacySavedFixReceipt(this.store, task, original, head);
         this.invalidate(task, pr, false);
         if (receiptId !== undefined)
           this.store.event(task.id, 'author.fix_confirmed', { receiptId, revision: task.revision });
@@ -2444,6 +2448,7 @@ export class Engine {
         task.pr?.branch === recovery.branch &&
         task.pr?.targetBranch === recovery.targetBranch
       ) {
+        task.pr = pr;
         const earlier = completedArchitectPlan(this.store, task, recovery);
         if (earlier) {
           this.store.transaction(() => {
@@ -2464,10 +2469,11 @@ export class Engine {
         job.kind === 'fix' &&
         task.state === 'fixing' &&
         sameOpenTarget(task.pr, pr) &&
-        sameRevision(pr, task.revision) &&
-        this.scheduleReviewRecovery(task, snapshot, job)
-      )
-        return false;
+        sameRevision(pr, task.revision)
+      ) {
+        task.pr = pr;
+        if (this.scheduleReviewRecovery(task, snapshot, job)) return false;
+      }
       this.store.saveTask(task);
       if (job.kind === 'fix')
         this.store.event(task.id, 'author.feedback_snapshot', snapshot, job.id);
@@ -2484,13 +2490,21 @@ export class Engine {
     recovery.plan = redact(text);
     delete recovery.coordination;
     task.noProgress = 0;
+    const instruction =
+      'Apply the task architect’s revised plan to the published findings. Test the recorded failing and passing paths through their final consumer.';
+    if (
+      task.pr?.mergeConflict === true &&
+      task.pr.draft === false &&
+      autoMergeEnabled(this.store, task) &&
+      task.feedback?.status === 'published' &&
+      sameRevision(task.feedback.revision, recovery.revision)
+    ) {
+      task.conflictFeedback = { reviewId: recovery.reviewId, snapshot: task.feedback };
+      this.queueConflictRepair(task, instruction);
+      return;
+    }
     this.state(task, 'fixing', 'The worker is applying the revised architecture plan.');
-    this.store.enqueue(
-      task,
-      'author',
-      'fix',
-      'Apply the task architect’s revised plan to the published findings. Test the recorded failing and passing paths through their final consumer.',
-    );
+    this.store.enqueue(task, 'author', 'fix', instruction);
   }
   private async finishReviewRecovery(task: Task, job: Job, result: AgentResult, pr: PullRequest) {
     const recovery = task.reviewRecovery;
@@ -2557,6 +2571,8 @@ export class Engine {
           );
         return;
       }
+      task.pr = confirmed;
+      task.feedback = native;
       this.assignArchitectPlan(task, recovery, text);
       this.store.event(
         task.id,
@@ -2642,6 +2658,12 @@ export class Engine {
     );
     switch (action.kind) {
       case 'repair':
+        if (
+          task.reviewFinished &&
+          sameRevision(task.revision, pr) &&
+          this.scheduleReviewRecovery(task, snapshot)
+        )
+          return;
         await this.applyRepair(task, pr, action, { snapshot });
         return;
       case 'fix-findings':
