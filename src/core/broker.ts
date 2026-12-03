@@ -106,7 +106,10 @@ export class Broker {
       () => provider.createReview(prRef(task), revision, marker),
       async () => {
         const existing = await provider.findReview(prRef(task), marker);
-        return existing ? { found: true, value: { ...existing, revision } } : { found: false };
+        if (existing) return { found: true, value: { ...existing, revision } };
+        if (provider.idempotentReviewCreation)
+          return { found: true, value: await provider.createReview(prRef(task), revision, marker) };
+        return { found: false };
       },
     );
     task.review = review;

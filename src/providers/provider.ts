@@ -16,6 +16,8 @@ export interface ReviewProvider {
   prepareMerge?(ref: PRRef): Promise<(expectedHead: string) => Promise<string>>;
   findReview(ref: PRRef, marker: string): Promise<ReviewHandle | undefined>;
   createReview(ref: PRRef, revision: Revision, marker: string): Promise<ReviewHandle>;
+  /** Creation with the same marker and revision atomically returns the same review. */
+  readonly idempotentReviewCreation?: true;
   reviewAccount?(): Promise<string>;
   inspectReviewStart?(
     ref: PRRef,
