@@ -301,7 +301,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       bot.workspace.onEvent(event);
       await bot.workspace.pending;
     };
-    const reply = async (id, text, phase, runId = 'turn', needsReply = false) => {
+    const reply = async (id, text, phase, runId = 'turn', needsReply = false, defer = false) => {
       store.db.prepare('INSERT INTO messages VALUES(?,?,?)').run(
         id,
         group,
@@ -316,7 +316,9 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           at: new Date().toISOString(),
         }),
       );
-      await notify(store.event(group, 'daddy.message', { messageId: id }, runId ?? undefined));
+      const event = store.event(group, 'daddy.message', { messageId: id }, runId ?? undefined);
+      if (!defer) await notify(event);
+      return event;
     };
     const beforeNextSend = (callback) => {
       const send = api.send.bind(api);
@@ -341,6 +343,10 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       const commands = {
         rename: '/rename Recovered title',
         help: '/help',
+        helpTask: '/help task',
+        helpUnknown: '/help nonexistent-command',
+        sessions: '/sessions',
+        presets: '/presets',
         notifications: privateChat ? '/notifications' : 'notifications:show',
         worker: '/worker 1 example max',
         forcedWorker: '/worker 1 example max --force',
@@ -427,16 +433,20 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           beforeNextSend,
           reply,
           menu: (action, inPrivate = privateChat) => menu(inPrivate, action),
-          promote: async () => {
+          notify,
+          promote: async (defer = false) => {
             const message = store.finishDaddyReply(group, 'Reply C', 'next', true);
             assert.equal(message.id, 'C');
-            await notify(store.events(group).at(-1));
+            const event = store.events(group).at(-1);
+            if (!defer) await notify(event);
+            return event;
           },
           ownerReply: async () => {
             store.daddyMessage(group, 'user', 'Web reply');
             await notify(store.events(group).at(-1));
           },
           pauseTask: () => engine.action(taskId, 'pause'),
+          resumeTask: () => engine.action(taskId, 'resume'),
           advance: () => {
             clock++;
           },
@@ -1174,6 +1184,172 @@ try {
         },
         ['B', 'owner', '/' + view],
       );
+    }
+  }
+  for (const privateChat of [false, true]) {
+    const runCase = async (name, history, prepare) => {
+      const path = join(directory, name + '-' + privateChat);
+      const state = await run(path, false, 0, 'recorded history', {
+        privateChat,
+        history,
+        prepare,
+        splitRoute: true,
+      });
+      return { path, state };
+    };
+    const expectReplay = async (path, id, name, expected) => {
+      assert.deepEqual(
+        await replay(path, 'A', true),
+        expected.map((value) => (privateChat ? 'private ' + value : value)),
+        id + ' ' + name,
+      );
+    };
+    const check = async (id, name, history, expected, prepare) => {
+      if (!matches(id, name)) return;
+      const { path } = await runCase(name, history, prepare);
+      await expectReplay(path, id, name, expected);
+    };
+    const ambiguous = async (id, label, history, expected, prepare) => {
+      if (!matches(id, label)) return;
+      const pair = [];
+      for (const menuFirst of [true, false])
+        pair.push(
+          await runCase(label + '-' + menuFirst, (fixture) => history(fixture, menuFirst), prepare),
+        );
+      assert.equal(Object.keys(pair[0].state).length, 18);
+      assert.deepEqual(pair[0].state, pair[1].state);
+      for (const { path, state } of pair) {
+        const menu = state.settings.find(({ value }) =>
+          value?.content?.buttons
+            ?.flat()
+            .some(({ callback_data }) => callback_data === 'dad:open:' + group),
+        );
+        assert.equal(menu?.value.attempts, 0);
+        clock = at + 1;
+        await expectReplay(path, id, label, expected);
+      }
+    };
+    const b = (reply) => reply('B', 'Reply B', 'final');
+    const prepTask = (requirements) => async (_daddy, _store, createTask) =>
+      createTask(group, { requirements, requestId: 'earlier-task', startImplementation: false });
+
+    await ambiguous(
+      '4791654053',
+      'first-seen-final',
+      async ({ reply, menu, notify, promote }, menuFirst) => {
+        const original = await reply('C', 'Reply C', 'progress', 'next', false, true);
+        const bEvent = await reply('B', 'Reply B', 'final', 'turn', false, true);
+        const promotion = await promote(true);
+        await notify(original);
+        if (menuFirst) await menu('status');
+        await notify(bEvent);
+        if (!menuFirst) await menu('status');
+        await notify(promotion);
+      },
+      ['C', '/status', 'B'],
+    );
+    await ambiguous(
+      '4791668332',
+      'task-title-is-not-state',
+      async ({ menu, reply, pauseTask }, menuFirst) => {
+        if (menuFirst) await menu('status');
+        await b(reply);
+        if (!menuFirst) await menu('status');
+        await pauseTask();
+      },
+      ['/status', 'B'],
+      async (daddy, store, createTask) => {
+        setLocale(store, 'en');
+        daddy.rename(group, 'Task queue');
+        await prepTask('Patch · Paused · parser')(daddy, store, createTask);
+      },
+    );
+    for (const commandFirst of [false, true]) {
+      for (const prior of ['helpTask', 'helpUnknown', 'sessions', 'presets', 'help']) {
+        await check(
+          '4791656363',
+          'confirm-after-' + prior + '-' + commandFirst,
+          async ({ menu, daddy, reply, advance }) => {
+            daddy.rename(group, 'Recovered title');
+            daddy.rename(group, 'Session');
+            advance();
+            await menu(prior);
+            advance();
+            if (!commandFirst) await b(reply);
+            await menu('rename');
+            if (commandFirst) await b(reply);
+          },
+          ['/status', ...(commandFirst ? ['/rename', 'B'] : ['B', '/rename'])],
+        );
+      }
+      for (const bridge of ['owner', 'agent', 'task']) {
+        await check(
+          '4791658418',
+          'instruction-bridge-' + bridge + '-' + commandFirst,
+          async ({ daddy, menu, reply, ownerReply, advance }) => {
+            await daddy.settings(group, {
+              instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+            });
+            if (bridge === 'owner') await ownerReply();
+            if (bridge === 'agent') await reply('C', 'Reply C', 'final', null);
+            if (bridge === 'task') await menu('task');
+            await menu('instructionList');
+            advance();
+            if (!commandFirst) await b(reply);
+            await menu('instructions');
+            if (commandFirst) await b(reply);
+          },
+          [
+            { owner: 'owner', agent: 'C', task: '/task' }[bridge],
+            'instructions:old',
+            ...(commandFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+          ],
+        );
+      }
+      for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
+        await check(
+          '4791668332',
+          'resume-' + view + '-' + commandFirst,
+          async ({ pauseTask, resumeTask, advance, menu, reply }) => {
+            await pauseTask();
+            advance();
+            if (!commandFirst) await b(reply);
+            await resumeTask();
+            await menu(view);
+            if (commandFirst) await b(reply);
+          },
+          (commandFirst ? [view, 'B'] : ['B', view]).map(
+            (value) =>
+              ({
+                queueList: '/status',
+                status: '/status',
+                board: 'resume',
+                taskDetails: 'task merge:old',
+              })[value] ?? value,
+          ),
+          prepTask('Existing task'),
+        );
+      }
+      for (const [from, to] of [
+        ['en', 'ru'],
+        ['ru', 'en'],
+      ]) {
+        for (const view of ['helpTask', 'sessions', 'presets']) {
+          await check(
+            '4791668332',
+            'locale-' + view + '-' + from + '-' + commandFirst,
+            async ({ store, advance, menu, reply }) => {
+              setLocale(store, from);
+              advance();
+              if (!commandFirst) await b(reply);
+              setLocale(store, to);
+              await menu(view);
+              if (commandFirst) await b(reply);
+            },
+            commandFirst ? ['/status', 'B'] : ['B', '/status'],
+          );
+        }
+      }
     }
   }
   const menuFirst = join(directory, 'menu-then-b.sqlite');

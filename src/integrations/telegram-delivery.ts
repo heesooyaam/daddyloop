@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AgentProfile, Message, ReviewGroup } from '../core/types.js';
 import type { Store } from '../core/store.js';
 import { redact } from '../core/security.js';
-import { profileText } from '../core/task-activity.js';
+import { profileText, statusLabels } from '../core/task-activity.js';
 import { clipTitle } from '../core/session-title.js';
 import { translator } from '../i18n/index.js';
 import {
@@ -79,7 +79,7 @@ type LegacyMenuEvent = {
 type LegacyOrder = { earliest: number; latest: number };
 type LegacyCard = { slot: number; menu: Delivery };
 type LegacyObservation = { subject: string; field: string; value: string | number | boolean };
-type LegacyReplySlot = { slot: number; event: number; value: Delivery };
+type LegacyReplySlot = { slot: number; event: number; lastEvent?: number; value: Delivery };
 type LegacyCardEvidence = {
   card: LegacyCard;
   choices: LegacyOrder[];
@@ -301,22 +301,29 @@ export class TelegramDelivery {
       `SELECT MAX(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
        AND json_extract(data,'$.messageId')=?`,
     );
-    const notified = this.store.db.prepare('SELECT at FROM notifications WHERE id=?');
+    const notified = this.store.db.prepare('SELECT at,status FROM notifications WHERE id=?');
     for (const row of rows) {
       const value = JSON.parse(String(row.value)) as Delivery;
       const groupId = value.options.groupId;
       if (!groupId) continue;
       if (!value.options.key?.startsWith('turn:')) {
-        // A final question can have a separate row created by promotion,
-        // after the first event for its Message.id.
         const notice = value.options.notificationId;
         const messageId = notice?.match(legacyDialog)?.[1];
         const message = messageId && this.store.messageById(groupId, messageId);
         if (message && (message.sender === 'agent' || message.sender === 'user')) {
-          const source = notice?.endsWith(':final') ? finalEvent : firstEvent;
-          const event = source.get(groupId, message.id)?.id;
-          if (event != null)
-            slots.push({ slot: Number(row.position), event: Number(event), value });
+          const first = firstEvent.get(groupId, message.id)?.id;
+          if (first == null) continue;
+          let event = Number(first);
+          let lastEvent = event;
+          if (notice?.endsWith(':final')) {
+            lastEvent = Number(finalEvent.get(groupId, message.id)?.id ?? first);
+            // The first event may already have read the final message. Only
+            // a recorded progress delivery proves the question used the later event.
+            const progress = notified.get(this.legacyDialogId(value, message, 'progress'));
+            if (progress && ['queued', 'sent', 'superseded'].includes(String(progress.status)))
+              event = lastEvent;
+          }
+          slots.push({ slot: Number(row.position), event, lastEvent, value });
         }
         continue;
       }
@@ -633,11 +640,14 @@ export class TelegramDelivery {
     const boundedConfirmations = this.legacyBoundedEvidence(confirmations);
     const confirmationBySlot = new Map(boundedConfirmations.map((item) => [item.card.slot, item]));
     const confirmationFloor = this.legacyCardBounds(boundedConfirmations, 1);
-    const anchors = boundedConfirmations.map(({ card, choices }) => ({
-      slot: card.slot,
-      event: confirmationFloor?.get(card.slot) ?? choices[0].earliest,
-      value: card.menu,
-    }));
+    const anchors = [
+      ...slots,
+      ...boundedConfirmations.map(({ card, choices }) => ({
+        slot: card.slot,
+        event: confirmationFloor?.get(card.slot) ?? choices[0].earliest,
+        value: card.menu,
+      })),
+    ];
     const evidence = recorded.flatMap((card): LegacyCardEvidence[] => {
       const confirmation = confirmationBySlot.get(card.slot);
       if (confirmation) return [confirmation];
@@ -719,8 +729,9 @@ export class TelegramDelivery {
           !sameDestination(anchor.value.destination, value.destination)
         )
           continue;
-        if (anchor.event < Number(replyEvent.id)) before = Math.max(before, anchor.slot);
-        else after = Math.min(after, anchor.slot);
+        if ((anchor.lastEvent ?? anchor.event) < Number(replyEvent.id))
+          before = Math.max(before, anchor.slot);
+        else if (anchor.event >= Number(replyEvent.id)) after = Math.min(after, anchor.slot);
       }
     if (!attempted)
       for (const { slot, menu } of cards)
@@ -832,13 +843,55 @@ export class TelegramDelivery {
     const { text, entities } = menu.content;
     const first = entities.find(({ offset, type }) => offset === 0 && type === 'bold');
     if (!buttons.length) {
-      const language = locales.find(
-        (locale) =>
+      const language = locales.find((locale) => {
+        const t = translator(locale);
+        const heading = first && text.slice(0, first.length);
+        const detailedHelp = entities.some(
+          ({ offset, type, length }) =>
+            offset === 0 && type === 'code' && /^\/[a-z]+(?: |$)/.test(text.slice(0, length)),
+        );
+        const scope =
+          locale === 'ru'
+            ? [
+                'Доступна в личке и в подключённой группе.',
+                'Доступна в личке бота.',
+                'Доступна в теме подключённой группы.',
+              ]
+            : [
+                'Available in private chat and the connected group.',
+                'Available in the private bot chat.',
+                'Available in a connected group topic.',
+              ];
+        return (
           (entities.length === 0 &&
-            text.startsWith(translator(locale)('Instructions for this session') + '\n')) ||
-          (first &&
-            entities.some(({ type }) => type === 'bot_command') &&
-            text.slice(0, first.length) === (locale === 'ru' ? 'Команды daddy' : 'daddy commands')),
+            (text.startsWith(t('Instructions for this session') + '\n') ||
+              text ===
+                (locale === 'ru'
+                  ? 'Неизвестная команда. Открой список через /help.'
+                  : 'Unknown command. Use /help to see the list.'))) ||
+          (heading === (locale === 'ru' ? 'Команды daddy' : 'daddy commands') &&
+            entities.some(({ type }) => type === 'bot_command')) ||
+          (detailedHelp && text.split('\n').some((line) => scope.includes(line))) ||
+          (heading === '🧩 ' + t('Presets') &&
+            text.startsWith(heading + '\n\n' + t('Preset library') + '\n'))
+        );
+      });
+      if (language) observations.push({ subject: '_system', field: 'locale', value: language });
+      return observations;
+    }
+    const sessions =
+      first &&
+      ['daddyloop', '👨‍💻 daddyloop'].includes(text.slice(0, first.length)) &&
+      buttons.some((button) => button.callback_data === 'dad:new');
+    if (sessions) {
+      const language = locales.find((locale) =>
+        buttons.some((button) => {
+          const label = translator(locale)('New task');
+          return (
+            button.callback_data === 'dad:new' &&
+            (button.text === label || button.text === '＋ ' + label)
+          );
+        }),
       );
       if (language) observations.push({ subject: '_system', field: 'locale', value: language });
       return observations;
@@ -900,7 +953,7 @@ export class TelegramDelivery {
     if (language) {
       observations.push({ subject: '_system', field: 'locale', value: language });
       const t = translator(language);
-      const queue = heading === t('Task queue') && has(`dad:open:${group}`);
+      const queue = !status && heading === t('Task queue') && has(`dad:open:${group}`);
       if (queue || status || board || detail)
         observations.push(
           ...this.legacyTaskStates(menu, group, t, queue ? 'queue' : status ? 'status' : 'details'),
@@ -939,6 +992,13 @@ export class TelegramDelivery {
     layout: 'queue' | 'status' | 'details',
   ): LegacyObservation[] {
     const { text, entities } = menu.content;
+    const labels = new Set(
+      [
+        ...Object.values(statusLabels),
+        'Waiting for review',
+        'Assigned worker is waiting to start',
+      ].map((label) => t(label)),
+    );
     return entities.flatMap(({ type, offset, length }) => {
       if (type !== 'code') return [];
       const reference = /^DADDY-([0-9a-f]{8})$/i.exec(text.slice(offset, offset + length))?.[1];
@@ -950,12 +1010,12 @@ export class TelegramDelivery {
           : layout === 'status'
             ? tail.split(' · ').at(-1)
             : nextLine;
-      if (label !== t('Paused')) return [];
+      if (!label || !labels.has(label)) return [];
       const matching = this.store
         .tasks(group)
         .filter(({ id }) => id.toLowerCase().startsWith(reference.toLowerCase()));
       return matching.length === 1
-        ? [{ subject: matching[0].id, field: 'taskPaused', value: true }]
+        ? [{ subject: matching[0].id, field: 'taskPaused', value: label === t('Paused') }]
         : [];
     });
   }
@@ -1642,7 +1702,7 @@ export class TelegramDelivery {
           if (this.clock() < this.rateLimitUntil) break;
           const seen = new Set<string>();
           const activationReplies = new Set<string>();
-          const earlierFloodWait = new Map<string, boolean>();
+          const earlierFloodWait = new Set<string>();
           const selection = this.store.setting<GroupSelectionIdentity | null>(groupSelectionKey);
           const ready = [...this.pending.entries()]
             .sort(
@@ -1653,13 +1713,7 @@ export class TelegramDelivery {
             .find(([key, value]) => {
               const route = isIndependent(value) ? key : digest(value.destination);
               if (laneFor(value.options) !== lane) {
-                // Two already attempted sends can retry independently across lanes.
-                // Keep the recorded order when either is still awaiting its first attempt.
-                if (this.waitedForFloodLimit(value))
-                  earlierFloodWait.set(
-                    route,
-                    earlierFloodWait.get(route) === true || !this.startedDelivery(value),
-                  );
+                if (this.waitedForFloodLimit(value)) earlierFloodWait.add(route);
                 // The first status card and bot setup always precede the menu.
                 if (lane === 'menu' && this.precedesRequestedMenu(value))
                   activationReplies.add(route);
@@ -1668,12 +1722,7 @@ export class TelegramDelivery {
               if (seen.has(route)) return false;
               seen.add(route);
               if (activationReplies.has(route)) return false;
-              if (
-                this.waitedForFloodLimit(value) &&
-                earlierFloodWait.has(route) &&
-                (earlierFloodWait.get(route) || !this.startedDelivery(value))
-              )
-                return false;
+              if (earlierFloodWait.has(route)) return false;
               if (
                 selection &&
                 value.options.groupSelectionHold === groupSelectionHold(selection) &&
@@ -1704,13 +1753,12 @@ export class TelegramDelivery {
     this.running.set(lane, sending);
     return sending;
   }
-  private startedDelivery(value: Delivery) {
-    return value.attempts > 0 || value.messages.some(Boolean);
-  }
   private waitedForFloodLimit(value: Delivery) {
-    // The durable deadline also identifies the pending deliveries that shared
-    // the wait after reopening. Normal in-flight sends still use separate lanes.
-    return !isIndependent(value) && value.createdAt < this.rateLimitUntil;
+    // Older pending rows fence later sends on this route until they drain.
+    // The durable deadline also identifies them when reopening at expiry.
+    return (
+      !isIndependent(value) && this.rateLimitUntil > 0 && value.createdAt <= this.rateLimitUntil
+    );
   }
   private precedesRequestedMenu(value: Delivery) {
     return (
