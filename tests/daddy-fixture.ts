@@ -33,6 +33,12 @@ export function daddyFixture(persist = false) {
   };
   store.saveWorkspace(workspace);
   const checkouts = new Workspaces(dir);
+  const assertReviewerReady = checkouts.assertReviewerReady.bind(checkouts);
+  vi.spyOn(checkouts, 'assertReviewerReady').mockImplementation(async (task, cwd, signal) => {
+    // Runtime-only tests can stub prepare to return the fixture root.
+    if (cwd === dir && vi.isMockFunction(checkouts.prepare)) return;
+    await assertReviewerReady(task, cwd, signal);
+  });
   vi.spyOn(checkouts, 'describeTicket').mockImplementation(async (path, ref) => ({
     repoPath: path,
     ref,
