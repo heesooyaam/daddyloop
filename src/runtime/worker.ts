@@ -14,7 +14,14 @@ import {
 import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
 import { autoMergeEnabled, pollAutoMerge } from '../core/auto-merge.js';
 import { confirmedSupersededDraft, type Engine } from '../core/engine.js';
-import type { FixSave, Job, ResourceStatus, ReviewSnapshot, Task } from '../core/types.js';
+import type {
+  FixSave,
+  Job,
+  PullRequest,
+  ResourceStatus,
+  ReviewSnapshot,
+  Task,
+} from '../core/types.js';
 import { AppError, now, sameRevision, sameAgentProfile, prRef, isTicket } from '../core/types.js';
 import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime, RuntimeTool } from './agent.js';
@@ -612,7 +619,17 @@ export class Worker {
         job.status = 'completed';
         return;
       }
-      const startingPR = isTicket(task)
+      const confirmAdvancedFix = async (before: PullRequest, resumeConflict = false) => {
+        if (!(await this.engine.fixCanContinueOnAdvancedBase(task, before, resumeConflict))) return;
+        const confirmed = await this.engine.provider(prRef(task)).getPR(prRef(task));
+        if (
+          sameOpenTarget(task.pr, confirmed) &&
+          sameRevision(before, confirmed) &&
+          confirmed.draft === false
+        )
+          return confirmed;
+      };
+      let startingPR = isTicket(task)
         ? undefined
         : await this.engine.provider(prRef(task)).getPR(prRef(task));
       if (
@@ -648,34 +665,32 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
-      if (
-        startingPR &&
-        !sameRevision(startingPR, task.revision) &&
-        !(
-          job.kind === 'fix' &&
-          (await this.engine.fixCanContinueOnAdvancedBase(task, startingPR, job.timeoutRetry))
-        )
-      ) {
-        if (
-          job.kind === 'review' &&
-          task.ref.provider === 'github' &&
-          startingPR.head === task.revision?.head
-        ) {
-          const updated = await this.engine.reconcile(task.id);
-          if (updated.generation !== job.generation) {
-            job.status = 'cancelled';
-            return;
+      if (startingPR && !sameRevision(startingPR, task.revision)) {
+        const advanced =
+          job.kind === 'fix' && (await confirmAdvancedFix(startingPR, job.timeoutRetry));
+        if (advanced) startingPR = advanced;
+        else {
+          if (
+            job.kind === 'review' &&
+            task.ref.provider === 'github' &&
+            startingPR.head === task.revision?.head
+          ) {
+            const updated = await this.engine.reconcile(task.id);
+            if (updated.generation !== job.generation) {
+              job.status = 'cancelled';
+              return;
+            }
           }
-        }
-        if (job.kind === 'fix' && job.timeoutRetry && task.fixingMergeConflict)
+          if (job.kind === 'fix' && job.timeoutRetry && task.fixingMergeConflict)
+            throw new AppError(
+              'conflict_target_changed',
+              'The PR head or target history changed. The partial merge is preserved in the worker copy.',
+            );
           throw new AppError(
-            'conflict_target_changed',
-            'The PR head or target history changed. The partial merge is preserved in the worker copy.',
+            'stale_revision',
+            'The PR changed before the queued job started. Reconcile and review the new revision.',
           );
-        throw new AppError(
-          'stale_revision',
-          'The PR changed before the queued job started. Reconcile and review the new revision.',
-        );
+        }
       }
       if (job.kind === 'review' && startingPR && !sameOpenTarget(task.pr, startingPR))
         throw new AppError('stale_revision', 'The PR target changed before review started.');
@@ -688,7 +703,15 @@ export class Worker {
         throw new AppError('merge_unconfirmed', 'The merged revision changed before verification');
       const repairingConflict = job.kind === 'fix' && task.fixingMergeConflict === true;
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
-      if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
+      if (
+        repairingCI &&
+        startingPR &&
+        (await this.engine.skipObsoleteCIFix(
+          job,
+          startingPR,
+          !sameRevision(task.revision, startingPR),
+        ))
+      ) {
         job.status = 'cancelled';
         return;
       }
@@ -843,7 +866,7 @@ export class Worker {
         !demo &&
         (job.kind === 'fix' || job.kind === 'review' || job.kind === 'verify_merge')
       ) {
-        const current = await this.engine.provider(prRef(task)).getPR(prRef(task));
+        let current = await this.engine.provider(prRef(task)).getPR(prRef(task));
         if (job.kind === 'verify_merge') {
           if (
             current.state !== 'merged' ||
@@ -856,6 +879,18 @@ export class Worker {
               'The merged revision changed before verification',
             );
         } else if (job.kind === 'review') {
+          if (
+            sameOpenTarget(task.pr, current) &&
+            !sameRevision(startingPR, current) &&
+            task.ref.provider === 'github' &&
+            current.head === task.revision?.head
+          ) {
+            const updated = await this.engine.reconcile(task.id);
+            if (updated.generation !== job.generation || updated.state !== 'reviewing') {
+              job.status = 'cancelled';
+              return;
+            }
+          }
           if (!sameOpenTarget(task.pr, current) || !sameRevision(startingPR, current))
             throw new AppError('stale_revision', 'The PR target changed before review started.');
           if (await this.engine.deferQueuedReview(job, current)) {
@@ -863,22 +898,36 @@ export class Worker {
             return;
           }
         } else {
+          const samePreparedRevision = sameRevision(startingPR, current);
+          const advanced =
+            !samePreparedRevision && !repairingConflict
+              ? await confirmAdvancedFix(current)
+              : undefined;
+          if (advanced) current = advanced;
           if (
             !sameOpenTarget(task.pr, current) ||
-            (repairingConflict && current.draft !== false) ||
-            (!sameRevision(startingPR, current) &&
-              (repairingConflict ||
-                !(await this.engine.fixCanContinueOnAdvancedBase(task, current))))
+            ((repairingConflict || !sameRevision(task.revision, current)) &&
+              current.draft !== false) ||
+            (!samePreparedRevision && !advanced)
           )
             throw new AppError(
               'repair_target_changed',
               'The PR destination, revision or open state changed before the queued fix started. The author copy was preserved.',
             );
-          if (repairingCI && (await this.engine.skipObsoleteCIFix(job, current))) {
+          if (
+            repairingCI &&
+            (await this.engine.skipObsoleteCIFix(
+              job,
+              current,
+              !sameRevision(task.revision, current),
+            ))
+          ) {
             job.status = 'cancelled';
             return;
           }
         }
+        if (job.kind === 'review' || job.kind === 'verify_merge')
+          await this.workspaces.assertReviewerReady(task, cwd, abort.signal);
         if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed before the agent started');
       }

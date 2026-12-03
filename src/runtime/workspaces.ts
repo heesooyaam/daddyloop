@@ -129,6 +129,19 @@ export class Workspaces {
         `The Git working copy belongs to another repository; it was preserved: ${target} (${common})`,
       );
   }
+  async assertReviewerReady(task: Task, cwd: string, signal?: AbortSignal) {
+    if (task.ref.provider === 'arcadia') return this.arc.assertReviewerReady(task, cwd, signal);
+    const bare = join(this.dataDir, 'workspaces', task.id, 'objects.git');
+    await this.verifyCopy(cwd, bare, signal);
+    if (
+      (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== task.revision?.head ||
+      (await git(['status', '--porcelain'], cwd, {}, signal))
+    )
+      throw new AppError(
+        'review_workspace_changed',
+        'The reviewer copy changed and was preserved.',
+      );
+  }
   readPaths(task: Task): string[] {
     return task.ref.provider === 'arcadia'
       ? []
@@ -215,19 +228,12 @@ export class Workspaces {
         await run(['checkout', '--detach', task.revision.head], target);
       }
     }
-    await this.verifyCopy(target, bare, signal);
     if (role === 'author') {
+      await this.verifyCopy(target, bare, signal);
       task.authorWorktree = target;
       task.authorBaseHead = task.revision.head;
     } else {
-      if (
-        (await run(['rev-parse', 'HEAD'], target)) !== task.revision.head ||
-        (await run(['status', '--porcelain'], target))
-      )
-        throw new AppError(
-          'review_workspace_changed',
-          'The reviewer copy changed and was preserved.',
-        );
+      await this.assertReviewerReady(task, target, signal);
       task.reviewerWorktree = target;
     }
     return target;

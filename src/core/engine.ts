@@ -533,18 +533,21 @@ export class Engine {
       return true;
     });
   }
-  async skipObsoleteCIFix(job: Job, pr: PullRequest) {
+  async skipObsoleteCIFix(job: Job, pr: PullRequest, advancedBase = false) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
       if (task.generation !== job.generation || task.state === 'paused') return true;
       if (
-        !sameRevision(task.ciRepairRevision, pr) ||
+        !sameRevision(task.ciRepairRevision, task.revision) ||
+        (!sameRevision(task.ciRepairRevision, pr) &&
+          !(advancedBase && task.ciRepairRevision?.head === pr.head)) ||
         !sameOpenTarget(task.pr, pr) ||
         pr.checks === 'failing' ||
         job.firstAttemptId
       )
         return false;
       this.store.transaction(() => {
+        if (sameRevision(task.revision, pr)) task.pr = pr;
         delete task.ciRepairRevision;
         this.parkForCI(task, job);
       });
@@ -2320,6 +2323,8 @@ export class Engine {
           checkingMerge ? 'published_review_unavailable' : 'feedback_unconfirmed',
           `Could not confirm the recorded findings in review ${handle.id}. Its last snapshot was preserved.`,
         );
+      if (native.status === 'published')
+        this.broker.rememberPublishedFindings(task, handle, native);
       return native;
     };
     const read = new Map<string, ReviewSnapshot>();

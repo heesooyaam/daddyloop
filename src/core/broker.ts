@@ -613,18 +613,8 @@ export class Broker {
         // A later author snapshot can include findings absent at publication time.
         // Use only independently attributed IDs to read the native candidate.
         const evidence = this.recordedFindings(task, handle);
-        if (handle.marker) {
-          const prefix = `<!-- ${handle.marker}:comment:`;
-          for (const finding of feedback.comments) {
-            if (
-              finding.body
-                .trimEnd()
-                .match(/<!-- daddyloop:[^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/)?.[0]
-                .startsWith(prefix)
-            )
-              evidence.known.push(finding.id);
-          }
-        }
+        for (const finding of feedback.comments)
+          if (this.hasFindingMarker(handle, finding)) evidence.known.push(finding.id);
         const native = await this.readPublishedFindings(task, handle, evidence).catch(
           (error: unknown) => {
             if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
@@ -647,7 +637,26 @@ export class Broker {
     if (handles.size === 1) return handles.values().next().value;
   }
 
+  private hasFindingMarker(handle: ReviewHandle, finding: ReviewComment) {
+    const marker = finding.body
+      .trimEnd()
+      .match(/<!-- daddyloop:[^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/)?.[0];
+    return !!handle.marker && !!marker?.startsWith(`<!-- ${handle.marker}:comment:`);
+  }
+
+  rememberPublishedFindings(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+    if (!snapshot.comments.length) return;
+    const known = new Set(this.recordedFindings(task, handle).known);
+    const ids = snapshot.comments.map(({ id }) => id).filter((id) => !known.has(id));
+    if (ids.length) this.store.event(task.id, 'review.findings_observed', { handle, ids });
+  }
+
   private *observedPublications(task: Task) {
+    const events = this.store.db
+      .prepare("SELECT data FROM events WHERE task_id=? AND type='review.findings_observed'")
+      .all(task.id);
+    for (const event of events)
+      yield JSON.parse(String(event.data)) as { handle: ReviewHandle; ids: string[] };
     for (const job of this.store.jobs(task.id)) {
       if (job.kind !== 'review' && job.kind !== 'verify_merge') continue;
       const handles = [
@@ -736,8 +745,12 @@ export class Broker {
       const linkedId = githubReviewIdFromUrl(prRef(task), snapshot.url);
       if (this.hasUnmatchedReviewLink(task, snapshot, snapshot.reviewId)) continue;
       const reviewId = snapshot.reviewId ?? linkedId;
-      for (const { id } of snapshot.comments) {
-        if (reviewId === handle.id || (!reviewId && receipts.has(id))) known.add(id);
+      for (const finding of snapshot.comments) {
+        if (
+          reviewId === handle.id ||
+          (!reviewId && (receipts.has(finding.id) || this.hasFindingMarker(handle, finding)))
+        )
+          known.add(finding.id);
       }
     }
     for (const { handle: observed, ids } of this.observedPublications(task)) {
@@ -768,6 +781,7 @@ export class Broker {
         'feedback_unconfirmed',
         `Could not confirm the recorded findings in review ${handle.id}. Its last snapshot was preserved.`,
       );
+    this.rememberPublishedFindings(task, handle, native);
     return native;
   }
 

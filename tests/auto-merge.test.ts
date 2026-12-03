@@ -1387,6 +1387,7 @@ describe('opt-in GitHub merging', () => {
         expect(f.store.getTask(f.task.id)).toMatchObject({ state: 'fixing', revision: pinned });
         expect(f.store.activeJobs(f.task.id)).toHaveLength(1);
         expect(checkpoint).not.toHaveBeenCalled();
+        vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
         vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
         const saved = 'f'.repeat(40);
         vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue(saved);
@@ -1778,6 +1779,7 @@ it.each(
         else await f.provider.updateComment(ref, review, finding, edited);
       };
       if (phase === 'before preparation') await update();
+      vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
       vi.spyOn(f.checkouts, 'prepare').mockImplementation(async () => {
         if (!conflict && phase === 'during preparation') await update();
         return f.dir;
@@ -1837,6 +1839,71 @@ it.each(
       }
     } finally {
       await restartedWorker?.stop();
+      reopened?.close();
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  'missing finding after restart',
+  'target changed',
+  'checks pending',
+  'unchanged',
+] as const)(
+  'uses the last published evidence and PR state for auto-merge (%s)',
+  async (scenario) => {
+    const f = await setup(daddyFixture(true));
+    let reopened: Store | undefined;
+    try {
+      f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+      const task = f.store.getTask(f.task.id);
+      const ref = prRef(task);
+      const previous = await f.provider.createReview(ref, task.revision!, 'earlier-publication');
+      await f.provider.createComment(ref, previous, 'Known finding', 'known');
+      await f.provider.publish(ref, previous);
+      const original = await f.provider.getReview(ref, previous);
+      f.store.event(task.id, 'review.published', {
+        reviewId: previous.id,
+        handle: previous,
+        snapshot: original,
+      });
+      const job = f.store.jobs(task.id).find((job) => job.kind === 'review')!;
+      delete job.publishedFindingReviews;
+      delete job.publishedFindingReview;
+      await f.engine.refreshFindingEvidence(task, job);
+      f.store.saveJob(job);
+
+      let changed = false;
+      const read = f.provider.getReview.bind(f.provider);
+      vi.spyOn(f.provider, 'getReview').mockImplementation(async (ref, handle) => {
+        const snapshot = await read(ref, handle);
+        if (handle.id !== previous.id || changed) return snapshot;
+        changed = true;
+        if (scenario === 'target changed') f.setRemote({ targetBranch: 'release' });
+        if (scenario === 'checks pending') f.setRemote({ checks: 'pending' });
+        if (scenario === 'missing finding after restart')
+          return {
+            ...snapshot,
+            comments: [...snapshot.comments, { id: 'new', body: 'New finding', url: snapshot.url }],
+          };
+        return snapshot;
+      });
+      await pollAutoMerge(new Engine(f.store, () => f.provider), () => false);
+      expect(changed).toBe(true);
+      expect(f.send).toHaveBeenCalledTimes(scenario === 'unchanged' ? 1 : 0);
+      if (scenario !== 'missing finding after restart') return;
+      reopened = new Store(join(f.dir, 'state.sqlite'));
+      const key = 'autoMerge.result:' + task.id;
+      reopened.setSetting(key, { ...reopened.setting<object>(key), checkedAt: 0 });
+      await pollAutoMerge(new Engine(reopened, () => f.provider), () => false);
+      expect(f.send).not.toHaveBeenCalled();
+      expect(reopened.getTask(task.id).state).toBe('awaiting_merge');
+      expect(reopened.setting(key)).toMatchObject({
+        state: 'waiting',
+        message: 'Published findings could not be confirmed. Retry review before merging.',
+      });
+    } finally {
       reopened?.close();
       await f.close();
     }

@@ -36,6 +36,7 @@ async function scenario() {
   const architect = { engine: 'codex', model: 'architect-test' };
   await f.daddy.taskArchitect(group.id, task.id, architect);
   const remote = new DemoProvider(f.store);
+  vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
   const prepared = vi.spyOn(f.checkouts, 'prepare').mockImplementation(async (t, role) => {
     if (role === 'reviewer') t.reviewerWorktree = f.dir;
     else t.authorWorktree = f.dir;

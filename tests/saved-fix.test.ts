@@ -242,6 +242,8 @@ it.each([
   'restore onto H3',
   'restart through a symlinked data root',
   'restart with GitLab diff lag',
+  'restart with reviewer moved during last read',
+  'restart with reviewer edited during last read',
 ])(
   'recovers the exact Git save after %s and independently reviews the pushed object',
   async (scenario) => {
@@ -397,6 +399,30 @@ it.each([
         expect(store.getTask(task.id).state).toBe('queued');
         expect(runtime.run).not.toHaveBeenCalled();
         getPR.mockRestore();
+      }
+      if (scenario.includes('reviewer')) {
+        const getPR = restarted.provider.getPR.bind(restarted.provider);
+        const tracked = scenario.includes('edited');
+        let changedCopy: string | undefined;
+        vi.spyOn(restarted.provider, 'getPR').mockImplementation(async (ref) => {
+          const pr = await getPR(ref);
+          const path = store.getTask(task.id).reviewerWorktree;
+          if (!changedCopy && path && store.getTask(task.id).state === 'reviewing') {
+            changedCopy = path;
+            if (tracked) writeFileSync(join(path, 'tracked'), 'unverified contents');
+            else await git(['checkout', '--detach', h1], path);
+          }
+          return pr;
+        });
+        await worker.tick();
+        await vi.waitFor(() => expect(store.getTask(task.id).state).toBe('needs_input'));
+        expect(runtime.run).not.toHaveBeenCalled();
+        expect(send).toHaveBeenCalledOnce();
+        expect(await git(['rev-parse', 'HEAD'], changedCopy!)).toBe(tracked ? h2 : h1);
+        if (tracked)
+          expect(readFileSync(join(changedCopy!, 'tracked'), 'utf8')).toBe('unverified contents');
+        expect(store.getTask(task.id).reason).toContain('reviewer copy changed');
+        return;
       }
       await worker.tick();
       await vi.waitFor(() => expect(store.getTask(task.id).state).toBe('awaiting_publication'));
@@ -963,6 +989,7 @@ it.each([
   f.store.saveTask(task);
   f.store.enqueue(task, 'author', 'fix', 'Apply published feedback');
   const save = vi.spyOn(workspaces, 'commitFix').mockResolvedValue(savedHead);
+  vi.spyOn(workspaces, 'assertReviewerReady').mockResolvedValue();
   vi.spyOn(workspaces, 'prepare').mockResolvedValue('/tmp');
   const headChanged = phase === 'after reviewer report on a changed head';
   let reviewed = 0,

@@ -688,6 +688,7 @@ it.each(
     );
     vi.spyOn(f.provider, 'getReview').mockImplementation(native.getReview.bind(native));
     vi.spyOn(f.provider, 'publish').mockImplementation(native.publish.bind(native));
+    vi.spyOn(workspaces, 'assertReviewerReady').mockResolvedValue();
     vi.spyOn(workspaces, 'prepare').mockResolvedValue('/tmp');
     if (phase === 'omitted before review') omitted = true;
     if (phase === 'edited before review') wording = edited;
@@ -954,6 +955,7 @@ async function publicationFixture(provider: string) {
   f.store.saveTask(task);
   vi.spyOn(f.provider, 'getReview').mockImplementation(native.getReview.bind(native));
   vi.spyOn(f.provider, 'publish').mockImplementation(native.publish.bind(native));
+  vi.spyOn(workspaces, 'assertReviewerReady').mockResolvedValue();
   vi.spyOn(workspaces, 'prepare').mockResolvedValue('/tmp');
   const expected = markdown.map((body, i) => ({
     body,
@@ -1288,9 +1290,13 @@ it.each(
         'reviewer only full',
         'reviewer only omitted',
         'report evidence',
+        'report interrupted',
         'PR snapshot',
         'PR count',
         'PR snapshot edited',
+        'PR journal marker edited',
+        'PR journal marker edited missing',
+        ...(provider === 'github' ? [] : ['PR journal marker edited wrong marker']),
         'PR count edited',
         ...(provider === 'github' ? [] : ['PR edited wrong author', 'PR edited wrong marker']),
         'PR edited missing',
@@ -1304,7 +1310,9 @@ it.each(
   'requires all known findings from a legacy publication during $entry (provider=$provider, evidence=$evidence)',
   async ({ entry, evidence, provider }) => {
     const reviewerOnly = evidence.startsWith('reviewer only');
-    const atReport = evidence === 'report evidence';
+    const interruptReport = evidence === 'report interrupted';
+    const atReport = evidence === 'report evidence' || interruptReport;
+    const journalMarker = evidence.startsWith('PR journal marker');
     const reviewerEvidence = evidence === 'reviewer evidence' || reviewerOnly || atReport;
     const editedPublication = evidence.startsWith('PR ') && evidence.includes('edited');
     const invalidPublication =
@@ -1320,7 +1328,11 @@ it.each(
       legacyPRLink;
     const hasSnapshot = evidence === 'full snapshot' || evidence === 'empty snapshot';
     const partialList = evidence !== 'count' && !linksFeedback;
-    const missingId = reviewerEvidence || evidence === 'native URL' || hasSnapshot ? 12 : 11;
+    const missingId = interruptReport
+      ? 22
+      : reviewerEvidence || evidence === 'native URL' || hasSnapshot
+        ? 12
+        : 11;
     const arc = provider === 'arcadia';
     const gitlab = provider === 'gitlab';
     const nativeId = (id: number) => (arc ? 'pr:' + id : String(id));
@@ -1357,8 +1369,8 @@ it.each(
     let omit = !linksFeedback;
     let verifyAll = linksFeedback;
     let added = false;
-    const listed = partialList ? [11, 12] : [11];
-    const allIds = [...listed, 21, ...(linksFeedback ? [22] : [])].map(nativeId);
+    const listed = partialList && !interruptReport ? [11, 12] : [11];
+    const allIds = [...listed, 21, ...(linksFeedback || interruptReport ? [22] : [])].map(nativeId);
     let editLatest = false;
     const editedLatest = 'Latest **edited Markdown**';
     let newReview: ReviewHandle | undefined;
@@ -1381,7 +1393,7 @@ it.each(
               : [21]
             : [];
       return ids
-        .filter((id) => !(editLatest && id === 22 && evidence === 'PR edited missing'))
+        .filter((id) => !(editLatest && id === 22 && evidence.endsWith('edited missing')))
         .map((id) =>
           editLatest && id === 22
             ? {
@@ -1469,11 +1481,20 @@ it.each(
     else if (evidence === 'foreign PR link')
       knownLatest.url = 'https://github.com/test/other/pull/1';
     else if (legacyPRLink) knownLatest.url = task.ref.url;
-    if (evidence === 'PR edited wrong marker') {
+    if (evidence.endsWith('edited wrong marker')) {
       const finding = knownLatest.comments.find((comment) => comment.id === nativeId(22))!;
       finding.body = 'Earlier wording ' + tag(old.marker + ':comment:fixture-22');
     } else if (evidence === 'unrecorded feedback link')
       knownLatest.url = task.ref.url + '#pullrequestreview-47';
+    if (journalMarker) {
+      f.store.event(
+        task.id,
+        'author.feedback_snapshot',
+        structuredClone(knownLatest),
+        'legacy-author',
+      );
+      knownLatest.comments.find((comment) => comment.id === nativeId(22))!.body = editedLatest;
+    }
     f.engine.setFeedback(task, knownLatest, latest);
     if (linksFeedback) delete task.feedbackReview;
     if (entry === 'external merge') {
@@ -1566,8 +1587,23 @@ it.each(
         comments: 1,
       });
     const workspaces = new Workspaces('/tmp');
+    vi.spyOn(workspaces, 'assertReviewerReady').mockResolvedValue();
     vi.spyOn(workspaces, 'prepare').mockResolvedValue('/tmp');
     const seen: string[][] = [];
+    let acceptingReport = false;
+    let readingOldReview = false;
+    let finishOldReview!: () => void;
+    const pendingOldReview = new Promise<void>((resolve) => {
+      finishOldReview = resolve;
+    });
+    if (interruptReport)
+      vi.mocked(f.provider.getReview).mockImplementation(async (...args) => {
+        if (acceptingReport && args[1].id === old.id) {
+          readingOldReview = true;
+          await pendingOldReview;
+        }
+        return native.getReview(...args);
+      });
     const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
       expect(input.task.feedback?.comments[0].id).toBe(
         nativeId(reviewerOnly && !restored && seen.length === 0 && !backupDir ? 11 : 21),
@@ -1577,7 +1613,10 @@ it.each(
       if (!omit) expect(input.prompt).toContain(revisedMarkdown);
       if (restored) expect(input.prompt).toContain(restoredMarkdown);
       if (editedPublication) expect(input.prompt).toContain(editedLatest);
-      if (atReport && !backupDir) omit = false;
+      if (interruptReport && !backupDir) {
+        added = true;
+        acceptingReport = true;
+      } else if (atReport && !backupDir) omit = false;
       return {
         status: 'completed' as const,
         summary: 'Verified published findings',
@@ -1608,6 +1647,37 @@ it.each(
       await worker.tick();
     };
     try {
+      if (interruptReport) {
+        await queue(false);
+        await worker.tick();
+        await vi.waitFor(() => expect(readingOldReview).toBe(true));
+        backupDir = mkdtempSync(join(tmpdir(), 'daddyloop-read-interrupted-'));
+        const path = join(backupDir, 'state.sqlite');
+        await backup(store.db, path);
+        finishOldReview();
+        await worker.stop();
+        acceptingReport = false;
+        added = false;
+        store = new Store(path);
+        engine = new Engine(store, () => f.provider);
+        engine.recoverInterruptedJobs();
+        worker = makeWorker(engine);
+        run.mockClear();
+        await queue(true);
+        await runQueued();
+        expect(run).not.toHaveBeenCalled();
+        expect(store.getTask(task.id).state).toBe('needs_input');
+        added = true;
+        await queue(true);
+        await runQueued();
+        expect(seen.at(-1)).toEqual(expect.arrayContaining(allIds));
+        expect(store.getTask(task.id).state).toBe('needs_input');
+        verifyAll = true;
+        await queue(true);
+        await runQueued();
+        expect(store.getTask(task.id).state).toBe('complete');
+        return;
+      }
       if (reviewerEvidence) {
         omit = atReport;
         await queue(false);
@@ -1663,6 +1733,7 @@ it.each(
       expect(seen[1]).toEqual(expect.arrayContaining(allIds));
       expect(store.getTask(task.id).state, store.getTask(task.id).reason).toBe('complete');
     } finally {
+      finishOldReview();
       await worker.stop();
       if (store !== f.store) store.close();
       f.store.close();
@@ -1681,6 +1752,7 @@ it.each(
         'legacy empty',
         ...(manual ? ['legacy grown'] : []),
         'legacy grown edited',
+        ...(provider === 'github' ? [] : ['legacy grown journal']),
         'ordinary count',
         ...(manual ? ['legacy ambiguous'] : []),
         ...(provider === 'github' ? ['legacy link', 'legacy empty link'] : ['next draft']),
@@ -1799,6 +1871,15 @@ it.each(
           });
         }
       }
+      if (scenario === 'legacy grown journal') {
+        store.event(
+          task.id,
+          'author.feedback_snapshot',
+          structuredClone(queued.feedback),
+          'legacy-author',
+        );
+        queued.feedback!.comments[1].body = expected[1].body;
+      }
       store.saveTask(queued);
       nativeState.edited = true;
       if (scenario === 'ordinary count' || scenario === 'legacy grown') {
@@ -1808,7 +1889,7 @@ it.each(
           finding.body = 'Initial wording ' + tag(task.review!.marker + ':comment:' + (index + 1));
         });
       }
-      if (scenario === 'legacy grown edited') {
+      if (scenario === 'legacy grown edited' || scenario === 'legacy grown journal') {
         nativeState.editOnly = 2;
         expected[0].body = 'Initial wording ' + tag(task.review!.marker + ':comment:1');
       }
@@ -1881,6 +1962,26 @@ it.each(
           })),
         ),
       ]),
+    )
+    .concat(
+      ['initial', 'prepare', 'review read'].flatMap((phase) =>
+        ['advance passing', 'advance pending', 'advance missing'].map((change) => ({
+          provider: 'github',
+          ci: true,
+          change,
+          phase,
+        })),
+      ),
+    )
+    .concat(
+      ['prepare', 'review read'].flatMap((phase) =>
+        [false, true].map((ci) => ({
+          provider: 'github',
+          ci,
+          change: 'retarget during comparison',
+          phase,
+        })),
+      ),
     ),
 )(
   'checks the $provider PR destination before preparing a repair (ci=$ci, change=$change, phase=$phase)',
@@ -1913,10 +2014,14 @@ it.each(
       expect(queued.state).toBe('fixing');
       const pr = queued.pr!;
       const movedBase = 'd'.repeat(40);
-      const ciRecovered = ['passing', 'pending', 'missing'].includes(change);
+      const ciRecovered = ['passing', 'pending', 'missing'].includes(change.split(' ').at(-1)!);
       const changes = {
         unchanged: {},
         advance: { base: movedBase, draft: false },
+        'advance passing': { base: movedBase, start: movedBase, draft: false, checks: 'passing' },
+        'advance pending': { base: movedBase, start: movedBase, draft: false, checks: 'pending' },
+        'advance missing': { base: movedBase, start: movedBase, draft: false, checks: 'missing' },
+        'retarget during comparison': { base: movedBase, draft: false },
         'unconfirmed advance': { base: movedBase, draft: false },
         passing: { checks: 'passing' },
         pending: { checks: 'pending' },
@@ -1927,8 +2032,14 @@ it.each(
         closed: { state: 'closed' },
         merged: { state: 'merged' },
       } as const;
-      if (change === 'advance')
-        Object.assign(f.provider, { targetAdvanced: vi.fn(async () => true) });
+      let retargeted = false;
+      if (change.startsWith('advance') || change === 'retarget during comparison')
+        Object.assign(f.provider, {
+          targetAdvanced: vi.fn(async () => {
+            if (change === 'retarget during comparison') retargeted = true;
+            return true;
+          }),
+        });
       let changed = phase === 'initial';
       if (phase === 'prepare')
         vi.mocked(f.workspaces.prepare).mockImplementation(async () => {
@@ -1948,7 +2059,11 @@ it.each(
         const current = await getPR(ref);
         return changed &&
           store.jobs(task.id).some((job) => job.kind === 'fix' && job.status === 'running')
-          ? { ...pr, ...changes[change as keyof typeof changes] }
+          ? {
+              ...pr,
+              ...changes[change as keyof typeof changes],
+              ...(retargeted && { targetBranch: 'release' }),
+            }
           : current;
       });
       await worker.tick();
@@ -1959,8 +2074,10 @@ it.each(
         store.setSetting('demo-pr:1', { ...pr, ...changes[change as keyof typeof changes] });
         await engine.review(task.id);
         expect(store.activeJobs(task.id).some((job) => job.kind === 'review')).toBe(
-          change === 'passing',
+          change.endsWith('passing'),
         );
+        if (change.startsWith('advance'))
+          expect(store.getTask(task.id).revision?.base).toBe(movedBase);
       } else if (change === 'unchanged' || change === 'advance') {
         expect(run).toHaveBeenCalledOnce();
         expect(f.workspaces.prepare).toHaveBeenCalledOnce();
@@ -2040,3 +2157,80 @@ it.each(
     store.close();
   }
 });
+
+it.each(['initial', 'prepare', 'findings'] as const)(
+  'requeues the same draft when the GitHub target advances at %s',
+  async (phase) => {
+    const f = await publicationFixture('github');
+    const { task, store, engine, workspaces } = f;
+    const base = 'd'.repeat(40);
+    const pr = { ...task.pr!, draft: false };
+    const advance = () => store.setSetting('demo-pr:1', { ...pr, base, start: base });
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      expect(input.task.revision?.base).toBe(base);
+      expect(input.task.revision?.start).toBe(base);
+      expect(input.task.review?.id).toBe(task.review!.id);
+      return {
+        status: 'completed' as const,
+        summary: 'Reviewed the new base',
+        checkedHead: pr.head,
+      };
+    });
+    const worker = f.worker(run);
+    try {
+      Object.assign(f.provider, { targetAdvanced: vi.fn(async () => true) });
+      const current = store.getTask(task.id);
+      // A prepared, empty native draft can be carried to the new comparison base.
+      current.state = 'needs_input';
+      current.reviewFinished = false;
+      current.snapshot!.comments = [];
+      store.saveTask(current);
+      store.setSetting('demo-pr:1', pr);
+      const getReview = f.native.getReview.bind(f.native);
+      const prior = { ...task.review!, id: '90' };
+      let readingFindings = false;
+      vi.mocked((f.provider as ReviewProvider).getReview).mockImplementation(
+        async (ref, handle, options) => {
+          if (handle.id === prior.id) {
+            if (readingFindings && phase === 'findings') advance();
+            return {
+              ...current.snapshot!,
+              status: 'published',
+              comments: [{ id: '91', body: 'Prior', url: ref.url }],
+            };
+          }
+          const snapshot = await getReview(ref, handle, options);
+          return {
+            ...snapshot,
+            body: 'Review in progress.\n\n' + tag(handle.marker),
+            comments: [],
+          };
+        },
+      );
+      const previous = await f.provider.getReview(prRef(task), prior);
+      store.event(task.id, 'review.published', {
+        reviewId: prior.id,
+        handle: prior,
+        snapshot: previous,
+      });
+      await engine.review(task.id, true);
+      readingFindings = true;
+      if (phase === 'initial') advance();
+      if (phase === 'prepare')
+        vi.mocked(workspaces.prepare).mockImplementation(async () => {
+          advance();
+          return '/tmp';
+        });
+      await worker.tick();
+      await vi.waitFor(() => expect(store.getTask(task.id).revision?.base).toBe(base));
+      expect(run).not.toHaveBeenCalled();
+      expect(store.activeJobs(task.id)).toHaveLength(1);
+      expect(store.getTask(task.id).review?.id).toBe(task.review!.id);
+      await worker.tick();
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    } finally {
+      await worker.stop();
+      store.close();
+    }
+  },
+);

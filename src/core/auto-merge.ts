@@ -292,7 +292,9 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         if (final !== 'merge') return final === 'refresh';
         if (!(await engine.completedReviewFindingsCurrent(task)))
           return record('waiting', 'Published findings changed. Retry review before merging.');
-        if (stopping() || !enabled(store, store.getTask(task.id))) return;
+        const confirmed = await provider.getPR(ref);
+        const ready = await observe(confirmed, review);
+        if (ready !== 'merge') return ready === 'refresh';
         const commit = await engine.broker.outbox.perform(
           task.id,
           key,
@@ -314,7 +316,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             error instanceof AppError && /^provider_(403|404|405|409|422)$/.test(error.code),
         );
         store.transaction(() => {
-          task.pr = { ...fresh, state: 'merged', mergeCommit: commit };
+          task.pr = { ...confirmed, state: 'merged', mergeCommit: commit };
           record('merged', 'Merged on GitHub', commit);
           engine.finishReviewedTask(task, 'Merged on GitHub');
         });
@@ -323,13 +325,17 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
           .prepare("SELECT 1 FROM operations WHERE id=? AND status='pending'")
           .get(key);
         const status = error instanceof AppError && /^provider_([0-9]{3})$/.exec(error.code);
+        const findingsUnavailable =
+          error instanceof AppError && error.code === 'feedback_unconfirmed';
         record(
           pending ? 'uncertain' : 'waiting',
           pending
             ? 'Waiting for GitHub to confirm the previous merge request'
-            : status
-              ? `GitHub refused the auto-merge check (HTTP ${status[1]})`
-              : 'Could not check GitHub auto-merge',
+            : findingsUnavailable
+              ? 'Published findings could not be confirmed. Retry review before merging.'
+              : status
+                ? `GitHub refused the auto-merge check (HTTP ${status[1]})`
+                : 'Could not check GitHub auto-merge',
         );
       }
     });

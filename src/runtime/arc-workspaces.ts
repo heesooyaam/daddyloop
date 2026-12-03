@@ -237,16 +237,7 @@ export class ArcWorkspaces {
       saved.baseHead = task.revision.head;
     }
     if (role === 'reviewer') {
-      const current = JSON.parse(
-        await this.bridge.native(['info', '--json'], saved.mount, signal),
-      ) as { hash: string };
-      if (
-        current.hash !== task.revision.head ||
-        (await this.bridge.native(['status', '--short'], saved.mount, signal))
-      )
-        throw new Error(
-          'The reviewer snapshot changed outside its run; it was preserved for inspection',
-        );
+      await this.checkReviewerCopy(task, saved.mount, signal);
     } else {
       const current = JSON.parse(
         await this.bridge.native(['info', '--json'], saved.mount, signal),
@@ -276,6 +267,34 @@ export class ArcWorkspaces {
       task.authorBaseHead = task.revision.head;
     } else task.reviewerWorktree = saved.mount;
     return saved.mount;
+  }
+  async assertReviewerReady(task: Task, cwd: string, signal?: AbortSignal) {
+    const saved = task.arcWorkspaces?.reviewer;
+    const owned =
+      saved?.mount === cwd &&
+      (await this.bridge.mounts()).some(
+        (mount) =>
+          mount.path === cwd && mount.lease_owner_id === saved.ownerId && mount.object_store_ok,
+      );
+    if (!owned)
+      throw new AppError(
+        'review_workspace_changed',
+        'The reviewer lease changed and was preserved.',
+      );
+    await this.checkReviewerCopy(task, cwd, signal);
+  }
+  private async checkReviewerCopy(task: Task, cwd: string, signal?: AbortSignal) {
+    const { hash } = JSON.parse(await this.bridge.native(['info', '--json'], cwd, signal)) as {
+      hash: string;
+    };
+    if (
+      hash !== task.revision?.head ||
+      (await this.bridge.native(['status', '--short'], cwd, signal))
+    )
+      throw new AppError(
+        'review_workspace_changed',
+        'The reviewer snapshot changed outside its run; it was preserved for inspection',
+      );
   }
   private async checkedAuthor(task: Task, signal?: AbortSignal) {
     const saved = task.arcWorkspaces?.author as Saved | undefined;
