@@ -47,7 +47,7 @@ WHERE j.id = :run_id
 ORDER BY u.thread_id, u.turn_id;
 ```
 
-`complete` means Codex confirmed that the turn finished and the counters cover the turn from its starting value. `partial` means the row includes the last attributable usage before interruption or covers only part of the turn. When Codex resumes a thread without reporting the starting counters, only growth between observed snapshots can be attributed. `unknown` with NULL counters means no usage could be attributed to that turn. A historical run with no recorded turns returns one row with a NULL turn ID. Zero represents a measured count. Cached input is included in input tokens. The total comes from Codex. Use the review log to count completed rounds, since a run can have more than one turn after context compaction.
+`complete` means Codex confirmed that the turn finished and the counters cover the turn from its starting value. `partial` means the row includes the last attributable usage before interruption or covers only part of the turn. When Codex resumes a thread without reporting the starting counters, the report includes only usage established by comparing snapshots from the turn itself. `unknown` with NULL counters means no usage could be attributed to that turn. A historical run with no recorded turns returns one row with a NULL turn ID. Zero represents a measured count. Cached input is included in input tokens. The total comes from Codex. Use the review log to count completed rounds, since a run can have more than one turn after context compaction.
 
 ## Attach a skill
 

@@ -31,7 +31,7 @@ const runtime = (mode: string) =>
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
-it.each(['shared-usage-abort', 'shared-usage-abort-stale'])(
+it.each(['shared-usage-abort', 'shared-usage-abort-stale', 'shared-usage-abort-in-flight'])(
   'keeps cancelled usage by run in a database copy when a shared reviewer switches tasks (%s)',
   async (mode) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-review-usage-'));
@@ -155,40 +155,47 @@ const unknown = {
   coverage: 'unknown',
 };
 
-it.each(['zero', 'silent', 'echo'])(
-  'distinguishes resumed usage from silence and replay (%s)',
-  async (mode) => {
-    const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' });
-    const agent = registry(f.store, runtime('resumed-usage-' + mode));
-    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
-    try {
-      await worker.tick();
-      const job = f.store.jobs(f.task.id)[0];
-      await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
-      expect(f.store.db.prepare(query).get(job.id)).toMatchObject({
-        ...(mode === 'zero'
-          ? {
-              input_tokens: 0,
-              cached_input_tokens: 0,
-              output_tokens: 0,
-              total_tokens: 0,
-              coverage: 'complete',
-            }
-          : unknown),
-        turn_id: 'turn-second',
-      });
-    } finally {
-      await worker.stop();
-      f.store.close();
-    }
-  },
-);
+it.each([
+  ['zero', 'complete'],
+  ['silent', 'unknown'],
+  ['echo', 'unknown'],
+  ['no-baseline-zero', 'partial'],
+  ['no-baseline-echo', 'unknown'],
+] as const)('distinguishes resumed usage from silence and replay (%s)', async (mode, coverage) => {
+  const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' });
+  const agent = registry(f.store, runtime('resumed-usage-' + mode));
+  const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+  try {
+    await worker.tick();
+    const job = f.store.jobs(f.task.id)[0];
+    await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+    expect(f.store.db.prepare(query).get(job.id)).toMatchObject({
+      ...(coverage !== 'unknown'
+        ? {
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            coverage,
+          }
+        : unknown),
+      turn_id: 'turn-second',
+    });
+  } finally {
+    await worker.stop();
+    f.store.close();
+  }
+});
 
 it.each([
   'compact-success',
   'compact-usage-stale',
   'compact-usage-window',
   'compact-usage-window-repeat',
+  'compact-usage-window-reset',
+  'compact-usage-window-reset-repeat',
+  'compact-usage-window-no-baseline',
+  'compact-usage-window-no-baseline-repeat',
   'compact-usage-only-first',
   'compact-usage-only-second',
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
@@ -199,10 +206,23 @@ it.each([
     await worker.tick();
     const job = f.store.jobs(f.task.id)[0];
     await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+    const continuation =
+      mode === 'compact-usage-window-reset'
+        ? {
+            input_tokens: 200,
+            cached_input_tokens: 50,
+            output_tokens: 60,
+            total_tokens: 262,
+            coverage: 'complete',
+          }
+        : {
+            ...measured,
+            coverage: mode.startsWith('compact-usage-window-no-baseline') ? 'partial' : 'complete',
+          };
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
-        ...(mode === 'compact-usage-only-first' ? unknown : { ...measured, coverage: 'complete' }),
+        ...(mode === 'compact-usage-only-first' ? unknown : continuation),
       }),
       expect.objectContaining({
         turn_id: 'turn-fixture',

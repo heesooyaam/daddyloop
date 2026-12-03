@@ -37,7 +37,7 @@ export function parseUsage(value: unknown) {
   return {
     total,
     contextFull,
-    lastIsZero: last.success && Object.values(last.data).every((count) => count === 0),
+    lastIsZero: last.success ? Object.values(last.data).every((count) => count === 0) : undefined,
   };
 }
 
@@ -55,46 +55,61 @@ const countsRegressed = (received: Counts, previous: Counts) =>
   received.cachedInputTokens < previous.cachedInputTokens ||
   received.outputTokens < previous.outputTokens;
 
-export function mostAdvancedUsage(previous: UsageSnapshot | undefined, received: UsageSnapshot) {
-  // Both sources describe a cumulative total at the start of the work turn.
-  // Delivery order can differ from the order in which the counter advanced.
-  if (!previous) return received;
-  if (received.contextFull || previous.contextFull)
-    return received.total.totalTokens >= previous.total.totalTokens ? received : previous;
-  return countsRegressed(received.total, previous.total) ? previous : received;
+export interface UsageBaseline {
+  latest: UsageSnapshot;
+  reset?: Counts;
+}
+
+export function advanceUsageBaseline(
+  previous: UsageBaseline | undefined,
+  received: UsageSnapshot,
+): UsageBaseline {
+  if (received.contextFull) {
+    // Codex assigns the window size on overflow, even if the old total was higher.
+    // Replaying the same reset must not discard growth since it was observed.
+    if (previous?.reset && sameCounts(received.total, previous.reset)) return previous;
+    return { latest: received, reset: received.total };
+  }
+  if (previous && countsRegressed(received.total, previous.latest.total)) return previous;
+  return { latest: received, reset: previous?.reset };
 }
 
 export function trackUsage(
   threadId: string,
   turnId: string,
-  startingUsage: UsageSnapshot | undefined,
+  startingUsage: UsageBaseline | undefined,
   fresh: boolean,
 ) {
-  let baseline = fresh ? zero : startingUsage?.total;
+  let baseline = fresh ? zero : startingUsage?.latest.total;
   const coveredFromStart = baseline !== undefined;
-  let latest = baseline;
+  let latest = startingUsage?.latest;
+  let inheritedReset = startingUsage?.reset;
   let snapshot: TurnUsage | undefined;
   let closed = false;
   return {
-    observe({ total, contextFull, lastIsZero }: UsageSnapshot): TurnUsage | undefined {
+    observe(received: UsageSnapshot): TurnUsage | undefined {
       if (closed) return;
+      const { total, contextFull, lastIsZero } = received;
       if (contextFull) {
-        // A subsequent turn may re-emit the full-window total that it inherited.
-        if (!startingUsage?.contextFull || !sameCounts(total, startingUsage.total)) closed = true;
+        // A resumed turn can replay a reset before emitting any measured usage.
+        // Without a baseline, anchor on the first measured total.
+        if (inheritedReset && sameCounts(total, inheritedReset)) return;
+        if (baseline) closed = true;
+        else inheritedReset = total;
         return;
       }
-      if (!baseline || !latest) {
+      if (!baseline) {
         // A replay can be absent, and a rate limit update can re-emit the previous
-        // turn's last sample under this turn ID. Only subsequent growth is known.
-        baseline = latest = total;
+        // turn's last sample under this turn ID. Compare against later samples to establish usage.
+        baseline = total;
+        latest = received;
         return;
       }
-      if (countsRegressed(total, latest)) return;
-      if (sameCounts(total, latest)) {
-        const measuredZero = lastIsZero && startingUsage && !startingUsage.lastIsZero;
-        if (snapshot || !(fresh || measuredZero)) return;
-      }
-      latest = total;
+      const previousTotal = latest?.total ?? baseline;
+      if (countsRegressed(total, previousTotal)) return;
+      const measuredZero = lastIsZero === true && latest?.lastIsZero === false;
+      latest = received;
+      if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
       snapshot = {
         threadId,
         turnId,

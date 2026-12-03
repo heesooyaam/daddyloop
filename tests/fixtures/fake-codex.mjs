@@ -6,7 +6,10 @@ const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const mode = process.argv[2] ?? 'happy';
 const sharedAbort = mode.startsWith('shared-usage-abort');
 const resumedUsage = mode.startsWith('resumed-usage-');
+const resumedWithoutBaseline = mode.startsWith('resumed-usage-no-baseline-');
 const reviewCompaction = mode.startsWith('compact-usage-') || mode === 'compact-success';
+const windowWithoutBaseline = mode.startsWith('compact-usage-window-no-baseline');
+const replayAfterWindowGrowth = mode === 'compact-usage-window-reset-repeat';
 const threadId = 'thread-fixture',
   turnId = sharedAbort || resumedUsage ? 'turn-second' : 'turn-fixture';
 const counts = (n, totalTokens = 131 * n) => ({
@@ -30,6 +33,12 @@ const usage = (id, count, last = 1, thread = threadId) =>
   sendUsage(id, { total: counts(count), last: counts(last) }, thread);
 const fullWindow = (id) =>
   sendUsage(id, { modelContextWindow: 8192, total: counts(0, 8192), last: counts(0, 8192) });
+const windowUsage = (id, count) =>
+  sendUsage(id, {
+    modelContextWindow: 8192,
+    total: counts(count, 8192 + 131 * count),
+    last: counts(1),
+  });
 let result;
 let compacted = false;
 let historyConfig;
@@ -45,9 +54,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (m.method === 'thread/start' || m.method === 'thread/resume') {
     historyConfig = m.params.config?.mcp_servers?.daddyloop_history;
     send({ id: m.id, result: { thread: { id: threadId } } });
-    if (m.method === 'thread/resume' && (sharedAbort || resumedUsage)) {
-      if (mode === 'shared-usage-abort-stale') usage('turn-fixture', 1);
-      usage('turn-fixture', 2);
+    if (
+      m.method === 'thread/resume' &&
+      (sharedAbort || (resumedUsage && !resumedWithoutBaseline))
+    ) {
+      if (mode !== 'shared-usage-abort' && sharedAbort) usage('turn-fixture', 1);
+      if (mode !== 'shared-usage-abort-in-flight') usage('turn-fixture', 2);
     }
   }
   if (m.method === 'thread/inject_items')
@@ -74,18 +86,25 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         method: 'item/completed',
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
-      if (mode.startsWith('compact-usage-window')) fullWindow(id);
-      else if (reviewCompaction) usage(id, 5);
+      if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
+      if (mode.startsWith('compact-usage-window')) {
+        if (!windowWithoutBaseline) fullWindow(id);
+        if (replayAfterWindowGrowth) {
+          windowUsage(id, 1);
+          fullWindow(id);
+        }
+      } else if (reviewCompaction) usage(id, 5);
       if (mode === 'compact-usage-stale') usage(id, 4);
       send({ method: 'turn/completed', params: { threadId, turn: { id, status } } });
     }, 40);
   }
   if (m.method === 'turn/start') {
     if (sharedAbort) {
+      if (mode === 'shared-usage-abort-in-flight') usage('turn-fixture', 2);
       usage(turnId, 2); // An unchanged counter can be emitted for the new turn.
       usage(turnId, 3);
-      send({ id: m.id, result: { turn: { id: turnId } } });
       usage('turn-fixture', 9);
+      send({ id: m.id, result: { turn: { id: turnId } } });
       usage(turnId, 9, 1, 'another-thread');
       usage(turnId, 3);
       setTimeout(() => usage(turnId, 5), 25);
@@ -201,7 +220,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       const id = reviewCompaction ? 'turn-after-compact' : turnId;
       if (mode.startsWith('compact-usage-window')) {
         if (mode.endsWith('-repeat')) fullWindow(id);
-        sendUsage(id, { modelContextWindow: 8192, total: counts(1, 8323), last: counts(1) });
+        if (!replayAfterWindowGrowth) windowUsage(id, 1);
+        if (mode === 'compact-usage-window-no-baseline-repeat') fullWindow(id);
+        if (mode.startsWith('compact-usage-window-reset') || windowWithoutBaseline)
+          windowUsage(id, 2);
       } else if (reviewCompaction && mode !== 'compact-usage-only-first') usage(id, 6);
       complete(id);
       send({ id: m.id, result: { turn: { id } } });
@@ -220,6 +242,10 @@ function complete(id = turnId) {
   if (mode === 'zero-usage') usage(turnId, 0, 0);
   if (mode === 'resumed-usage-zero') usage(turnId, 2, 0);
   if (mode === 'resumed-usage-echo') usage(turnId, 2);
+  if (resumedWithoutBaseline) {
+    usage(turnId, 2);
+    usage(turnId, 2, mode.endsWith('-zero') ? 0 : 1);
+  }
   if (mode === 'usage-without-baseline') {
     for (const count of [7, 7, 8]) usage(turnId, count);
   }

@@ -16,7 +16,13 @@ import { dynamicTools } from '../../../core/broker.js';
 import { AppError, type AgentResult } from '../../../core/types.js';
 import { redact } from '../../../core/security.js';
 import { type Executable } from '../../../runtime/executable.js';
-import { mostAdvancedUsage, parseUsage, trackUsage, type UsageSnapshot } from './turn-usage.js';
+import {
+  advanceUsageBaseline,
+  parseUsage,
+  trackUsage,
+  type UsageBaseline,
+  type UsageSnapshot,
+} from './turn-usage.js';
 
 // compact/start acknowledges scheduling. Only the compaction turn can confirm completion.
 async function compactThread(rpc: CodexConnection, threadId: string, interrupted: Promise<void>) {
@@ -141,10 +147,11 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     let threadId = input.threadId;
     let turnId: string | undefined;
     const recoveringContext = compacting;
-    let usageBaseline: UsageSnapshot | undefined;
+    let usageBaseline: UsageBaseline | undefined;
+    let baselineTurnId: string | undefined;
     let startingTurn = false;
-    const compactUsage = new Map<string, UsageSnapshot>();
-    const earlyUsage = new Map<string, UsageSnapshot[]>();
+    const compactUsage = new Map<string, UsageBaseline>();
+    const earlyUsage: { turnId: string; snapshot: UsageSnapshot }[] = [];
     let usage: ReturnType<typeof trackUsage> | undefined;
     let final = '',
       completed = false;
@@ -220,7 +227,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         if (compacting)
           compactUsage.set(
             params.turnId,
-            mostAdvancedUsage(compactUsage.get(params.turnId), snapshot),
+            advanceUsageBaseline(compactUsage.get(params.turnId), snapshot),
           );
         else if (turnId === params.turnId) {
           try {
@@ -230,12 +237,16 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
             rejectDone(error instanceof Error ? error : new Error(String(error)));
           }
         } else if (startingTurn && !turnId && !earlyCompletions.has(params.turnId)) {
-          const pending = earlyUsage.get(params.turnId) ?? [];
-          pending.push(snapshot);
-          earlyUsage.set(params.turnId, pending);
-        } else if (!startingTurn && input.threadId && !recoveringContext) {
+          earlyUsage.push({ turnId: params.turnId, snapshot });
+        } else if (
+          !startingTurn &&
+          input.threadId &&
+          (!recoveringContext || params.turnId === baselineTurnId)
+        ) {
           // Resume replays the persisted total before the next start request.
-          usageBaseline = mostAdvancedUsage(usageBaseline, snapshot);
+          const next = advanceUsageBaseline(usageBaseline, snapshot);
+          if (next !== usageBaseline) baselineTurnId = params.turnId;
+          usageBaseline = next;
         }
         return;
       }
@@ -375,6 +386,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           const compactTurn = await compactThread(rpc, threadId, done);
           // A compaction sample belongs to the maintenance turn. It can only
           // serve as the starting total for the next review turn.
+          baselineTurnId = compactTurn;
           usageBaseline = compactTurn ? compactUsage.get(compactTurn) : undefined;
           compactUsage.clear();
           compacting = false;
@@ -429,10 +441,18 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       turnId = response.turn.id;
       const earlyCompletion = earlyCompletions.get(turnId);
       if (input.onTurnUsage && !input.signal.aborted) {
+        // A final replay of the preceding turn can arrive while turn/start is
+        // pending. Use it as a baseline only before the first new-turn snapshot.
+        for (const observation of earlyUsage) {
+          if (observation.turnId === turnId) break;
+          if (observation.turnId === baselineTurnId)
+            usageBaseline = advanceUsageBaseline(usageBaseline, observation.snapshot);
+        }
         usage = trackUsage(threadId!, turnId, usageBaseline, !input.threadId);
         let initialUsage;
-        for (const snapshot of earlyUsage.get(turnId) ?? [])
-          initialUsage = usage.observe(snapshot) ?? initialUsage;
+        for (const observation of earlyUsage)
+          if (observation.turnId === turnId)
+            initialUsage = usage.observe(observation.snapshot) ?? initialUsage;
         if (earlyCompletion)
           initialUsage = usage.finish(earlyCompletion.status === 'completed') ?? initialUsage;
         input.onSession(
@@ -445,7 +465,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           },
         );
       } else input.onSession(threadId!, turnId);
-      earlyUsage.clear();
+      earlyUsage.length = 0;
       if (earlyCompletion) acceptCompletion(earlyCompletion);
       await done.finally(() => toolChain);
       let parsed: z.infer<typeof resultSchema>;
