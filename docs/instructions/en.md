@@ -20,6 +20,22 @@ Turning a preset off keeps its component choices for later. The trash button rem
 
 The library holds up to 50 presets and 4 MiB. A session can keep up to 16 preset copies, including disabled ones, with a total saved instruction-set size of 768 KiB. Combined active instructions still obey the per-role limits below. If a combination is too large, reduce it before saving; text is never silently truncated.
 
+## Operation order pilot
+
+Add this text to the worker section of a preset for the selected pilot sessions. Enable the preset before queuing a correction. Use the usual instructions in control sessions.
+
+> If a correction concerns an operation order specified in the task, select one sequence from its contract. Run it continuously and repeat it with a save and resume at the boundary specified by the task. In both runs, compare the order at the final consumer with the expected order. Start the final report with the criterion or finding ID, command, expected order, resume point, and both observed sequences. Report any check you could not complete. The service will associate the report with the saved commit.
+
+The offline check uses the SQLite queue and its normal job claim path. After A, B is interrupted before execution and queued again behind C with a reference to its first attempt. With a seeded fault that loses this reference on recovery, the continuous run produces A, B, C and reopening the database produces A, C, B. The corrected version produces A, B, C on both runs.
+
+```bash
+npm test -- tests/restart-order-pilot.test.ts tests/review-context.test.ts
+```
+
+Before comparing the workflows, pair tasks of comparable size and original scope. Use isolated sessions with the same CI conditions. The independent reviewer checks the submitted commit against the entire original contract and runs a separate scenario withheld from the worker. The observer records the comparison group and counts completed independent review rounds from the logs of finished tasks until the full contract is verified. [Review round counting (#183)](https://github.com/heesooyaam/daddyloop/issues/183).
+
+Keep using the preset if completed tasks take fewer rounds and both groups detect seeded violations. If the result is inconclusive, retain the reproduction and conclusion in the report.
+
 ## Attach a skill
 
 ![Session instructions and skill selection](../media/en/daddy-instructions.png)

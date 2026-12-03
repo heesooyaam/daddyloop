@@ -3591,7 +3591,13 @@ export class Engine {
           if (task.fixSave) {
             await this.settleFixSave(task, head);
             if (task.fixSave || head === result.checkedHead) return;
-          } else this.store.transaction(() => this.recordFixSave(task, job.id, head));
+          } else {
+            this.store.transaction(() => {
+              this.recordFixSave(task, job.id, head);
+              // Keep the report with the saved commit even if the PR read fails.
+              this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
+            });
+          }
         }
       } else if (job.kind === 'fix' && task.fixSave) {
         await this.settleFixSave(task);
