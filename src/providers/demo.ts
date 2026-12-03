@@ -66,6 +66,8 @@ export class DemoProvider implements ReviewProvider {
   async getReview(_ref: PRRef, review: ReviewHandle) {
     const snapshot = this.store.setting<ReviewSnapshot>(`demo-review:${review.id}`);
     if (!snapshot) throw new AppError('not_found', 'Demo review not found', 404);
+    if (snapshot.status === 'draft' && snapshot.revision.head === review.revision.head)
+      return { ...snapshot, revision: review.revision };
     return snapshot;
   }
   async createComment(

@@ -8,6 +8,7 @@ import {
   type Job,
   type PRRef,
   type ReviewSnapshot,
+  type ReviewComment,
   type ReviewHandle,
   type PullRequest,
 } from './types.js';
@@ -70,6 +71,12 @@ export const dynamicTools = Object.entries(schemas).map(([name, schema]) => ({
   description: descriptions[name as keyof typeof schemas],
   inputSchema: z.toJSONSchema(schema, { target: 'draft-7' }),
 }));
+
+type ReviewObservation = {
+  snapshot: ReviewSnapshot;
+  version: number;
+  encountered?: ReviewComment[];
+};
 
 const draftFingerprint = (s: ReviewSnapshot) =>
   createHash('sha256')
@@ -194,9 +201,9 @@ export class Broker {
       ]);
     const pinned = this.store.getTask(task.id);
     const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-    const observed = this.store.setting<{ snapshot: ReviewSnapshot; version: number }>(key);
+    const observed = this.store.setting<ReviewObservation>(key);
     const snapshot = await provider.getReview(ref, handle);
-    return this.store.transaction(() => {
+    const observation = this.store.transaction(() => {
       const latest = this.store.getTask(task.id);
       const latestGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
       if (
@@ -222,43 +229,68 @@ export class Broker {
       }
       const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
       // A fulfilled removal is durable before the cached snapshot or decision is updated.
-      const removed = new Set(
-        this.store.db
-          .prepare(
-            "SELECT id AS operation, json_extract(result, '$.id') AS comment FROM operations WHERE task_id=? AND status='done' AND id GLOB ?",
-          )
-          .all(task.id, handle.marker + ':*:remove_comment:*')
-          .filter(
-            (row) =>
-              String(row.operation)
-                .slice(handle.marker.length + 1)
-                .split(':')[1] === 'remove_comment',
-          )
-          .map((row) => row.comment),
-      );
-      for (const prior of [previous, current?.snapshot])
-        assertConsistentReview(
-          prior && {
-            ...prior,
-            comments: prior.comments.filter((comment) => !removed.has(comment.id)),
-          },
-          snapshot,
-          placeholder,
-        );
-      if (current?.version !== observed?.version)
-        throw new GitHubRetryError(
-          'github_read_unavailable',
-          'The original review was read concurrently. Read it again.',
-          Date.now() + 15000,
-          false,
-          503,
-        );
+      const prefix = handle.marker + ':';
+      const confirmed = this.store.db
+        .prepare(
+          "SELECT id, result FROM operations WHERE task_id=? AND status='done' AND id GLOB ? ORDER BY rowid",
+        )
+        .all(task.id, prefix + '*');
+      const required = new Map<string, ReviewComment>();
+      const removed = new Set<string>();
+      for (const prior of [previous?.comments, current?.snapshot.comments, current?.encountered])
+        for (const comment of prior ?? []) required.set(comment.id, comment);
+      for (const row of confirmed) {
+        const [part, tool, ...rest] = String(row.id).slice(prefix.length).split(':');
+        if (part === 'comment' && !rest.length) {
+          const comment = JSON.parse(String(row.result)) as ReviewComment | null;
+          if (comment?.id && typeof comment.body === 'string') required.set(comment.id, comment);
+        } else if (tool === 'remove_comment' && rest.length >= 2) {
+          const result = JSON.parse(String(row.result)) as { id?: string } | null;
+          if (result?.id) removed.add(result.id);
+        }
+      }
+      for (const id of removed) required.delete(id);
+      // A partial response still confirms the IDs it contains. Retain the last
+      // complete snapshot while requiring the union to be visible next time.
+      let incomplete: GitHubRetryError | undefined;
+      try {
+        for (const prior of [previous, current?.snapshot])
+          assertConsistentReview(prior && { ...prior, comments: [] }, snapshot, placeholder);
+        assertConsistentReview({ ...snapshot, comments: [...required.values()] }, snapshot);
+      } catch (error) {
+        if (!(error instanceof GitHubRetryError)) throw error;
+        incomplete = error;
+      }
+      const version = (current?.version ?? 0) + 1;
+      if (incomplete || current?.version !== observed?.version) {
+        // Ignore missing reviews and stale draft states for display, keeping
+        // their independently validated comment IDs for the next reconciliation.
+        for (const comment of snapshot.comments)
+          if (!removed.has(comment.id)) required.set(comment.id, comment);
+        const baseline = current?.snapshot ?? previous ?? snapshot;
+        this.store.setSetting(key, {
+          snapshot: baseline,
+          version,
+          encountered: [...required.values()],
+        });
+        return {
+          error:
+            incomplete ??
+            new GitHubRetryError(
+              'github_read_unavailable',
+              'The original review was read concurrently. Read it again.',
+              Date.now() + 15000,
+              false,
+              503,
+            ),
+        };
+      }
       // Keep the published state for display while recording GitHub's explicit dismissal.
       const saved =
         snapshot.dismissed && known?.status === 'published'
           ? { ...snapshot, status: known.status }
           : snapshot;
-      this.store.setSetting(key, { snapshot: saved, version: (current?.version ?? 0) + 1 });
+      this.store.setSetting(key, { snapshot: saved, version });
       if (snapshot.dismissed) {
         if (!latest.review || latest.review.id === handle.id) {
           latest.review = handle;
@@ -268,8 +300,10 @@ export class Broker {
         }
         task.snapshot = saved;
       }
-      return saved;
+      return { snapshot: saved };
     });
+    if (observation.error) throw observation.error;
+    return observation.snapshot;
   }
 
   async resolveGitHubDraft(
@@ -281,7 +315,18 @@ export class Broker {
     const { marker, revision } = intent;
     const ref = intent.ref ?? prRef(task);
     if (!provider.reviewAccount || !provider.inspectReviewStart || !provider.postReview) {
-      if (!beforeWrite) return;
+      if (!beforeWrite) {
+        if (!provider.idempotentReviewCreation) return;
+        const row = this.store.db
+          .prepare("SELECT result FROM operations WHERE task_id=? AND id=? AND status='done'")
+          .get(task.id, marker);
+        if (!row?.result) return;
+        const handle = JSON.parse(String(row.result)) as ReviewHandle;
+        if (handle.marker !== marker || !sameRevision(handle.revision, revision))
+          throw new AppError('draft_changed', 'The recorded draft belongs to another revision.');
+        task.snapshot = await provider.getReview(ref, handle);
+        return handle;
+      }
       return this.ensureReview(task);
     }
 
@@ -473,8 +518,9 @@ export class Broker {
     const ref = prRef(task);
     const readOnly = tool === 'read_review';
     if (readOnly) schemas.read_review.parse(input);
+    const readsFeedback = readOnly || tool === 'record_decision';
     const ciSource =
-      readOnly &&
+      readsFeedback &&
       job.kind === 'fix' &&
       job.role === 'author' &&
       sameRevision(task.ciRepairRevision, task.revision) &&
@@ -483,7 +529,8 @@ export class Broker {
       task.previousPublishedReview?.revision.head === task.revision?.head
         ? task.previousPublishedReview
         : undefined;
-    const handle = ciSource ?? task.review ?? (readOnly ? task.conflictFeedbackReview : undefined);
+    const handle =
+      ciSource ?? task.review ?? (readsFeedback ? task.conflictFeedbackReview : undefined);
     if (!handle) throw new AppError('review_missing', 'No native review is attached to this task');
     const original =
       ref.provider === 'github' &&
@@ -492,6 +539,17 @@ export class Broker {
         task.conflictFeedbackReview?.id === handle.id ||
         ciSource?.id === handle.id ||
         this.hasReviewObservation(task, handle));
+    const seenKey = this.reviewObservationKey(task, handle) + ':seen:' + job.id;
+    const seen = original
+      ? (this.store.setting<ReviewSnapshot>(seenKey) ?? task.snapshot)
+      : undefined;
+    const requireSeen = (previous: string | undefined, current: string) => {
+      if (original && current !== previous)
+        throw new AppError(
+          'draft_changed',
+          'The review changed since you read it. Read it again before editing.',
+        );
+    };
     let snapshot: ReviewSnapshot;
     if (original) {
       const pr = await provider.getPR(ref);
@@ -558,6 +616,7 @@ export class Broker {
     if (readOnly) {
       if (job.role === 'author' && snapshot.status !== 'published')
         throw new AppError('draft_private', 'Draft feedback has not been published', 403);
+      if (original && job.role === 'reviewer') this.store.setSetting(seenKey, snapshot);
       return snapshot;
     }
     if (tool === 'record_decision') {
@@ -568,6 +627,12 @@ export class Broker {
           'The author may accept or dispute feedback but cannot resolve it',
           403,
         );
+      if (
+        original &&
+        data.commentId &&
+        !snapshot.comments.some((comment) => comment.id === data.commentId)
+      )
+        throw new AppError('comment_not_owned', 'The comment is not part of this review', 404);
       return this.store.decision(task, data);
     }
     assertDraft(snapshot);
@@ -622,7 +687,7 @@ export class Broker {
               startLine: data.startLine,
             }
           : undefined;
-      return this.outbox.perform(
+      const added = await this.outbox.perform<ReviewComment>(
         task.id,
         marker,
         data,
@@ -632,14 +697,21 @@ export class Broker {
           return found ? { found: true, value: found } : { found: false };
         },
       );
+      if (original && seen)
+        this.store.setSetting(seenKey, {
+          ...seen,
+          comments: [...seen.comments.filter((comment) => comment.id !== added.id), added],
+        });
+      return added;
     }
     if (tool === 'edit_comment') {
       const data = schemas.edit_comment.parse(input),
         old = snapshot.comments.find((c) => c.id === data.id);
       if (!old) throw new AppError('comment_not_owned', 'Comment is not part of this review', 404);
+      requireSeen(seen?.comments.find((comment) => comment.id === data.id)?.body, old.body);
       const marker = old.body.match(/<!-- daddyloop:[^>]+ -->/)?.[0];
       const next = data.body + (marker ? `\n\n${marker}` : '');
-      return this.outbox.perform(
+      const updated = await this.outbox.perform<ReviewComment>(
         task.id,
         key,
         data,
@@ -650,12 +722,19 @@ export class Broker {
           return found ? { found: true, value: found } : { found: false };
         },
       );
+      if (original && seen)
+        this.store.setSetting(seenKey, {
+          ...seen,
+          comments: seen.comments.map((comment) => (comment.id === updated.id ? updated : comment)),
+        });
+      return updated;
     }
     if (tool === 'remove_comment') {
       const data = schemas.remove_comment.parse(input);
       const old = snapshot.comments.find((c) => c.id === data.id);
       if (!old)
         throw new AppError('comment_not_owned', 'Comment is not part of this draft review', 404);
+      requireSeen(seen?.comments.find((comment) => comment.id === data.id)?.body, old.body);
       await this.outbox.perform(
         task.id,
         key,
@@ -664,10 +743,15 @@ export class Broker {
           await provider.deleteComment(prRef(task), handle, data.id, old);
           return { id: data.id };
         },
-        async () => ({
-          found: !(await refresh()).comments.some((c) => c.id === data.id),
-          value: { id: data.id },
-        }),
+        async () => {
+          // A list can omit an existing GitHub comment. Only a confirmed native
+          // deletion can create the receipt used to relax future reads.
+          if (ref.provider === 'github') return { found: false };
+          return {
+            found: !(await refresh()).comments.some((c) => c.id === data.id),
+            value: { id: data.id },
+          };
+        },
       );
       // A confirmed removal through this tool is evidence that the ID may disappear.
       this.store.transaction(() => {
@@ -695,6 +779,7 @@ export class Broker {
     const data = schemas.set_summary.parse(input);
     if (!data.body.trim())
       throw new AppError('empty_summary', 'Write the review summary before saving it.');
+    requireSeen(seen?.body, snapshot.body);
     await this.outbox.perform(
       task.id,
       key,
@@ -710,6 +795,8 @@ export class Broker {
           : { found: false };
       },
     );
+    if (original && seen)
+      this.store.setSetting(seenKey, { ...seen, body: data.body + '\n\n' + tag(handle.marker) });
     return { summaryUpdated: true };
   }
   hasUnsettledDraftWrites(task: Task, draft: ReviewSnapshot, publishing = false) {

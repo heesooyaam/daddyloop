@@ -3,8 +3,10 @@ import { recoveryEvidence, relatedArchitecturePlans } from '../core/review-recov
 import { nativeReviewInstruction } from '../core/instructions.js';
 import { reviewDecisionContext } from '../core/review-decisions.js';
 import { codexInputLimit } from './agent.js';
+import { sourcePublications, sourceReviewIndex } from './review-sources.js';
 import type { Store } from '../core/store.js';
 import { AppError, type Task, type Job } from '../core/types.js';
+
 export function buildContext(
   store: Store,
   task: Task,
@@ -51,7 +53,7 @@ export function buildContext(
     task.pr.targetBranch === recovery.targetBranch &&
     (recovery.revision.head === task.revision?.head ||
       recovery.revision.head === task.feedback?.revision.head);
-  const material = {
+  let material = {
     task: {
       title: task.title,
       kind: task.kind,
@@ -84,6 +86,7 @@ export function buildContext(
       : undefined,
     source: task.source,
     workerReport: report?.text,
+    sourceReviews: undefined as ReturnType<typeof sourceReviewIndex> | undefined,
     correctionReport:
       fixReport?.sender === 'agent' &&
       fixReport.role === 'author' &&
@@ -123,8 +126,7 @@ export function buildContext(
       ? {
           nativeReview: task.snapshot,
           previousPublishedFeedback: task.feedback,
-          earlierPublishedFeedback:
-            job.kind === 'verify_merge' ? task.earlierPublishedFeedback : undefined,
+          earlierPublishedFeedback: task.earlierPublishedFeedback,
         }
       : {
           publishedFeedback:
@@ -171,7 +173,18 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
           ]
         : []),
     ].join('\n\n');
-  const remaining = limit - render({ ...material, decisions: [], moreDecisions: false }).length;
+  const remainingBudget = () =>
+    limit - render({ ...material, decisions: [], moreDecisions: false }).length;
+  let remaining = remainingBudget();
+  if (remaining < 0 && job.kind === 'verify_merge' && sourcePublications(task).length) {
+    material = {
+      ...material,
+      previousPublishedFeedback: undefined,
+      earlierPublishedFeedback: undefined,
+      sourceReviews: sourceReviewIndex(sourcePublications(task)),
+    };
+    remaining = remainingBudget();
+  }
   if (remaining < 0) return render(material) + suffix;
   const prompt = render({
     ...material,

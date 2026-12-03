@@ -14,6 +14,7 @@ import type { AgentRuntime } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
 import { DemoProvider } from '../providers/demo.js';
 import { buildContext } from './context.js';
+import { readSourceReview, sourcePublications, sourceReviewTool } from './review-sources.js';
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
 import { join, sep } from 'node:path';
@@ -906,10 +907,13 @@ export class Worker {
       }
       const readOnlyWork =
         job.kind === 'plan' || (task.reportOnly && isTicket(task) && job.kind === 'implement');
+      const publications = job.kind === 'verify_merge' ? sourcePublications(task) : [];
       const tools = readOnlyWork
         ? []
         : job.kind === 'verify_merge'
-          ? [reviewDecisionTool]
+          ? publications.length
+            ? [reviewDecisionTool, sourceReviewTool]
+            : [reviewDecisionTool]
           : isolatedReview
             ? []
             : isTicket(task)
@@ -930,7 +934,9 @@ export class Worker {
         return;
       }
       if (job.kind === 'review' && task.previousPublishedReview) {
-        task.feedback = store.getTask(task.id).feedback;
+        const current = store.getTask(task.id);
+        task.feedback = current.feedback;
+        task.earlierPublishedFeedback = current.earlierPublishedFeedback;
       }
       if (abort.signal.aborted) {
         job.status = 'cancelled';
@@ -1004,6 +1010,24 @@ export class Worker {
           try {
             if (abort.signal.aborted)
               throw new AppError('run_cancelled', 'Run is no longer active');
+            if (name === sourceReviewTool.name) {
+              const current = store.getTask(task.id);
+              if (
+                !tools.includes(sourceReviewTool) ||
+                current.generation !== job.generation ||
+                current.state !== 'reviewing' ||
+                !sameRevision(current.revision, task.revision) ||
+                current.pr?.mergeCommit !== task.pr?.mergeCommit ||
+                (current.groupId &&
+                  store.getGroup(current.groupId).generation !== job.groupGeneration)
+              )
+                throw new AppError(
+                  'role_forbidden',
+                  'Source reviews are unavailable to this run',
+                  403,
+                );
+              return readSourceReview(publications, args);
+            }
             if (name === reviewDecisionTool.name) {
               if (!tools.includes(reviewDecisionTool))
                 throw new AppError(

@@ -951,12 +951,21 @@ export class Engine {
       );
       const account = handle && (await this.provider(ref).reviewAccount?.());
       const pr = await provider.getPR(ref);
+      const localDraft = !!(
+        handle &&
+        !provider.reviewAccount &&
+        provider.idempotentReviewCreation &&
+        task.snapshot?.status === 'draft' &&
+        sameRevision(task.snapshot.revision, intent.revision) &&
+        !this.draftHasWork(handle, task.snapshot)
+      );
       const compatible =
         ready(pr) &&
         (sameRevision(intent.revision, pr) ||
           (intent.revision.head === pr.head &&
             intent.revision.base !== pr.base &&
-            !!(await provider.targetAdvanced?.(ref, intent.revision.base, pr.base)) &&
+            (localDraft ||
+              !!(await provider.targetAdvanced?.(ref, intent.revision.base, pr.base))) &&
             (await provider.getPR(ref).then((fresh) => ready(fresh) && sameRevision(pr, fresh)))));
       if (!current()) return this.store.getTask(task.id);
       if (handle) {
@@ -977,7 +986,7 @@ export class Engine {
           this.state(task, 'needs_input', draftInspectionRequired);
           return task;
         }
-        if (needsReviewChecks(task, pr)) {
+        if (needsReviewChecks(task, pr) && !(localDraft && !sameRevision(intent.revision, pr))) {
           if (pr.checks === 'failing' && task.reviewAdmission) {
             if (intent.clarification?.trim())
               this.rememberClarification(task, intent.clarification);
@@ -1000,7 +1009,7 @@ export class Engine {
               snapshot,
               'The target branch advanced. Reviewing the updated change.',
             );
-            task.reviewAdmission = handle.id;
+            if (provider.reviewAccount) task.reviewAdmission = handle.id;
             this.store.saveTask(task);
           });
           return task;
@@ -1156,21 +1165,23 @@ export class Engine {
         }
         if (sameRevision(task.revision, pr)) {
           const previous = await this.readPreviousPublication(task, pr);
+          const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
           if (
             !this.currentReviewStart(task) ||
             (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
           )
             return false;
-          if (previous) {
-            if (confirmedAutoMergeConflict(previous.pr, autoMergeEnabled(this.store, task)))
+          if (previous || earlier.snapshots.length) {
+            if (confirmedAutoMergeConflict(earlier.pr, autoMergeEnabled(this.store, task)))
               throw new AppError('draft_changed', draftInspectionRequired);
-            if (needsReviewChecks(task, previous.pr)) {
-              this.parkReviewForCI(task, job, previous.pr);
+            if (needsReviewChecks(task, earlier.pr)) {
+              this.parkReviewForCI(task, job, earlier.pr);
               return false;
             }
-            task.pr = previous.pr;
-            task.feedback = previous.snapshot;
+            task.pr = earlier.pr;
           }
+          if (previous) task.feedback = previous.snapshot;
+          task.earlierPublishedFeedback = earlier.snapshots.length ? earlier.snapshots : undefined;
           if ((await this.provider(ref).reviewAccount?.()) !== owner)
             throw new AppError('draft_changed', draftInspectionRequired);
           if (
@@ -2220,28 +2231,77 @@ export class Engine {
     );
   }
 
+  private async readEarlierPublications(task: Task, pr: PullRequest) {
+    const currentSource = task.previousPublishedReview;
+    if (!currentSource || currentSource.revision.head !== pr.head)
+      return { pr, snapshots: [] as ReviewSnapshot[] };
+    const handles = new Map(
+      (task.earlierPublishedReviews ?? []).map((handle) => [handle.id, handle]),
+    );
+    const archivePrefix = 'review.archive:' + task.id + ':';
+    const journalPrefix = 'daddyloop:' + task.id + ':';
+    const sourceReceipt = this.store.db
+      .prepare(
+        "SELECT rowid AS sequence FROM operations WHERE task_id=? AND id=? AND status='done'",
+      )
+      .get(task.id, currentSource.marker);
+    if (sourceReceipt) {
+      // Before earlierPublishedReviews existed, the confirmed creation receipt
+      // and the archive were saved under the same native ID in a single task.
+      const rows = this.store.db
+        .prepare(
+          "SELECT id, result FROM operations WHERE task_id=? AND status='done' AND rowid<? AND id GLOB ? ORDER BY rowid",
+        )
+        .all(task.id, sourceReceipt.sequence, journalPrefix + '*');
+      for (const row of rows) {
+        const handle = JSON.parse(String(row.result)) as ReviewHandle | null;
+        if (
+          !handle?.id ||
+          !/^\d+$/.test(handle.id) ||
+          handle.marker !== row.id ||
+          handle.revision?.head !== pr.head ||
+          handle.authorId !== currentSource.authorId ||
+          !/^\d+:\d+$/.test(handle.marker.slice(journalPrefix.length))
+        )
+          continue;
+        const archive = this.store.setting<ReviewSnapshot>(archivePrefix + handle.id);
+        if (
+          archive?.status === 'published' &&
+          archive.authorId === handle.authorId &&
+          sameRevision(archive.revision, handle.revision)
+        )
+          handles.set(handle.id, handle);
+      }
+    }
+    const snapshots: ReviewSnapshot[] = [];
+    let latest = pr;
+    for (const handle of handles.values()) {
+      if (
+        handle.revision.head !== pr.head ||
+        handle.id === currentSource.id ||
+        handle.id === task.review?.id
+      )
+        continue;
+      const archive = this.store.setting<ReviewSnapshot>(archivePrefix + handle.id);
+      const publication = await this.readOriginalPublication(task, latest, handle, archive);
+      latest = publication.pr;
+      snapshots.push(publication.snapshot);
+    }
+    return { pr: latest, snapshots };
+  }
+
   async readMergePublications(task: Task, pr: PullRequest) {
     const current = this.heldMergeReviewId(task)
       ? await this.readHeldPublication(task, pr)
       : undefined;
     const previous = await this.readPreviousPublication(task, current?.pr ?? pr);
-    let latest = previous?.pr ?? current?.pr ?? pr;
-    const earlier: ReviewSnapshot[] = [];
-    for (const handle of task.earlierPublishedReviews ?? []) {
-      if (
-        handle.revision.head !== pr.head ||
-        handle.id === task.previousPublishedReview?.id ||
-        handle.id === task.review?.id
-      )
-        continue;
-      const archived = this.store.setting<ReviewSnapshot>(
-        'review.archive:' + task.id + ':' + handle.id,
-      );
-      const publication = await this.readOriginalPublication(task, latest, handle, archived);
-      latest = publication.pr;
-      earlier.push(publication.snapshot);
-    }
-    return { pr: latest, snapshot: current?.snapshot, previous: previous?.snapshot, earlier };
+    const earlier = await this.readEarlierPublications(task, previous?.pr ?? current?.pr ?? pr);
+    return {
+      pr: earlier.pr,
+      snapshot: current?.snapshot,
+      previous: previous?.snapshot,
+      earlier: earlier.snapshots,
+    };
   }
 
   private restoreDraftPublication(task: Task) {
@@ -3110,7 +3170,12 @@ export class Engine {
       this.store.saveTask(task);
       return task;
     }
-    const snapshot = await provider.getReview(prRef(task), task.review);
+    const snapshot = await this.broker.readCurrentReview(
+      task,
+      task.review,
+      task.snapshot,
+      provider,
+    );
     if (task.snapshot && JSON.stringify(task.snapshot) !== JSON.stringify(snapshot))
       this.store.event(id, 'review.changed', {
         previous: task.snapshot,
@@ -4423,7 +4488,13 @@ export class Engine {
         }
         const snapshot = await this.broker.readCurrentReview(task, task.review!, task.snapshot);
         const verified = new Set(result.verifiedCommentIds ?? []);
-        if (!snapshot.comments.length && this.hasUnverifiedFindings(task, verified)) {
+        if (
+          !snapshot.comments.length &&
+          (this.hasUnverifiedFindings(task, verified) ||
+            (task.earlierPublishedFeedback ?? []).some((feedback) =>
+              this.hasUnverifiedFindings(task, verified, feedback),
+            ))
+        ) {
           this.state(
             task,
             'needs_input',
