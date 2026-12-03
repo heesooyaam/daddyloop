@@ -209,7 +209,7 @@ export class ScheduledCleanup {
       ? 'interrupted'
       : after.diskUsedPercent <= this.policy.diskPercent
         ? 'cleared'
-        : error || actions.some((action) => action.error)
+        : error || actions.some((action) => action.error || action.measurementError)
           ? 'failed'
           : 'still_high';
     this.finish(state, run, status, actions, after, error);

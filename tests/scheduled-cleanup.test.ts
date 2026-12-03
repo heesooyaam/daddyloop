@@ -1,5 +1,5 @@
 import { hostCleanupActions } from '../src/ops/host-cleanup.js';
-import { cleanupReportLines } from '../src/core/cleanup-outcomes.js';
+import { cleanupOutcomes, cleanupReportLines } from '../src/core/cleanup-outcomes.js';
 import {
   mkdtempSync,
   mkdirSync,
@@ -546,22 +546,29 @@ it('shows a verified per-service space change and does not mark legacy starts as
   }
 });
 
-it.each([87, 82])(
-  'checks the next step after an unavailable disk sample at %i percent',
-  async (usage) => {
+it.each([
+  { usage: 87, finalUsage: 80, sampleFails: true, status: 'cleared' },
+  { usage: 82, finalUsage: 82, sampleFails: true, status: 'cleared' },
+  { usage: 87, finalUsage: 87, sampleFails: true, status: 'failed' },
+  { usage: 87, finalUsage: 87, sampleFails: false, status: 'still_high' },
+] as const)(
+  'reports $status from $usage% to $finalUsage% (sample fails: $sampleFails)',
+  async ({ usage, finalUsage, sampleFails, status }) => {
     const f = fixture();
     f.setUsage(87);
     const measure = vi.spyOn(f.options, 'measure');
     const run = unitRun(unloaded, completedUnit);
-    const next = vi.fn(async () => f.setUsage(80));
+    const next = vi.fn(async () => f.setUsage(finalUsage));
     f.options.actions.push(
       ...hostCleanupActions('daddyloop-cleanup-one.service', async (file, args) => {
         const output = await run(file, args);
         if (run.mock.calls.length === 3) {
           f.setUsage(usage);
-          measure.mockImplementationOnce(() => {
-            throw new Error('Temporary statfs failure');
-          });
+          if (sampleFails) {
+            measure.mockImplementationOnce(() => {
+              throw new Error('Temporary statfs failure');
+            });
+          }
         }
         return output;
       }),
@@ -576,21 +583,27 @@ it.each([87, 82])(
       await scheduler.tick();
       expect(next).toHaveBeenCalledTimes(usage === 87 ? 1 : 0);
       const report = scheduler.status().lastReport!;
-      expect(report.status).toBe('cleared');
+      expect(report.after.diskUsedPercent).toBe(finalUsage);
+      expect(report.status).toBe(status);
       expect(report.actions).toEqual([
         {
           id: 'daddyloop-cleanup-one',
           unitResult: 'completed',
-          measurementError: 'Error: Temporary statfs failure',
+          ...(sampleFails
+            ? { measurementError: 'Error: Temporary statfs failure' }
+            : { freeSpaceChangeGiB: 87 - usage }),
         },
-        ...(usage === 87 ? [{ id: 'run-caches', freeSpaceChangeGiB: 7 }] : []),
+        ...(usage === 87 ? [{ id: 'run-caches', freeSpaceChangeGiB: usage - finalUsage }] : []),
       ]);
       expect(
         f.store.events('_system').find((e) => e.type === 'cache.scheduled_finished')?.data,
       ).toEqual(report);
-      expect(cleanupReportLines('en', report).join('\n')).toContain(
-        'Host cleanup daddyloop-cleanup-one completed.\nFree space change unavailable: Error: Temporary statfs failure',
-      );
+      const lines = cleanupReportLines('en', report);
+      expect(lines).toContain(cleanupOutcomes[status]);
+      expect(lines).toContain('Host cleanup daddyloop-cleanup-one completed.');
+      if (sampleFails) {
+        expect(lines).toContain('Free space change unavailable: Error: Temporary statfs failure');
+      }
     } finally {
       f.close();
     }
