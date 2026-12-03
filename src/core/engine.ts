@@ -351,6 +351,7 @@ export class Engine {
       )
         return this.store.getTask(task.id);
       const pr = observed;
+      await this.retireIncludedFix(task, pr);
       if (pr.state === 'merged' && (retry || heldMerge || pendingVerification))
         return this.queueMergeVerification(
           task,
@@ -861,6 +862,8 @@ export class Engine {
       const request = intent.mergeVerificationRequested ?? (retry ? 'retry' : undefined);
       const observed = await this.readReviewRoutingPR(task, provider, request);
       if (!observed || !current()) return this.store.getTask(task.id);
+      await this.retireIncludedFix(task, observed);
+      if (!current()) return this.store.getTask(task.id);
       if (
         request === 'verify' &&
         !intent.mergeVerification &&
@@ -1110,7 +1113,8 @@ export class Engine {
         task.snapshot = snapshot;
         this.store.saveTask(task);
       }
-      const pr = await provider.getPR(ref);
+      const observed = await provider.getPR(ref);
+      const pr = (await this.retireIncludedFix(task, observed)) ?? observed;
       const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
       if (
         this.store.getTask(task.id).generation !== job.generation ||
@@ -2621,6 +2625,72 @@ export class Engine {
     );
   }
 
+  // The caller holds the task lock. Consume only an already-confirmed receipt
+  // whose commit is included in the live PR; keep the worktree and review intact.
+  async retireIncludedFix(task: Task, pr: PullRequest) {
+    const saved = task.pendingAuthorHead;
+    if (
+      !saved ||
+      saved === pr.head ||
+      task.pendingFix ||
+      task.state === 'awaiting_push' ||
+      task.state === 'paused' ||
+      task.ref.provider !== 'github' ||
+      isTicket(task) ||
+      !task.revision ||
+      (task.revision.head !== saved && task.revision.head !== pr.head) ||
+      !sameOpenTarget(task.pr, pr)
+    )
+      return;
+    const receipt = this.store.db
+      .prepare(
+        `SELECT e.id,e.data,j.status,json_extract(j.data,'$.kind') kind,json_extract(j.data,'$.role') role FROM events e LEFT JOIN jobs j
+      ON j.id=e.run_id AND j.task_id=e.task_id WHERE e.task_id=? AND e.type='author.fixes_saved'
+      ORDER BY e.id DESC LIMIT 1`,
+      )
+      .get(task.id);
+    if (
+      !receipt ||
+      receipt.status !== 'completed' ||
+      receipt.kind !== 'fix' ||
+      receipt.role !== 'author'
+    )
+      return;
+    const original = JSON.parse(String(receipt.data));
+    if (
+      !original.revision?.head ||
+      original.revision.head === saved ||
+      original.head !== saved ||
+      original.branch !== pr.branch ||
+      original.targetBranch !== pr.targetBranch
+    )
+      return;
+    const confirmed = this.store.db
+      .prepare(
+        `SELECT 1 FROM events sent
+      JOIN events observed ON observed.task_id=sent.task_id AND observed.id>sent.id
+      WHERE sent.task_id=? AND sent.id>? AND sent.type='author.submitted'
+        AND json_extract(sent.data,'$.head')=? AND json_extract(sent.data,'$.pushed')=1
+        AND observed.type='revision.changed' AND json_extract(observed.data,'$.revision.head')=? LIMIT 1`,
+      )
+      .get(task.id, receipt.id, saved, saved);
+    if (!confirmed) return;
+    const ref = prRef(task),
+      provider = this.provider(ref);
+    if ((await provider.targetAdvanced?.(ref, saved, pr.head)) !== true) return;
+    const fresh = await provider.getPR(ref);
+    if (!sameOpenTarget(pr, fresh) || !sameRevision(pr, fresh)) return fresh;
+    this.store.transaction(() => {
+      delete task.pendingAuthorHead;
+      this.store.saveTask(task);
+      this.store.event(task.id, 'author.confirmed_fix_included', {
+        saved,
+        head: pr.head,
+        receipt: Number(receipt.id),
+      });
+    });
+    return fresh;
+  }
   async fixCanContinueOnAdvancedBase(task: Task, pr: PullRequest, resumeConflict = false) {
     const pinned = task.revision;
     if (
@@ -2747,13 +2817,14 @@ export class Engine {
           !hasReleasedReview(task) ||
           !task.review ||
           task.snapshot?.status !== 'published' ||
-          !sameRevision(task.review.revision, task.revision) ||
-          (task.pendingAuthorHead && task.pendingAuthorHead !== task.revision?.head)
+          !sameRevision(task.review.revision, task.revision)
         )
           return;
         const ref = prRef(task),
           provider = this.provider(ref);
         const pr = await provider.getPR(ref);
+        await this.retireIncludedFix(task, pr);
+        if (task.pendingAuthorHead && task.pendingAuthorHead !== task.revision?.head) return;
         const same =
           sameRevision(pr, task.revision) && sameOpenTarget(task.pr, pr) && pr.draft === false;
         if (!(restarted && same) && !(await this.fixCanContinueOnAdvancedBase(task, pr))) return;
@@ -2885,6 +2956,7 @@ export class Engine {
     const provider = this.provider(prRef(task)),
       pr = await provider.getPR(prRef(task));
     task = this.store.getTask(id);
+    await this.retireIncludedFix(task, pr);
     if (
       task.pendingFix ||
       (task.state === 'awaiting_push' &&
@@ -4412,7 +4484,14 @@ export class Engine {
   }
   async action(
     id: string,
-    action: 'pause' | 'resume' | 'approve-plan' | 'waive-checks' | 'reopen' | 'verify-merge',
+    action:
+      | 'pause'
+      | 'resume'
+      | 'resume-review-limit'
+      | 'approve-plan'
+      | 'waive-checks'
+      | 'reopen'
+      | 'verify-merge',
     reason = '',
     expected?: ExpectedTask,
   ) {
@@ -4424,6 +4503,22 @@ export class Engine {
           throw new AppError('session_deleting', 'This session is being deleted');
       }
       assertTaskVersion(task, expected);
+      if (action === 'resume-review-limit') {
+        if (
+          !expected ||
+          !task.groupId ||
+          this.store.getGroup(task.groupId).daddyState !== 'active' ||
+          task.state !== 'paused' ||
+          task.reason !== reviewLimitReason ||
+          task.resumeState !== 'queued' ||
+          (task.reviewRoundLimit !== undefined && task.round >= task.reviewRoundLimit)
+        )
+          throw new AppError(
+            'review_limit_held',
+            'Resume requires an active session and a task whose review budget was increased.',
+          );
+        action = 'resume';
+      }
       if (action === 'verify-merge') {
         this.assertMergeVerificationIdle(task);
         const provider = this.provider(prRef(task));

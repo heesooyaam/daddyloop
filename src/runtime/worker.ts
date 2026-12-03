@@ -576,6 +576,23 @@ export class Worker {
         isTicket(task) || (job.kind === 'review' && task.reviewAdmission)
           ? undefined
           : await this.engine.provider(prRef(task)).getPR(prRef(task));
+      if (
+        startingPR &&
+        task.pendingAuthorHead &&
+        task.pendingAuthorHead !== startingPR.head &&
+        !task.pendingFix
+      ) {
+        task = await this.engine.lock(task.id, async () => {
+          const latest = store.getTask(job.taskId);
+          if (latest.generation === job.generation && latest.state !== 'paused')
+            await this.engine.retireIncludedFix(latest, startingPR);
+          return latest;
+        });
+        if (task.generation !== job.generation || task.state === 'paused') {
+          job.status = 'cancelled';
+          return;
+        }
+      }
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
       if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
         job.status = 'cancelled';

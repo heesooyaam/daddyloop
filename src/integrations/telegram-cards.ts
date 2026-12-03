@@ -68,6 +68,13 @@ export function notificationsCard(
   ).map(([key, label, value]) => [
     { text: `${mode === key ? '✓ ' : ''}${label}`, callback_data: `notifications:${value}` },
   ]);
+  buttons.push([
+    {
+      text: prefs.mentionOwner === false ? 'Enable personal mentions' : 'Disable personal mentions',
+      callback_data:
+        prefs.mentionOwner === false ? 'notifications:mentions-on' : 'notifications:mentions-off',
+    },
+  ]);
   buttons.push([{ text: 'Back', callback_data: 'dad:settings' }]);
   return card(text, buttons);
 }

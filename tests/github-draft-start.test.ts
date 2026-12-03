@@ -427,6 +427,73 @@ it.each(['on discovery', 'after parking'] as const)(
   },
 );
 
+it.each([
+  ['before binding', 'confirmed'],
+  ['before binding', 'unconfirmed'],
+  ['before launch', 'confirmed'],
+  ['before launch', 'unconfirmed'],
+  ['before launch', 'retargeted during confirmation'],
+] as const)(
+  'preserves the recovered review while reconciling a saved fix %s (%s)',
+  async (timing, receipt) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      if (timing === 'before launch') await f.engine.review(f.task.id);
+
+      const task = f.store.getTask(f.task.id);
+      const saved = '9'.repeat(40);
+      const author = f.store.enqueue(task, 'author', 'fix', 'Earlier correction');
+      f.store.saveJob({ ...author, status: 'completed' });
+      f.store.event(
+        task.id,
+        'author.fixes_saved',
+        {
+          revision: { ...task.revision, head: '8'.repeat(40) },
+          head: saved,
+          branch: f.remote.branch,
+          targetBranch: f.remote.targetBranch,
+        },
+        author.id,
+      );
+      f.store.event(task.id, 'author.submitted', { head: saved, pushed: true });
+      if (receipt !== 'unconfirmed')
+        f.store.event(task.id, 'revision.changed', { revision: { ...task.revision, head: saved } });
+      f.store.saveTask({ ...task, pendingAuthorHead: saved });
+      f.restart();
+      if (receipt === 'retargeted during confirmation')
+        vi.mocked(f.github.targetAdvanced).mockImplementationOnce(async () => {
+          f.remote.targetBranch = 'release';
+          return true;
+        });
+
+      const { worker, run } = reviewer(f);
+      try {
+        await worker.tick();
+        if (receipt === 'retargeted during confirmation') {
+          await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('needs_input'));
+          expect(run).not.toHaveBeenCalled();
+        } else {
+          await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+          expect(run.mock.calls[0][0].task).toMatchObject({ round: 1, review: { id: '123' } });
+        }
+        const current = f.store.getTask(task.id);
+        expect(current.pendingAuthorHead).toBe(receipt === 'confirmed' ? undefined : saved);
+        expect(
+          f.store.events(task.id).filter((event) => event.type === 'author.confirmed_fix_included'),
+        ).toHaveLength(receipt === 'confirmed' ? 1 : 0);
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it.each(['passing', 'pending', 'missing', 'failing'] as const)(
   'reserves the final review round only when CI admits the successor (%s)',
   async (checks) => {
