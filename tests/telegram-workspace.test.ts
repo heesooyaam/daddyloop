@@ -1246,7 +1246,7 @@ it('binds the current turn to the quoted Telegram parent even after an unrelated
   }
 });
 
-it('mentions the owner once for a task review budget stop, with its round and PR, including on replay', async () => {
+it('delivers the review budget stop once without an owner tag, including on replay', async () => {
   const f = daddyFixture(true);
   const send = vi.fn(async (_to: any, _card: any, _unused: unknown, _options: any) => ({
     message_id: 30,
@@ -1260,6 +1260,8 @@ it('mentions the owner once for a task review budget stop, with its round and PR
     send.mock.calls.filter(([, card]) =>
       card.entities?.some((e: { url?: string }) => e.url === 'tg://user?id=7'),
     );
+  const notices = () =>
+    send.mock.calls.filter(([, card]) => card.text?.includes('Достигнут лимит раундов ревью'));
   try {
     f.store.setSetting('telegram.pairing', { userId: 7, chatId: 7, ownerLabel: 'Owner' });
     f.store.setSetting('telegram.group', { chatId: -10042, title: 'Work', ownerId: 7 });
@@ -1288,8 +1290,9 @@ it('mentions the owner once for a task review budget stop, with its round and PR
     try {
       restored.replay();
       restored.remindOwners();
-      await vi.waitFor(() => expect(mentions()).toHaveLength(1));
-      const [destination, card, , opts] = mentions()[0];
+      await vi.waitFor(() => expect(notices()).toHaveLength(1));
+      expect(mentions()).toHaveLength(0);
+      const [destination, card, , opts] = notices()[0];
       expect(destination).toMatchObject({ chatId: -10042, threadId: 31 });
       expect(card.text).toContain('Достигнут лимит раундов ревью');
       expect(card.text).toContain('16');
@@ -1304,7 +1307,8 @@ it('mentions the owner once for a task review budget stop, with its round and PR
     } finally {
       await restored.stop();
     }
-    expect(mentions()).toHaveLength(1);
+    expect(mentions()).toHaveLength(0);
+    expect(notices()).toHaveLength(1);
   } finally {
     await bot.stop();
     await f.close();

@@ -4,7 +4,11 @@ import type { DaddyApi as Api } from '../client/daddy.js';
 export function NotificationsForm({ api }: { api: Api }) {
   const { t: tr } = useLocale();
 
-  const [value, setValue] = useState<{ enabled: boolean; mode: 'attention' | 'all' }>(),
+  const [value, setValue] = useState<{
+      enabled: boolean;
+      mode: 'attention' | 'all';
+      mentionOwner?: boolean;
+    }>(),
     [paired, setPaired] = useState(false),
     [message, setMessage] = useState('');
   useEffect(() => {
@@ -27,6 +31,14 @@ export function NotificationsForm({ api }: { api: Api }) {
               onChange={(event) => setValue({ ...value, enabled: event.target.checked })}
             />
             <span>{tr('Enable Telegram notifications')}</span>
+          </label>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={value.mentionOwner !== false}
+              onChange={(event) => setValue({ ...value, mentionOwner: event.target.checked })}
+            />
+            <span>{tr('Mention me when a decision needs my reply')}</span>
           </label>
           <label>
             {tr(' Notify me ')}
