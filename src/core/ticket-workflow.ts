@@ -28,7 +28,9 @@ import { taskReference } from './task-activity.js';
 // Links in acceptance criteria can refer to parent issues or unrelated examples.
 function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'provider' | 'repo'>) {
   if (workspace.provider !== 'github') return;
-  const declared = text.match(/^(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)\s*$/im);
+  const declared = text.match(
+    /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)\s*$/im,
+  );
   const url = declared?.[1] ?? text.trim().match(/^['"]?(https:\/\/[^\s'"]+)['"]?$/)?.[1];
   if (!url) return;
   try {

@@ -729,7 +729,18 @@ it.each([
   },
 );
 
-it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
+it.each([
+  'private',
+  'topic',
+  'private changed generations',
+  'topic changed generations',
+  'superseded by queue',
+  'superseded by task',
+  'superseded before upgrade',
+  'superseded after both legacy messages',
+  'rename after attach',
+  'pause after attach',
+])(
   'restores an interrupted invitation or holds its original request after replacement: %s',
   async (scenario) => {
     const f = daddyFixture(true);
@@ -741,10 +752,10 @@ it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
       updates: new UpdateMonitor(f.store, { agents: [] }),
     });
     try {
-      const session = f.daddy.create({ workspaceId: f.workspace.id });
-      const attached = f.daddy.create({ workspaceId: f.workspace.id });
+      const session = f.daddy.create({ workspaceId: f.workspace.id, title: 'Original session' });
+      const attached = f.daddy.create({ workspaceId: f.workspace.id, title: 'Attached session' });
       f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
-      const privateChat = scenario === 'private';
+      const privateChat = scenario.startsWith('private');
       const superseded = scenario.startsWith('superseded');
       if (!privateChat) {
         f.store.setSetting('telegram.group', { chatId: -10042, title: 'Work', ownerId: 7 });
@@ -766,8 +777,16 @@ it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
           });
         return value;
       };
-      const request = make(37, '/task --no-plan -- First request');
-      if (superseded) await bot.handle(request);
+      const changing = scenario.endsWith('after attach');
+      const request = make(
+        37,
+        scenario.startsWith('rename')
+          ? '/rename From old message'
+          : scenario.startsWith('pause')
+            ? '/pause'
+            : '/task --no-plan -- First request',
+      );
+      if (superseded || changing) await bot.handle(request);
       else {
         const key = privateChat ? '7:7:0' : '7:-10042:20';
         f.store.setSetting('telegram.newSession:' + key + ':command', {
@@ -775,9 +794,15 @@ it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
           invitation: 'interrupted',
           bot: 'fixture_bot',
           expiresAt: Date.now() + 600_000,
-          generations: { [session.id]: session.generation },
+          generations: { [session.id]: session.generation, [attached.id]: attached.generation },
         });
         expect(sent).toHaveLength(0);
+        if (scenario.endsWith('changed generations')) {
+          for (const candidate of [session, attached]) {
+            await f.daddy.pause(candidate.id);
+            await f.daddy.resume(candidate.id);
+          }
+        }
         await bot.handle(request);
       }
       const choices = () =>
@@ -787,12 +812,24 @@ it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
         );
       expect(choices()).toHaveLength(1);
       expect(f.store.tasks()).toHaveLength(0);
-      if (superseded) {
-        await bot.handle(make(38, scenario.endsWith('queue') ? '/queue' : '/task Second request'));
-        expect(choices()).toHaveLength(2);
+      if (superseded || changing) {
+        if (superseded) {
+          if (scenario.endsWith('upgrade'))
+            f.store.db
+              .prepare("DELETE FROM settings WHERE key GLOB 'telegram.sessionChoice:*'")
+              .run();
+          await bot.handle(make(38, scenario.endsWith('task') ? '/task Second request' : '/queue'));
+          expect(choices()).toHaveLength(2);
+          if (scenario.endsWith('legacy messages'))
+            f.store.db
+              .prepare("DELETE FROM settings WHERE key GLOB 'telegram.sessionChoice:*'")
+              .run();
+        }
         await bot.handle(make(39, '/attach ' + attached.id));
         await bot.handle({ ...request, update_id: 40 });
         expect(f.store.tasks()).toHaveLength(0);
+        expect(f.daddy.group(attached.id).title).toBe(attached.title);
+        expect(f.daddy.group(attached.id).daddyState).toBe('active');
         return;
       }
       await bot.handle({ ...request, update_id: 40 });
@@ -800,6 +837,10 @@ it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
       const keyboard = choices()[0]!.body.reply_markup as {
         inline_keyboard: { callback_data: string }[][];
       };
+      expect(keyboard.inline_keyboard).toHaveLength(2);
+      const selectedButton = keyboard.inline_keyboard
+        .flat()
+        .find((button) => 'text' in button && button.text === session.title);
       await bot.handle({
         update_id: 41,
         callback_query: {
@@ -809,7 +850,7 @@ it.each(['private', 'topic', 'superseded by queue', 'superseded by task'])(
             chat: request.message!.chat,
             message_thread_id: request.message!.message_thread_id,
           },
-          data: keyboard.inline_keyboard[0]![0]!.callback_data,
+          data: selectedButton!.callback_data,
         },
       });
       expect(f.store.tasks().map(({ groupId, requirements }) => [groupId, requirements])).toEqual([

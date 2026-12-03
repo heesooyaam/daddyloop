@@ -623,13 +623,11 @@ export class Engine {
   private async holdReviewForChecks(task: Task, pr: PullRequest) {
     task.pr = pr;
     if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
-    if (
-      !(task.reviewLimitResume && task.review) &&
-      pr.checks === 'failing' &&
-      !sameRevision(task.ciRepairRevision, pr)
-    ) {
+    if (pr.checks === 'failing' && !sameRevision(task.ciRepairRevision, pr)) {
       // Release recorded findings through the normal publication path before changing their head.
-      if (task.review && task.ref.provider === 'github') {
+      // A confirmed round may already have a native draft. CI work can use the
+      // pinned commit without touching that draft or releasing its contents.
+      if (task.review && task.ref.provider === 'github' && !task.reviewLimitResume) {
         const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
         const reviewer = this.store
           .jobs(task.id)

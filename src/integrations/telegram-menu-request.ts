@@ -96,7 +96,7 @@ export function menuDelivery(
     current.api !== api ||
     current.chatId !== dest.chatId ||
     current.threadId !== dest.threadId ||
-    options?.key ||
+    (options?.key && !options.requestedMenu) ||
     options?.notificationId ||
     options?.operation ||
     options?.reminder
@@ -106,6 +106,6 @@ export function menuDelivery(
     ...options,
     requestedMenu: true,
     menuTopicGroupId: current.groupId,
-    key: `${current.key}:${current.part++}`,
+    key: options?.key ?? `${current.key}:${current.part++}`,
   };
 }

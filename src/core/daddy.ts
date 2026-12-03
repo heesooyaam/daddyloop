@@ -2233,12 +2233,13 @@ export class Daddy {
           await this.engine.chat(task.id, 'author', options.instruction!, actionId);
         } else if (name === 'pause_task' && task.state !== 'paused')
           await this.engine.action(task.id, 'pause', options.reason);
-        else if (name === 'resume_task' && ['paused', 'needs_input'].includes(task.state)) {
-          if (task.reason === reviewLimitReason && options.reviewLimit)
+        else if (name === 'resume_task') {
+          if (options.reviewLimit)
             await this.resumeAfterReviewLimit(group.id, task.id, options.reviewLimit, () =>
               this.active(job, signal),
             );
-          else await this.engine.action(task.id, 'resume');
+          else if (['paused', 'needs_input'].includes(task.state))
+            await this.engine.action(task.id, 'resume');
         } else if (name === 'submit_task') {
           await this.tickets.submit(task.id);
         } else if (name === 'retry_review') {

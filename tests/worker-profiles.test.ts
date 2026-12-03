@@ -1639,6 +1639,7 @@ it.each(['http', 'private', 'topic'] as const)(
       for (const [description, saveBrief] of [
         [issue.source.url, false],
         [task.requirements, false],
+        ['  ' + task.requirements, false],
         [task.requirements.replace('\n', '\r\n'), false],
         ['Тикет GitHub —\n' + issue.source.url + '/\n' + example, false],
         [task.requirements.replace('\n', '\r\n'), true],
@@ -1700,10 +1701,32 @@ it.each(['http', 'private', 'topic'] as const)(
   },
 );
 
+it.each([false, true].flatMap((topic) => [' ', '  '].map((separator) => ({ topic, separator }))))(
+  'sets the worker profile from an argument separator $separator in topic=$topic',
+  async ({ topic, separator }) => {
+    const f = daddyFixture();
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const controls = confirmWorker(f, group.id, 'en', topic);
+    try {
+      await controls.send('/worker' + separator + '1 gpt-6-astra high');
+      expect(f.daddy.board(group.id).workers.slots[0]?.profile).toMatchObject({
+        model: 'gpt-6-astra',
+        effort: 'high',
+      });
+    } finally {
+      await controls.close();
+      await f.close();
+    }
+  },
+);
+
 it.each(
   ['http', 'http-task-action', 'telegram', 'coordinator'].flatMap((route) =>
     (route === 'coordinator'
-      ? [{ when: 'after confirmation', field: 'head' }]
+      ? [
+          { when: 'after confirmation', field: 'head' },
+          { when: 'owner paused again', field: 'head' },
+        ]
       : [
           { when: 'before confirmation', field: 'head' },
           { when: 'before confirmation', field: 'base' },
@@ -1719,6 +1742,9 @@ it.each(
           { when: 'moved draft', field: 'gitlab' },
           { when: 'late CI', field: 'pending' },
           { when: 'late CI', field: 'failing' },
+          { when: 'late CI', field: 'failing-gitlab' },
+          { when: 'early CI', field: 'failing' },
+          { when: 'early CI', field: 'failing-gitlab' },
           { when: 'late revision', field: 'github-empty' },
           { when: 'late revision', field: 'github-comment' },
           { when: 'late revision', field: 'gitlab' },
@@ -1739,7 +1765,7 @@ it.each(
         repoPath: f.dir,
         ref: {
           kind: 'pull_request',
-          provider: field === 'gitlab' ? 'gitlab' : 'github',
+          provider: field.endsWith('gitlab') ? 'gitlab' : 'github',
           host: 'fixture.local',
           repo: 'test/repo',
           number: 42,
@@ -1776,6 +1802,21 @@ it.each(
                 task: { reviewLimit: typeof shown };
               };
               expect(result.task.reviewLimit).toEqual(shown);
+              if (when === 'owner paused again') {
+                expect((await controls.post(path + '/resume', shown)).statusCode).toBe(200);
+                await f.engine.action(task.id, 'pause', 'Owner kept this paused');
+                await expect(
+                  input.onTool(
+                    'resume_task',
+                    {
+                      taskId: task.id,
+                      reviewLimit: result.task.reviewLimit,
+                    },
+                    'old-confirmation',
+                  ),
+                ).rejects.toMatchObject({ code: 'stale_task' });
+                return { status: 'completed', summary: 'Pause retained', checkedHead: '' };
+              }
               await input.onTool(
                 'resume_task',
                 {
@@ -1788,7 +1829,11 @@ it.each(
             });
             f.daddy.chat(group.id, 'Resume one round on the shown revision');
             f.daddy.tick();
-            await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('queued'));
+            await vi.waitFor(() => {
+              if (when === 'owner paused again')
+                expect(f.store.daddyJobs(group.id).at(-1)?.status).toBe('completed');
+              else expect(f.store.getTask(task.id).state).toBe('queued');
+            });
           };
         if (route === 'http') return () => controls.post(path + '/resume', shown);
         if (route === 'http-task-action')
@@ -1847,10 +1892,20 @@ it.each(
         );
       }
       const movedBefore = ['before confirmation', 'moved draft'].includes(when);
-      const late = when === 'late CI' || when === 'late revision';
+      const ciPark = when === 'early CI' || when === 'late CI';
+      const late = ciPark || when === 'late revision';
       const unchanged = when === 'unchanged' || when === 'draft';
       if (movedBefore) f.store.setSetting('demo-pr:42', advanced);
       const response = await confirm();
+      if (when === 'owner paused again') {
+        expect(f.store.getTask(task.id)).toMatchObject({
+          state: 'paused',
+          round: 15,
+          reason: 'Owner kept this paused',
+        });
+        expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        return;
+      }
       if (movedBefore) {
         if (response) expect(response.statusCode).toBe(409);
       } else {
@@ -1905,7 +1960,7 @@ it.each(
         const discard = vi.fn(async () =>
           f.store.setSetting(reviewKey, { ...snapshot, status: 'missing' }),
         );
-        const edited = field.startsWith('github-');
+        const edited = ciPark || field.startsWith('github-');
         if (field === 'github-empty') {
           const get = native.getReview.bind(native);
           vi.spyOn(native, 'getReview').mockImplementation(async (ref, review) => {
@@ -1918,28 +1973,53 @@ it.each(
         vi.spyOn(f.engine, 'provider').mockReturnValue(
           Object.assign(native, { discardSupersededDraft: discard }),
         );
-        prepareWorkspace.mockImplementationOnce(async () => {
+        const changeProvider = () => {
           f.store.setSetting(
             'demo-pr:42',
-            when === 'late CI'
-              ? { ...original, checks: field }
+            ciPark
+              ? { ...original, checks: field === 'pending' ? 'pending' : 'failing' }
               : { ...original, head: 'c'.repeat(40) },
           );
-          if (field === 'github-comment')
+          if (ciPark || field === 'github-comment')
             f.store.setSetting(reviewKey, { ...snapshot, comments: [ownerComment] });
-          return f.dir;
-        });
+        };
+        if (when === 'early CI') changeProvider();
+        else
+          prepareWorkspace.mockImplementationOnce(async () => {
+            changeProvider();
+            return f.dir;
+          });
         await f.worker.tick();
         await vi.waitFor(() =>
           expect(f.store.getTask(task.id).state).toBe(
-            when === 'late CI' ? 'awaiting_review_checks' : 'needs_input',
+            ciPark ? 'awaiting_review_checks' : 'needs_input',
           ),
         );
         expect(f.agentRuntime.run).not.toHaveBeenCalled();
         expect(discard).not.toHaveBeenCalled();
         expect(f.store.getTask(task.id).review?.id).toBe(handle.id);
         expect((await native.getReview(prRef(task), handle)).comments).toHaveLength(edited ? 1 : 0);
-        if (when === 'late CI') {
+        if (ciPark) {
+          await f.engine.review(task.id);
+          if (field !== 'pending') {
+            expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', role: 'author' }]);
+            const fix = f.store.claim()!;
+            await f.engine.completeJob(fix, {
+              status: 'completed',
+              checkedHead: original.head,
+              summary: 'Investigated CI',
+            });
+            f.store.saveJob({ ...fix, status: 'completed' });
+          }
+          await f.engine.review(task.id);
+          await f.engine.review(task.id);
+          expect(f.store.getTask(task.id)).toMatchObject({ state: 'awaiting_review_checks' });
+          expect(f.store.activeJobs(task.id)).toHaveLength(0);
+          expect(f.store.jobs(task.id).filter((job) => job.kind === 'fix')).toHaveLength(
+            field === 'pending' ? 0 : 1,
+          );
+          expect(f.store.getTask(task.id).review?.id).toBe(handle.id);
+          expect(discard).not.toHaveBeenCalled();
           f.store.setSetting('demo-pr:42', original);
           await f.engine.review(task.id);
         } else {
@@ -1966,7 +2046,7 @@ it.each(
       expect(consumed.task.round).toBe(16);
       expect(consumed.task.revision).toMatchObject({
         head:
-          unchanged || when === 'late CI'
+          unchanged || ciPark
             ? original.head
             : when === 'late revision'
               ? 'c'.repeat(40)

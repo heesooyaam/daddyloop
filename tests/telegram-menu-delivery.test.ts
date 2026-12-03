@@ -18,9 +18,11 @@ function gate() {
 }
 const text = (v: string) => new TelegramText().add(v);
 
-it.each(['topic', 'private'] as const)(
-  'delivers /queue and the status button in a %s while an earlier agent send is in flight',
-  async (kind) => {
+it.each(
+  ['topic', 'private'].flatMap((kind) => [true, false].map((selected) => ({ kind, selected }))),
+)(
+  'delivers /queue in $kind while an earlier agent send is in flight, selected=$selected',
+  async ({ kind, selected }) => {
     const f = daddyFixture(true),
       started = gate(),
       release = gate(),
@@ -79,31 +81,35 @@ it.each(['topic', 'private'] as const)(
     });
     f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
     f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
-    f.store.setSetting('telegram.currentDaddy', group.id);
-    f.store.db.prepare('INSERT INTO telegram_topics VALUES(?,?,?)').run(
-      '7:-10042:' + group.id,
-      group.id,
-      JSON.stringify({
-        chatId: -10042,
-        threadId: 17,
-        ownerId: 7,
-        groupId: group.id,
-        title: group.title,
-      }),
-    );
+    if (selected) f.store.setSetting('telegram.currentDaddy', group.id);
+    if (selected)
+      f.store.db.prepare('INSERT INTO telegram_topics VALUES(?,?,?)').run(
+        '7:-10042:' + group.id,
+        group.id,
+        JSON.stringify({
+          chatId: -10042,
+          threadId: 17,
+          ownerId: 7,
+          groupId: group.id,
+          title: group.title,
+        }),
+      );
     const before = f.store.jobs().length + f.store.daddyJobs().length;
     const first = api.delivery!.send(dest, text('Agent A'), { key: 'first', groupId: group.id });
     try {
       await started.promise;
       await api.delivery!.send(dest, text('Agent B'), { key: 'second', groupId: group.id });
       const command = msg(2, kind === 'topic' ? '/QUEUE@fixture_bot' : '/queue');
-      await bot.handle(command);
-      await bot.handle(cb);
+      const response = bot.handle(command);
+      const expectedMenus = selected ? 2 : 1;
+      await vi.waitFor(() => expect(confirmed).toHaveLength(1));
+      await response;
+      if (selected) await bot.handle(cb);
       await vi.waitFor(() =>
-        expect(outgoingMenus().map((x) => x.status)).toEqual(['sent', 'sent']),
+        expect(outgoingMenus().map((x) => x.status)).toEqual(Array(expectedMenus).fill('sent')),
       );
-      expect(confirmed).toHaveLength(2);
-      expect(confirmed[0]).toContain('Task queue');
+      expect(confirmed).toHaveLength(expectedMenus);
+      expect(confirmed[0]).toContain(selected ? 'Task queue' : 'Choose a session');
       expect(
         outgoingMenus().every(
           (x) => x.firstAttemptAt >= x.createdAt && x.sentAt >= x.firstAttemptAt,
@@ -113,10 +119,10 @@ it.each(['topic', 'private'] as const)(
       // An accepted menu survives a lost incoming receipt. The same native input has one delivery.
       f.store.db.prepare('DELETE FROM bot_receipts WHERE id IN (2,3)').run();
       await bot.handle(command);
-      await bot.handle(cb);
-      expect(outgoingMenus()).toHaveLength(2);
+      if (selected) await bot.handle(cb);
+      expect(outgoingMenus()).toHaveLength(expectedMenus);
       await bot.handle(msg(4, '/queue@other_bot'));
-      expect(confirmed).toHaveLength(2);
+      expect(confirmed).toHaveLength(expectedMenus);
       release.open();
       await first;
       await api.delivery!.flush();
