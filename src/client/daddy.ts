@@ -276,7 +276,11 @@ export class DaddyClient {
     title?: string,
     repository?: RepositorySelection,
     instructions?: SessionInstructions,
-    options: { onCreated?: () => void; selectOnSuccess?: () => boolean } = {},
+    options: {
+      onCreated?: () => void;
+      selectOnSuccess?: () => boolean;
+      onSelected?: (sessionId: string) => void;
+    } = {},
   ) {
     if (this.value.busy) return;
     const input = {
@@ -301,7 +305,11 @@ export class DaddyClient {
       this.refreshGeneration++;
       this.refreshPending = undefined;
       options.onCreated?.();
-      if (options.selectOnSuccess?.() ?? true) await this.select(board.group.id, true);
+      if (options.selectOnSuccess?.() ?? true) {
+        const selected = this.select(board.group.id, true);
+        options.onSelected?.(board.group.id);
+        await selected;
+      }
       await this.refresh();
       return board.group.id;
     } catch (error) {
