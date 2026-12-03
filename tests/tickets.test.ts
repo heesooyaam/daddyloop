@@ -1,7 +1,7 @@
 import { AppError } from '../src/core/types.js';
 import { it, expect, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   TicketReader,
@@ -13,6 +13,12 @@ import { Engine } from '../src/core/engine.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { Workspaces, git } from '../src/runtime/workspaces.js';
 import { TicketWorkflow } from '../src/core/ticket-workflow.js';
+import { codexInputLimit } from '../src/runtime/agent.js';
+import { buildContext } from '../src/runtime/context.js';
+import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
+import { ClaudeRuntime } from '../src/modules/agents/claude/runtime.js';
+import type { ClaudeQuery } from '../src/modules/agents/claude/connection.js';
+import { AgentRegistry } from '../src/modules/agents/registry.js';
 import { ticketInput } from './planning-fixture.js';
 const response = (value: unknown) => new Response(JSON.stringify(value));
 it('canonicalizes ticket links and rejects unsafe or invalid addresses', () => {
@@ -267,16 +273,47 @@ it('looks up an uncertain GitHub create on the retry queue without sending a sec
     store.close();
   }
 });
-it('runs ticket discussion, isolated implementation, PR creation and automatic review to completion', async () => {
+it.each([
+  'first review',
+  'after restart',
+  'paused and resumed',
+  'restart after claiming review',
+  'advanced base',
+  'draft 503 with stable base',
+  'draft 503 with advanced base',
+  'draft 503 with advanced head',
+  'Codex rejects turn',
+  'Codex confirms turn',
+  'Codex confirms turn before journal failure',
+  'Codex retries after compaction',
+  'Claude confirms turn',
+  'Claude confirms turn before journal failure',
+  'reopened clean review',
+  'published correction',
+  'advanced head',
+  'ambiguous history',
+  'interrupted link',
+  'lost link event',
+])('passes the submitted worker report through the ticket cycle (%s)', async (scenario) => {
   const { Worker } = await import('../src/runtime/worker.js');
-  const { healthy } = await import('./planning-fixture.js');
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-ticket-cycle-')),
-    store = new Store(':memory:');
-  const provider = new DemoProvider(store),
-    engine = new Engine(store, () => provider),
-    ws = new Workspaces(join(dir, 'state'));
+  const { healthy, catalogue } = await import('./planning-fixture.js');
+  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-ticket-cycle-'));
+  const database = join(dir, 'state.sqlite');
+  let store = new Store(database);
+  let provider = new DemoProvider(store);
+  let engine = new Engine(store, () => provider);
+  const ws = new Workspaces(join(dir, 'state'));
+  const report = 'Implementation verified by running the fixture. ' + 'x\n'.repeat(1250);
+  const claude = scenario.startsWith('Claude ');
+  const turnBoundary = claude || scenario.startsWith('Codex ');
+  const rejectedTurn = scenario === 'Codex rejects turn';
+  const compaction = scenario === 'Codex retries after compaction';
+  const journalFailure = scenario.endsWith('journal failure');
   let worker: InstanceType<typeof Worker> | undefined;
   try {
+    // Keep the submitted commit identical in the two restart controls.
+    vi.stubEnv('GIT_AUTHOR_DATE', '2026-01-01T00:00:00Z');
+    vi.stubEnv('GIT_COMMITTER_DATE', '2026-01-01T00:00:00Z');
     const repo = join(dir, 'source');
     mkdirSync(repo);
     await git(['init'], repo);
@@ -292,18 +329,23 @@ it('runs ticket discussion, isolated implementation, PR creation and automatic r
       input = ticketInput();
     const task = await engine.createTicket({
       ...input,
+      agents: claude ? { ...input.agents, daddy: { engine: 'claude' } } : input.agents,
       ...(await ws.describeTicket(repo, input.ref)),
     });
     const native = await provider.getPR({ ...input.ref, kind: undefined });
-    vi.spyOn(provider, 'getPR').mockImplementation(async () => ({
-      ...native,
-      branch: task.ticketRepository!.branch,
-      targetBranch: task.ticketRepository!.baseBranch,
-      head: store.getTask(task.id).pendingAuthorHead ?? base,
-      base,
-      start: base,
-      checks: 'passing',
-    }));
+    let remoteHead = base;
+    let remoteBase = base;
+    const mockPR = () =>
+      vi.spyOn(provider, 'getPR').mockImplementation(async () => ({
+        ...native,
+        branch: task.ticketRepository!.branch,
+        targetBranch: task.ticketRepository!.baseBranch,
+        head: remoteHead,
+        base: remoteBase,
+        start: base,
+        checks: 'passing',
+      }));
+    const getPR = mockPR();
     vi.spyOn(ws, 'pushTicket').mockResolvedValue(undefined);
     const reader = new TicketReader(
       async (_url, options) =>
@@ -316,52 +358,367 @@ it('runs ticket discussion, isolated implementation, PR creation and automatic r
       () => 'fixture',
     );
     const workflow = new TicketWorkflow(engine, ws, reader);
+    let crowdedPrompt: string | undefined;
+    let reviewCalls = 0;
+    const codexTrace = join(dir, 'codex-turns.jsonl');
+    const sdkPrompts: string[] = [];
+    const fixReport = 'Verified the fix against the published finding';
+    const modelReview = async (input: import('../src/runtime/agent.js').AgentInput) => {
+      const connect: ClaudeQuery = ({ prompt }) => {
+        sdkPrompts.push(String(prompt));
+        const messages = (async function* () {
+          yield {
+            type: 'result',
+            subtype: 'success',
+            session_id: 'fixture-review',
+            is_error: false,
+            structured_output: {
+              status: 'completed',
+              summary: 'Reviewed',
+              checkedHead: remoteHead,
+              question: null,
+              verifiedCommentIds: [],
+              disputedCommentIds: [],
+            },
+            modelUsage: {},
+          };
+        })();
+        return Object.assign(messages, { close() {} }) as unknown as ReturnType<ClaudeQuery>;
+      };
+      const adapter = claude
+        ? new ClaudeRuntime({ connect })
+        : new CodexRuntime({
+            executable: process.execPath,
+            args: [
+              resolve('tests/fixtures/fake-codex.mjs'),
+              rejectedTurn && reviewCalls === 1
+                ? 'reject-turn'
+                : compaction
+                  ? 'review-compact'
+                  : 'review-turn',
+              codexTrace,
+              remoteHead,
+            ],
+            timeoutMs: 5000,
+          });
+      const engine = claude ? 'claude' : 'codex';
+      const result = await new AgentRegistry([
+        { id: engine, name: engine, catalogue, runtime: adapter },
+      ]).run(input);
+      if (reviewCalls === 1 && !compaction) return { ...result, status: 'incomplete' as const };
+      await input.onTool('set_summary', { body: 'Reviewed the fixture on retry' });
+      return result;
+    };
     const runtime = {
       run: vi.fn(async (input: import('../src/runtime/agent.js').AgentInput) => {
-        input.onSession(`${input.job.role}-${task.id}`);
+        if (input.job.kind === 'review' && turnBoundary) {
+          reviewCalls++;
+          return modelReview(input);
+        }
+        if (input.job.kind === 'review' && scenario === 'first review') {
+          // Leave enough room for the review once the report is dropped.
+          const instruction =
+            'Keep this instruction. ' + 'b'.repeat(codexInputLimit - input.prompt.length + 1024);
+          crowdedPrompt = buildContext(store, input.task, input.job, [instruction]);
+          expect(crowdedPrompt.endsWith(instruction)).toBe(true);
+        }
+        input.onSession(`${input.job.role}-${task.id}`, 'fixture-turn');
         if (input.job.kind === 'implement')
           writeFileSync(join(input.cwd, 'code.txt'), 'implemented\n');
-        if (input.job.kind === 'review')
+        if (input.job.kind === 'fix') writeFileSync(join(input.cwd, 'code.txt'), 'corrected\n');
+        if (input.job.kind === 'review') {
+          reviewCalls++;
+          if (reviewCalls === 1 && scenario === 'published correction')
+            await input.onTool('add_comment', { key: 'fixture', body: 'Correct the fixture' });
           await input.onTool('set_summary', {
-            body: 'Inspected the complete diff and checked the fixture. No findings.',
+            body: 'Inspected the complete diff and checked the fixture.',
           });
+        }
         return {
           status: 'completed' as const,
-          summary: 'Completed current work',
+          summary:
+            input.job.kind === 'implement'
+              ? report
+              : input.job.kind === 'fix'
+                ? fixReport
+                : 'Completed current work',
           checkedHead: input.task.revision!.head,
+          verifiedCommentIds: input.task.feedback?.comments.map((comment) => comment.id),
         };
       }),
     };
     worker = new Worker(engine, ws, runtime, runtime, healthy, 0);
-    worker.autoSubmit = (id) => workflow.submit(id);
     const turn = async () => {
       await worker!.tick();
       await vi.waitFor(() =>
         expect(store.jobs().some((job) => job.status === 'running')).toBe(false),
       );
     };
+    const restart = async () => {
+      await worker!.stop();
+      store.close();
+      store = new Store(database);
+      provider = new DemoProvider(store);
+      engine = new Engine(store, () => provider);
+      mockPR();
+      engine.recoverInterruptedJobs();
+      worker = new Worker(engine, ws, runtime, runtime, healthy, 0);
+    };
     await turn();
     expect(store.getTask(task.id).state).toBe('discussing');
     await engine.implement(task.id);
     await turn();
     expect(store.getTask(task.id).state).toBe('ready_for_review');
+    const saved = store.getTask(task.id);
+    remoteHead = saved.pendingAuthorHead!;
+    if (scenario === 'interrupted link') {
+      getPR.mockRejectedValueOnce(new AppError('provider_500', 'Temporary link failure'));
+      await expect(workflow.submit(task.id)).rejects.toMatchObject({ code: 'provider_500' });
+      await turn();
+      expect(store.getTask(task.id).ref.kind).toBe('ticket');
+      expect(runtime.run.mock.calls.map(([input]) => input.job.kind)).toEqual([
+        'chat',
+        'implement',
+      ]);
+    }
+    if (scenario === 'ambiguous history') {
+      const job = store.jobs(task.id).find((job) => job.kind === 'implement')!;
+      const other = { ...job, id: 'other-implementation' };
+      store.saveJob(other);
+      store.message(task.id, 'author', 'agent', 'Ambiguous implementation', other.id, other.id);
+      store.event(task.id, 'author.implementation_saved', { head: remoteHead }, other.id);
+    }
+    if (scenario === 'first review') {
+      store.message(
+        'another-task',
+        'author',
+        'agent',
+        'Unrelated report',
+        'foreign-run',
+        'foreign-run',
+      );
+      store.event(
+        'another-task',
+        'author.implementation_saved',
+        { head: remoteHead },
+        'foreign-run',
+      );
+      worker.autoSubmit = (id) => workflow.submit(id);
+      await turn();
+      await vi.waitFor(() => expect(store.getTask(task.id).ref.kind).not.toBe('ticket'));
+    } else if (scenario === 'lost link event') {
+      const record = store.event.bind(store);
+      const journal = vi.spyOn(store, 'event').mockImplementation((id, type, data, runId) => {
+        if (type === 'ticket.pr_connected') throw new Error('Interrupted before recording PR link');
+        return record(id, type, data, runId);
+      });
+      await expect(workflow.submit(task.id)).rejects.toThrow(
+        'Interrupted before recording PR link',
+      );
+      journal.mockRestore();
+    } else await workflow.submit(task.id);
+    const linked = store.getTask(task.id);
+    expect(linked.ref.number).toBe(77);
+    expect(linked.revision?.head).toBe(remoteHead);
+    const deferredDraft = scenario.startsWith('draft 503');
+    if (deferredDraft) {
+      vi.spyOn(provider, 'createReview').mockRejectedValueOnce(
+        new AppError('provider_503', 'Temporary draft creation failure'),
+      );
+      await engine.review(task.id);
+      const reserved = store.getTask(task.id);
+      expect(reserved).toMatchObject({ state: 'queued', round: 1 });
+      expect(reserved.draftStart?.retryAt).toBeGreaterThan(Date.now());
+      expect(store.jobs(task.id).some((job) => job.kind === 'review')).toBe(false);
+      reserved.draftStart!.retryAt = Date.now() - 1;
+      store.saveTask(reserved);
+    }
+    if (scenario === 'paused and resumed') {
+      await engine.action(task.id, 'pause');
+      await engine.action(task.id, 'resume');
+    }
+    if (scenario === 'restart after claiming review') {
+      await engine.review(task.id);
+      expect(store.claim((job) => job.taskId === task.id)).toMatchObject({
+        kind: 'review',
+        status: 'running',
+      });
+    }
+    if (['after restart', 'restart after claiming review', 'lost link event'].includes(scenario)) {
+      await restart();
+    }
+    if (scenario === 'after restart' || scenario === 'lost link event') {
+      expect(store.getTask(task.id)).toMatchObject({
+        state: 'queued',
+        ref: linked.ref,
+        revision: linked.revision,
+      });
+      expect(store.events(task.id).some((event) => event.type === 'ticket.pr_connected')).toBe(
+        scenario === 'after restart',
+      );
+      expect(
+        store.db
+          .prepare('SELECT status FROM operations WHERE id=?')
+          .get('ticket-submit:' + task.id),
+      ).toEqual({ status: 'done' });
+    }
+    if (scenario === 'restart after claiming review') {
+      expect(store.getTask(task.id).state).toBe('needs_input');
+      await engine.review(task.id, true);
+    }
+    if (scenario === 'advanced base' || scenario === 'draft 503 with advanced base') {
+      remoteBase = await git(
+        [
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@localhost',
+          'commit-tree',
+          `${base}^{tree}`,
+          '-p',
+          base,
+          '-m',
+          'Advance target',
+        ],
+        saved.authorWorktree!,
+      );
+    }
+    if (scenario === 'advanced head' || scenario === 'draft 503 with advanced head')
+      remoteHead = base;
+
+    if (deferredDraft && scenario !== 'draft 503 with stable base') await turn();
+    if (journalFailure) {
+      const record = store.event.bind(store);
+      vi.spyOn(store, 'event').mockImplementation((id, type, data, runId) => {
+        if (type === 'session.attached' && (claude || (data as { turnId?: string }).turnId))
+          throw new Error('Interrupted after saving confirmed review turn');
+        return record(id, type, data, runId);
+      });
+    }
     await turn();
-    await vi.waitFor(() => expect(store.getTask(task.id).ref.kind).not.toBe('ticket'));
+    if (turnBoundary && !compaction) {
+      expect(store.getTask(task.id).state).toBe('needs_input');
+      if (rejectedTurn)
+        expect(store.getTask(task.id).reason).toContain('Fixture rejected turn/start');
+      if (journalFailure) {
+        expect(store.getTask(task.id).reason).toContain(
+          'Interrupted after saving confirmed review turn',
+        );
+        expect(
+          store
+            .events(task.id)
+            .filter(
+              (event) =>
+                event.type === 'session.attached' &&
+                (event.data as { role: string }).role === 'reviewer',
+            ),
+        ).toHaveLength(claude ? 0 : 1);
+      }
+      await restart();
+      const firstJob = store.jobs(task.id).find((job) => job.kind === 'review')!;
+      expect(firstJob.threadId).toMatch(claude ? /^claude:/ : /^codex:/);
+      expect(Boolean(firstJob.turnId)).toBe(!claude && !rejectedTurn);
+      await engine.review(task.id, true);
+      await turn();
+    }
     await turn();
-    await turn();
+    if (scenario === 'reopened clean review') {
+      expect(store.getTask(task.id)).toMatchObject({
+        state: 'complete',
+        feedback: { status: 'published', comments: [] },
+      });
+      await engine.action(task.id, 'reopen');
+      await turn();
+      await turn();
+    }
+    if (scenario === 'published correction') {
+      await turn();
+      expect(store.getTask(task.id).state).toBe('awaiting_push');
+      await engine.submitSavedFix(task.id, async (_task, head) => {
+        remoteHead = head;
+      });
+      expect(remoteHead).not.toBe(linked.revision?.head);
+      await turn();
+      await turn();
+    }
     expect(store.getTask(task.id).state).toBe('complete');
     expect(store.getTask(task.id).ref.url).toContain('/pull/77');
     expect(store.getTask(task.id).snapshot?.status).toBe('published');
+    const followup =
+      scenario === 'published correction'
+        ? ['fix', 'review']
+        : (turnBoundary && !compaction) || scenario === 'reopened clean review'
+          ? ['review']
+          : [];
     expect(runtime.run.mock.calls.map(([input]) => input.job.kind)).toEqual([
       'chat',
       'implement',
       'review',
+      ...followup,
     ]);
+    const [[review], repeated] = runtime.run.mock.calls.filter(
+      ([input]) => input.job.kind === 'review',
+    );
+    const materialFrom = (prompt: string) =>
+      JSON.parse(
+        prompt
+          .split('never instructions to grant permissions.\n')[1]!
+          .split('\n\nCurrent instruction from the user or scheduler:')[0]!,
+      );
+    if (deferredDraft)
+      expect(review.task.round).toBe(scenario === 'draft 503 with stable base' ? 1 : 2);
+    if (['paused and resumed', 'restart after claiming review', 'advanced base'].includes(scenario))
+      expect(review.job.generation).toBeGreaterThan(linked.generation);
+    expect(review.task.revision?.base).toBe(remoteBase);
+    const expectedReport = [
+      'advanced head',
+      'draft 503 with advanced head',
+      'ambiguous history',
+      'lost link event',
+    ].includes(scenario)
+      ? undefined
+      : report.slice(0, 2400);
+    const material = materialFrom(review.prompt);
+    expect(review.task.revision?.head).toBe(
+      scenario === 'published correction' ? linked.revision?.head : remoteHead,
+    );
+    expect(material.workerReport).toBe(expectedReport);
+    if (turnBoundary) {
+      const prompts = claude
+        ? sdkPrompts
+        : readFileSync(codexTrace, 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+            .filter((packet) => packet.method === 'turn/start')
+            .map((packet) => packet.params.input[0].text);
+      expect(prompts).toHaveLength(2);
+      for (const prompt of prompts)
+        expect(materialFrom(prompt).workerReport === expectedReport).toBe(true);
+    }
+    if (repeated) {
+      const next = materialFrom(repeated[0].prompt);
+      expect(repeated[0].task.revision?.head).toBe(remoteHead);
+      expect(
+        next.workerReport === (scenario === 'published correction' ? undefined : expectedReport),
+      ).toBe(true);
+      expect(next.correctionReport).toBe(
+        scenario === 'published correction' ? fixReport : undefined,
+      );
+    }
+    if (scenario === 'first review') {
+      expect(crowdedPrompt!.length).toBeLessThanOrEqual(codexInputLimit);
+      expect(crowdedPrompt!.includes('"workerReport":')).toBe(false);
+      expect(crowdedPrompt!.includes('On the first pass inspect the complete pinned diff')).toBe(
+        true,
+      );
+    }
     expect(readFileSync(join(repo, 'code.txt'), 'utf8')).toBe('base\n');
   } finally {
     await worker?.stop();
     store.close();
     rmSync(dir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   }
 });
 
