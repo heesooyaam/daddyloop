@@ -368,7 +368,9 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
     };
     let nextUpdate = 17;
     const menu = async (privateChat = false, action = kind, thread = topic.threadId) => {
+      if (action === 'limitsUnavailable') bot.configure({ daddy });
       if (action === 'repoPicker') {
+        daddy.workspaces.selection = async (workspace) => workspace;
         const board = daddy.board.bind(daddy);
         daddy.board = (...args) => ({
           ...board(...args),
@@ -400,6 +402,16 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         renameHelp: '/rename',
         taskHelp: '/task',
         limits: '/limits',
+        limitsUnavailable: '/limits',
+        repoUse:
+          'dad:repo:' +
+          (store.db
+            .prepare(
+              "SELECT key FROM settings WHERE key GLOB 'telegram.repo:*' AND value!='null' ORDER BY rowid LIMIT 1",
+            )
+            .get()
+            ?.key.slice('telegram.repo:'.length) ?? '') +
+          ':use',
         resetPreview: 'dad:limits:prepare',
         repoPicker: '/repo',
         workerHelp: '/worker',
@@ -833,9 +845,13 @@ async function replay(
     if (inspect?.reminder) {
       clock += 31 * 60_000;
       const start = performance.now();
+      const nextTurn = new Promise((resolve) =>
+        setImmediate(() => resolve(performance.now() - start)),
+      );
       workspace.remindOwners();
       const elapsed = performance.now() - start;
       inspect?.onReminderScan?.(elapsed);
+      if (inspect?.onReminderTurn) inspect.onReminderTurn(await nextTurn);
       await workspace.pending;
       await delivery.flush();
     }
@@ -1949,6 +1965,41 @@ try {
         },
         menuFirst ? ['C', '/rename', 'B'] : ['C', 'B', '/rename'],
       );
+      for (const command of privateChat
+        ? ['rename', 'worker', 'otherRename']
+        : ['rename', 'worker']) {
+        await runCase(
+          '4795059072',
+          'command-clock-' + command + '-' + menuFirst,
+          async ({ store, reply, menu, tick }) => {
+            await reply('C', 'Reply C', 'final', null);
+            const send = async () => {
+              if (command === 'otherRename') {
+                store.saveGroup({
+                  ...store.getGroup(group),
+                  id: secondGroup,
+                  title: 'Other session',
+                });
+                store.setSetting('telegram.currentDaddy', secondGroup);
+              }
+              await menu(command === 'worker' ? 'worker' : 'rename');
+              if (command === 'otherRename') store.setSetting('telegram.currentDaddy', group);
+            };
+            if (menuFirst) await send();
+            else await b(reply);
+            tick(-1);
+            if (menuFirst) await b(reply);
+            else await send();
+            tick(1);
+          },
+          [
+            'C',
+            ...(menuFirst
+              ? [command === 'worker' ? '/worker' : '/rename', 'B']
+              : ['B', command === 'worker' ? '/worker' : '/rename']),
+          ],
+        );
+      }
       for (const rollbackAfterTransition of [false, true]) {
         await runCase(
           '4793998063',
@@ -2022,15 +2073,27 @@ try {
       for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
         const label =
           view === 'board' ? 'resume' : view === 'taskDetails' ? 'task merge:old' : '/status';
-        for (const phase of ['implement', 'second question', 'multiline question']) {
+        for (const phase of [
+          'implement',
+          'second question',
+          'multiline question',
+          'shared first paragraph',
+        ]) {
           if (phase !== 'implement' && !['queueList', 'taskDetails'].includes(view)) continue;
           await runCase(
-            phase === 'multiline question' ? '4794473580' : '4793997803',
+            phase === 'shared first paragraph'
+              ? '4795060241'
+              : phase === 'multiline question'
+                ? '4794473580'
+                : '4793997803',
             'task-' + phase + '-' + view + '-' + menuFirst,
             async ({ taskQuestion, taskChat, implementTask, claimChat, menu, reply }) => {
               if (phase !== 'implement') {
                 await taskChat('author');
-                await taskQuestion('Which version?', false);
+                await taskQuestion(
+                  phase === 'shared first paragraph' ? 'Which fixture?' : 'Which version?',
+                  false,
+                );
                 await taskChat('author');
               }
               if (!menuFirst) await b(reply);
@@ -2039,7 +2102,7 @@ try {
                 claimChat('implement');
               } else
                 await taskQuestion(
-                  phase === 'multiline question'
+                  phase !== 'second question'
                     ? 'Which fixture?\n\nKeep the archive.'
                     : 'Which fixture?',
                   false,
@@ -2063,6 +2126,8 @@ try {
             'limits',
             'resetPreview',
             'repoPicker',
+            'repoUse',
+            'limitsUnavailable',
           ]
         : [
             'renameHelp',
@@ -2074,15 +2139,20 @@ try {
             'limits',
             'resetPreview',
             'repoPicker',
+            'repoUse',
+            'limitsUnavailable',
           ]) {
         await runCase(
-          ['resetPreview', 'repoPicker'].includes(prior)
-            ? '4794473352'
-            : ['taskHelp', 'limits'].includes(prior)
-              ? '4793997548'
-              : '4793366359',
+          ['repoUse', 'limitsUnavailable'].includes(prior)
+            ? '4795059841'
+            : ['resetPreview', 'repoPicker'].includes(prior)
+              ? '4794473352'
+              : ['taskHelp', 'limits'].includes(prior)
+                ? '4793997548'
+                : '4793366359',
           'rename-after-' + prior + '-' + menuFirst,
           async ({ daddy, menu, advance, reply }) => {
+            if (prior === 'repoUse') await menu('repoPicker');
             daddy.rename(group, 'Recovered title');
             daddy.rename(group, 'Session');
             advance();
@@ -2092,20 +2162,27 @@ try {
             await menu('rename');
             if (menuFirst) await b(reply);
           },
-          ['/status', ...(menuFirst ? ['/rename', 'B'] : ['B', '/rename'])],
+          [
+            ...(prior === 'repoUse' ? ['/status'] : []),
+            '/status',
+            ...(menuFirst ? ['/rename', 'B'] : ['B', '/rename']),
+          ],
         );
         for (const [from, to] of [
           ['en', 'ru'],
           ['ru', 'en'],
         ])
           await runCase(
-            ['resetPreview', 'repoPicker'].includes(prior)
-              ? '4794473352'
-              : ['taskHelp', 'limits'].includes(prior)
-                ? '4793997548'
-                : '4793366359',
+            ['repoUse', 'limitsUnavailable'].includes(prior)
+              ? '4795059841'
+              : ['resetPreview', 'repoPicker'].includes(prior)
+                ? '4794473352'
+                : ['taskHelp', 'limits'].includes(prior)
+                  ? '4793997548'
+                  : '4793366359',
             'locale-prompt-' + prior + '-' + from + '-' + menuFirst,
             async ({ store, advance, menu, reply }) => {
+              if (prior === 'repoUse') await menu('repoPicker');
               setLocale(store, from);
               advance();
               if (!menuFirst) await b(reply);
@@ -2113,7 +2190,10 @@ try {
               await menu(prior);
               if (menuFirst) await b(reply);
             },
-            menuFirst ? ['/status', 'B'] : ['B', '/status'],
+            [
+              ...(prior === 'repoUse' ? ['/status'] : []),
+              ...(menuFirst ? ['/status', 'B'] : ['B', '/status']),
+            ],
           );
       }
       for (const phase of ['queued', 'running', 'question']) {
@@ -2270,6 +2350,49 @@ try {
       );
       assert.equal(mentions(calls).length, input === 'after' ? 0 : 1, '4793998341 ' + name);
     }
+    for (const mode of ['repeat', 'overwrite']) {
+      const rollbackValues = mode === 'repeat' ? [false, true] : [false];
+      for (const rollback of rollbackValues) {
+        const name = 'question-boundary-' + mode + '-' + rollback;
+        if (!matches('4795060590', name)) continue;
+        const path = join(directory, name + '-' + privateChat);
+        await run(path, false, 0, 'recorded history', {
+          privateChat,
+          async history({ store, reply, promote, ownerReply, tick }) {
+            await reply('C', 'Reply C', 'progress', 'next');
+            if (mode === 'overwrite') await ownerReply();
+            tick(1);
+            await promote();
+            if (mode === 'repeat') {
+              tick(1);
+              await ownerReply();
+              tick(rollback ? -2 : 1);
+              await promote();
+              if (rollback) tick(2);
+            } else {
+              tick(1);
+              await reply('D', 'Reply D', 'progress', 'next');
+            }
+            store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+          },
+        });
+        const calls = [];
+        await replay(path, 'A', true, false, {
+          afterDeadline: true,
+          replay: true,
+          onCall: (method, body) => calls.push({ method, body }),
+        });
+        const replyCalls = calls.filter(
+          ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+        );
+        assert.equal(replyCalls.length, 1, name);
+        assert.equal(
+          mentions(replyCalls).length,
+          mode === 'overwrite' ? 1 : 0,
+          '4795060590 ' + name,
+        );
+      }
+    }
     for (const closes of [true, false]) {
       const name = 'pre-finalized-' + closes;
       if (!matches('4794474255', name)) continue;
@@ -2405,6 +2528,87 @@ try {
         );
         assert.equal(sentMentions[0].body.reply_parameters?.message_id, original.id);
       }
+    }
+  }
+  for (const after of [false, true]) {
+    const name = 'open-reminder-scan-' + after;
+    if (!matches('4795061104', name)) continue;
+    const path = join(directory, name);
+    await run(path, false, 0, 'recorded history', { privateChat: true, history: async () => {} });
+    const calls = [];
+    await replay(path, 'A', true, false, {
+      replay: true,
+      skipHistory: true,
+      afterDeadline: true,
+      reminder: true,
+      async afterDrain(store, workspace, delivery) {
+        store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+        const fill = () =>
+          store.transaction(() => {
+            for (let i = 0; i < 1500; i++)
+              store.daddyMessage(group, 'agent', 'Working ' + i, 'work', undefined, {
+                phase: 'progress',
+              });
+          });
+        if (!after) fill();
+        store.finishDaddyReply(group, 'Which option?', 'question', true);
+        workspace.onEvent(store.events(group, 0, 5000).at(-1));
+        await workspace.pending;
+        await delivery.flush();
+        if (after) fill();
+      },
+      onReminderTurn(ms) {
+        assert.ok(ms < 350, '4795061104 ' + name + ' blocked for ' + ms.toFixed(0) + ' ms');
+      },
+      onCall(method, body) {
+        if (method === 'sendMessage' && /Reminder:|Напоминание/.test(body.text)) calls.push(body);
+      },
+    });
+    assert.equal(calls.length, 1, name);
+    assert.match(calls[0].text, /Which option\?$/);
+  }
+  for (const size of [2000, 130000]) {
+    const name = 'backlog-' + size;
+    if (!matches('4795061553', name)) continue;
+    const path = join(directory, name);
+    await run(path, false, 0, 'recorded history', {
+      history: async ({ reply }) => reply('B', 'Reply B', 'final'),
+    });
+    const { Store: CurrentStore } = await import(
+      replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
+    );
+    const { TelegramDelivery } = await import(
+      replayRevision
+        ? pinned('src/integrations/telegram-delivery.ts', replayRevision)
+        : '../../src/integrations/telegram-delivery.ts'
+    );
+    const store = new CurrentStore(path);
+    try {
+      const { value } = store.db
+        .prepare("SELECT value FROM settings WHERE json_extract(value,'$.options.key')='flood'")
+        .get();
+      store.db
+        .prepare(
+          `WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<?)
+        INSERT INTO settings(key,value) SELECT 'telegram.delivery:backlog-'||i,
+          json_set(?,'$.id','backlog-'||i,'$.options.key','backlog-'||i) FROM rows`,
+        )
+        .run(size, value);
+      const delivery = new TelegramDelivery(
+        store,
+        {
+          call: async () => assert.fail('Restoration must finish before sending'),
+        },
+        'offline_fixture:local',
+        () => clock,
+      );
+      const notice = store.db
+        .prepare("SELECT value FROM settings WHERE json_extract(value,'$.options.key')='dialog:B'")
+        .get();
+      assert.equal(JSON.parse(notice.value).content.text.endsWith('Reply B'), true, name);
+      await delivery.stop();
+    } finally {
+      store.close();
     }
   }
   if (matches('4794474462', 'answered-reminder-scan')) {
@@ -2630,7 +2834,7 @@ try {
       }
     }
   }
-  if (!selected || /^479(3997277|4473091)/.test(selected)) {
+  if (!selected || /^479(3997277|4473091|5059445)/.test(selected)) {
     const { TelegramDelivery: Writer } = await import(
       pinned('src/integrations/telegram-delivery.ts', recoveryWriters[0])
     );
@@ -2644,13 +2848,22 @@ try {
       replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
     );
     for (const route of [{ chatId: 7 }, { chatId: -10042, threadId: 17 }]) {
-      for (const [waited, boundary] of [
+      for (const [waited, boundary, unconfirmed] of [
         [false, false],
         [false, true],
         [true, false],
+        [false, true, true],
+        [false, false, true],
       ]) {
-        const name = 'tail-' + waited + '-' + route.chatId + (boundary ? '-boundary' : '');
-        if (!matches(boundary ? '4794473091' : '4793997277', name)) continue;
+        const name =
+          'tail-' +
+          waited +
+          '-' +
+          route.chatId +
+          (boundary ? '-boundary' : '') +
+          (unconfirmed ? '-first-part' : '');
+        if (!matches(unconfirmed ? '4795059445' : boundary ? '4794473091' : '4793997277', name))
+          continue;
         clock = at;
         const deadline = at + 10_000;
         const old = new WriterStore(join(directory, 'old-' + name));
@@ -2677,6 +2890,10 @@ try {
                 return { message_id: 50 };
               }
               if (body.text.length > 1000) {
+                if (unconfirmed)
+                  await new Promise((_, reject) =>
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+                  );
                 if (waited) await firstReceipt;
                 return { message_id: 101 };
               }
@@ -2715,7 +2932,7 @@ try {
             .get();
           const reply = JSON.parse(value);
           assert.equal(reply.status, 'sending');
-          assert.equal(reply.messages[0].id, 101);
+          assert.equal(reply.messages[0]?.id, unconfirmed ? undefined : 101);
           assert.equal(reply.revision, 1);
           assert.equal(reply.attempts, 0);
           assert.equal(reply.nextAttemptAt, waited ? deadline : deadline + Number(!boundary));
@@ -2749,7 +2966,7 @@ try {
           const menu = /^(Task queue|Очередь задач)\n/.test(body.text);
           if (!menu) {
             assert.match(body.text, /^A+$/);
-            assert.ok(body.text.length < 1000);
+            if (!unconfirmed) assert.ok(body.text.length < 1000);
             await holdTail;
           }
           calls.push([menu ? '/queue' : 'tail', ++id]);
@@ -2789,16 +3006,13 @@ try {
                   ['tail', 102],
                   ['/queue', 103],
                 ]
-              : [
-                  ['/queue', 102],
-                  ['tail', 103],
-                ],
+              : [['/queue', 102], ['tail', 103], ...(unconfirmed ? [['tail', 104]] : [])],
             name,
           );
           const row = restored.db
             .prepare("SELECT value FROM settings WHERE json_extract(value,'$.options.key')='reply'")
             .get();
-          assert.equal(JSON.parse(row.value).messages[0].id, 101);
+          assert.equal(JSON.parse(row.value).messages[0].id, unconfirmed ? 103 : 101);
         } finally {
           releaseTail();
           await bot.stop();

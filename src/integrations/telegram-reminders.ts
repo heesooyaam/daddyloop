@@ -79,16 +79,14 @@ export function hasReplyAfterQuestion(store: Store, message: Message) {
   if (started !== undefined)
     return !!store.db
       .prepare(
-        `SELECT 1 FROM messages m WHERE m.task_id=? AND m.id<>?
-         AND (
-           json_extract(m.data,'$.questionStartedEvent')>?
-           OR EXISTS (
-             SELECT 1 FROM events e WHERE e.task_id=m.task_id AND e.id>? AND e.type='daddy.message'
-             AND json_extract(e.data,'$.messageId')=m.id AND (
-               json_extract(m.data,'$.sender')='user'
-               OR (
-                 json_extract(m.data,'$.phase')='final'
-                 AND COALESCE(json_extract(e.data,'$.finalized'), e.id=COALESCE(
+        `SELECT 1 FROM events e CROSS JOIN messages m
+         WHERE e.task_id=? AND e.id>? AND e.type='daddy.message'
+           AND m.id=json_extract(e.data,'$.messageId') AND m.task_id=e.task_id AND m.id<>?
+           AND (
+             json_extract(m.data,'$.sender')='user'
+             OR json_extract(m.data,'$.questionStartedEvent')>?
+             OR CASE json_extract(m.data,'$.phase') WHEN 'final' THEN
+                 COALESCE(json_extract(e.data,'$.finalized'), e.id=COALESCE(
                    (SELECT older.id FROM events older WHERE older.task_id=e.task_id
                     AND older.type='daddy.message' AND json_extract(older.data,'$.messageId')=m.id
                     AND EXISTS (
@@ -103,12 +101,10 @@ export function hasReplyAfterQuestion(store: Store, message: Message) {
                     AND earlier.type='daddy.message'
                     AND json_extract(earlier.data,'$.messageId')=m.id)
                  ))
-               )
-             )
-           )
-         ) LIMIT 1`,
+               ELSE 0 END
+           ) LIMIT 1`,
       )
-      .get(message.taskId, message.id, started, started);
+      .get(message.taskId, started, message.id, started);
   return !!store.db
     .prepare(
       `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
