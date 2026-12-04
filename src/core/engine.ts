@@ -351,7 +351,7 @@ export class Engine {
       )
         return this.store.getTask(task.id);
       let pr = observed;
-      if (this.conflictingObservedMerge(task, pr)) return task;
+      if (await this.conflictingObservedMerge(task, pr)) return task;
       await this.retireIncludedFix(task, pr);
       if (pr.state === 'merged' && (retry || heldMerge || pendingVerification))
         return this.queueMergeVerification(
@@ -516,7 +516,7 @@ export class Engine {
         return task;
       }
       if (changed) {
-        if (await this.movePublishedReview(task, pr)) {
+        if (await this.movePublishedReview(task, pr, clarification)) {
           if (task.review) return task;
           pr = task.pr!;
           entryGeneration = task.generation;
@@ -538,22 +538,16 @@ export class Engine {
               this.store.getGroup(latest.groupId).generation !== entryGroupGeneration)
           )
             return latest;
-        }
-        this.store.transaction(() => {
-          if (snapshot.status === 'published') {
-            task.feedback = snapshot;
-            if (tracked) {
-              this.archivePublishedReview(task, handle, snapshot);
-            }
-          }
-          if (snapshot.status === 'published' || snapshot.status === 'missing') {
+          this.handOffPublishedReview(task, pr, handle, snapshot, clarification);
+          entryGeneration = task.generation;
+        } else if (snapshot.status === 'published' || snapshot.status === 'missing') {
+          this.store.transaction(() => {
+            if (snapshot.status === 'published') task.feedback = snapshot;
             this.invalidate(task, pr);
-            if (tracked && snapshot.status === 'published')
-              this.state(task, 'queued', 'Preparing the next review with the published findings');
-            else this.store.saveTask(task);
-            entryGeneration = task.generation;
-          }
-        });
+            this.store.saveTask(task);
+          });
+          entryGeneration = task.generation;
+        }
       }
       if (task.review && !retry && !changed)
         throw new AppError(
@@ -2420,45 +2414,47 @@ export class Engine {
       nextOffset?: number | null;
     };
     const sourceKey = (read: SourceRead) => JSON.stringify([read.publication, read.commentId]);
-    const pending = new Map<string, number>();
-    const ambiguous = new Set<string>();
+    const pending = new Map<string, { offset: number; count: number; ambiguous: boolean }>();
     const pages = new Map<string, Map<number, SourceRead>>();
     for (const row of rows) {
       const event = JSON.parse(String(row.data)) as { arguments?: SourceRead; result?: SourceRead };
       if (row.type === 'tool.started' && event.arguments && !event.arguments.list) {
         const key = sourceKey(event.arguments);
         // Old tool results omit the offset and call ID. Pair only unambiguous calls.
-        if (pending.has(key)) ambiguous.add(key);
-        else pending.set(key, event.arguments.offset ?? 0);
+        const call = pending.get(key);
+        if (call) {
+          call.count++;
+          call.ambiguous = true;
+        } else
+          pending.set(key, { offset: event.arguments.offset ?? 0, count: 1, ambiguous: false });
       } else if (row.type === 'tool.completed' && typeof event.result?.markdown === 'string') {
         const key = sourceKey(event.result);
-        const offset = pending.get(key);
-        if (offset === undefined || ambiguous.has(key)) continue;
-        pending.delete(key);
+        const call = pending.get(key);
+        if (!call) continue;
+        if (--call.count === 0) pending.delete(key);
+        if (call.ambiguous) continue;
         const chunks = pages.get(key) ?? new Map<number, SourceRead>();
-        chunks.set(offset, event.result);
+        chunks.set(call.offset, event.result);
         pages.set(key, chunks);
       }
     }
     const matches = (key: string, body: string, location?: unknown) => {
-      if (ambiguous.has(key)) return false;
-      const chunks = pages.get(key);
-      let offset = 0;
-      while (chunks) {
-        const chunk = chunks.get(offset);
+      const chunks = [...(pages.get(key) ?? [])].sort(([first], [second]) => first - second);
+      let covered = 0;
+      for (const [offset, chunk] of chunks) {
+        if (offset > covered) return false;
         if (
-          !chunk ||
           typeof chunk.markdown !== 'string' ||
           // Logs can contain masked values instead of the bytes delivered to the agent.
           JSON.stringify(chunk).includes('[REDACTED]') ||
           !isDeepStrictEqual(chunk.location ?? undefined, location)
         )
-          return false;
+          continue;
         const end = offset + chunk.markdown.length;
-        if (body.slice(offset, end) !== chunk.markdown) return false;
-        if (chunk.nextOffset === null) return end === body.length;
-        if (chunk.nextOffset !== end || end <= offset || end >= body.length) return false;
-        offset = end;
+        if (body.slice(offset, end) !== chunk.markdown) continue;
+        if (chunk.nextOffset === null && end === body.length) return true;
+        if (chunk.nextOffset === end && end > offset && end < body.length)
+          covered = Math.max(covered, end);
       }
       return false;
     };
@@ -2544,15 +2540,17 @@ export class Engine {
     return false;
   }
 
-  conflictingObservedMerge(task: Task, pr: PullRequest) {
-    return (
-      task.state === 'awaiting_merge' &&
-      task.pr?.state === 'merged' &&
-      (pr.state !== 'merged' ||
-        (!!task.pr.mergeCommit && pr.mergeCommit !== task.pr.mergeCommit) ||
-        !sameRevision(task.pr, pr) ||
-        !sameReviewTarget(task.pr, pr))
-    );
+  async conflictingObservedMerge(task: Task, pr: PullRequest) {
+    const saved = task.pr;
+    if (task.state !== 'awaiting_merge' || saved?.state !== 'merged') return false;
+    if (
+      pr.state !== 'merged' ||
+      (saved.mergeCommit && saved.mergeCommit !== pr.mergeCommit) ||
+      !sameReviewTarget(saved, pr)
+    )
+      return true;
+    if (sameRevision(saved, pr)) return false;
+    return !saved.mergeCommit || !(await this.publicationRevisionApplies(task, saved, pr));
   }
 
   async acceptObservedMerge(task: Task, pr: PullRequest) {
@@ -3356,7 +3354,22 @@ export class Engine {
     task.feedback = task.sourcePublishedFeedback = snapshot;
   }
 
-  private async movePublishedReview(task: Task, pr: PullRequest) {
+  private handOffPublishedReview(
+    task: Task,
+    pr: PullRequest,
+    handle: ReviewHandle,
+    snapshot: ReviewSnapshot,
+    clarification?: string,
+  ) {
+    this.store.transaction(() => {
+      this.archivePublishedReview(task, handle, snapshot);
+      if (clarification?.trim()) this.rememberClarification(task, clarification);
+      this.invalidate(task, pr);
+      this.state(task, 'queued', 'Preparing the next review with the published findings');
+    });
+  }
+
+  private async movePublishedReview(task: Task, pr: PullRequest, clarification?: string) {
     const handle = task.review;
     if (
       !handle ||
@@ -3378,16 +3391,12 @@ export class Engine {
       (task.groupId && this.store.getGroup(task.groupId).generation !== groupGeneration)
     )
       return true;
-    this.store.transaction(() => {
-      this.archivePublishedReview(task, handle, publication.snapshot);
-      this.invalidate(task, publication.pr);
-      this.state(task, 'queued', 'Preparing the next review with the published findings');
-    });
+    this.handOffPublishedReview(task, publication.pr, handle, publication.snapshot, clarification);
     return true;
   }
 
   private async changeReviewRevision(task: Task, pr: PullRequest, clarification?: string) {
-    if (await this.movePublishedReview(task, pr)) return;
+    if (await this.movePublishedReview(task, pr, clarification)) return;
     if (task.state === 'needs_input' && task.resumeState === 'reviewing') {
       if (await this.resumeReviewAfterResourcePause(task, pr, clarification)) return;
       if (this.store.getTask(task.id).generation !== task.generation) return;
@@ -3467,7 +3476,7 @@ export class Engine {
     const provider = this.provider(prRef(task)),
       pr = await provider.getPR(prRef(task));
     task = this.store.getTask(id);
-    if (this.conflictingObservedMerge(task, pr)) return task;
+    if (await this.conflictingObservedMerge(task, pr)) return task;
     await this.retireIncludedFix(task, pr);
     if (
       task.pendingFix ||
@@ -5115,7 +5124,9 @@ export class Engine {
           provider,
           retainRequest ? 'verify' : undefined,
         );
-        return pr ? this.queueMergeVerification(task, pr) : this.store.getTask(task.id);
+        if (!pr || (await this.conflictingObservedMerge(task, pr)))
+          return this.store.getTask(task.id);
+        return this.queueMergeVerification(task, pr);
       }
       if (action === 'pause') {
         if (

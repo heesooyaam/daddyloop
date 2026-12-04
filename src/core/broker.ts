@@ -171,11 +171,12 @@ export class Broker {
     if (prRef(task).provider !== 'github') return false;
     if (this.store.setting(this.reviewObservationKey(task, handle))) return true;
     if (!handle.authorId || !handle.marker.startsWith('daddyloop:' + task.id + ':')) return false;
-    // Before persisted observations, the original recovery was recorded by the outbox.
+    // An older recovery may have saved the receipt before the event, or carried the
+    // same native review to an advanced base after establishing its identity.
     const receipt = this.store.db
       .prepare(
         `SELECT op.result FROM operations op WHERE op.task_id=? AND op.id=? AND op.status='done'
-       AND EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id AND type='operation.recovered'
+       AND EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id AND type IN ('operation.recovered','operation.uncertain')
          AND json_extract(data, '$.operationId')=op.id)`,
       )
       .get(task.id, handle.marker);
@@ -185,7 +186,7 @@ export class Broker {
       original?.id === handle.id &&
       original.marker === handle.marker &&
       original.authorId === handle.authorId &&
-      sameRevision(original.revision, handle.revision)
+      original.revision?.head === handle.revision.head
     );
   }
 
@@ -311,6 +312,11 @@ export class Broker {
           (previous?.status === 'published' ? previous.body : undefined) ??
           (handle.observedState === 'published' ? handle.observedBody : undefined);
         const old = new Set(current.supersededPublished);
+        if (last === undefined) {
+          for (const digest of current.superseded ?? []) old.add(digest);
+          if (current.draftBody !== undefined) old.add(reviewCommentDigest(current.draftBody));
+          old.delete(reviewCommentDigest(header.body));
+        }
         if (
           !old.has(reviewCommentDigest(header.body)) &&
           !(last && last !== placeholder && header.body === placeholder)
@@ -627,11 +633,13 @@ export class Broker {
           ...(evidence.supersededPublished ?? []),
           ...(evidence.superseded ?? []),
         ]);
-        if (superseded.has(reviewCommentDigest(handle.observedBody))) return;
+        const digest = reviewCommentDigest(handle.observedBody);
+        if (evidence.publishedBody !== undefined && superseded.has(digest)) return;
         for (const body of [discovered?.observedBody, evidence.draftBody, evidence.publishedBody]) {
           if (body !== undefined && body !== handle.observedBody)
             superseded.add(reviewCommentDigest(body));
         }
+        superseded.delete(digest);
         evidence.supersededPublished = [...superseded];
         evidence.publishedBody = handle.observedBody;
       } else if (!handle.observedState && handle.observedBody !== undefined) {
@@ -894,6 +902,7 @@ export class Broker {
         .all(task.id, relevant[0].sequence);
       if (
         laterReads.some((row) => {
+          const mayBePrevious = (body: string) => body === previous || body.includes('[REDACTED]');
           const snapshot = JSON.parse(String(row.snapshot ?? 'null')) as ReviewSnapshot | null;
           return (
             snapshot?.status === 'draft' &&
@@ -901,9 +910,9 @@ export class Broker {
             sameRevision(snapshot.revision, handle.revision) &&
             (commentId
               ? snapshot.comments.some(
-                  (comment) => comment.id === commentId && comment.body === previous,
+                  (comment) => comment.id === commentId && mayBePrevious(comment.body),
                 )
-              : snapshot.body === previous)
+              : mayBePrevious(snapshot.body))
           );
         })
       )
