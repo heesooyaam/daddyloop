@@ -1031,6 +1031,10 @@ it.each([
   'legacy text',
   'legacy button before upgrade',
   'legacy interrupted b833',
+  'legacy interrupted then task button',
+  'legacy interrupted then task text',
+  'legacy interrupted then refresh resume',
+  'legacy interrupted then refresh pause',
   'legacy interrupted 12157',
   'legacy button after upgrade',
   'legacy invitation after upgrade',
@@ -1120,10 +1124,29 @@ it.each([
     const refresh = scenario.includes('refresh');
     const same = scenario.endsWith('explicit same');
     const later = same ? a : c;
+    const taskChoice = scenario.includes('then task');
     if (legacyInterruption) {
       f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:12', {
         groupId: b.id,
       });
+      if (taskChoice) {
+        f.store.setSetting('telegram.currentDaddy', null);
+        await bot.handle(message(13, '/task --no-plan -- Pick C'));
+        if (scenario.endsWith('button')) {
+          const menu = sent.filter(({ method }) => method === 'sendMessage').at(-1)?.body
+            .reply_markup as {
+            inline_keyboard: { text: string; callback_data: string }[][];
+          };
+          const choose = button(14, c.id);
+          choose.callback_query!.data = menu.inline_keyboard
+            .flat()
+            .find(({ text }) => text === c.title)!.callback_data;
+          await bot.handle(choose);
+        } else await bot.handle(message(14, '/session ' + c.id));
+      } else if (refresh) {
+        if (scenario.endsWith('resume')) await f.daddy.pause(a.id);
+        await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
+      }
       stripVersion();
     } else if (refresh)
       await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
@@ -1145,7 +1168,7 @@ it.each([
       stripVersion();
     }
     expect(f.store.setting('telegram.currentDaddy')).toBe(
-      refresh || legacyInterruption ? a.id : later.id,
+      refresh || (legacyInterruption && !taskChoice) ? a.id : later.id,
     );
     await bot.stop();
     ({ bot, sent } = open());
@@ -1153,7 +1176,7 @@ it.each([
     await bot.handle(message(51, '/task --no-plan -- Following'));
     expect(
       f.store
-        .tasks((refresh || legacyInterruption ? b : later).id)
+        .tasks((refresh || (legacyInterruption && !taskChoice) ? b : later).id)
         .map(({ requirements }) => requirements),
     ).toContain('Following');
     if (!refresh && !legacyInterruption) expect(f.store.tasks(b.id)).toHaveLength(0);
@@ -1251,6 +1274,61 @@ it.each(
       } else if (cut === 'after delivery') expect(cards).toHaveLength(0);
       else expect(cards.join(' ')).toContain('Действие уже выполнено');
       expect(f.store.setting('telegram.currentDaddy')).toBe(cut.includes('another') ? a.id : b.id);
+    } finally {
+      await bot.stop();
+      await f.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  'returns a committed task choice even if the callback expired, expired=%s',
+  async (expired) => {
+    const f = daddyFixture(true);
+    const open = (rejectAck = false) => {
+      const { api, sent } = transport();
+      if (rejectAck) {
+        const call = api.call.bind(api);
+        vi.spyOn(api, 'call').mockImplementation(async (method, body, signal) => {
+          if (method === 'answerCallbackQuery')
+            throw Object.assign(new Error('query is too old'), { telegramStatus: 400 });
+          return call(method, body, signal);
+        });
+      }
+      const bot = new Telegram(f.engine, api, 'fixture_bot');
+      bot.configure({
+        daddy: f.daddy,
+        catalogue,
+        updates: new UpdateMonitor(f.store, { agents: [] }),
+      });
+      return { bot, sent };
+    };
+    let { bot, sent } = open();
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      const group = f.daddy.create({ workspaceId: f.workspace.id });
+      await bot.handle(update(1, '/task --no-plan -- Keep task'));
+      const card = sent.filter(({ method }) => method === 'sendMessage').at(-1)!;
+      const markup = card.body.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+      const callback: Update = {
+        update_id: 2,
+        callback_query: {
+          id: 'expired-choice',
+          from: { id: 7 },
+          data: markup.inline_keyboard[0][0].callback_data,
+          message: { message_id: 1, chat: { id: 7, type: 'private' } },
+        },
+      };
+      await bot.handle(callback);
+      const task = f.store.tasks(group.id)[0]!;
+      expect(task.requirements).toBe('Keep task');
+      await bot.stop();
+      ({ bot, sent } = open(expired));
+      await bot.handle({ ...callback, update_id: 3 });
+      expect(f.store.tasks(group.id).map(({ id }) => id)).toEqual([task.id]);
+      expect(sent.filter(({ method }) => method === 'sendMessage').at(-1)?.body.text).toContain(
+        task.id.slice(0, 8),
+      );
     } finally {
       await bot.stop();
       await f.close();

@@ -293,6 +293,8 @@ it.each(
     'definition',
     'reference',
     'quote',
+    'list',
+    'hr multiline attributes',
     'hr multiline',
     'br attributed',
     'hr attributed',
@@ -318,6 +320,8 @@ it.each(
       reference:
         '[Fixture][lead\n' + other + '\ntail]\n\n[lead\n' + other + '\ntail]: https://example.org',
       quote: '> Example ticket:\n' + other,
+      list: '1. Render this example verbatim:\n   ' + other,
+      'hr multiline attributes': '<hr class="rule"\n title="separator">',
       'hr multiline': '<hr title="first\nsecond">',
       'br attributed': '<br class="rule">',
       'hr attributed': '<hr class="rule">',

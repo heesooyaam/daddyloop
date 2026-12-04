@@ -2326,8 +2326,8 @@ test('queues the visible issue declaration from the browser even after a standal
   await page.goto('/#session/' + group.id);
   const issue = 'https://github.com/fixture/planning/issues/42';
   const requirements =
-    '> Example ticket:\nGitHub issue: https://github.com/fixture/planning/issues/73' +
-    '\n\n<hr title="first\nsecond">\nGitHub issue: ' +
+    '1. Render this example verbatim:\n   GitHub issue: https://github.com/fixture/planning/issues/73' +
+    '\n\n<hr class="rule"\n title="separator">\nGitHub issue: ' +
     issue;
   await page.getByRole('button', { name: 'Queue a task', exact: true }).click();
   const form = page.getByRole('dialog', { name: 'Queue task' });
