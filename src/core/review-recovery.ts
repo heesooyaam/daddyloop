@@ -336,18 +336,16 @@ export function obsoleteConflictPins(store: Store, task: Task) {
   if (task.obsoleteConflict) pins.push(task.obsoleteConflict);
   const rows = store.db
     .prepare(
-      `SELECT r.id,r.data FROM events r WHERE r.task_id=?
+      `SELECT r.id,r.type,r.data FROM events r WHERE r.task_id=?
     AND r.type IN ('author.conflict_preparing','revision.changed')
     AND json_extract(r.data,'$.revision.head')=?
-    AND json_extract(r.data,'$.revision.base')!=?
     AND coalesce(json_extract(r.data,'$.target'),?)=?
-    AND (r.type='author.conflict_preparing' OR EXISTS (
-      SELECT 1 FROM events s WHERE s.task_id=r.task_id AND s.id>r.id
-      AND s.type='task.state' AND json_extract(s.data,'$.generation')=json_extract(r.data,'$.generation')
-      AND json_extract(s.data,'$.reason')='Worker assigned to resolve the GitHub merge conflict'))
     ORDER BY r.id DESC`,
     )
-    .all(task.id, task.revision.head, task.revision.base, target, target);
+    .all(task.id, task.revision.head, target, target);
+  // Discard the history before a change of source or target, then replay
+  // assignments in order so a checkpoint follows only a documented retry.
+  const contiguous = [];
   for (const row of rows) {
     if (
       historyMoved(
@@ -360,9 +358,36 @@ export function obsoleteConflictPins(store: Store, task: Task) {
       )
     )
       break;
-    const { revision, checkpoint: preparedFrom } = JSON.parse(String(row.data)) as NonNullable<
-      Task['obsoleteConflict']
-    >;
+    contiguous.push(row);
+  }
+  let previous: { generation: number; checkpoint?: string } | undefined;
+  const reconstructed: typeof pins = [];
+  for (const row of contiguous.reverse()) {
+    const {
+      revision,
+      checkpoint: preparedFrom,
+      generation,
+    } = JSON.parse(String(row.data)) as NonNullable<Task['obsoleteConflict']> & {
+      generation: number;
+    };
+    if (row.type === 'author.conflict_preparing') {
+      reconstructed.unshift({ revision, checkpoint: preparedFrom });
+      continue;
+    }
+    const queued = store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND id>?
+      AND type='task.state' ORDER BY id LIMIT 1`,
+      )
+      .get(task.id, row.id);
+    const assignment = queued && JSON.parse(String(queued.data));
+    if (
+      assignment?.generation !== generation ||
+      assignment.reason !== 'Worker assigned to resolve the GitHub merge conflict'
+    ) {
+      previous = undefined;
+      continue;
+    }
     const checkpoint = store.db
       .prepare(
         `SELECT json_extract(data,'$.head') AS head FROM events
@@ -371,12 +396,16 @@ export function obsoleteConflictPins(store: Store, task: Task) {
       AND json_extract(data,'$.revision.head')=? AND json_extract(data,'$.revision.base')=?`,
       )
       .get(task.id, row.id, task.id, row.id, Number.MAX_SAFE_INTEGER, revision.head, revision.base);
-    pins.push({
-      revision,
-      checkpoint:
-        preparedFrom ?? (typeof checkpoint?.head === 'string' ? checkpoint.head : undefined),
-    });
+    let firstParent = typeof checkpoint?.head === 'string' ? checkpoint.head : undefined;
+    if (!firstParent && previous?.checkpoint && assignment.previousState === 'needs_input') {
+      const stopped = legacyPreparationFailure(store, task, Number(row.id), generation - 1);
+      if (stopped?.head === revision.head && stopped.generation === previous.generation)
+        firstParent = previous.checkpoint;
+    }
+    previous = { generation, checkpoint: firstParent };
+    reconstructed.unshift({ revision, checkpoint: firstParent });
   }
+  pins.push(...reconstructed);
   return pins;
 }
 

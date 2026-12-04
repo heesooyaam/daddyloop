@@ -615,6 +615,11 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
+      if (job.kind === 'fix' && startingPR && !sameOpenTarget(task.pr, startingPR)) {
+        await this.engine.reconcile(task.id);
+        job.status = 'cancelled';
+        return;
+      }
       if (
         job.kind === 'fix' &&
         ((task.feedbackRecheck && task.partialReview) || task.fixingMergeConflict) &&

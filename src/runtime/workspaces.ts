@@ -165,7 +165,7 @@ export class Workspaces {
     if (
       task.ref.provider !== 'github' ||
       obsolete.revision.head !== task.revision?.head ||
-      obsolete.revision.base === task.revision.base ||
+      (task.fixingMergeConflict && obsolete.revision.base === task.revision.base) ||
       !/^[a-f0-9]{40,64}$/.test(obsolete.revision.base) ||
       !/^[a-f0-9]{40,64}$/.test(obsolete.checkpoint ?? obsolete.revision.head)
     )

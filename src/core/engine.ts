@@ -1596,6 +1596,20 @@ export class Engine {
       replace?: Job;
     } = {},
   ) {
+    if (
+      action.preparation === 'preserve-checkpoint' &&
+      task.revision?.base !== pr.base &&
+      !options.replace &&
+      !(await this.targetAdvancedForFix(task, pr))
+    ) {
+      this.recheckChangedFeedback(
+        task,
+        pr,
+        this.conflictPublication(task, pr)?.snapshot,
+        'The target branch history changed. Independent review will check the current evidence.',
+      );
+      return true;
+    }
     if (action.preparation === 'retire-draft') {
       if (
         !task.review?.authorId ||
@@ -1637,7 +1651,11 @@ export class Engine {
       }
       if (action.preparation !== 'resume') {
         if (action.preparation === 'preserve-checkpoint') this.recordObsoleteConflict(task, pr);
-        this.invalidate(task, pr, !options.finishingRun);
+        if (!options.replace || !sameRevision(task.revision, pr)) {
+          this.invalidate(task, pr, !options.finishingRun);
+        } else {
+          task.pr = pr;
+        }
         task.pendingFix = undefined;
         task.conflictCheckpoint = checkpoint;
         task.conflictFeedback =
@@ -2724,15 +2742,20 @@ export class Engine {
       task.obsoleteConflict = { revision: task.revision, checkpoint: task.conflictCheckpoint };
   }
 
-  private recheckChangedFeedback(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
+  private recheckChangedFeedback(
+    task: Task,
+    pr: PullRequest,
+    snapshot?: ReviewSnapshot,
+    reason = feedbackRecheckReason,
+  ) {
     this.store.transaction(() => {
       delete task.reviewRecovery;
       this.recordObsoleteConflict(task, pr);
       this.invalidate(task, pr, false);
-      if (snapshot.status === 'published' && snapshot.revision.head === pr.head)
+      if (snapshot?.status === 'published' && snapshot.revision.head === pr.head)
         task.feedback = snapshot;
       task.feedbackRecheck = revisionOf(pr);
-      this.state(task, 'queued', feedbackRecheckReason);
+      this.state(task, 'queued', reason);
     });
   }
 
