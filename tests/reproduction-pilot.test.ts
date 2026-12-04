@@ -62,6 +62,7 @@ function queueVersions(directory: string) {
   const upstream = commit('Advance main', good, base);
   const external = commit('External change', good, fixed);
   const merged = commit('Merge main and keep the fix', good, fixed, upstream);
+  const mergedDirect = commit('Fix FIFO and merge main', good, faulty, upstream);
   const mergedExternal = commit('Merge main after external change', good, external, upstream);
   const ciFixed = commit('Repair the checks and keep the fix', good, fixed);
   const ciExternal = commit('Repair the checks after external change', good, external);
@@ -91,6 +92,7 @@ function queueVersions(directory: string) {
     external,
     merged,
     mergedExternal,
+    mergedDirect,
     ciFixed,
     ciExternal,
     command,
@@ -106,6 +108,11 @@ it.each([
   { pilot: true, repair: 'ci-after-push', alreadyPassing: false },
   { pilot: true, repair: 'merge-after-push', alreadyPassing: false },
   { pilot: true, repair: 'legacy-ci', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-ci-after-push', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-merge-after-push', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-direct-merge', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-standalone-merge', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-standalone-merge', alreadyPassing: false },
   { pilot: true, repair: 'external', alreadyPassing: false },
   { pilot: true, repair: undefined, alreadyPassing: true },
 ] as const)(
@@ -155,9 +162,17 @@ it.each([
       );
       vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
       vi.spyOn(f.checkouts, 'prepareConflict').mockResolvedValue(undefined);
-      const pushed = repair === 'ci-after-push' || repair === 'merge-after-push';
+      const pushed = repair?.endsWith('-after-push') ?? false;
+      const legacy = repair?.startsWith('legacy-') ?? false;
+      const standaloneMerge = repair === 'legacy-standalone-merge';
+      const directMerge = repair === 'legacy-direct-merge' || standaloneMerge;
+      const merge =
+        repair === 'merge' || repair === 'merge-after-push' || repair === 'legacy-merge-after-push';
       const fixedVersion = (task: Task) => {
-        if (task.fixingMergeConflict) return pushed ? versions.mergedExternal : versions.merged;
+        if (task.fixingMergeConflict) {
+          if (directMerge) return versions.mergedDirect;
+          return pushed ? versions.mergedExternal : versions.merged;
+        }
         if (task.ciRepairRevision) {
           if (repair === 'ci-unchanged') return fixedHead;
           return pushed ? versions.ciExternal : versions.ciFixed;
@@ -197,7 +212,27 @@ it.each([
       });
       await f.engine.completeJob(review, result('Checked FIFO and error handling'));
       f.store.saveJob({ ...review, status: 'completed' });
-      await f.engine.publish(task.id);
+      if (directMerge) {
+        await f.daddy.settings(group.id, { autoMerge: true });
+        if (standaloneMerge) {
+          await f.engine.publish(task.id);
+          setRemote({ head: versions.external });
+          await f.engine.reconcile(task.id);
+        } else {
+          await provider.publish(ref, f.store.getTask(task.id).review!);
+        }
+        setRemote({
+          head: reviewedHead,
+          base: versions.upstream,
+          start: versions.upstream,
+          mergeable: false,
+          mergeConflict: true,
+        });
+        await f.engine.reconcile(task.id);
+        expect(f.store.getTask(task.id).fixingMergeConflict).toBe(true);
+      } else {
+        await f.engine.publish(task.id);
+      }
       const firstFix = f.store.activeJobs(task.id)[0]!;
       expect(firstFix).toMatchObject({ kind: 'fix', status: 'queued' });
       await f.worker.tick();
@@ -294,16 +329,67 @@ it.each([
         });
       }
 
-      await runFix(fixedHead);
-      const directReport = evidence.get(fixedHead)!;
-      if (alreadyPassing) {
-        expect(directReport).toContain('Both versions passed');
-        expect(directReport).not.toContain('Before ');
-      } else {
-        expect(directReport).toContain(`Before ${reviewedHead}: A, C, B`);
-        expect(directReport).toContain(`After ${fixedHead}: A, B, C`);
+      let reviewEngine = f.engine;
+      let reviewWorker = f.worker;
+
+      async function recoverLegacyFix(head: string) {
+        vi.mocked(f.checkouts.commitFix).mockImplementationOnce(async () => {
+          vi.spyOn(provider, 'getPR').mockRejectedValueOnce(new Error('Stopped after save'));
+          return head;
+        });
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        expect(f.store.getTask(task.id)).toMatchObject({
+          state: 'needs_input',
+          pendingAuthorHead: head,
+        });
+        // Reopen the event format from before the writer stored feedback fingerprints.
+        const saved = f.store
+          .events(task.id)
+          .filter((event) => event.type === 'author.fixes_saved');
+        expect(saved).toHaveLength(directMerge ? 1 : 2);
+        const lastSave = saved.at(-1)!;
+        if (directMerge) expect(lastSave.data).toMatchObject({ conflict: true });
+        expect(lastSave.data).not.toHaveProperty('reviewId');
+        if (pushed) {
+          expect(f.store.events(task.id)).toContainEqual(
+            expect.objectContaining({
+              type: 'author.confirmed_fix_included',
+              data: { saved: fixedHead, head: versions.external, receipt: saved[0].id },
+            }),
+          );
+        }
+        expect(f.store.messageById(task.id, lastSave.runId!)?.text).toBe(evidence.get(head));
+        f.store.db
+          .prepare(
+            "UPDATE events SET data=json_remove(data,'$.feedbackHead','$.feedbackFingerprint') WHERE task_id=? AND type='author.fixes_saved'",
+          )
+          .run(task.id);
+        reopened = new Store(join(f.dir, 'state.sqlite'));
+        reviewEngine = new Engine(reopened, () => new DemoProvider(reopened!));
+        restarted = new Worker(reviewEngine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy);
+        reviewWorker = restarted;
+        await reviewEngine.action(task.id, 'resume');
+        await reviewEngine.submitSavedFix(task.id, async (_task, savedHead) => {
+          expect(savedHead).toBe(head);
+          setRemote({ head: savedHead, mergeable: true, mergeConflict: false });
+        });
       }
-      if (repair === 'merge' || repair === 'merge-after-push') {
+
+      if (directMerge) {
+        await recoverLegacyFix(versions.mergedDirect);
+      } else {
+        await runFix(fixedHead);
+        const directReport = evidence.get(fixedHead)!;
+        if (alreadyPassing) {
+          expect(directReport).toContain('Both versions passed');
+          expect(directReport).not.toContain('Before ');
+        } else {
+          expect(directReport).toContain(`Before ${reviewedHead}: A, C, B`);
+          expect(directReport).toContain(`After ${fixedHead}: A, B, C`);
+        }
+      }
+      if (merge) {
         expect(versions.run(reviewedHead, true)).toMatchObject({ status: 0, observed: 'A, B, C' });
         expect(versions.run(fixedHead, true)).toMatchObject({ status: 0, observed: 'A, B, C' });
         await f.daddy.settings(group.id, { autoMerge: true });
@@ -322,14 +408,13 @@ it.each([
         });
         await f.engine.review(task.id);
         const merged = pushed ? versions.mergedExternal : versions.merged;
-        await runFix(merged);
+        if (legacy) await recoverLegacyFix(merged);
+        else await runFix(merged);
         setRemote({ checks: 'passing' });
         expect(evidence.get(merged)).toContain(`Before ${reviewedHead}: A, C, B`);
         expect(evidence.get(merged)).toContain(`After ${merged}: A, B, C`);
       }
-      let reviewEngine = f.engine;
-      let reviewWorker = f.worker;
-      if (repair && repair !== 'merge' && repair !== 'merge-after-push') {
+      if (repair && !merge && !directMerge) {
         if (pushed) {
           setRemote({ checks: 'pending' });
           await f.engine.review(task.id);
@@ -352,43 +437,8 @@ it.each([
           setRemote({ checks: 'passing' });
         } else {
           const ciHead = pushed ? versions.ciExternal : versions.ciFixed;
-          if (repair === 'legacy-ci') {
-            vi.mocked(f.checkouts.commitFix).mockImplementationOnce(async () => {
-              vi.spyOn(provider, 'getPR').mockRejectedValueOnce(new Error('Stopped after save'));
-              return ciHead;
-            });
-            await f.worker.tick();
-            await f.worker.waitForGroup(group.id);
-            expect(f.store.getTask(task.id)).toMatchObject({
-              state: 'needs_input',
-              pendingAuthorHead: ciHead,
-            });
-            // The previous writer stored both commits and reports but no feedback fields for CI.
-            const saved = f.store
-              .events(task.id)
-              .filter((event) => event.type === 'author.fixes_saved');
-            expect(saved).toHaveLength(2);
-            expect(f.store.messageById(task.id, saved[1].runId!)?.text).toBe(evidence.get(ciHead));
-            f.store.db
-              .prepare(
-                "UPDATE events SET data=json_remove(data,'$.feedbackHead','$.feedbackFingerprint') WHERE task_id=? AND type='author.fixes_saved'",
-              )
-              .run(task.id);
-            reopened = new Store(join(f.dir, 'state.sqlite'));
-            reviewEngine = new Engine(reopened, () => new DemoProvider(reopened!));
-            restarted = new Worker(
-              reviewEngine,
-              f.checkouts,
-              f.agentRuntime,
-              f.agentRuntime,
-              healthy,
-            );
-            reviewWorker = restarted;
-            await reviewEngine.action(task.id, 'resume');
-            await reviewEngine.submitSavedFix(task.id, async (_task, savedHead) => {
-              expect(savedHead).toBe(ciHead);
-              setRemote({ head: savedHead });
-            });
+          if (legacy) {
+            await recoverLegacyFix(ciHead);
           } else {
             await runFix(ciHead);
           }
@@ -413,7 +463,7 @@ it.each([
       expect(input.prompt).not.toContain(selection);
       expect(input.prompt).not.toContain(preset.name);
       expect(input.prompt).toContain(other.id);
-      if (repair === 'external') {
+      if (repair === 'external' || standaloneMerge) {
         expect(input.task.feedback?.revision.head).toBe(reviewedHead);
         expect(input.prompt).not.toContain('"correctionReport"');
       } else {
@@ -437,7 +487,7 @@ it.each([
           ),
         ).not.toContain('"correctionReport"');
       }
-      if (!pilot || repair === 'legacy-ci') {
+      if (!pilot || legacy) {
         // A later review at H1 publishes a different finding before the branch returns to the saved commit.
         await reviewEngine.publish(task.id);
         setRemote({ head: reviewedHead });

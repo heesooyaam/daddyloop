@@ -44,9 +44,21 @@ export function savedCorrectionRun(store: Store, task: Task) {
      ORDER BY id DESC`,
   );
   const priorPublication = store.db.prepare(
-    `SELECT id FROM events WHERE task_id=? AND id<?
+    `SELECT id,type,data FROM events WHERE task_id=? AND id<?
      AND type IN ('review.published','review.findings_published')
      ORDER BY id DESC LIMIT 1`,
+  );
+  const includedSave = store.db.prepare(
+    `SELECT saved.id,saved.run_id,saved.data FROM events included
+     JOIN events saved ON saved.id=json_extract(included.data,'$.receipt')
+       AND saved.task_id=included.task_id AND saved.type='author.fixes_saved'
+       AND json_extract(saved.data,'$.head')=json_extract(included.data,'$.saved')
+       AND json_extract(saved.data,'$.revision.head')!=json_extract(saved.data,'$.head')
+     WHERE included.task_id=? AND included.type='author.confirmed_fix_included'
+       AND json_extract(included.data,'$.head')=?
+       AND json_extract(saved.data,'$.branch')=? AND json_extract(saved.data,'$.targetBranch')=?
+       AND saved.id>? AND saved.id<included.id AND included.id<?
+     ORDER BY included.id DESC LIMIT 1`,
   );
   const candidates = (head: string, after = 0, before = Number.MAX_SAFE_INTEGER) =>
     saves.all(task.id, head, head, branch, targetBranch, after, before);
@@ -61,18 +73,33 @@ export function savedCorrectionRun(store: Store, task: Task) {
         feedbackFingerprint?: string;
         branch?: string;
         targetBranch?: string;
+        conflict?: boolean;
       };
       if (saved.feedbackHead !== undefined)
         return saved.feedbackHead === reviewed.head && saved.feedbackFingerprint === fingerprint;
 
       const eventId = Number(edge.id);
       if (saved.revision.head === reviewed.head) {
-        const published = releasedFeedback(
-          store,
-          task.id,
-          { runId: edge.run_id, before: saved.revision, reviewId: saved.reviewId },
-          eventId,
-        );
+        const published =
+          releasedFeedback(
+            store,
+            task.id,
+            { runId: edge.run_id, before: saved.revision, reviewId: saved.reviewId },
+            eventId,
+          ) ??
+          (saved.conflict &&
+          !saved.reviewId &&
+          saved.branch === branch &&
+          saved.targetBranch === targetBranch
+            ? legacyConflictFeedback(
+                store,
+                task.id,
+                edge.run_id,
+                saved.revision,
+                eventId,
+                priorPublication.get(task.id, eventId),
+              )
+            : undefined);
         return (
           !!published &&
           sameRevision(published.revision, reviewed) &&
@@ -84,7 +111,11 @@ export function savedCorrectionRun(store: Store, task: Task) {
       if (saved.reviewId || saved.branch !== branch || saved.targetBranch !== targetBranch)
         return false;
       const publication = priorPublication.get(task.id, eventId);
-      const [predecessor] = candidates(saved.revision.head, Number(publication?.id ?? 0), eventId);
+      const after = Number(publication?.id ?? 0);
+      const [direct] = candidates(saved.revision.head, after, eventId);
+      const predecessor =
+        direct ??
+        includedSave.get(task.id, saved.revision.head, branch, targetBranch, after, eventId);
       if (!predecessor) return false;
       edge = predecessor;
     }
@@ -93,6 +124,75 @@ export function savedCorrectionRun(store: Store, task: Task) {
   for (const receipt of candidates(revision.head)) {
     if (typeof receipt.run_id === 'string' && matchesPublication(receipt)) return receipt.run_id;
   }
+}
+
+function legacyConflictFeedback(
+  store: Store,
+  taskId: string,
+  runId: string,
+  revision: ReviewFixAttempt['before'],
+  saveEventId: number,
+  publication?: { id?: unknown; type?: unknown; data?: unknown },
+) {
+  if (publication?.type !== 'review.published' || typeof publication.data !== 'string') return;
+  const { snapshot, reviewId } = JSON.parse(publication.data) as {
+    snapshot?: ReviewSnapshot;
+    reviewId?: string;
+  };
+  if (!reviewId || snapshot?.status !== 'published' || !snapshot.comments.length) return;
+
+  // The old publisher recorded the review, repinned the PR and queued the
+  // conflict fix in that order. A later standalone conflict has its own pin.
+  const [pin, assigned, queued] = store.db
+    .prepare(
+      'SELECT id,type,run_id,data FROM events WHERE task_id=? AND id>? AND id<? ORDER BY id LIMIT 3',
+    )
+    .all(taskId, Number(publication.id), saveEventId);
+  if (
+    pin?.type !== 'revision.changed' ||
+    assigned?.type !== 'task.state' ||
+    queued?.type !== 'job.queued' ||
+    typeof queued.run_id !== 'string'
+  )
+    return;
+  const pinned = JSON.parse(String(pin.data));
+  const assignment = JSON.parse(String(assigned.data));
+  const job = JSON.parse(String(queued.data));
+  if (
+    !sameRevision(pinned.revision, revision) ||
+    assignment.generation !== pinned.generation ||
+    assignment.previousState !== 'awaiting_publication' ||
+    assignment.state !== 'fixing' ||
+    assignment.reason !== 'Worker assigned to resolve the GitHub merge conflict' ||
+    assignment.head !== revision.head ||
+    job.role !== 'author' ||
+    job.kind !== 'fix'
+  )
+    return;
+  const currentQueue = store.db
+    .prepare(
+      `SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.queued'
+       AND json_extract(data,'$.role')='author' AND json_extract(data,'$.kind')='fix'
+       AND id>=? AND id<? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(taskId, runId, queued.id, saveEventId);
+  if (!currentQueue) return;
+  // A pause, resume or retry can queue a new run for the same repair. Stop
+  // carrying the assignment when the task is repinned or leaves that repair.
+  const ended = store.db
+    .prepare(
+      `SELECT 1 FROM events WHERE task_id=? AND id>? AND id<? AND (
+       type='revision.changed' OR (type='task.state' AND (
+         json_extract(data,'$.state') NOT IN ('fixing','paused','needs_input')
+         OR (json_extract(data,'$.state')='fixing' AND json_extract(data,'$.reason') NOT IN (
+           'Worker assigned to resolve the GitHub merge conflict',
+           'Continuing conflict resolution in the saved worker copy after a timeout'
+         ))
+       ))
+     ) LIMIT 1`,
+    )
+    .get(taskId, queued.id, saveEventId);
+  return ended ? undefined : snapshot;
 }
 
 function releasedFeedback(
