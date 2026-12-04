@@ -1022,7 +1022,10 @@ export class Engine {
   }
   private invalidate(task: Task, pr: Task['pr'], cancelRunning = true) {
     restoreFeedbackRecheck(this.store, task);
-    if (!pr || !needsFeedbackRecheck(task, pr)) delete task.feedbackRecheck;
+    if (!pr || !needsFeedbackRecheck(task, pr)) {
+      delete task.feedbackRecheck;
+      delete task.feedbackRecheckReview;
+    }
     if (!pr || !sameOpenTarget(task.pr, pr) || task.revision?.head !== pr.head)
       delete task.obsoleteConflict;
     task.generation++;
@@ -1646,6 +1649,7 @@ export class Engine {
       if (options.replace) {
         this.retireRecoveryJob(options.replace);
         delete task.feedbackRecheck;
+        delete task.feedbackRecheckReview;
       }
       if (action.preparation !== 'resume') {
         if (action.preparation === 'preserve-checkpoint') this.recordObsoleteConflict(task, pr);
@@ -2670,7 +2674,7 @@ export class Engine {
       if (feedback && binding && native) {
         const { review, complete } = binding;
         if (changedFeedback) {
-          this.recheckChangedFeedback(task, current, native);
+          this.recheckChangedFeedback(task, current, native, undefined, review);
           return false;
         }
         if (recovery?.reviewId === review.id && !recovery.plan) return false;
@@ -2752,7 +2756,13 @@ export class Engine {
       feedbackFingerprint(native) === feedbackFingerprint(feedback.snapshot)
     )
       return false;
-    this.recheckChangedFeedback(task, current, published ? native : undefined, reason);
+    this.recheckChangedFeedback(
+      task,
+      current,
+      published ? native : undefined,
+      reason,
+      binding.review,
+    );
     return true;
   }
 
@@ -2766,6 +2776,7 @@ export class Engine {
     pr: PullRequest,
     snapshot?: ReviewSnapshot,
     reason = feedbackRecheckReason,
+    review = task.review,
   ) {
     this.store.transaction(() => {
       delete task.reviewRecovery;
@@ -2774,7 +2785,37 @@ export class Engine {
       if (snapshot?.status === 'published' && snapshot.revision.head === pr.head)
         task.feedback = snapshot;
       task.feedbackRecheck = revisionOf(pr);
+      task.feedbackRecheckReview = review?.revision.head === pr.head ? review : undefined;
       this.state(task, 'queued', reason);
+    });
+  }
+
+  async refreshFeedbackForReview(job: Job, pr: PullRequest) {
+    return this.lock(job.taskId, async () => {
+      const task = this.store.getTask(job.taskId);
+      const review = task.feedbackRecheckReview;
+      if (task.generation !== job.generation || !sameOpenTarget(task.pr, pr))
+        throw new AppError('stale_revision', 'The PR changed before the reviewer started.');
+      if (!review || !needsFeedbackRecheck(task, pr) || review.revision.head !== pr.head)
+        return task;
+      const provider = this.provider(prRef(task));
+      const snapshot = await provider.getReview(prRef(task), review);
+      const current = await provider.getPR(prRef(task));
+      if (
+        !sameOpenTarget(pr, current) ||
+        !sameRevision(pr, current) ||
+        this.store.getTask(task.id).generation !== job.generation
+      )
+        throw new AppError(
+          'stale_revision',
+          'The PR changed while its published findings were read.',
+        );
+      task.feedback =
+        snapshot.status === 'published' && sameRevision(snapshot.revision, review.revision)
+          ? snapshot
+          : undefined;
+      this.store.saveTask(task);
+      return task;
     });
   }
 
@@ -2932,6 +2973,7 @@ export class Engine {
   private async afterPublishedReview(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     delete task.publicationRetry;
     delete task.feedbackRecheck;
+    delete task.feedbackRecheckReview;
     const action = this.prAction(task, pr, { nativeReview: snapshot });
     if (action.kind === 'wait-mergeability') {
       if (task.partialReview) task.partialReview.retryAt = Date.now() + 5000;

@@ -816,6 +816,10 @@ export class Worker {
       const preservedCopies = [
         ...new Set([...oldCopies, ...(preservedCopy ? [preservedCopy] : [])]),
       ];
+      if (job.kind === 'review' && task.feedbackRecheckReview && startingPR) {
+        task = await this.engine.refreshFeedbackForReview(job, startingPR);
+        abort.signal.throwIfAborted();
+      }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,

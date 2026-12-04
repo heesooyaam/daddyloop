@@ -414,8 +414,8 @@ export function obsoleteConflictPins(store: Store, task: Task) {
   return pins;
 }
 
-// A session can replace a queued repair before it fails. Its replacement keeps
-// the first attempt ID and the journal records each pause that advanced generation.
+// Both kinds of pause advance the generation. The session restores the old job
+// lineage, while resuming a task queues a new job after the pinned repair transition.
 function restoredConflictAttempt(
   store: Store,
   task: Task,
@@ -423,7 +423,7 @@ function restoredConflictAttempt(
   stopped: { id: number; generation: number; reason: string },
   nextPin: number,
 ) {
-  if (!task.groupId || stopped.generation <= assignment.generation) return false;
+  if (stopped.generation <= assignment.generation) return false;
   const failed = store.db
     .prepare(
       `SELECT j.data FROM events e JOIN jobs j
@@ -436,7 +436,6 @@ function restoredConflictAttempt(
     .get(task.id, stopped.id, nextPin, stopped.reason, stopped.generation);
   if (typeof failed?.data !== 'string') return false;
   const retry: Job = JSON.parse(failed.data);
-  if (!retry.firstAttemptId) return false;
 
   const queued = store.db.prepare(
     `SELECT j.data FROM events e JOIN jobs j ON j.task_id=e.task_id AND j.id=e.run_id
@@ -453,40 +452,55 @@ function restoredConflictAttempt(
     )
     .all(task.id, assignment.id, stopped.id, assignment.generation, stopped.generation)
     .map((row) => ({ ...JSON.parse(String(row.data)), id: Number(row.id) }));
-  if (
-    !states.length ||
-    !queued
-      .all(task.id, assignment.id, states[0].id, assignment.generation)
-      .some((row) => (JSON.parse(String(row.data)) as Job).id === retry.firstAttemptId)
-  )
-    return false;
+  const jobsBetween = (after: number, before: number, generation: number) =>
+    queued
+      .all(task.id, after, before, generation)
+      .map((row) => JSON.parse(String(row.data)) as Job);
+  if (!states.length) return false;
+  const [original, extra] = jobsBetween(assignment.id, states[0].id, assignment.generation);
+  if (!original || extra) return false;
 
-  let generation = assignment.generation;
-  for (const [index, paused] of states.entries()) {
-    if (paused.state !== 'paused') continue;
+  let current = original;
+  for (let index = 0; index < states.length; index += 2) {
+    const paused = states[index];
     const resumed = states[index + 1];
     if (
-      paused.generation !== generation + 1 ||
-      paused.reason !== 'Paused with the session' ||
+      paused.state !== 'paused' ||
+      paused.generation !== current.generation + 1 ||
       resumed?.state !== 'fixing' ||
-      resumed.generation !== paused.generation ||
-      !sessionPauseRestored(store, task.groupId, paused.id, resumed.id, stopped.id)
+      resumed.generation !== paused.generation
     )
       return false;
-    const restored = queued
-      .all(task.id, paused.id, resumed.id, resumed.generation)
-      .map((row) => JSON.parse(String(row.data)) as Job);
+    const end = states[index + 2]?.id ?? stopped.id;
+    const head = task.revision?.head;
     if (
-      !restored.some(
-        (job) =>
-          job.firstAttemptId === retry.firstAttemptId &&
-          (resumed.generation < stopped.generation || job.id === retry.id),
+      paused.previousState === 'fixing' &&
+      paused.head === head &&
+      resumed.previousState === 'paused' &&
+      resumed.head === head &&
+      resumed.reason === 'Worker assigned to resolve the GitHub merge conflict'
+    ) {
+      const [replacement, other] = jobsBetween(resumed.id, end, resumed.generation);
+      if (!replacement || other || replacement.firstAttemptId) return false;
+      current = replacement;
+    } else {
+      if (
+        paused.reason !== 'Paused with the session' ||
+        !task.groupId ||
+        !sessionPauseRestored(store, task.groupId, paused.id, resumed.id, stopped.id)
       )
-    )
-      return false;
-    generation = resumed.generation;
+        return false;
+      const [replacement, other] = jobsBetween(paused.id, resumed.id, resumed.generation);
+      if (
+        !replacement ||
+        other ||
+        replacement.firstAttemptId !== (current.firstAttemptId ?? current.id)
+      )
+        return false;
+      current = replacement;
+    }
   }
-  return generation === stopped.generation;
+  return current.id === retry.id;
 }
 
 // A legacy boolean has no pin. Recover the one written with the recheck request.

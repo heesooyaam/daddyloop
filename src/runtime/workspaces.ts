@@ -7,7 +7,7 @@ import {
   lstatSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { AppError, type Task, type Role, type TicketRef } from '../core/types.js';
+import { AppError, sameRevision, type Task, type Role, type TicketRef } from '../core/types.js';
 import { git } from './git.js';
 export { git } from './git.js';
 import { isGitAddress } from '../modules/repositories/git-source.js';
@@ -256,8 +256,15 @@ export class Workspaces {
           })
         : [];
     let archived: (typeof previous)[number] | undefined;
-    if (previous.length && existsSync(target)) {
+    if (role === 'author' && pins.length && existsSync(target)) {
       const signature = await this.conflictSignature(target, signal);
+      if (task.fixingMergeConflict && !task.conflictCheckpoint) {
+        const currentPin = pins.find(
+          (pin) =>
+            pin.checkpoint && sameRevision(pin.revision, task.revision) && signature.matches(pin),
+        );
+        if (currentPin) task.conflictCheckpoint = currentPin.checkpoint;
+      }
       const old = previous.find(({ pin }) => signature.matches(pin));
       if (old) {
         await run(
@@ -279,9 +286,7 @@ export class Workspaces {
       } else if (
         !task.fixingMergeConflict &&
         (signature.merging ||
-          (signature.parents.length > 1 &&
-            previous.some(({ pin }) => signature.parents.slice(1).includes(pin.revision.base)) &&
-            signature.head !== task.revision.head))
+          (signature.parents.length > 1 && signature.head !== task.revision.head))
       ) {
         throw new AppError(
           'workspace_diverged',
@@ -369,9 +374,7 @@ export class Workspaces {
   private async savedConflictMerge(cwd: string, head: string, base: string, signal?: AbortSignal) {
     // A restart can occur between creating the merge commit and recording its SHA.
     const parents = await git(['show', '-s', '--format=%P', 'HEAD'], cwd, {}, signal);
-    return (
-      parents === head + ' ' + base && !(await git(['status', '--porcelain'], cwd, {}, signal))
-    );
+    return parents === head + ' ' + base;
   }
   async pendingConflictBase(task: Task) {
     if (!task.authorWorktree || !task.revision || task.ref.provider !== 'github') return;
@@ -405,7 +408,12 @@ export class Workspaces {
     await run(['merge-base', '--is-ancestor', task.revision.head, head]);
     const current = await run(['rev-parse', 'HEAD']);
     const merging = await run(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => undefined);
-    if (!merging && current !== head && (await this.savedConflictMerge(cwd, head, base, signal)))
+    if (
+      !merging &&
+      current !== head &&
+      (await this.savedConflictMerge(cwd, head, base, signal)) &&
+      !(await run(['status', '--porcelain']))
+    )
       return existsSync(preserved) ? preserved : undefined;
     if (current !== head || (merging && merging !== base))
       throw new AppError(
@@ -470,20 +478,16 @@ export class Workspaces {
       );
     await run(['merge-base', '--is-ancestor', task.revision.head, 'HEAD']);
     const merging = await run(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => undefined);
+    let amendMerge = false;
     if (task.fixingMergeConflict) {
-      if (
+      const expectedParent = task.conflictCheckpoint ?? task.revision.head;
+      amendMerge =
         !merging &&
-        (await this.savedConflictMerge(
-          cwd,
-          task.conflictCheckpoint ?? task.revision.head,
-          task.revision.base,
-          signal,
-        ))
-      )
-        return run(['rev-parse', 'HEAD']);
+        (await this.savedConflictMerge(cwd, expectedParent, task.revision.base, signal));
+      if (amendMerge && !(await run(['status', '--porcelain']))) return run(['rev-parse', 'HEAD']);
       if (
-        merging !== task.revision.base ||
-        (await run(['rev-parse', 'HEAD'])) !== (task.conflictCheckpoint ?? task.revision.head)
+        !amendMerge &&
+        (merging !== task.revision.base || (await run(['rev-parse', 'HEAD'])) !== expectedParent)
       )
         throw new AppError(
           'merge_target_changed',
@@ -523,6 +527,7 @@ export class Workspaces {
       '-c',
       'user.email=daddyloop@localhost',
       'commit',
+      ...(amendMerge ? ['--amend'] : []),
       '-m',
       message,
     ]);
