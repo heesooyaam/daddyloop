@@ -70,16 +70,19 @@ interface UsageBoundaryTotals {
   latest: UsageSnapshot;
   first?: UsageSnapshot;
   reset?: Counts;
+  seriesStart?: Counts;
 }
 
 export interface UsageBoundary extends UsageBoundaryTotals {
   seen?: string[];
   increments?: UsageSnapshot[];
+  pointReports?: UsageSnapshot[];
 }
 
 export interface UsageBaseline extends UsageBoundaryTotals {
   seen: Set<string>;
   increments: UsageIncrements;
+  pointReports: Map<string, UsageSnapshot>;
 }
 
 export const countsKey = (counts: Counts) =>
@@ -124,17 +127,35 @@ function rememberIncrement(increments: UsageIncrements, sample: UsageSnapshot) {
   increments.set(key, targets);
 }
 
+function pointReportKey(sample: UsageSnapshot) {
+  return JSON.stringify([
+    countsKey(sample.total),
+    sample.last && countsKey(sample.last),
+    sample.lastIsZero,
+  ]);
+}
+
+function rememberPointReport(reports: Map<string, UsageSnapshot>, sample: UsageSnapshot) {
+  if (!sample.contextFull && !previousCounts(sample)) reports.set(pointReportKey(sample), sample);
+}
+
 export function restoreUsageBoundary(boundary: UsageBoundary): UsageBaseline {
   const increments: UsageIncrements = new Map();
   for (const sample of boundary.increments ?? []) rememberIncrement(increments, sample);
   rememberIncrement(increments, boundary.latest);
   if (boundary.first) rememberIncrement(increments, boundary.first);
+  const pointReports = new Map<string, UsageSnapshot>();
+  for (const sample of boundary.pointReports ?? []) rememberPointReport(pointReports, sample);
+  rememberPointReport(pointReports, boundary.latest);
+  if (boundary.first) rememberPointReport(pointReports, boundary.first);
   return {
     latest: boundary.latest,
     first: boundary.first,
     reset: boundary.reset,
+    seriesStart: boundary.seriesStart,
     seen: new Set(boundary.seen),
     increments,
+    pointReports,
   };
 }
 
@@ -147,8 +168,10 @@ export function serializeUsageBoundary(baseline: UsageBaseline): UsageBoundary {
     latest: baseline.latest,
     first: baseline.first,
     reset: baseline.reset,
+    seriesStart: baseline.seriesStart,
     seen: [...baseline.seen],
     increments,
+    pointReports: [...baseline.pointReports.values()],
   };
 }
 
@@ -353,7 +376,12 @@ function measuredGrowth(
 }
 
 function subtractInterval(interval: UsageInterval, known: UsageInterval): UsageInterval[] {
-  if (endsBefore(known, interval) || endsBefore(interval, known)) return [interval];
+  if (
+    endsBefore(known, interval) ||
+    endsBefore(interval, known) ||
+    (countsRegressed(known.start, interval.start) && countsRegressed(interval.start, known.start))
+  )
+    return [interval];
 
   const remainder: UsageInterval[] = [];
   if (
@@ -392,7 +420,11 @@ export function selectUsageBoundary(
   if (!marker) return { baseline, uncertain: false, before: undefined };
   const root = countsKey(marker);
   const after = reachableUsage(baseline.increments, [root]);
-  const terminal = terminalUsage(baseline.increments, root, after);
+  const savedSeries = confirmed?.reset && sameCounts(marker, confirmed.reset);
+  const anchoredStart = savedSeries && confirmed.seriesStart;
+  const terminalRoot = anchoredStart ? countsKey(anchoredStart) : root;
+  const reachable = anchoredStart ? reachableUsage(baseline.increments, [terminalRoot]) : after;
+  const terminal = terminalUsage(baseline.increments, terminalRoot, reachable);
   const observed = boundaryObservations(confirmed, candidates);
   const before = pointsBeforeReset(marker, new Map(), baseline.increments, observed, after);
   // A point in the previous series cannot replace the reset or the last
@@ -408,17 +440,18 @@ export function selectUsageBoundary(
         },
       }
     : baseline;
-  const savedSeries = confirmed?.reset && sameCounts(marker, confirmed.reset);
+  const refinements = savedSeries ? candidates : [...observed.values()];
+  const confirmedEnd = terminal?.total ?? (savedSeries ? confirmed.latest.total : undefined);
   const uncertain =
-    (after.size > 0 && !terminal) ||
-    (!savedSeries &&
-      [...observed].some(
-        ([key, sample]) =>
-          !before.has(key) &&
-          sample.total.totalTokens > marker.totalTokens &&
-          (!limit || !countsRegressed(limit, sample.total)) &&
-          (!terminal || countsRegressed(terminal.total, sample.total)),
-      ));
+    (reachable.size > 0 && !terminal) ||
+    refinements.some(
+      (sample) =>
+        !sample.contextFull &&
+        !before.has(countsKey(sample.total)) &&
+        sample.total.totalTokens > marker.totalTokens &&
+        (!limit || !countsRegressed(limit, sample.total)) &&
+        (!confirmedEnd || countsRegressed(confirmedEnd, sample.total)),
+    );
   return { baseline: selected, uncertain, before };
 }
 
@@ -427,7 +460,13 @@ function boundaryObservations(
   candidates: UsageSnapshot[] = [],
 ) {
   const samples = boundary
-    ? [boundary.first, boundary.latest, ...(boundary.increments ?? []), ...candidates]
+    ? [
+        boundary.first,
+        boundary.latest,
+        ...(boundary.increments ?? []),
+        ...(boundary.pointReports ?? []),
+        ...candidates,
+      ]
     : candidates;
   const observed = new Map<string, UsageSnapshot>();
   for (const sample of samples) {
@@ -457,14 +496,16 @@ export function advanceUsageBaseline(
 ): UsageBaseline {
   const seen = previous?.seen ?? new Set<string>();
   const increments = previous?.increments ?? new Map();
+  const pointReports = previous?.pointReports ?? new Map<string, UsageSnapshot>();
   if (received.contextFull) {
     // Codex assigns the window size on overflow, even if the old total was higher.
     // Replaying the same reset must not discard growth since it was observed.
     if (previous?.reset && sameCounts(received.total, previous.reset)) return previous;
     const latest = linkedUsage(increments, received.total) ?? received;
-    return { latest, reset: received.total, seen, increments };
+    return { latest, reset: received.total, seen, increments, pointReports };
   }
   rememberIncrement(increments, received);
+  rememberPointReport(pointReports, received);
   const key = countsKey(received.total);
   const repeated = seen.has(key);
   seen.add(key);
@@ -484,7 +525,14 @@ export function advanceUsageBaseline(
   )
     latest = linked;
   if (previous?.latest === latest) return previous;
-  return { latest, first: previous?.first ?? received, reset: previous?.reset, seen, increments };
+  return {
+    ...previous,
+    latest,
+    first: previous?.first ?? received,
+    seen,
+    increments,
+    pointReports,
+  };
 }
 
 export function trackUsage(
@@ -515,6 +563,8 @@ export function trackUsage(
   let provedEnd: UsageSnapshot | undefined;
   let beforeReset: ResetEvidence | undefined;
   const historicalIncrements = startingUsage?.increments ?? new Map();
+  const pointReports = new Map(startingUsage?.pointReports);
+  const pendingCalls: UsageIncrements = new Map();
   const increments: UsageIncrements = new Map(
     [...historicalIncrements].map(([key, targets]) => [key, new Map(targets)]),
   );
@@ -591,19 +641,31 @@ export function trackUsage(
     }
     if (!baseline || countsRegressed(total, baseline)) return;
     workSamples.set(key, received);
-    if (stale) return;
-    const previousTotal = latest?.total ?? baseline;
-    if (countsRegressed(total, previousTotal)) return;
+    if (stale) {
+      if (previous && !historicalCall(received, previous))
+        rememberIncrement(pendingCalls, received);
+      return;
+    }
+    // Even a lower, delayed point may prove a work call or expose a fork.
     coveredPoints.set(key, total);
     rememberIncrement(workIncrements, received);
-    const zeroPoint = observeLast(key, received);
-    const measuredZero =
-      zeroPoint ||
-      (lastIsZero === true && latest?.lastIsZero === false && sameCounts(total, latest.total));
-    latest = zeroPoint ?? received;
-    if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
-    firstMeasured ??= received;
-    return retain(subtractCounts(total, baseline));
+    let updated: TurnUsage | undefined;
+    const previousTotal = latest?.total ?? baseline;
+    if (!countsRegressed(total, previousTotal)) {
+      const zeroPoint = observeLast(key, received);
+      const measuredZero =
+        zeroPoint ||
+        (lastIsZero === true && latest?.lastIsZero === false && sameCounts(total, latest.total));
+      latest = zeroPoint ?? received;
+      if (!sameCounts(total, previousTotal) || (!snapshot && (fresh || measuredZero))) {
+        firstMeasured ??= received;
+        updated = retain(subtractCounts(total, baseline));
+      }
+    }
+    const waiting = pendingCalls.get(key);
+    pendingCalls.delete(key);
+    for (const sample of waiting?.values() ?? []) updated = observePoint(sample) ?? updated;
+    return updated;
   };
   const recomputeAroundReset = (evidence: ResetEvidence): RunTurnUsage | undefined => {
     const root = countsKey(evidence.marker);
@@ -717,9 +779,15 @@ export function trackUsage(
       const { total, contextFull } = received;
       if (!contextFull) {
         const previous = previousCounts(received);
-        if (previous && priorOld.has(countsKey(total)) && historicalCall(received, previous))
+        if (
+          priorOld.has(countsKey(total)) &&
+          (previous
+            ? historicalCall(received, previous)
+            : startingUsage?.pointReports.has(pointReportKey(received)))
+        )
           return;
         rememberIncrement(increments, received);
+        rememberPointReport(pointReports, received);
         if (beforeReset) {
           const key = countsKey(total);
           const zeroPoint = observeLast(key, received);
@@ -760,6 +828,7 @@ export function trackUsage(
         firstMeasured = undefined;
         workPoints.clear();
         workIncrements.clear();
+        pendingCalls.clear();
         forward.length = 0;
         forwardPoint = undefined;
         provedEnd = undefined;
@@ -789,6 +858,8 @@ export function trackUsage(
         latest: end,
         first: firstMeasured,
         reset: inheritedReset,
+        seriesStart: inheritedReset && coveredFromStart ? startingTotal?.total : undefined,
+        pointReports,
         seen: new Set([
           ...(startingUsage?.seen ?? []),
           ...measured,

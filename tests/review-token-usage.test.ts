@@ -52,7 +52,10 @@ it.each([
   'disjoint-breakdown:low',
   'disjoint-breakdown:input-gap',
   'disjoint-breakdown:input-touch',
-  ...['control', 'middle', 'shift'].map((order) => `interleaved-intervals:${order}`),
+  'disjoint-breakdown:input-cross',
+  ...['control', 'middle', 'shift', 'incompatible', 'incompatible:shift'].map(
+    (order) => `interleaved-intervals:${order}`,
+  ),
   ...['touch', 'shift', 'cross'].map((order) => `disjoint-breakdown:${order}`),
 ])('retains a directly measured interval when cancelled (%s)', async (order) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
@@ -441,7 +444,7 @@ it.each([
   ...['marker', 'plain', 'own', 'zero'].map(
     (order) => `compact-usage-window-handoff:live-copies:${order}`,
   ),
-  ...['control', 'middle', 'shift'].map(
+  ...['control', 'middle', 'shift', 'incompatible', 'incompatible:shift'].map(
     (order) => `compact-usage-window-handoff:interleaved-intervals:${order}`,
   ),
   ...['before', 'after'].map(
@@ -449,6 +452,14 @@ it.each([
   ),
   ...['control', 'extend'].map(
     (order) => `compact-usage-window-handoff:predecessor-window:rejoin:${order}`,
+  ),
+  ...['linked', 'detached'].map(
+    (order) => `compact-usage-window-handoff:predecessor-window:unlinked-start:${order}`,
+  ),
+  ...['marker', 'plain'].map((order) => `compact-usage-window-handoff:stored-copies:zero:${order}`),
+  ...['new', 'reverse', 'echo'].map((order) => `compact-usage-window-handoff:seen-call:${order}`),
+  ...['input-gap', 'input-touch', 'input-cross'].map(
+    (order) => `compact-usage-window-handoff:disjoint-breakdown:${order}`,
   ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
@@ -551,6 +562,7 @@ function measurement(calls: number, coverage = 'partial') {
 }
 
 function windowEvidenceMeasurement(mode: string) {
+  if (mode.includes('disjoint-breakdown:')) return measurement(4);
   if (mode.includes('interleaved-intervals:')) {
     return mode.endsWith(':control')
       ? { ...measurement(4), total_tokens: 541 }
@@ -563,6 +575,11 @@ function windowEvidenceMeasurement(mode: string) {
         };
   }
   if (mode.includes('stored-copies:')) return unknown;
+  if (mode.includes(':unlinked-start:'))
+    return mode.endsWith(':linked') ? measurement(2, 'complete') : measurement(1);
+  if (mode.includes('terminal-path:work-order:'))
+    return measurement(3, mode.endsWith(':fork') ? 'partial' : 'complete');
+  if (mode.includes(':terminal-path:') && mode.endsWith(':fourth')) return measurement(4);
   if (mode.includes('seen-call:'))
     return measurement(
       mode.endsWith(':echo') ? 1 : 2,
@@ -685,7 +702,21 @@ it.each([
     (order) => `known-zero:history-copy:inferred:${order}`,
   ),
   ...['control', 'copies', 'live', 'marker'].map((order) => `stored-copies:${order}`),
-  ...['control', 'new', 'echo', 'cancel-new'].map((order) => `seen-call:${order}`),
+  ...['marker', 'plain', 'cancel-marker'].map((order) => `stored-copies:zero:${order}`),
+  ...['saved', 'replay'].flatMap((source) =>
+    ['linked', 'detached'].map(
+      (order) =>
+        `${source === 'saved' ? '' : 'crash-before:'}predecessor-window:unlinked-start:${source}:${order}`,
+    ),
+  ),
+  ...['forward', 'reverse'].flatMap((delivery) =>
+    ['chain', 'fork'].map((order) => `terminal-path:work-order:${delivery}:${order}`),
+  ),
+  'crash-before:terminal-path:rejoin:fourth',
+  'crash-before:terminal-path:fourth',
+  ...['control', 'new', 'echo', 'cancel-new', 'reverse', 'cancel-reverse'].map(
+    (order) => `seen-call:${order}`,
+  ),
   ...['control', 'repeat'].map((order) => `predecessor-window:stored:${order}`),
   ...['before', 'after'].map((order) => `crash-before:predecessor-window:marker-only:${order}`),
   ...['control', 'extend'].map((order) => `crash-before:predecessor-window:rejoin:${order}`),
@@ -803,7 +834,7 @@ it.each([
         mode.includes(':forward-boundary:') ||
         mode.includes(':boundary-reclassify:') ||
         mode.includes(':old-window-tail:') ||
-        (mode.includes(':terminal-path:') && !mode.includes(':saved:')) ||
+        (mode.includes('terminal-path:') && !mode.includes(':saved:')) ||
         mode.endsWith(':window-gap:middle') ||
         (mode.includes(':zero-proof:') && mode.endsWith('transition'))
       ) {
@@ -833,20 +864,23 @@ async function verifySuccessorUsage(
     mode.endsWith('high-replay') ||
     mode.endsWith(':window-gap:middle') ||
     unprovenReset ||
-    (mode.includes(':terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend')));
-  const suffix = mode.includes(':rejoin:next:')
-    ? ':rejoin-next'
-    : mode.includes(':rejoin:')
+    (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend')));
+  const suffix =
+    mode.includes('terminal-path:work-order:') || mode.endsWith(':fourth')
       ? ':rejoined'
-      : unprovenReset
-        ? ':unproven-reset'
-        : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
-          ? ':zero'
-          : mode.includes('high-') || mode.includes(':window-gap:')
-            ? ':high'
-            : mode.includes(':zero-proof:')
+      : mode.includes(':rejoin:next:')
+        ? ':rejoin-next'
+        : mode.includes(':rejoin:')
+          ? ':rejoined'
+          : unprovenReset
+            ? ':unproven-reset'
+            : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
               ? ':zero'
-              : '';
+              : mode.includes('high-') || mode.includes(':window-gap:')
+                ? ':high'
+                : mode.includes(':zero-proof:')
+                  ? ':zero'
+                  : '';
   const agent = registry(store, runtime('window-checkpoint-c' + suffix, store));
   const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
@@ -884,6 +918,35 @@ async function verifySuccessorUsage(
   } finally {
     await worker.stop();
     store.close();
+  }
+  if (mode.endsWith(':fourth')) {
+    const reopened = new Store(path);
+    const nextEngine = new Engine(reopened, () => new DemoProvider(reopened));
+    const nextAgent = registry(reopened, runtime('window-checkpoint-d', reopened));
+    const nextWorker = new Worker(
+      nextEngine,
+      new Workspaces('/tmp'),
+      nextAgent,
+      nextAgent,
+      healthy,
+      0,
+    );
+    try {
+      const task = await nextEngine.create({
+        ...previous,
+        ref: { ...previous.ref, number: 4, url: 'https://demo.local/pull/4' },
+      });
+      reopened.saveTask({ ...task, reviewerThreadId: thread });
+      await nextWorker.tick();
+      await vi.waitFor(() => expect(reopened.jobs(task.id)[0].status).toBe('completed'));
+      expect(reopened.db.prepare(query).get(reopened.jobs(task.id)[0].id)).toMatchObject({
+        turn_id: 'turn-fourth',
+        ...measurement(2, 'complete'),
+      });
+    } finally {
+      await nextWorker.stop();
+      reopened.close();
+    }
   }
 }
 
