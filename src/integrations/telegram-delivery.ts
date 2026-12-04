@@ -81,6 +81,7 @@ type LegacyOrder = { earliest: number; latest: number };
 type LegacyCard = { slot: number; menu: Delivery };
 type LegacyObservation = { subject: string; field: string; value: string | number | boolean };
 type LegacyReplySlot = { slot: number; event: number; lastEvent?: number; value: Delivery };
+type LegacyQuestionAnchor = { messageId: string; event: number; position: number; notice: number };
 type LegacyCardEvidence = {
   card: LegacyCard;
   choices: LegacyOrder[];
@@ -189,8 +190,9 @@ export class TelegramDelivery {
     return (
       (value.createdAt < this.rateLimitUntil &&
         (!confirmed ||
-          (value.revision > 1 && value.nextAttemptAt <= this.rateLimitUntil) ||
-          (value.nextAttemptAt === this.rateLimitUntil &&
+          (value.revision > 1 && value.nextAttemptAt < this.rateLimitUntil) ||
+          (value.revision === 1 &&
+            value.nextAttemptAt === this.rateLimitUntil &&
             confirmed < splitTelegramText(value.content).length))) ||
       (value.attempts > 0 &&
         (value.nextAttemptAt === this.rateLimitUntil ||
@@ -218,22 +220,30 @@ export class TelegramDelivery {
           .all()
           .map(({ id, rowid }) => [String(id), Number(rowid)]),
       );
+      const legacyRows = rows.map((row) => ({
+        ...row,
+        delivery: JSON.parse(String(row.value)) as Delivery,
+        position: Number(row.position),
+      }));
       const migrated = new Set<string>();
       const replacements = new Set<string>();
       const standalone = new Set<string>();
       const questions = new Map<string, { value: Delivery; position: number }>();
       const ordinaryFinals = new Set<string>();
-      for (const row of rows) {
-        const delivery = JSON.parse(String(row.value)) as Delivery;
+      for (const { delivery, position } of legacyRows) {
         const { options } = delivery;
         const id = options.notificationId;
         if (!id) continue;
         if (!options.key?.startsWith('turn:')) {
           standalone.add(id);
           if (id.endsWith(':final') && this.legacyReplyHeading(delivery.content) > 0)
-            questions.set(id, { value: delivery, position: Number(row.position) });
+            questions.set(id, { value: delivery, position });
         } else if (id.endsWith(':final')) ordinaryFinals.add(id);
       }
+      const questionRoutes = new Set(
+        Array.from(questions.values(), ({ value }) => this.legacyQuestionRoute(value)),
+      );
+      const anchors = this.legacyQuestionAnchors(legacyRows, noticeOrder, questionRoutes);
       // A newer reply can replace the run slot before the old question is sent.
       for (const [notice, { value: question, position }] of questions) {
         const id = notice.match(legacyDialog)?.[1];
@@ -241,7 +251,13 @@ export class TelegramDelivery {
         if (!id || !groupId) continue;
         const message = this.store.messageById(groupId, id);
         if (message?.needsReply && message.questionStartedEvent === undefined)
-          this.adoptLegacyQuestionStart(question, message, position, ordinaryFinals.has(notice));
+          this.adoptLegacyQuestionStart(
+            question,
+            message,
+            position,
+            ordinaryFinals.has(notice),
+            anchors.get(this.legacyQuestionRoute(question)),
+          );
       }
       const slots = this.legacyReplySlots(rows, standalone, ordinaryFinals);
       for (const row of rows) {
@@ -361,11 +377,71 @@ export class TelegramDelivery {
       this.persistMigratedOrder(replacements, noticeOrder);
     });
   }
+  private legacyQuestionRoute(value: Delivery) {
+    return JSON.stringify([
+      value.options.groupId,
+      value.ownerId,
+      value.destination.chatId,
+      value.destination.threadId,
+    ]);
+  }
+  private legacyQuestionAnchors(
+    rows: { delivery: Delivery; position: number }[],
+    noticeOrder: ReadonlyMap<string, number>,
+    questionRoutes: ReadonlySet<string>,
+  ) {
+    const byRoute = new Map<string, LegacyQuestionAnchor[]>();
+    if (!questionRoutes.size) return byRoute;
+    const journal = this.store.db.prepare(
+      `SELECT id, json_extract(data,'$.messageId') AS messageId,
+              json_extract(data,'$.sender') AS sender, json_extract(data,'$.finalized') AS finalized
+       FROM events WHERE task_id=? AND type='daddy.message' ORDER BY id`,
+    );
+    type MessageEvent = { id: number; sender: unknown; finalized: unknown };
+    const byGroup = new Map<string, Map<string, MessageEvent[]>>();
+    for (const { delivery, position } of rows) {
+      const route = this.legacyQuestionRoute(delivery);
+      if (!questionRoutes.has(route)) continue;
+      const { groupId, notificationId } = delivery.options;
+      const messageId = notificationId?.match(legacyDialog)?.[1];
+      if (!groupId || !notificationId || !messageId || notificationId.endsWith(':progress'))
+        continue;
+      const notice = noticeOrder.get(notificationId);
+      if (notice === undefined) continue;
+      let messages = byGroup.get(groupId);
+      if (!messages) {
+        messages = new Map();
+        for (const { id, messageId, sender, finalized } of journal.all(groupId)) {
+          if (typeof messageId !== 'string') continue;
+          const events = messages.get(messageId) ?? [];
+          events.push({ id: Number(id), sender, finalized });
+          messages.set(messageId, events);
+        }
+        byGroup.set(groupId, messages);
+      }
+      const events = messages.get(messageId);
+      if (!events?.length) continue;
+      const final = notificationId.endsWith(':final');
+      if (!final && events[0].sender !== 'user') continue;
+      // The first event after a recorded progress is the real final, even
+      // when the journal has additional completions for the same message.
+      const hadProgress = final && noticeOrder.has(notificationId.slice(0, -5) + 'progress');
+      const event = final
+        ? (events.find(({ finalized }) => finalized === 1) ?? events[Number(hadProgress)])
+        : events[0];
+      if (!event) continue;
+      const anchors = byRoute.get(route) ?? [];
+      anchors.push({ messageId, event: event.id, position, notice });
+      byRoute.set(route, anchors);
+    }
+    return byRoute;
+  }
   private adoptLegacyQuestionStart(
     value: Delivery,
     message: Message,
     questionPosition?: number,
     ordinaryFinal = false,
+    anchors: readonly LegacyQuestionAnchor[] = [],
   ) {
     // The ordinary final occupied the turn slot before the same reply became a question.
     const receipt = this.store.db.prepare(
@@ -393,40 +469,13 @@ export class TelegramDelivery {
       !ordinaryFinal && progressReceipt?.status !== 'superseded'
         ? receipt.get(this.legacyDialogId(value, message, 'final'))
         : undefined;
-    const anchors =
-      questionPosition === undefined || matching.length < 2
-        ? []
-        : this.store.db
-            .prepare(
-              `SELECT s.rowid AS slot,n.rowid AS notice,e.id,
-                 json_extract(e.data,'$.sender')='user' AS owner
-             FROM events e JOIN settings s ON s.key GLOB 'telegram.delivery:*'
-             JOIN notifications n ON n.id=json_extract(s.value,'$.options.notificationId')
-             WHERE e.task_id=? AND e.type='daddy.message'
-               AND json_extract(s.value,'$.bot')=? AND json_extract(s.value,'$.ownerId') IS ?
-               AND ((json_extract(e.data,'$.sender')='user' AND n.id=?||json_extract(e.data,'$.messageId'))
-                 OR (n.id=?||json_extract(e.data,'$.messageId')||':final'
-                   AND json_extract(e.data,'$.messageId')<>? AND 1=(
-                     SELECT COUNT(*) FROM events same WHERE same.task_id=e.task_id
-                       AND same.type='daddy.message'
-                       AND json_extract(same.data,'$.messageId')=json_extract(e.data,'$.messageId')
-                   )))`,
-            )
-            .all(
-              message.taskId,
-              this.bot,
-              value.ownerId ?? null,
-              this.legacyDialogId(value, message, undefined).slice(0, -message.id.length),
-              this.legacyDialogId(value, message, undefined).slice(0, -message.id.length),
-              message.id,
-            );
     const bounded = matching.filter(({ id }) =>
-      anchors.every(({ slot, notice, owner, id: anchor }) => {
-        const before =
-          reservation && owner
-            ? Number(notice) < Number(reservation.position)
-            : Number(slot) < questionPosition!;
-        return before ? Number(anchor) < Number(id) : Number(id) < Number(anchor);
+      anchors.every((anchor) => {
+        if (anchor.messageId === message.id) return true;
+        const before = reservation
+          ? anchor.notice < Number(reservation.position)
+          : anchor.position < questionPosition!;
+        return before ? anchor.event < Number(id) : Number(id) < anchor.event;
       }),
     );
     const event =
@@ -554,13 +603,14 @@ export class TelegramDelivery {
         if (!observed) return [];
         const at = new Date(value.createdAt).toISOString();
         const matches = commandEvents.filter((event) => {
-          if (event.subject !== observed.subject || event.at !== at) return false;
+          if (event.subject !== observed.subject || event.at > at) return false;
           if (observed.field === 'locale')
             return event.type === 'preferences.changed' && event.data.locale === observed.value;
           if (observed.field === 'autoMerge')
             return event.type === 'daddy.settings' && event.data.autoMerge === observed.value;
           if (observed.field === 'mode')
             return event.type === 'automerge.setting' && event.data.mode === observed.value;
+          if (event.at !== at) return false;
           if (observed.field === 'pool')
             return (
               event.type === 'daddy.settings' &&
@@ -570,7 +620,9 @@ export class TelegramDelivery {
             return event.type === (observed.value ? 'daddy.paused' : 'daddy.resumed');
           return observed.field.startsWith('instructions:') && event.type === 'daddy.settings';
         });
-        return matches.length === 1 ? [[key, matches[0]] as const] : [];
+        const immediate = matches.filter((event) => event.at === at);
+        const possible = immediate.length ? immediate : matches;
+        return possible.length === 1 ? [[key, possible[0]] as const] : [];
       }),
     );
     const positions = pending.map(({ value, rowPosition }) => ({
@@ -606,17 +658,25 @@ export class TelegramDelivery {
             command?.type === 'daddy.renamed' ||
             command?.type === 'daddy.worker_configured' ||
             command?.type === 'ticket.imported';
-          // An explicit confirmation can only follow its action. A
-          // younger reply with an older timestamp also proves a rollback.
-          if (explicitConfirmation && command.id > reply.event) upper = Math.min(upper, index);
           if (
             command &&
             (explicitConfirmation || other.value.createdAt !== delivery.value.createdAt)
           ) {
             const sameTick = command.at === new Date(other.value.createdAt).toISOString();
-            const rollback = explicitConfirmation && command.at > reply.at;
-            if (command.id < reply.event && (sameTick || rollback)) lower = index + 1;
-            if (command.id > reply.event && sameTick) upper = Math.min(upper, index);
+            const rollback =
+              command.id < reply.event ? command.at > reply.at : command.at < reply.at;
+            const comparableQueueTimes = other.value.createdAt !== delivery.value.createdAt;
+            if (
+              rollback ||
+              (sameTick &&
+                (!comparableQueueTimes ||
+                  (command.id < reply.event
+                    ? other.value.createdAt < delivery.value.createdAt
+                    : other.value.createdAt > delivery.value.createdAt)))
+            ) {
+              if (command.id < reply.event) lower = index + 1;
+              if (command.id > reply.event) upper = Math.min(upper, index);
+            }
           }
           if (!neighbor || neighbor.id === reply.id) continue;
           if (neighbor.notice < reply.notice && neighbor.event < reply.event) lower = index + 1;
