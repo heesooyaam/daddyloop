@@ -3137,6 +3137,10 @@ it.each([
   ['clean', 'legacy concurrent success first after 503'],
   ['findings', 'legacy concurrent success first after 503'],
   ['findings', 'legacy failed offset after 503'],
+  ['clean', 'legacy parallel paginated duplicate overlap after 503'],
+  ['clean', 'legacy parallel paginated duplicate sequential after 503'],
+  ['findings', 'legacy parallel paginated duplicate overlap after 503'],
+  ['findings', 'legacy parallel paginated duplicate sequential after 503'],
   ['clean', 'legacy parallel range error first with 456 after 503'],
   ['clean', 'legacy parallel range success first with 456 after 503'],
   ['findings', 'legacy parallel range error first with 456 after 503'],
@@ -3208,7 +3212,7 @@ it.each([
             ];
             if (publication === 2 && timing.includes('extra offset'))
               requests.push({ publication, commentId, offset: 7 });
-            if (publication === 2 && timing.includes('paginated'))
+            if (publication === 2 && timing.includes('paginated') && !timing.includes('duplicate'))
               requests.push({
                 publication,
                 commentId,
@@ -3227,7 +3231,9 @@ it.each([
             }
             if (
               publication === 2 &&
-              /parallel (same offset|full and suffix|suffix only|range)/.test(timing)
+              /parallel (same offset|full and suffix|suffix only|range|paginated duplicate)/.test(
+                timing,
+              )
             )
               requests.pop();
             for (const args of requests) {
@@ -3235,7 +3241,26 @@ it.each([
               const result = await input.onTool('read_source_review', args);
               input.onEvent('tool.completed', { tool: 'read_source_review', result });
             }
-            if (publication === 2 && timing.includes('parallel range')) {
+            if (publication === 2 && timing.includes('paginated duplicate')) {
+              const args = { publication, commentId, offset: 0 };
+              const rest = { ...args, offset: 16000 };
+              const start = (arguments_: typeof args) =>
+                input.onEvent('tool.started', {
+                  tool: 'read_source_review',
+                  arguments: arguments_,
+                });
+              const complete = async (arguments_: typeof args) => {
+                const result = await input.onTool('read_source_review', arguments_);
+                input.onEvent('tool.completed', { tool: 'read_source_review', result });
+              };
+              start(args);
+              start(args);
+              await complete(args);
+              if (timing.includes('overlap')) start(rest);
+              await complete(args);
+              if (!timing.includes('overlap')) start(rest);
+              await complete(rest);
+            } else if (publication === 2 && timing.includes('parallel range')) {
               const args = { publication, commentId, offset: 0 };
               const invalid = { ...args, offset: 999999 };
               const other = { publication: 1, commentId: '456', offset: 0 };
@@ -3774,6 +3799,10 @@ it.each([
 );
 
 it.each([
+  ['empty draft', 'codex', 'author'],
+  ['empty draft', 'codex', 'reviewer'],
+  ['empty draft', 'claude', 'author'],
+  ['empty draft', 'claude', 'reviewer'],
   ['legacy empty draft', 'claude'],
   ['masked empty draft', 'claude'],
   ['empty draft', 'codex'],
@@ -3781,8 +3810,8 @@ it.each([
   ['empty draft', 'claude'],
   ['published summary', 'claude'],
 ] as const)(
-  'binds identical retry answers to the question of the current reviewer (%s, %s)',
-  async (state, engine) => {
+  'binds identical retry answers to the question of the current reviewer (%s, %s, %s)',
+  async (state, engine, chatRole?) => {
     const f = await reviewFixture();
     try {
       f.enableAutoMerge();
@@ -3869,6 +3898,25 @@ it.each([
         f.restart();
         if (currentQuestion === question) {
           if (state === 'masked empty draft') rememberSecret('ROTATED_QUESTION_FIXTURE');
+          if (chatRole) {
+            const chat = reviewer(f);
+            chat.run.mockResolvedValue({
+              status: 'completed',
+              checkedHead: f.remote.head,
+              summary: 'Progress only',
+            });
+            await f.engine.chat(f.task.id, chatRole, 'Report progress only.');
+            try {
+              await chat.worker.tick();
+              await vi.waitFor(() => {
+                expect(chat.run).toHaveBeenCalledTimes(1);
+                expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+              });
+            } finally {
+              await chat.worker.stop();
+            }
+            f.restart();
+          }
           const local = reviewer(f);
           const daddy = new Daddy(
             f.engine,
@@ -4139,6 +4187,7 @@ async function failSecondCommentLookup(
   f: Awaited<ReturnType<typeof reviewFixture>>,
   job: Parameters<Engine['broker']['call']>[0],
   tool: 'edit_comment' | 'remove_comment',
+  beganBeforeReceipt = false,
 ) {
   const args =
     tool === 'edit_comment'
@@ -4150,7 +4199,8 @@ async function failSecondCommentLookup(
     f.options.directReadFailure = true;
     return snapshot;
   });
-  f.store.event(f.task.id, 'tool.started', { tool, arguments: args }, job.id);
+  if (!beganBeforeReceipt)
+    f.store.event(f.task.id, 'tool.started', { tool, arguments: args }, job.id);
   try {
     await f.engine.broker.call(job, tool, args, 'neighbor').then(
       () => expect.unreachable('The second GET should fail'),
@@ -4166,6 +4216,35 @@ async function failSecondCommentLookup(
     ).toBeDefined();
   } finally {
     first.mockRestore();
+    f.options.directReadFailure = false;
+  }
+}
+async function failParallelFirstLookups(
+  f: Awaited<ReturnType<typeof reviewFixture>>,
+  job: Parameters<Engine['broker']['call']>[0],
+) {
+  const calls = ['789', '790'].map((id) => ({ id, body: 'Would write' }));
+  for (const args of calls)
+    f.store.event(f.task.id, 'tool.started', { tool: 'edit_comment', arguments: args }, job.id);
+  f.options.directReadFailure = true;
+  try {
+    await Promise.all(
+      calls.map(async (args) => {
+        await f.engine.broker.call(job, 'edit_comment', args, 'first-' + args.id).then(
+          () => expect.unreachable('The first GET should fail'),
+          (error) => {
+            expect(error).toMatchObject({ code: 'provider_503' });
+            f.store.event(
+              f.task.id,
+              'tool.failed',
+              { tool: 'edit_comment', error: String(error) },
+              job.id,
+            );
+          },
+        );
+      }),
+    );
+  } finally {
     f.options.directReadFailure = false;
   }
 }
@@ -4188,6 +4267,9 @@ it.each([
   'legacy cross tool failure before GET header',
   'legacy rotated owner edit',
   'legacy compound masked owner edit',
+  'legacy ordered masked owner edit',
+  'legacy owner edit lookup before receipt edit_comment',
+  'legacy two failures before GET header',
   'legacy owner edit lookup edit_comment',
   'legacy owner edit lookup remove_comment',
   'legacy failed masked owner edit',
@@ -4196,13 +4278,15 @@ it.each([
   async (checkpoint) => {
     const f = await reviewFixture();
     const textB =
-      checkpoint === 'legacy compound masked owner edit'
-        ? 'Archive (ONLY_OLD) api_key: x'
-        : checkpoint === 'legacy rotated owner edit'
-          ? 'Historical SAMPLE_ROTATED_HEADER'
-          : checkpoint.includes('masked owner edit')
-            ? 'Example api_key: DEMO_ONLY'
-            : 'Summary B';
+      checkpoint === 'legacy ordered masked owner edit'
+        ? 'Archive HISTORICAL_ONLY_api_key: x and api_key: y'
+        : checkpoint === 'legacy compound masked owner edit'
+          ? 'Archive (ONLY_OLD) api_key: x'
+          : checkpoint === 'legacy rotated owner edit'
+            ? 'Historical SAMPLE_ROTATED_HEADER'
+            : checkpoint.includes('masked owner edit')
+              ? 'Example api_key: DEMO_ONLY'
+              : 'Summary B';
     const textA = 'Summary A';
     try {
       await f.engine.review(f.task.id);
@@ -4214,6 +4298,20 @@ it.each([
       let job: Parameters<typeof f.engine.broker.call>[0] | undefined;
       const event = f.store.event.bind(f.store);
       vi.spyOn(f.store, 'event').mockImplementation((id, type, data, runId) => {
+        if (
+          checkpoint.includes('lookup before receipt') &&
+          type === 'operation.completed' &&
+          String((data as { operationId: string }).operationId).includes(':third:')
+        )
+          event(
+            id,
+            'tool.started',
+            {
+              tool: 'edit_comment',
+              arguments: { id: '789', body: 'Edit neighboring finding' },
+            },
+            job!.id,
+          );
         const result = event(id, type, data, runId);
         if (
           checkpoint !== 'saved header' &&
@@ -4249,11 +4347,14 @@ it.each([
         const replayJob = { ...job!, generation: saved.generation };
         f.reviews[0].body = textB + '\n\n' + tag(saved.review!.marker);
         if (checkpoint === 'legacy compound masked owner edit') rememberSecret('ONLY_OLD');
+        if (checkpoint === 'legacy ordered masked owner edit')
+          rememberSecret('HISTORICAL_ONLY_api_key');
         if (checkpoint.includes('owner edit lookup')) {
           await failSecondCommentLookup(
             f,
             replayJob,
             checkpoint.endsWith('edit_comment') ? 'edit_comment' : 'remove_comment',
+            checkpoint.includes('lookup before receipt'),
           );
         } else if (checkpoint.endsWith('decision')) {
           const args = { outcome: 'accepted', reason: 'Reviewed the finding' };
@@ -4374,6 +4475,10 @@ it.each([
           }
         }
       }
+      if (checkpoint === 'legacy two failures before GET header') {
+        const saved = f.store.getTask(f.task.id);
+        await failParallelFirstLookups(f, { ...job!, generation: saved.generation });
+      }
       if (checkpoint.endsWith('failure before GET header')) {
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
@@ -4462,6 +4567,9 @@ it.each([
   'legacy cross tool failure before GET header',
   'legacy rotated owner edit',
   'legacy compound masked owner edit',
+  'legacy ordered masked owner edit',
+  'legacy owner edit lookup before receipt edit_comment',
+  'legacy two failures before GET header',
   'legacy owner edit lookup edit_comment',
   'legacy owner edit lookup remove_comment',
   'legacy failed masked owner edit',
@@ -4474,19 +4582,21 @@ it.each([
   async (checkpoint) => {
     const f = await reviewFixture();
     const textB =
-      checkpoint === 'legacy compound masked owner edit'
-        ? 'Archive (ONLY_OLD) api_key: x'
-        : checkpoint === 'legacy rotated owner edit'
-          ? 'Historical SAMPLE_ROTATED_COMMENT'
-          : checkpoint.endsWith('both plausible')
-            ? 'Archive (OWNER_SAMPLE)'
-            : checkpoint.includes('masked owner edit')
-              ? 'Example api_key: DEMO_ONLY'
-              : checkpoint.includes('empty previous')
-                ? 'Archive ()'
-                : checkpoint.includes('short previous')
-                  ? 'Archive (x)'
-                  : 'B';
+      checkpoint === 'legacy ordered masked owner edit'
+        ? 'Archive HISTORICAL_ONLY_api_key: x and api_key: y'
+        : checkpoint === 'legacy compound masked owner edit'
+          ? 'Archive (ONLY_OLD) api_key: x'
+          : checkpoint === 'legacy rotated owner edit'
+            ? 'Historical SAMPLE_ROTATED_COMMENT'
+            : checkpoint.endsWith('both plausible')
+              ? 'Archive (OWNER_SAMPLE)'
+              : checkpoint.includes('masked owner edit')
+                ? 'Example api_key: DEMO_ONLY'
+                : checkpoint.includes('empty previous')
+                  ? 'Archive ()'
+                  : checkpoint.includes('short previous')
+                    ? 'Archive (x)'
+                    : 'B';
     const textA =
       checkpoint.startsWith('legacy masked replay') || checkpoint.endsWith('both plausible')
         ? 'Archive (DEMO_ONLY)'
@@ -4510,6 +4620,20 @@ it.each([
       let job: Parameters<typeof f.engine.broker.call>[0] | undefined;
       const event = f.store.event.bind(f.store);
       vi.spyOn(f.store, 'event').mockImplementation((id, type, data, runId) => {
+        if (
+          checkpoint.includes('lookup before receipt') &&
+          type === 'operation.completed' &&
+          String((data as { operationId: string }).operationId).includes(':third:')
+        )
+          event(
+            id,
+            'tool.started',
+            {
+              tool: 'edit_comment',
+              arguments: { id: '789', body: 'Edit neighboring finding' },
+            },
+            job!.id,
+          );
         const result = event(id, type, data, runId);
         if (
           checkpoint !== 'saved comment' &&
@@ -4546,11 +4670,14 @@ it.each([
         const replayJob = { ...job!, generation: saved.generation };
         f.comments[0].body = checkpoint.includes('owner edit') ? textB : textA;
         if (checkpoint === 'legacy compound masked owner edit') rememberSecret('ONLY_OLD');
+        if (checkpoint === 'legacy ordered masked owner edit')
+          rememberSecret('HISTORICAL_ONLY_api_key');
         if (checkpoint.includes('owner edit lookup')) {
           await failSecondCommentLookup(
             f,
             replayJob,
             checkpoint.endsWith('edit_comment') ? 'edit_comment' : 'remove_comment',
+            checkpoint.includes('lookup before receipt'),
           );
         } else if (checkpoint.endsWith('decision')) {
           const args = { outcome: 'accepted', reason: 'Reviewed the finding', commentId: '456' };
@@ -4676,6 +4803,10 @@ it.each([
               );
           }
         }
+      }
+      if (checkpoint === 'legacy two failures before GET header') {
+        const saved = f.store.getTask(f.task.id);
+        await failParallelFirstLookups(f, { ...job!, generation: saved.generation });
       }
       if (checkpoint.endsWith('failure before GET header')) {
         const saved = f.store.getTask(f.task.id);
@@ -5371,7 +5502,9 @@ it.each([
   'external CI unknown SHA',
   'external CI second ancestry fails poll',
   'external CI second ancestry fails reconcile',
+  'external CI second ancestry fails after pause reconcile',
   'external CI ancestry fails poll',
+  'external CI ancestry fails after pause poll',
   'external CI ancestry fails reconcile',
   'external CI ancestry fails retry',
   'external CI ancestry fails verify',
@@ -5503,6 +5636,22 @@ it.each([
         expect(compare).toHaveBeenCalledTimes(second ? 2 : 1);
         f.restart();
         Object.assign(f.remote, original);
+        if (change.includes('after pause')) {
+          await f.engine.action(f.task.id, 'pause');
+          f.restart();
+          await f.engine.action(f.task.id, 'resume');
+        }
+        if (!change.includes('after pause') || second) {
+          Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+          f.store.setSetting('autoMerge.result:' + f.task.id, null);
+          if (change.endsWith('retry')) await f.engine.review(f.task.id, true);
+          else if (change.endsWith('verify')) await f.engine.action(f.task.id, 'verify-merge');
+          else if (change.endsWith('reconcile')) await f.engine.reconcile(f.task.id);
+          else await pollAutoMerge(f.engine, () => false);
+          expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+          Object.assign(f.remote, original);
+        }
         f.store.setSetting('autoMerge.result:' + f.task.id, null);
         await pollAutoMerge(f.engine, () => false);
         expect(send).not.toHaveBeenCalled();
@@ -5511,6 +5660,25 @@ it.each([
         f.remote.base = f.remote.start = 'e'.repeat(40);
         await f.engine.reconcile(f.task.id);
         expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'verify_merge' }]);
+        const verification = reviewer(f);
+        verification.run.mockResolvedValue({
+          status: 'completed',
+          checkedHead: f.remote.head,
+          summary: 'Verified the advanced merge',
+        });
+        try {
+          await verification.worker.tick();
+          await vi.waitFor(() =>
+            expect(f.store.getTask(f.task.id)).toMatchObject({
+              state: 'complete',
+              verifiedMerge: { base: 'e'.repeat(40), mergeCommit: 'f'.repeat(40) },
+            }),
+          );
+          expect(verification.run).toHaveBeenCalledTimes(1);
+          expect(verification.run.mock.calls[0][0].task.revision?.base).toBe('e'.repeat(40));
+        } finally {
+          await verification.worker.stop();
+        }
         expect(send).not.toHaveBeenCalled();
         return;
       }
@@ -6106,6 +6274,7 @@ it.each([
   'multiple draft summaries',
   'restored draft summary',
   'published without marker',
+  'empty publication before direct read',
   'dismissed without marker',
 ] as const)(
   'waits for the published summary found in the review list before launching the CI author (%s)',
@@ -6114,11 +6283,12 @@ it.each([
     try {
       await f.engine.review(f.task.id);
       f.options.hidden = false;
+      const empty = stale === 'empty publication before direct read';
       const old =
         stale === 'placeholder'
           ? f.posts[0]
           : 'Previous **owner summary**\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
-      if (stale !== 'placeholder') {
+      if (stale !== 'placeholder' && !empty) {
         f.reviews[0].body = old;
         f.options.failNextReviewPage = true;
         f.due();
@@ -6139,15 +6309,22 @@ it.each([
         f.restart();
       }
       f.reviews[0].state = dismissed ? 'DISMISSED' : 'COMMENTED';
-      const note = restored ? 'Previous **owner summary**' : 'Owner **summary**';
+      const note = empty ? '' : restored ? 'Previous **owner summary**' : 'Owner **summary**';
       f.reviews[0].body = note + '\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
-      if (unmarked) f.reviews[0].body = note;
+      if (unmarked || empty) f.reviews[0].body = note;
       f.comments.push({ id: 456, body: 'Original finding', html_url: f.task.ref.url });
       const latest = f.reviews[0].body;
-      f.options.directBody = restored ? second : old;
+      f.options.directBody = empty ? f.posts[0] : restored ? second : old;
       if (dismissed) f.options.directState = 'COMMENTED';
       if (stale === 'stale list' || stale === 'multiple draft summaries' || restored)
         f.options.failNextReviewPage = true;
+      if (empty) {
+        f.options.terminalFirstPage = true;
+        f.options.nextPageReview = { ...f.reviews[0] };
+        f.reviews[0].body = f.posts[0];
+        f.reviews[0].state = 'PENDING';
+        f.options.directState = 'COMMENTED';
+      }
       f.due();
       await f.engine.review(f.task.id);
       f.restart();
@@ -6159,6 +6336,8 @@ it.each([
       f.due();
       await f.engine.review(f.task.id, true);
       expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+      f.options.nextPageReview = undefined;
+      f.reviews[0].state = dismissed ? 'DISMISSED' : 'COMMENTED';
       f.reviews[0].body = latest;
       f.options.directBody = undefined;
       f.options.directState = undefined;
@@ -6172,10 +6351,27 @@ it.each([
         return;
       }
       const next = reviewer(f);
+      let readPublication = false;
+      if (empty)
+        next.run.mockImplementationOnce(async (input) => {
+          expect(await input.onTool('read_source_review', { publication: 1 })).toMatchObject({
+            markdown: '',
+          });
+          expect(
+            await input.onTool('read_source_review', { publication: 1, commentId: '456' }),
+          ).toMatchObject({ markdown: 'Original finding' });
+          readPublication = true;
+          return {
+            status: 'incomplete',
+            checkedHead: f.remote.head,
+            summary: 'Read original publication',
+          };
+        });
       try {
         await next.worker.tick();
         await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
         expect(next.run.mock.calls[0][0].prompt).toContain(note);
+        if (empty) await vi.waitFor(() => expect(readPublication).toBe(true));
         expect(f.posts).toHaveLength(1);
       } finally {
         await next.worker.stop();
@@ -6419,29 +6615,32 @@ it.each([
   },
 );
 
-it('holds a draft edited before the page carrying its marker', async () => {
-  const f = await reviewFixture();
-  try {
-    await f.engine.review(f.task.id);
-    f.options.hidden = false;
-    f.options.terminalFirstPage = true;
-    f.options.nextPageReview = { ...f.reviews[0], body: 'Owner **edited** the draft' };
-    f.due();
-    await f.engine.review(f.task.id);
-    f.restart();
-    const next = reviewer(f);
+it.each(['Owner **edited** the draft', ''])(
+  'holds a draft edited before the page carrying its marker (%j)',
+  async (body) => {
+    const f = await reviewFixture();
     try {
-      await next.worker.tick();
-      expect(next.run).not.toHaveBeenCalled();
-      expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.options.terminalFirstPage = true;
+      f.options.nextPageReview = { ...f.reviews[0], body };
+      f.due();
+      await f.engine.review(f.task.id);
+      f.restart();
+      const next = reviewer(f);
+      try {
+        await next.worker.tick();
+        expect(next.run).not.toHaveBeenCalled();
+        expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+      } finally {
+        await next.worker.stop();
+      }
+      expect(f.posts).toHaveLength(1);
     } finally {
-      await next.worker.stop();
+      f.close();
     }
-    expect(f.posts).toHaveLength(1);
-  } finally {
-    f.close();
-  }
-});
+  },
+);
 
 it.each(['COMMENTED', 'DISMISSED', 'edited', 'unchanged'] as const)(
   'preserves a matching review from the first search page across a later failure (%s)',

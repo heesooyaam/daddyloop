@@ -105,21 +105,35 @@ type CommentEvidence = {
 function couldMaskReviewBody(recorded: string, actual: string) {
   if (recorded === actual) return true;
   if (!recorded.includes('[REDACTED]')) return false;
-  const [prefix, ...fragments] = recorded.split('[REDACTED]');
-  const suffix = fragments.pop()!;
-  const matchesRemembered = (body: string) => {
-    if (!body.startsWith(prefix) || !body.endsWith(suffix)) return false;
-    const end = body.length - suffix.length;
-    let offset = prefix.length;
-    for (const fragment of fragments) {
-      const found = body.indexOf(fragment, offset + minimumRememberedSecretLength);
-      if (found < 0 || found + fragment.length > end) return false;
-      offset = found + fragment.length;
+  const mask = '[REDACTED]';
+  const fragments = recorded.split(mask);
+  if (!actual.startsWith(fragments[0]) || !actual.endsWith(fragments.at(-1)!)) return false;
+  // The old process inserted remembered masks before applying credential patterns.
+  // Stop searching conservatively when the historical inputs cannot be narrowed down.
+  let remaining = 4096;
+  const matches = (index: number, offset: number, intermediate: string): boolean => {
+    if (--remaining <= 0 || index >= 128) return true;
+    if (index === fragments.length) return redactCredentialPatterns(intermediate) === recorded;
+    const visible = fragments[index];
+    const last = index === fragments.length - 1;
+    const end = last ? actual.length - visible.length : actual.length;
+    for (
+      let next = last ? end : actual.indexOf(visible, offset);
+      next >= offset && next <= end;
+      next = last || next === end ? -1 : actual.indexOf(visible, next + 1)
+    ) {
+      const after = next + visible.length;
+      if (
+        next - offset >= minimumRememberedSecretLength &&
+        matches(index + 1, after, intermediate + mask + visible)
+      )
+        return true;
+      if (matches(index + 1, after, intermediate + actual.slice(offset, next) + visible))
+        return true;
     }
-    return offset + minimumRememberedSecretLength <= end;
+    return false;
   };
-  const patterned = redactCredentialPatterns(actual);
-  return recorded === patterned || matchesRemembered(actual) || matchesRemembered(patterned);
+  return matches(1, fragments[0].length, fragments[0]);
 }
 
 const draftFingerprint = (s: ReviewSnapshot) =>
@@ -348,7 +362,7 @@ export class Broker {
         }
         if (
           !old.has(reviewCommentDigest(header.body)) &&
-          !(last && last !== placeholder && header.body === placeholder)
+          !(last !== undefined && last !== placeholder && header.body === placeholder)
         ) {
           if (last !== undefined && last !== header.body) old.add(reviewCommentDigest(last));
           current.publishedBody = header.body;
@@ -364,9 +378,9 @@ export class Broker {
         const old = new Set(current.superseded);
         if (
           header.body !== lastBody &&
-          (current.draftBody === initialHeader?.draftBody || !current.draftBody) &&
+          (current.draftBody === initialHeader?.draftBody || current.draftBody === undefined) &&
           (!old.has(reviewCommentDigest(header.body)) || header.body === replaySummary) &&
-          !(lastBody && lastBody !== placeholder && header.body === placeholder)
+          !(lastBody !== undefined && lastBody !== placeholder && header.body === placeholder)
         ) {
           if (lastBody !== undefined) old.add(reviewCommentDigest(lastBody));
           old.delete(reviewCommentDigest(header.body));
@@ -380,7 +394,7 @@ export class Broker {
     if (
       handle.observedState === undefined &&
       handle.observedBody !== undefined &&
-      !initialHeader?.draftBody
+      initialHeader?.draftBody === undefined
     ) {
       recordHeader({
         status: 'draft',
@@ -666,7 +680,7 @@ export class Broker {
       if (terminal === 'dismissed' || (terminal === 'published' && !handle.observedState)) return;
       const placeholder = 'Review in progress.\n\n' + tag(marker);
       if (
-        discovered?.observedBody &&
+        discovered?.observedBody !== undefined &&
         discovered.observedBody !== placeholder &&
         handle.observedBody === placeholder &&
         terminal === handle.observedState
@@ -968,23 +982,22 @@ export class Broker {
       if (relevant[0]?.id !== key || !relevant[1]) return false;
       const laterReads = this.store.db
         .prepare(
-          `SELECT id,run_id,type,data FROM events WHERE task_id=? AND id>?
+          `SELECT id,run_id,type,data FROM events WHERE task_id=?
            AND type IN ('tool.started','tool.completed','tool.failed')
            AND json_extract(data,'$.tool') IN ('read_review','record_decision','add_comment','edit_comment','remove_comment','set_summary')
            ORDER BY id`,
         )
-        .all(task.id, relevant[0].sequence);
+        .all(task.id);
       const reviewGet =
         'GET /repos/' + ref.repo + '/pulls/' + ref.number + '/reviews/' + handle.id + ': HTTP ';
       const pendingReads = new Map<string, number>();
       const addMarkers = new Map<string, string>();
-      const commentCalls = new Map<string, { start: number; request?: string }>();
+      const readStarts = new Map<string, number>();
       const commentWrite = this.store.db.prepare(
-        `SELECT 1 FROM events e LEFT JOIN operations op
-           ON op.id=json_extract(e.data,'$.operationId')
+        `SELECT 1 FROM events e
          WHERE e.task_id=? AND e.type='operation.started' AND e.id>? AND e.id<?
            AND json_extract(e.data,'$.operationId') GLOB ?
-           AND (op.request IS NULL OR ? IS NULL OR op.request=?)`,
+           AND json_extract(e.data,'$.operationId')<>?`,
       );
       for (const row of laterReads) {
         const {
@@ -995,7 +1008,8 @@ export class Broker {
         } = JSON.parse(String(row.data)) as {
           tool: string;
           arguments?: { key?: string };
-          result?: ReviewSnapshot;
+          result?: ReviewSnapshot &
+            Partial<Pick<ReviewComment, 'id'> & { summaryUpdated: boolean }>;
           error?: string;
         };
         // These calls also read the draft before performing their own write.
@@ -1007,17 +1021,7 @@ export class Broker {
           if (name === 'add_comment' && args?.key && !pending)
             addMarkers.set(readKey, handle.marker + ':comment:' + args.key);
           else addMarkers.delete(readKey);
-          if ((name === 'edit_comment' || name === 'remove_comment') && !pending) {
-            const parsed = schemas[name].safeParse(args);
-            const payload = parsed.success ? JSON.stringify(parsed.data) : undefined;
-            commentCalls.set(readKey, {
-              start: Number(row.id),
-              request:
-                payload && !payload.includes('[REDACTED]')
-                  ? createHash('sha256').update(payload).digest('hex')
-                  : undefined,
-            });
-          }
+          if (!pending) readStarts.set(readKey, Number(row.id));
           continue;
         }
         if (pending === 1) pendingReads.delete(readKey);
@@ -1025,21 +1029,33 @@ export class Broker {
         // A numeric comment ID can require another GET after the write enters the outbox.
         const addMarker = addMarkers.get(readKey);
         addMarkers.delete(readKey);
-        const commentCall = commentCalls.get(readKey);
-        commentCalls.delete(readKey);
+        const readStart = readStarts.get(readKey);
+        if (pending === 1) readStarts.delete(readKey);
+        if (Number(row.id) <= Number(relevant[0].sequence)) continue;
+        // The confirmed write's own completion may be recorded after its receipt.
+        if (
+          pending === 1 &&
+          row.type === 'tool.completed' &&
+          name === tool &&
+          readStart !== undefined &&
+          readStart < Number(receipt.seq) &&
+          row.run_id === job.id &&
+          (commentId
+            ? result?.id === commentId && result.body === JSON.parse(String(receipt.result))?.body
+            : result?.summaryUpdated)
+        )
+          continue;
         if (row.type === 'tool.failed') {
           if (!error?.startsWith('AppError: ' + reviewGet)) return false;
           if (
             ((name === 'edit_comment' || name === 'remove_comment') &&
-              (pending !== 1 ||
-                !commentCall ||
+              (readStart === undefined ||
                 !!commentWrite.get(
                   task.id,
-                  commentCall.start,
+                  readStart,
                   row.id,
                   handle.marker + ':' + row.run_id + ':' + name + ':*',
-                  commentCall.request ?? null,
-                  commentCall.request ?? null,
+                  key,
                 ))) ||
             (name === 'add_comment' &&
               (!addMarker || this.outbox.writeEvidence(task.id, addMarker) === 'unknown'))

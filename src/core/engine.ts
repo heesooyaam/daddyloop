@@ -1581,7 +1581,8 @@ export class Engine {
       return { question: redact(task.openReviewQuestion.text), head: task.openReviewQuestion.head };
     if (task.state !== 'needs_input') return;
     const request = task.inputRequest;
-    const job = this.store.jobs(task.id).at(-1);
+    const jobs = this.store.jobs(task.id);
+    const job = request ? jobs.find((entry) => entry.id === request.runId) : jobs.at(-1);
     if (
       request?.role === 'reviewer' &&
       request.generation === task.generation &&
@@ -2506,14 +2507,8 @@ export class Engine {
         if (!call) continue;
         if (--call.count === 0) pending.delete(key);
         if (markdown) {
-          if (call.offsets.every((offset) => offset === call.offsets[0])) {
-            const chunks = pages.get(key) ?? new Map<number, SourceRead>();
-            chunks.set(call.offsets[0], event.result);
-            pages.set(key, chunks);
-          } else {
-            call.replies.push(event.result);
-            if (call.count === 0) accountForRanges(key, call);
-          }
+          call.replies.push(event.result);
+          if (call.count === 0) accountForRanges(key, call);
         }
       }
       if (
@@ -2635,21 +2630,50 @@ export class Engine {
   async conflictingObservedMerge(task: Task, pr: PullRequest) {
     const saved = task.pr;
     if (task.state !== 'awaiting_merge' || !saved) return false;
-    const key = 'merge.observed:' + task.id + ':' + task.generation;
-    const candidate = this.store.setting<PullRequest>(key);
+    const key =
+      'merge.observation:' +
+      JSON.stringify([
+        task.id,
+        prRef(task),
+        saved.branch,
+        saved.targetBranch,
+        saved.cloneUrl,
+        saved.targetCloneUrl,
+        saved.head,
+      ]);
+    const evidence = this.store.setting<{ observed: PullRequest; confirmed?: PullRequest }>(key);
+    const legacy =
+      !evidence &&
+      this.store.db
+        .prepare(
+          'SELECT value FROM settings WHERE key GLOB ? ORDER BY CAST(substr(key, ?) AS INTEGER) DESC',
+        )
+        .all('merge.observed:' + task.id + ':*', ('merge.observed:' + task.id + ':').length + 1)
+        .map((row) => JSON.parse(String(row.value)) as PullRequest)
+        .find((observed) => sameReviewTarget(saved, observed) && observed.head === saved.head);
+    const candidate = evidence?.observed || legacy || undefined;
     const knownCommit =
       (saved.state === 'merged' ? saved.mergeCommit : undefined) ?? candidate?.mergeCommit;
     if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
       return saved.state === 'merged' || !!candidate;
     if (knownCommit && knownCommit !== pr.mergeCommit) return true;
-    // Keep the terminal observation separate until the new target base is verified.
-    if (saved.state !== 'merged' && (!candidate || (!candidate.mergeCommit && pr.mergeCommit)))
-      this.store.setSetting(key, pr);
-    if (sameRevision(saved, pr)) return false;
-    return (
+
+    const confirmed = evidence?.confirmed;
+    const baseline = confirmed ?? saved;
+    if (confirmed && sameRevision(confirmed, pr)) return false;
+    if (confirmed && sameRevision(saved, pr)) return true;
+    if (candidate && !sameRevision(candidate, baseline) && sameRevision(baseline, pr)) return true;
+    if (!candidate || (!candidate.mergeCommit && pr.mergeCommit))
+      this.store.setSetting(key, { observed: pr, confirmed });
+    if (sameRevision(baseline, pr)) return false;
+    if (
       (saved.state === 'merged' && !pr.mergeCommit) ||
-      !(await this.publicationRevisionApplies(task, saved, pr))
-    );
+      !(await this.publicationRevisionApplies(task, baseline, pr))
+    )
+      return true;
+
+    this.store.setSetting(key, { observed: pr, confirmed: pr });
+    return false;
   }
 
   private retainObservedMerge(task: Task, observed: PullRequest, pr: PullRequest) {
