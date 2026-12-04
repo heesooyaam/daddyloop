@@ -943,7 +943,7 @@ export class Engine {
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
       return { reason: redact(task.reason) };
     if (!job) return { step: 'review', head: task.revision?.head };
-    const result = this.recordedAgentResult(task.id, job.id);
+    const result = this.store.recordedAgentResult(task.id, job.id);
     if (
       job.generation === task.generation &&
       result?.question?.trim() &&
@@ -1357,7 +1357,7 @@ export class Engine {
       ) {
         const result =
           job.status === 'completed'
-            ? this.recordedAgentResult(id, job.id)
+            ? this.store.recordedAgentResult(id, job.id)
             : job.status === 'failed' &&
                 job.error === task.reason &&
                 task.revision &&
@@ -1728,27 +1728,6 @@ export class Engine {
     );
   }
 
-  private recordedAgentResult(taskId: string, runId: string): AgentResult | undefined {
-    const result = this.store.db
-      .prepare(
-        "SELECT json_extract(data,'$.text') AS text FROM events WHERE task_id=? AND run_id=? AND type='runtime.item' AND json_extract(data,'$.type')='agentMessage' AND json_extract(data,'$.phase')='final_answer' ORDER BY id DESC LIMIT 1",
-      )
-      .get(taskId, runId);
-    if (typeof result?.text !== 'string') return;
-    try {
-      const value = JSON.parse(result.text);
-      if (
-        value &&
-        typeof value.summary === 'string' &&
-        typeof value.checkedHead === 'string' &&
-        (value.question == null || typeof value.question === 'string')
-      )
-        return value;
-    } catch {
-      /* Earlier agents could leave plain text instead of a structured result. */
-    }
-  }
-
   async recoverInterruptedFix(id: string, checkpoint: (task: Task) => Promise<string>) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
@@ -1782,7 +1761,7 @@ export class Engine {
           previous.generation !== task.generation
         )
           return;
-        const result = this.recordedAgentResult(id, previous.id);
+        const result = this.store.recordedAgentResult(id, previous.id);
         if (
           !result ||
           !requestsHumanInput(result) ||
@@ -1866,7 +1845,7 @@ export class Engine {
         return;
       }
       if (job.status !== 'completed' || !autoMergeEnabled(this.store, task)) return;
-      const result = this.recordedAgentResult(task.id, job.id);
+      const result = this.store.recordedAgentResult(task.id, job.id);
       if (
         result?.status !== 'incomplete' ||
         result.summary !== task.reason ||
@@ -3657,7 +3636,7 @@ export class Engine {
       )
         continue;
       if (!job || job.status !== 'completed' || job.generation !== task.generation) continue;
-      const result = this.recordedAgentResult(task.id, job.id);
+      const result = this.store.recordedAgentResult(task.id, job.id);
       if (
         result &&
         requestsHumanInput(result) &&

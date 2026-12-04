@@ -594,6 +594,27 @@ it.each([
       ] as const
     ).map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
   ),
+  ...(['legacy-direct-merge', 'legacy-partial-merge'] as const).flatMap((repair) =>
+    [
+      'session-profile-chat-completion-receipt',
+      'session-profile-chat-completion-committed',
+      'session-profile-chat-completion-unfinished',
+      'session-profile-chat-completion-wrong-result',
+      'session-profile-chat-question-saved',
+      'session-profile-chat-question-recovered',
+      ...(['reviewer', 'worker'] as const).flatMap(
+        (role) =>
+          [
+            `session-profile-${role}-chat-error-original`,
+            `session-profile-${role}-chat-error-swapped`,
+            `session-profile-${role}-chat-error-missing`,
+            `session-chat-pause-lineage-${role}-switch-before`,
+            `session-chat-pause-lineage-${role}-switch-during`,
+            `session-chat-pause-lineage-${role}-switch-unproved`,
+          ] as const,
+      ),
+    ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
+  ),
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -664,6 +685,10 @@ it.each([
         pause.endsWith('-wrong-run') ||
         pause.endsWith('-unproved-base') ||
         pause.endsWith('-wrong-receipt') ||
+        pause.endsWith('-chat-error-swapped') ||
+        pause.endsWith('-chat-error-missing') ||
+        pause.endsWith('-completion-unfinished') ||
+        pause.endsWith('-completion-wrong-result') ||
         pause.endsWith('-lineage-detached') ||
         pause === 'session-profile-detached' ||
         standaloneMerge ||
@@ -861,8 +886,12 @@ it.each([
         await f.worker.waitForGroup(group.id);
       }
 
-      async function runChat(chatRole: 'author' | 'reviewer', beforeChat: boolean) {
-        const profile = { engine: 'claude', model: 'sonnet', effort: 'high' };
+      async function runChat(
+        chatRole: 'author' | 'reviewer',
+        beforeChat: boolean,
+        model = 'sonnet',
+      ) {
+        const profile = { engine: 'claude', model, effort: 'high' };
         const changeProfile = () =>
           chatRole === 'author'
             ? f.daddy.configureWorker(group.id, 1, profile, { force: true })
@@ -933,7 +962,13 @@ it.each([
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
           const error = new AppError('agent_failed', 'The chat agent stopped');
-          if (outcome === 'failed') throw error;
+          if (outcome === 'failed') {
+            if (pause.includes('-chat-error-') && !firstChatId) {
+              firstChatId = id;
+              await f.engine.chat(task.id, input.job.role, 'Explain a second point');
+            }
+            throw error;
+          }
           if (outcome === 'failed-after-reply') {
             const saveTask = f.store.saveTask.bind(f.store);
             const spy = vi.spyOn(f.store, 'saveTask').mockImplementation((task) => {
@@ -953,10 +988,20 @@ it.each([
               });
             }
           }
-          return {
+          const reply = {
             ...result('Explained the published findings after the restart'),
-            status: outcome === 'failed-after-reply' ? 'incomplete' : outcome,
+            status: outcome === 'failed-after-reply' ? ('incomplete' as const) : outcome,
           };
+          const answer = pause.includes('-chat-question-')
+            ? { ...reply, status: 'needs_input' as const, question: 'Which queue?' }
+            : reply;
+          if (/chat-(question|completion)-/.test(pause))
+            input.onEvent('runtime.item', {
+              type: 'agentMessage',
+              phase: 'final_answer',
+              text: JSON.stringify(answer),
+            });
+          return answer;
         });
         await f.worker.tick();
         await f.worker.waitForGroup(group.id);
@@ -969,17 +1014,19 @@ it.each([
         const chatRole = pause.includes('-worker-') ? 'author' : 'reviewer';
         replacementChatId = await runChat(
           chatRole,
-          pause.endsWith('-before') && !/chat-(switch|order)-/.test(pause),
+          pause.endsWith('-before') && !/chat-(switch|order)-|-lineage-/.test(pause),
         );
         const incomplete =
           pause.includes('-chat-incomplete') ||
           pause.includes('-chat-again-') ||
           pause.includes('-chat-switch-') ||
           pause.includes('-chat-order-') ||
+          /chat-(question|completion)-/.test(pause) ||
           (pauseAfterChat && !pause.endsWith('-completed'));
         const outcome = pause.endsWith('-failure-late')
           ? 'failed-after-reply'
-          : /(-chat-failed|-lineage-failed|-failure-early)$/.test(pause)
+          : /(-chat-failed|-lineage-failed|-failure-early)$/.test(pause) ||
+              pause.includes('-chat-error-')
             ? 'failed'
             : incomplete
               ? 'incomplete'
@@ -990,6 +1037,66 @@ it.each([
           expect(f.store.activeJobs(task.id)).toContainEqual(
             expect.objectContaining({ id: finalFix.id, kind: 'fix', status: 'queued' }),
           );
+        }
+      }
+      if (pause.includes('-chat-error-')) {
+        const second = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+        const failure = f.store
+          .events(task.id)
+          .filter(({ type, runId }) => type === 'job.failed' && runId === firstChatId);
+        expect(failure).toHaveLength(2);
+        // Keep the timestamps on opposite sides of the first failure even on fast hosts.
+        await vi.waitFor(() => expect(new Date().toISOString() > failure[1].at).toBe(true));
+        await finishChat(second.id, 'failed');
+        const jobs = f.store.jobs(task.id);
+        const firstJob = jobs.find(({ id }) => id === firstChatId)!;
+        const secondJob = jobs.find(({ id }) => id === second.id)!;
+        expect(firstJob.error).toBe(secondJob.error);
+        expect(secondJob.startedAt! > failure[1].at).toBe(true);
+        expect(f.store.messageById(task.id, firstJob.id)).toBeUndefined();
+        expect(f.store.messageById(task.id, secondJob.id)).toBeUndefined();
+        for (const { id } of failure) {
+          if (pause.endsWith('-swapped'))
+            f.store.db.prepare('UPDATE events SET run_id=? WHERE id=?').run(second.id, id);
+          if (pause.endsWith('-missing'))
+            f.store.db.prepare('DELETE FROM events WHERE id=?').run(id);
+        }
+      }
+      if (pause.includes('-chat-completion-')) {
+        const chat = f.store.jobs(task.id).find(({ id }) => id === replacementChatId)!;
+        expect(chat).toMatchObject({ status: 'completed', finishedAt: expect.any(String) });
+        expect(f.store.messageById(task.id, chat.id)?.text).toBe(f.store.getTask(task.id).reason);
+        if (!pause.endsWith('-receipt'))
+          f.store.db
+            .prepare("DELETE FROM events WHERE run_id=? AND type='job.completed'")
+            .run(chat.id);
+        if (pause.endsWith('-unfinished')) f.store.saveJob({ ...chat, finishedAt: undefined });
+        if (pause.endsWith('-wrong-result'))
+          f.store.db
+            .prepare("UPDATE events SET run_id=? WHERE run_id=? AND type='runtime.item'")
+            .run('other-conversation', chat.id);
+      }
+      if (pause.includes('-chat-question-')) {
+        const waiting = f.store.getTask(task.id);
+        const request = waiting.inputRequest;
+        expect(request).toMatchObject({ runId: replacementChatId });
+        const recover = pause.endsWith('-recovered');
+        if (recover) f.store.saveTask({ ...waiting, inputRequest: undefined });
+        const recoveryStore = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          const before = recoveryStore
+            .events(task.id)
+            .filter(({ type }) => type === 'task.state').length;
+          new Engine(recoveryStore, f.engine.provider).recoverInterruptedJobs();
+          expect(recoveryStore.getTask(task.id).inputRequest).toEqual(request);
+          const states = recoveryStore.events(task.id).filter(({ type }) => type === 'task.state');
+          expect(states).toHaveLength(before + Number(recover));
+          expect(states.at(-1)?.data).toMatchObject({
+            state: 'needs_input',
+            reason: 'Which queue?',
+          });
+        } finally {
+          recoveryStore.close();
         }
       }
       if (pause.includes('-chat-failure-')) {
@@ -1035,6 +1142,15 @@ it.each([
         expect(f.store.getTask(task.id).state).toBe(beforePause);
         if (pause.endsWith('-lineage-detached'))
           f.store.saveJob({ ...finalFix, firstAttemptId: 'unrelated-fix' });
+      }
+
+      if (pauseAfterChat && pause.includes('-switch-')) {
+        const role = pause.includes('-worker-') ? 'author' : 'reviewer';
+        const second = await runChat(role, pause.endsWith('-before'), 'opus');
+        if (second) {
+          replacementChatId = second;
+          await finishChat(second);
+        }
       }
 
       if (pause.includes('-chat-again-')) {

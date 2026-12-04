@@ -10,6 +10,7 @@ import {
   architectProfileFor,
   now,
   type Task,
+  type AgentResult,
   type Event,
   type Job,
   type Message,
@@ -480,6 +481,31 @@ export class Store {
         this.saveJob(job);
       }
   }
+  recordedAgentResult(
+    taskId: string,
+    runId: string,
+    before = Number.MAX_SAFE_INTEGER,
+  ): AgentResult | undefined {
+    const result = this.db
+      .prepare(
+        "SELECT json_extract(data,'$.text') AS text FROM events WHERE task_id=? AND run_id=? AND id<? AND type='runtime.item' AND json_extract(data,'$.type')='agentMessage' AND json_extract(data,'$.phase')='final_answer' ORDER BY id DESC LIMIT 1",
+      )
+      .get(taskId, runId, before);
+    if (typeof result?.text !== 'string') return;
+    try {
+      const value = JSON.parse(result.text);
+      if (
+        value &&
+        typeof value.summary === 'string' &&
+        typeof value.checkedHead === 'string' &&
+        (value.question == null || typeof value.question === 'string')
+      )
+        return value;
+    } catch {
+      /* Earlier agents could leave plain text instead of a structured result. */
+    }
+  }
+
   message(
     taskId: string,
     role: Message['role'],

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import type { Store } from './store.js';
 import {
+  requestsHumanInput,
   sameRevision,
   type ReviewComment,
   type Job,
@@ -163,12 +164,13 @@ function legacyConflictFeedback(
   // source head. Preparing a newer target does not replace the source review.
   const history = store.db
     .prepare(
-      `SELECT type,run_id,data FROM events WHERE task_id=? AND id>? AND id<?
+      `SELECT id,at,type,run_id,data FROM events WHERE task_id=? AND id>? AND id<?
      AND type IN ('revision.changed','task.state','job.queued','conflict.timeout_retry',
        'message.created','job.completed','job.failed','job.cancelled','author.feedback_snapshot','author.conflict_checkpoint')
      ORDER BY id`,
     )
     .iterate(taskId, publishedAt, saveEventId);
+  const savedAt = store.db.prepare('SELECT at FROM events WHERE id=?').get(saveEventId)?.at;
   let state = 'awaiting_publication';
   let pinned = snapshot.revision;
   let pendingPin: { revision: ReviewFixAttempt['before']; generation: number } | undefined;
@@ -192,13 +194,51 @@ function legacyConflictFeedback(
   let restoredMerge: string | undefined;
   let timeout: { previous: string; replacement?: string } | undefined;
   let lastChatReply: string | undefined;
-  let chatInput: { chat?: string; fix: string; reason: string; confirmed: boolean } | undefined;
+  let lastQueuedRun: string | undefined;
+  let chatInput:
+    | {
+        chat?: string;
+        fix: string;
+        reason: string;
+        at: string;
+        confirmed: boolean;
+        question?: boolean;
+      }
+    | undefined;
   let pausedChatInput: typeof chatInput;
   const cancelledFixes = new Set<string>();
   const fixGenerationMatches = () =>
     !latestFix || queuedFixes.get(latestFix) === readJob(latestFix)?.generation;
   const assignedFixCanRun = () =>
     state === 'fixing' || (state === 'needs_input' && chatInput?.confirmed);
+  const chatRanAt = (job: Job, at: string) =>
+    job.kind === 'chat' &&
+    job.generation === taskGeneration &&
+    queuedChats.get(job.id) === taskGeneration &&
+    job.startedAt &&
+    job.startedAt <= at &&
+    (!job.finishedAt || job.finishedAt >= at);
+  const recordedChatCompletion = (input: NonNullable<typeof chatInput>, stateEvent: number) => {
+    if (!input.chat) return;
+    const job = readJob(input.chat);
+    if (
+      job?.status !== 'completed' ||
+      !job.finishedAt ||
+      typeof savedAt !== 'string' ||
+      job.finishedAt > savedAt ||
+      !chatRanAt(job, input.at)
+    )
+      return;
+    const result = store.recordedAgentResult(taskId, job.id, stateEvent);
+    if (
+      result &&
+      (result.status === 'incomplete' || result.status === 'needs_input') &&
+      result.checkedHead === pinned.head &&
+      (result.question || result.summary) === input.reason &&
+      store.messageById(taskId, job.id)?.text === result.summary
+    )
+      return result;
+  };
   const rememberTimeout = () => {
     if (!timedOutRevisions.some((revision) => sameRevision(revision, pinned)))
       timedOutRevisions.push(pinned);
@@ -246,8 +286,11 @@ function legacyConflictFeedback(
       }
       case 'task.state': {
         if (data.head && data.head !== snapshot.revision.head) return;
+        // A resumed job's row can reflect a later replacement. The pause and
+        // requeue prove this generation. Compare the row when the job leaves it.
         if (
           conflict &&
+          !restoringFix &&
           (data.state === 'paused' ||
             (data.state === 'needs_input' &&
               !(
@@ -278,15 +321,40 @@ function legacyConflictFeedback(
             data.state === 'paused' && state === 'needs_input' && chatInput?.confirmed
               ? chatInput
               : undefined;
-          chatInput =
+          const nextChatInput =
             conflict &&
             data.state === 'needs_input' &&
             assignedFixCanRun() &&
             data.previousState === state &&
             data.generation === taskGeneration &&
             latestFix
-              ? { chat: precedingChatReply, fix: latestFix, reason: data.reason, confirmed: false }
+              ? {
+                  chat: precedingChatReply,
+                  fix: latestFix,
+                  reason: data.reason,
+                  at: String(event.at),
+                  confirmed: false,
+                }
               : undefined;
+          // Startup can restore inputRequest from the last queued run, repeating the
+          // state event after that run has already finished and its answer was recorded.
+          const restoredQuestion =
+            nextChatInput &&
+            !nextChatInput.chat &&
+            chatInput?.question &&
+            chatInput.chat === lastQueuedRun &&
+            chatInput.reason === nextChatInput.reason &&
+            chatInput.fix === nextChatInput.fix;
+          if (!restoredQuestion) {
+            chatInput = nextChatInput;
+            if (chatInput) {
+              const result = recordedChatCompletion(chatInput, Number(event.id));
+              if (result) {
+                chatInput.confirmed = true;
+                chatInput.question = requestsHumanInput(result);
+              }
+            }
+          }
         }
         if (data.state === 'fixing') {
           if (
@@ -329,6 +397,7 @@ function legacyConflictFeedback(
         break;
       }
       case 'job.queued': {
+        lastQueuedRun = typeof event.run_id === 'string' ? event.run_id : undefined;
         const chat = data.kind === 'chat';
         const fix = data.kind === 'fix' && data.role === 'author';
         if (!chat && !fix) break;
@@ -465,7 +534,7 @@ function legacyConflictFeedback(
           queuedFixes.get(job.id) === job.generation
         )
           rememberTimeout();
-        if (!chatInput || chatInput.confirmed || job?.kind !== 'chat') break;
+        if (!chatInput || chatInput.confirmed || !job || !chatRanAt(job, chatInput.at)) break;
         const completed =
           event.type === 'job.completed'
             ? event.run_id === chatInput.chat && job.status === 'completed'
@@ -473,13 +542,7 @@ function legacyConflictFeedback(
               job.status === 'failed' &&
               data.error === chatInput.reason &&
               job.error === data.error;
-        if (
-          completed &&
-          job.startedAt &&
-          job.generation === taskGeneration &&
-          queuedChats.get(job.id) === taskGeneration
-        )
-          chatInput.confirmed = true;
+        if (completed) chatInput.confirmed = true;
         break;
       }
       case 'job.cancelled': {
