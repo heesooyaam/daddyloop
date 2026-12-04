@@ -189,6 +189,11 @@ it.each([
   ['usage-without-baseline-reversed', 131, 'partial', 'codex:thread-fixture'],
   ['usage-without-baseline-bridged', 262, 'partial', 'codex:thread-fixture'],
   ['usage-without-baseline-echo', null, 'unknown', 'codex:thread-fixture'],
+  ['usage-without-baseline-gap-forward', 393, 'partial', 'codex:thread-fixture'],
+  ['usage-without-baseline-gap-reverse', 131, 'partial', 'codex:thread-fixture'],
+  ['usage-without-baseline-disjoint', 262, 'partial', 'codex:thread-fixture'],
+  ['usage-without-baseline-late-link', 262, 'partial', 'codex:thread-fixture'],
+  ['usage-without-baseline-early-link', 262, 'partial', 'codex:thread-fixture'],
 ] as const)(
   'reports only attributable usage (%s)',
   async (mode, total, coverage, reviewerThreadId) => {
@@ -204,9 +209,9 @@ it.each([
           ? total === null
             ? unknown
             : {
-                input_tokens: total === 262 ? 200 : 100,
-                cached_input_tokens: total === 262 ? 50 : 25,
-                output_tokens: total === 262 ? 60 : 30,
+                input_tokens: (total / 131) * 100,
+                cached_input_tokens: (total / 131) * 25,
+                output_tokens: (total / 131) * 30,
               }
           : {}),
         total_tokens: total,
@@ -284,6 +289,9 @@ it.each([
   'compact-usage-window-handoff:late',
   'compact-usage-window-handoff:reversed-window:between',
   'compact-usage-window-handoff:reversed-window:after',
+  'compact-usage-window-handoff:shared-window-point:control',
+  'compact-usage-window-handoff:shared-window-point:first-point',
+  'compact-usage-window-handoff:shared-window-point:late-point',
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
   const f = await fixture();
   const agent = registry(f.store, runtime(mode));
@@ -314,17 +322,19 @@ it.each([
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
-        ...(mode.includes('reversed-window')
-          ? {
-              input_tokens: 300,
-              cached_input_tokens: 75,
-              output_tokens: 90,
-              total_tokens: 393,
-              coverage: 'complete',
-            }
-          : mode === 'compact-usage-only-first'
-            ? unknown
-            : continuation),
+        ...(mode.includes('shared-window-point')
+          ? partialWindowMeasurement(mode)
+          : mode.includes('reversed-window')
+            ? {
+                input_tokens: 300,
+                cached_input_tokens: 75,
+                output_tokens: 90,
+                total_tokens: 393,
+                coverage: 'complete',
+              }
+            : mode === 'compact-usage-only-first'
+              ? unknown
+              : continuation),
       }),
       expect.objectContaining({
         turn_id: 'turn-fixture',
@@ -337,6 +347,18 @@ it.each([
   }
 });
 
+function partialWindowMeasurement(mode: string) {
+  if (!mode.endsWith(':first-point') && !mode.endsWith(':late-point'))
+    return { ...measured, coverage: 'partial' };
+  return {
+    input_tokens: 200,
+    cached_input_tokens: 50,
+    output_tokens: 60,
+    total_tokens: 262,
+    coverage: 'partial',
+  };
+}
+
 it.each([
   'before',
   'late',
@@ -347,6 +369,12 @@ it.each([
   'crash-after:reverse',
   'reversed-window:between',
   'reversed-window:after',
+  ...['matching-last', 'zero-last', 'missing-last'].map(
+    (last) => `crash-before:equal-total:${last}`,
+  ),
+  ...['control', 'first-point', 'late-point'].map(
+    (order) => `crash-before:shared-window-point:${order}`,
+  ),
 ])('retains the window chain after reopening SQLite (%s)', async (mode) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-usage-chain-'));
   const path = join(dir, 'daddyloop.sqlite');
@@ -406,8 +434,9 @@ it.each([
       await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
       expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
         turn_id: 'turn-second',
-        ...(mode.startsWith('legacy:') || mode.startsWith('crash-before')
-          ? { ...measured, coverage: 'partial' }
+        ...(mode.startsWith('legacy:') ||
+        (mode.startsWith('crash-before') && !mode.includes(':equal-total:'))
+          ? partialWindowMeasurement(mode)
           : mode.startsWith('reversed-window')
             ? {
                 input_tokens: 300,

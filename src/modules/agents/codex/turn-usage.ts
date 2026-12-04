@@ -14,7 +14,7 @@ const lastCounts = counts.extend({
 });
 const usage = z.object({
   total: counts,
-  last: z.unknown(),
+  last: z.unknown().optional(),
   modelContextWindow: count.nullish(),
 });
 type Counts = z.infer<typeof counts>;
@@ -102,15 +102,10 @@ function previousCounts(sample: UsageSnapshot) {
 }
 
 export function workBoundaryLimit(sample: UsageSnapshot, preceding: UsageSnapshot[]): Counts {
-  // A rate-limit update can echo the preceding call under the new turn ID.
-  const echo = preceding.some(
-    (prior) =>
-      sameCounts(prior.total, sample.total) &&
-      prior.last &&
-      sample.last &&
-      sameCounts(prior.last, sample.last),
-  );
-  return (!echo && previousCounts(sample)) || sample.total;
+  // The preceding turn already reached this total. The last call reported
+  // alongside the repeated total does not establish a new call by this turn.
+  if (preceding.some((prior) => sameCounts(prior.total, sample.total))) return sample.total;
+  return previousCounts(sample) ?? sample.total;
 }
 
 // Each valid total - last pair describes a step between absolute totals.
@@ -166,6 +161,50 @@ function linkedUsage(increments: UsageIncrements, reset: Counts) {
     }
   }
   return latest;
+}
+
+interface UsageInterval {
+  start: Counts;
+  end: Counts;
+}
+
+function measuredGrowth(
+  points: Map<string, Counts>,
+  increments: UsageIncrements,
+  forward?: UsageInterval,
+): Counts | undefined {
+  const intervals = forward ? [forward] : [];
+  for (const [key, targets] of increments) {
+    const start = points.get(key);
+    if (!start) continue;
+    for (const sample of targets.values()) intervals.push({ start, end: sample.total });
+  }
+  intervals.sort(
+    (a, b) =>
+      a.start.totalTokens - b.start.totalTokens ||
+      a.start.inputTokens - b.start.inputTokens ||
+      a.start.cachedInputTokens - b.start.cachedInputTokens ||
+      a.start.outputTokens - b.start.outputTokens,
+  );
+  const disjoint: UsageInterval[] = [];
+  for (const interval of intervals) {
+    const previous = disjoint.at(-1);
+    if (!previous || !countsRegressed(interval.start, previous.end)) disjoint.push(interval);
+    else if (
+      !countsRegressed(interval.start, previous.start) &&
+      !countsRegressed(interval.end, previous.end)
+    )
+      previous.end = interval.end;
+  }
+  if (!disjoint.length) return;
+  const result = { ...zero };
+  for (const { start, end } of disjoint) {
+    result.inputTokens += end.inputTokens - start.inputTokens;
+    result.cachedInputTokens += end.cachedInputTokens - start.cachedInputTokens;
+    result.outputTokens += end.outputTokens - start.outputTokens;
+    result.totalTokens += end.totalTokens - start.totalTokens;
+  }
+  return result;
 }
 
 export function ambiguousWindowBoundary(
@@ -240,8 +279,15 @@ export function trackUsage(
   let closed = false;
   let crossedReset = false;
   const measured = new Set<string>();
-  const earlierSamples = new Map<string, UsageSnapshot>();
+  const workPoints = new Map<string, Counts>();
+  const workIncrements: UsageIncrements = new Map();
   const increments = startingUsage?.increments ?? new Map();
+  const record = (counts: Counts): TurnUsage | undefined => {
+    if (snapshot && (counts.totalTokens < snapshot.totalTokens || sameCounts(counts, snapshot)))
+      return;
+    snapshot = { threadId, turnId, ...counts, coverage: 'partial' };
+    return snapshot;
+  };
   return {
     observe(received: UsageSnapshot): TurnUsage | undefined {
       if (closed) return;
@@ -257,69 +303,53 @@ export function trackUsage(
           baseline = undefined;
           latest = undefined;
           firstMeasured = undefined;
-          earlierSamples.clear();
+          workPoints.clear();
+          workIncrements.clear();
         }
         inheritedReset = total;
         return;
       }
       rememberIncrement(increments, received);
       const key = countsKey(total);
-      if (inheritedReset) {
-        if (measured.has(key) && (!latest || !sameCounts(total, latest.total))) return;
-        if (startingUsage?.seen.has(key) && !sameCounts(total, startingUsage.latest.total)) return;
-      }
-      measured.add(key);
-      if (!baseline) {
-        // A replay can be absent, and a rate limit update can re-emit the previous
-        // turn's last sample under this turn ID. Compare against later samples to establish usage.
-        baseline = total;
-        latest = firstMeasured = received;
+      const replayedWorkPoint = inheritedReset && measured.has(key) && !workPoints.has(key);
+      const stale =
+        inheritedReset &&
+        ((measured.has(key) && (!latest || !sameCounts(total, latest.total))) ||
+          (startingUsage?.seen.has(key) && !sameCounts(total, startingUsage.latest.total)));
+      if (!stale) measured.add(key);
+      const measuredZero = lastIsZero === true && latest?.lastIsZero === false;
+      if (!coveredFromStart) {
+        // A shared absolute total is still an observed endpoint of this turn.
+        // A last-call edge requires both endpoints in this segment of the turn.
+        if (replayedWorkPoint) return;
+        workPoints.set(key, total);
+        rememberIncrement(workIncrements, received);
+        if (!stale && (!latest || !countsRegressed(total, latest.total))) {
+          baseline ??= total;
+          firstMeasured ??= received;
+          latest = received;
+        }
+        const forward =
+          baseline && latest && !sameCounts(baseline, latest.total)
+            ? { start: baseline, end: latest.total }
+            : undefined;
+        const growth = measuredGrowth(workPoints, workIncrements, forward);
+        if (growth) return record(growth);
+        if (!stale && measuredZero && !snapshot) return record(zero);
         return;
       }
+      if (stale || !baseline) return;
       const previousTotal = latest?.total ?? baseline;
-      const regressed = countsRegressed(total, previousTotal);
-      if (regressed && coveredFromStart) return;
-      let measurement = received;
-      if (regressed) {
-        if (!latest) return;
-        measurement = latest;
-      }
-      const oldBaseline = baseline;
-      if (!coveredFromStart) {
-        if (countsRegressed(total, baseline) && !countsRegressed(baseline, total))
-          earlierSamples.set(key, received);
-        // Intermediate samples may arrive after both ends of a measured interval.
-        for (const [earlierKey, sample] of earlierSamples) {
-          if (!countsRegressed(sample.total, baseline)) {
-            earlierSamples.delete(earlierKey);
-            continue;
-          }
-          if (countsRegressed(baseline, sample.total)) continue;
-          const linked = linkedUsage(increments, sample.total);
-          if (linked && sameCounts(linked.total, measurement.total)) {
-            baseline = sample.total;
-            firstMeasured = sample;
-            earlierSamples.delete(earlierKey);
-          }
-        }
-      }
-      if (regressed && baseline === oldBaseline) return;
-      const measuredZero = lastIsZero === true && latest?.lastIsZero === false;
-      latest = measurement;
+      if (countsRegressed(total, previousTotal)) return;
+      latest = received;
       if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
       firstMeasured ??= received;
-      const observed: TurnUsage = {
-        threadId,
-        turnId,
-        inputTokens: measurement.total.inputTokens - baseline.inputTokens,
-        cachedInputTokens: measurement.total.cachedInputTokens - baseline.cachedInputTokens,
-        outputTokens: measurement.total.outputTokens - baseline.outputTokens,
-        totalTokens: measurement.total.totalTokens - baseline.totalTokens,
-        coverage: 'partial',
-      };
-      if (snapshot && observed.totalTokens < snapshot.totalTokens) return;
-      snapshot = observed;
-      return snapshot;
+      return record({
+        inputTokens: total.inputTokens - baseline.inputTokens,
+        cachedInputTokens: total.cachedInputTokens - baseline.cachedInputTokens,
+        outputTokens: total.outputTokens - baseline.outputTokens,
+        totalTokens: total.totalTokens - baseline.totalTokens,
+      });
     },
     crossedReset: () => crossedReset,
     boundary(): UsageBoundary | undefined {
