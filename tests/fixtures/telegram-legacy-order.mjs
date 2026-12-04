@@ -370,6 +370,14 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
     let lastRepositoryButton;
     const menu = async (privateChat = false, action = kind, thread = topic.threadId) => {
       if (action === 'limitsUnavailable') bot.configure({ daddy });
+      if (action === 'arcadiaPicker')
+        daddy.workspaces.get = (id) => ({
+          id,
+          name: 'Fixture Arcadia',
+          repoPath: '/fixture',
+          vcs: 'arcadia',
+          copyMode: 'session',
+        });
       if (action === 'repoPicker') {
         daddy.workspaces.selection = async (workspace) => workspace;
         const board = daddy.board.bind(daddy);
@@ -415,6 +423,11 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           ':use',
         resetPreview: 'dad:limits:prepare',
         repoPicker: '/repo',
+        arcadiaPicker: 'dad:new:' + secondGroup,
+        languageEn: 'language:en',
+        languageRu: 'language:ru',
+        sessionMergeOff: 'dad:sm:' + group + ':off',
+        taskMergeOff: 'dad:tm:' + taskId + ':off',
         workerHelp: '/worker',
         cleanupHelp: '/cleanup',
         updatesHelp: '/updates',
@@ -435,6 +448,17 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         action === 'browse'
           ? views[browse ?? kind][0]
           : (commands[action] ?? sessionActions[action]?.[0] ?? '/status');
+      if (action === 'repoCopies') {
+        command = store.db
+          .prepare(
+            `SELECT b.value->>'callback_data' AS callback FROM settings s,
+          json_each(s.value,'$.content.buttons') r,json_each(r.value) b
+          WHERE s.key GLOB 'telegram.delivery:*' AND b.value->>'callback_data' GLOB 'dad:repo:*:copies'
+          ORDER BY s.rowid DESC LIMIT 1`,
+          )
+          .get()?.callback;
+        assert.ok(command);
+      }
       if (action === 'repoUse') lastRepositoryButton = command;
       if (action === 'repoRepeat') {
         assert.ok(lastRepositoryButton);
@@ -729,6 +753,8 @@ function sentLabel(body) {
   if (reply) return reply;
   if (body.text.endsWith('Web reply')) return 'owner';
   if (body.text.endsWith('Which fixture?')) return 'question';
+  if (/Working copy settings|Настройки рабочих копий/.test(body.text.split('\n', 1)[0]))
+    return 'repo copies';
   if (/This selection expired|Срок выбора истёк/.test(body.text)) return 'expired repo';
   if (body.text.includes('Legacy task')) return '/task';
   if (/^(Session renamed|Сессия переименована):/.test(body.text)) return '/rename';
@@ -2052,6 +2078,95 @@ try {
           },
           ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
         );
+      for (const [command, label] of [
+        ['worker', '/worker'],
+        ['task', '/task'],
+        ['rename', '/rename'],
+      ])
+        for (const delay of [1, 0])
+          await runCase(
+            '4795766442',
+            'delayed-command-clock-' + command + '-' + menuFirst + '-' + delay,
+            async ({ reply, menu, tick, beforeNextSend }) => {
+              await reply('C', 'Reply C', 'final', null);
+              tick(3);
+              if (!menuFirst) {
+                await b(reply);
+                tick(-3);
+              }
+              if (delay) beforeNextSend(() => tick(delay));
+              await menu(command);
+              if (menuFirst) {
+                tick(-2);
+                await b(reply);
+                tick(3);
+              } else tick(3);
+            },
+            ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
+          );
+      for (const [command, label] of [
+        ['languageRu', 'language:ru'],
+        ['languageEn', 'language:en'],
+        ['session merge', 'session merge'],
+        ['sessionMergeOff', 'session merge:off'],
+        ['task merge', 'task merge'],
+        ['taskMergeOff', 'task merge:old'],
+      ])
+        for (const rollback of [true, false])
+          await runCase(
+            '4795768617',
+            'setting-button-clock-' + command + '-' + menuFirst + '-' + rollback,
+            async ({ daddy, store, reply, menu, tick }) => {
+              if (command.startsWith('language'))
+                setLocale(store, command === 'languageRu' ? 'en' : 'ru');
+              if (command === 'sessionMergeOff') await daddy.settings(group, { autoMerge: true });
+              if (command === 'taskMergeOff') daddy.taskAutoMerge(group, taskId, 'on');
+              await reply('C', 'Reply C', 'final', null);
+              tick(3);
+              if (menuFirst) await menu(command);
+              else await b(reply);
+              tick(rollback ? -3 : 1);
+              if (menuFirst) await b(reply);
+              else await menu(command);
+              tick(3);
+            },
+            ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
+            command.toLowerCase().startsWith('task') ? prepare(false) : undefined,
+          );
+      await runCase(
+        '4795771791',
+        'rename-after-copies-' + menuFirst,
+        async ({ daddy, menu, advance, reply }) => {
+          await menu('arcadiaPicker');
+          daddy.rename(group, 'Recovered title');
+          daddy.rename(group, 'Session');
+          advance();
+          await menu('repoCopies');
+          advance();
+          if (!menuFirst) await b(reply);
+          await menu('rename');
+          if (menuFirst) await b(reply);
+        },
+        ['/status', 'repo copies', ...(menuFirst ? ['/rename', 'B'] : ['B', '/rename'])],
+      );
+      for (const [from, to] of [
+        ['en', 'ru'],
+        ['ru', 'en'],
+      ])
+        await runCase(
+          '4795771791',
+          'locale-copies-' + from + '-' + menuFirst,
+          async ({ store, menu, advance, reply }) => {
+            setLocale(store, from);
+            await menu('arcadiaPicker');
+            advance();
+            if (!menuFirst) await b(reply);
+            setLocale(store, to);
+            await menu('repoCopies');
+            if (menuFirst) await b(reply);
+          },
+          ['/status', ...(menuFirst ? ['repo copies', 'B'] : ['B', 'repo copies'])],
+        );
       const repo = async (menu) => {
         await menu('repoPicker');
         await menu('repoUse');
@@ -2548,6 +2663,73 @@ try {
           name,
         );
       }
+    for (const [scenario, before] of [
+      ['interrupted', false],
+      ['interrupted', true],
+      ['rollback-owner', true],
+      ['rollback-final', true],
+    ]) {
+      const name = 'question-interruption-' + scenario + '-' + before;
+      if (!matches('4795792534', name)) continue;
+      const path = join(directory, name + '-' + privateChat);
+      const old = await run(path, false, 0, 'recorded history', {
+        privateChat,
+        async history({ store, reply, promote, ownerReply, beforeNextSend, tick }) {
+          if (scenario !== 'interrupted') tick(2);
+          await reply('C', 'Reply C', 'progress', 'next');
+          if (scenario === 'interrupted') {
+            if (before) await ownerReply();
+            beforeNextSend(() => {
+              throw new Error('Interrupted after notification reservation');
+            });
+            await promote();
+            if (!before) await ownerReply();
+          } else {
+            tick(-2);
+            await promote(false, false);
+            await promote(false, false);
+            tick(1);
+            if (scenario === 'rollback-owner') await ownerReply();
+            else await reply('D', 'Reply D', 'final', null);
+            tick(-1);
+          }
+          await promote();
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+        },
+      });
+      const c = old.settings.find(({ value }) => value?.options?.key?.endsWith(':C:final'));
+      assert.ok(
+        c?.value.content.entities.some(({ url }) => url === 'tg://user?id=7'),
+        name,
+      );
+      if (scenario === 'interrupted') {
+        const input = old.settings.find(({ value }) => value?.content?.text.endsWith('Web reply'));
+        assert.ok(input.slot < c.slot, name);
+        const notice = old.notifications.find(({ id }) => id === c.value.options.notificationId);
+        const inputNotice = old.notifications.find(
+          ({ id }) => id === input.value.options.notificationId,
+        );
+        assert.equal(inputNotice.slot < notice.slot, before, name);
+      }
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        reopen: true,
+        afterDeadline: true,
+        replay: true,
+        reminder: true,
+        onCall: (method, body) => calls.push({ method, body }),
+      });
+      const cCalls = calls.filter(
+        ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+      );
+      assert.equal(cCalls.length, before ? 2 : 1, '4795792534 ' + name);
+      assert.equal(mentions(cCalls).length, before ? 2 : 0, name);
+      assert.equal(
+        cCalls.filter(({ body }) => /Reminder:|Напоминание/.test(body.text)).length,
+        Number(before),
+        name,
+      );
+    }
     for (const closes of [true, false]) {
       const name = 'pre-finalized-' + closes;
       if (!matches('4794474255', name)) continue;
@@ -2989,7 +3171,7 @@ try {
       }
     }
   }
-  if (!selected || /^479(3997277|4473091|5059445|5447059)/.test(selected)) {
+  if (!selected || /^479(3997277|4473091|5059445|5447059|5770037)/.test(selected)) {
     const { TelegramDelivery: Writer } = await import(
       pinned('src/integrations/telegram-delivery.ts', recoveryWriters[0])
     );
@@ -3011,6 +3193,8 @@ try {
         [false, false, true],
         [false, true, true, true],
         [false, false, true, true],
+        [false, true, false, true],
+        [false, false, false, true],
       ]) {
         const name =
           'tail-' +
@@ -3023,7 +3207,9 @@ try {
         if (
           !matches(
             edited
-              ? '4795447059'
+              ? unconfirmed
+                ? '4795447059'
+                : '4795770037'
               : unconfirmed
                 ? '4795059445'
                 : boundary
@@ -3182,7 +3368,7 @@ try {
               : [['/queue', 102], ['tail', 103], ...(unconfirmed ? [['tail', 104]] : [])],
             name,
           );
-          if (edited) assert.equal(replyLength, 4101, name);
+          if (edited) assert.equal(replyLength, unconfirmed ? 4101 : 301, name);
           const row = restored.db
             .prepare("SELECT value FROM settings WHERE json_extract(value,'$.options.key')='reply'")
             .get();

@@ -185,14 +185,13 @@ export class TelegramDelivery {
       return false;
     // A confirmed message can be undergoing a new edit after the pause. Its
     // old creation time has no bearing on the edit's retry.
+    const confirmed = value.messages.filter(Boolean).length;
     return (
-      (!value.messages.some(Boolean) && value.createdAt < this.rateLimitUntil) ||
-      (value.messages.some(Boolean) &&
-        value.revision > 1 &&
-        value.nextAttemptAt <= this.rateLimitUntil) ||
       (value.createdAt < this.rateLimitUntil &&
-        value.nextAttemptAt === this.rateLimitUntil &&
-        value.messages.filter(Boolean).length < splitTelegramText(value.content).length) ||
+        (!confirmed ||
+          (value.revision > 1 && value.nextAttemptAt <= this.rateLimitUntil) ||
+          (value.nextAttemptAt === this.rateLimitUntil &&
+            confirmed < splitTelegramText(value.content).length))) ||
       (value.attempts > 0 &&
         (value.nextAttemptAt === this.rateLimitUntil ||
           /429|flood|too many requests/i.test(value.error ?? '')))
@@ -369,11 +368,11 @@ export class TelegramDelivery {
     ordinaryFinal = false,
   ) {
     // The ordinary final occupied the turn slot before the same reply became a question.
-    const progress = this.store.db
-      .prepare(
-        "SELECT 1 FROM notifications WHERE id=? AND status IN ('queued','sent','superseded')",
-      )
-      .get(this.legacyDialogId(value, message, 'progress'));
+    const receipt = this.store.db.prepare(
+      'SELECT rowid AS position,status FROM notifications WHERE id=?',
+    );
+    const progressReceipt = receipt.get(this.legacyDialogId(value, message, 'progress'));
+    const progress = ['queued', 'sent', 'superseded'].includes(String(progressReceipt?.status));
     const candidates = this.store.db
       .prepare(
         `SELECT id,at FROM events WHERE task_id=? AND type='daddy.message'
@@ -388,29 +387,47 @@ export class TelegramDelivery {
     const matching = recorded
       ? candidates.slice(Number(!!progress)).filter(({ at }) => at === recorded)
       : [];
-    const ownerReplies =
-      matching.length > 1
-        ? this.store.db
+    // When the old turn still contains progress, the final notification
+    // reserved the question before a retry could write its delivery row.
+    const reservation =
+      !ordinaryFinal && progressReceipt?.status !== 'superseded'
+        ? receipt.get(this.legacyDialogId(value, message, 'final'))
+        : undefined;
+    const anchors =
+      questionPosition === undefined || matching.length < 2
+        ? []
+        : this.store.db
             .prepare(
-              `SELECT s.rowid AS slot,e.id FROM settings s JOIN events e ON e.task_id=?
-           AND e.type='daddy.message' AND e.at=? AND json_extract(e.data,'$.sender')='user'
-           AND json_extract(s.value,'$.options.notificationId')=?
-             ||json_extract(e.data,'$.messageId')
-           WHERE s.key GLOB 'telegram.delivery:*' AND json_extract(s.value,'$.bot')=?
-           AND json_extract(s.value,'$.ownerId') IS ?`,
+              `SELECT s.rowid AS slot,n.rowid AS notice,e.id,
+                 json_extract(e.data,'$.sender')='user' AS owner
+             FROM events e JOIN settings s ON s.key GLOB 'telegram.delivery:*'
+             JOIN notifications n ON n.id=json_extract(s.value,'$.options.notificationId')
+             WHERE e.task_id=? AND e.type='daddy.message'
+               AND json_extract(s.value,'$.bot')=? AND json_extract(s.value,'$.ownerId') IS ?
+               AND ((json_extract(e.data,'$.sender')='user' AND n.id=?||json_extract(e.data,'$.messageId'))
+                 OR (n.id=?||json_extract(e.data,'$.messageId')||':final'
+                   AND json_extract(e.data,'$.messageId')<>? AND 1=(
+                     SELECT COUNT(*) FROM events same WHERE same.task_id=e.task_id
+                       AND same.type='daddy.message'
+                       AND json_extract(same.data,'$.messageId')=json_extract(e.data,'$.messageId')
+                   )))`,
             )
             .all(
               message.taskId,
-              recorded!,
-              this.legacyDialogId(value, message, undefined).slice(0, -message.id.length),
               this.bot,
               value.ownerId ?? null,
-            )
-        : [];
+              this.legacyDialogId(value, message, undefined).slice(0, -message.id.length),
+              this.legacyDialogId(value, message, undefined).slice(0, -message.id.length),
+              message.id,
+            );
     const bounded = matching.filter(({ id }) =>
-      ownerReplies.every(({ slot, id: reply }) =>
-        Number(slot) < questionPosition! ? Number(reply) < Number(id) : Number(id) < Number(reply),
-      ),
+      anchors.every(({ slot, notice, owner, id: anchor }) => {
+        const before =
+          reservation && owner
+            ? Number(notice) < Number(reservation.position)
+            : Number(slot) < questionPosition!;
+        return before ? Number(anchor) < Number(id) : Number(id) < Number(anchor);
+      }),
     );
     const event =
       bounded.length === 1 || (bounded.length && bounded.length < matching.length)
@@ -460,8 +477,8 @@ export class TelegramDelivery {
         rowPosition: Number(row.rowPosition),
       }));
     const firstEvent = this.store.db.prepare(
-      `SELECT MIN(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
-       AND json_extract(data,'$.messageId')=?`,
+      `SELECT id,at FROM events WHERE task_id=? AND type='daddy.message'
+       AND json_extract(data,'$.messageId')=? ORDER BY id LIMIT 1`,
     );
     const firstDeliveries = new Map(
       pending.flatMap(({ key, value }) => {
@@ -475,9 +492,20 @@ export class TelegramDelivery {
             (phase) => noticeOrder.get(this.legacyDialogId(value, message, phase)) ?? Infinity,
           ),
         );
-        const event = firstEvent.get(groupId, id)?.id;
-        return Number.isFinite(noticePosition) && event != null
-          ? [[key, { groupId, id, notice: noticePosition, event: Number(event) }] as const]
+        const event = firstEvent.get(groupId, id);
+        return Number.isFinite(noticePosition) && event?.id != null
+          ? [
+              [
+                key,
+                {
+                  groupId,
+                  id,
+                  notice: noticePosition,
+                  event: Number(event.id),
+                  at: String(event.at),
+                },
+              ] as const,
+            ]
           : [];
       }),
     );
@@ -495,6 +523,7 @@ export class TelegramDelivery {
             'daddy.paused',
             'daddy.resumed',
             'ticket.imported',
+            'automerge.setting',
           ].includes(type),
         )
       : [];
@@ -526,6 +555,12 @@ export class TelegramDelivery {
         const at = new Date(value.createdAt).toISOString();
         const matches = commandEvents.filter((event) => {
           if (event.subject !== observed.subject || event.at !== at) return false;
+          if (observed.field === 'locale')
+            return event.type === 'preferences.changed' && event.data.locale === observed.value;
+          if (observed.field === 'autoMerge')
+            return event.type === 'daddy.settings' && event.data.autoMerge === observed.value;
+          if (observed.field === 'mode')
+            return event.type === 'automerge.setting' && event.data.mode === observed.value;
           if (observed.field === 'pool')
             return (
               event.type === 'daddy.settings' &&
@@ -571,13 +606,17 @@ export class TelegramDelivery {
             command?.type === 'daddy.renamed' ||
             command?.type === 'daddy.worker_configured' ||
             command?.type === 'ticket.imported';
+          // An explicit confirmation can only follow its action. A
+          // younger reply with an older timestamp also proves a rollback.
+          if (explicitConfirmation && command.id > reply.event) upper = Math.min(upper, index);
           if (
             command &&
-            (explicitConfirmation || other.value.createdAt !== delivery.value.createdAt) &&
-            command.at === new Date(other.value.createdAt).toISOString()
+            (explicitConfirmation || other.value.createdAt !== delivery.value.createdAt)
           ) {
-            if (command.id < reply.event) lower = index + 1;
-            if (command.id > reply.event) upper = Math.min(upper, index);
+            const sameTick = command.at === new Date(other.value.createdAt).toISOString();
+            const rollback = explicitConfirmation && command.at > reply.at;
+            if (command.id < reply.event && (sameTick || rollback)) lower = index + 1;
+            if (command.id > reply.event && sameTick) upper = Math.min(upper, index);
           }
           if (!neighbor || neighbor.id === reply.id) continue;
           if (neighbor.notice < reply.notice && neighbor.event < reply.event) lower = index + 1;
@@ -1243,7 +1282,12 @@ export class TelegramDelivery {
       if (modules) return text.startsWith('🧩 ' + t('Modules on this server') + '\n');
       if (picker) return text === t('Choose a repository');
       if (reset) return text.startsWith('↻ ' + t('Use a reset') + '\n\n');
-      if (repository) return text.startsWith('📁 ' + t('Repository for this request') + '\n\n');
+      if (repository)
+        return (
+          text.startsWith('📁 ' + t('Repository for this request') + '\n\n') ||
+          (text.startsWith('⚙️ ' + t('Working copy settings') + '\n\n') &&
+            buttons.filter(({ callback_data }) => callback_data?.endsWith(':mode')).length === 2)
+        );
       if (buttons.some(({ callback_data }) => callback_data === 'dad:limits:refresh'))
         return (
           text.startsWith('📊 ' + t('Agent usage') + '\n') &&
