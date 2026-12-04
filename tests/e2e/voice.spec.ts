@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
 test.use({
@@ -11,6 +11,15 @@ test.use({
     ],
   },
 });
+
+async function startChat(page: Page, title: string) {
+  const dialog = page.getByRole('dialog', { name: 'New daddy session', exact: true });
+  await dialog.getByRole('button', { name: 'Start session', exact: true }).click();
+  // The new heading can render before creation finishes and the dialog restores focus.
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+}
+
 test('records a microphone phrase and leaves the transcript in the editable chat draft', async ({
   page,
 }) => {
@@ -22,8 +31,7 @@ test('records a microphone phrase and leaves the transcript in the editable chat
   await page.getByRole('button', { name: 'New session', exact: true }).click();
   await page.getByLabel('What should daddy do?').fill('Test dictation');
   await page.getByLabel('Session name (optional)').fill('Voice session');
-  await page.getByRole('button', { name: 'Start session', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Voice session', exact: true })).toBeVisible();
+  await startChat(page, 'Voice session');
   const input = page.getByLabel('Message daddy');
   await input.fill('My draft:');
   let bytes = 0;
@@ -65,8 +73,7 @@ test('keeps dictation scoped to the current session and records a task after vis
   for (const title of ['Earlier voice chat', 'Current voice chat']) {
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     await page.getByLabel('Session name (optional)').fill(title);
-    await page.getByRole('button', { name: 'Start session', exact: true }).click();
-    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    await startChat(page, title);
   }
   const sessions = page.getByRole('navigation', { name: 'Sessions' });
   await sessions.getByRole('button', { name: /Earlier voice chat/ }).click();
@@ -192,8 +199,7 @@ for (const exit of [
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     const title = `Voice before limits through ${exit}`;
     await page.getByLabel('Session name (optional)').fill(title);
-    await page.getByRole('button', { name: 'Start session', exact: true }).click();
-    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    await startChat(page, title);
     const sessionId = new URL(page.url()).hash.slice('#session/'.length);
     const message = page.getByLabel('Message daddy');
     const back = page.getByRole('link', { name: 'Back to workspace', exact: true });
@@ -202,6 +208,7 @@ for (const exit of [
       await page.getByRole('link', { name: 'Open limits page', exact: true }).click();
     };
     await message.fill('Preserved text');
+    await expect(message).toHaveValue('Preserved text');
     if (exit === 'browser history') {
       await visitLimitsFromHeader();
       await back.click();

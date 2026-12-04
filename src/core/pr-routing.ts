@@ -28,17 +28,21 @@ export function hasReleasedReview(task: Task) {
 }
 const dirtyConflictCopy =
   'AppError: The worker copy contains earlier changes. Inspect them before resolving the merge conflict.';
+export function staleConflictPreparationReason(reason: string | undefined) {
+  return (
+    reason === dirtyConflictCopy ||
+    reason === 'AppError: The worker copy has no pending merge of the expected target commit.' ||
+    reason ===
+      'AppError: The PR changed before the queued job started. Reconcile and review the new revision.'
+  );
+}
 export function staleConflictPreparation(task: Task) {
   return (
     task.state === 'needs_input' &&
     task.fixingMergeConflict === true &&
     !task.pendingFix &&
     task.resumeState === 'fixing' &&
-    (task.reason === dirtyConflictCopy ||
-      task.reason ===
-        'AppError: The worker copy has no pending merge of the expected target commit.' ||
-      task.reason ===
-        'AppError: The PR changed before the queued job started. Reconcile and review the new revision.')
+    staleConflictPreparationReason(task.reason)
   );
 }
 
@@ -126,7 +130,8 @@ export function nextPrAction(
       task.pendingAuthorHead !== pinned?.head)
   )
     return { kind: 'confirm-fix' };
-  const conflict = enabled && pr.draft === false && pr.mergeConflict === true;
+  const conflict =
+    !needsFeedbackRecheck(task, pr) && enabled && pr.draft === false && pr.mergeConflict === true;
   const recovered = staleConflictPreparation(task);
   if (
     task.fixingMergeConflict &&
@@ -258,6 +263,24 @@ export function nextPrAction(
   if (task.state === 'queued' || task.state === 'awaiting_review_checks')
     return needsReviewChecks(task, pr) ? { kind: 'check-review-ci' } : { kind: 'review' };
   return { kind: 'continue' };
+}
+
+export const feedbackRecheckReason =
+  'Published findings changed. Independent review will check the current evidence.';
+
+export const targetDivergenceRecheckReason =
+  'The target branch history changed. Independent review will check the current evidence.';
+
+export const conflictTimeoutRetryReason =
+  'Continuing conflict resolution in the saved worker copy after a timeout';
+
+export function unconfirmedFix(head: string, remote: string) {
+  return `Submission of saved fix ${head} is unconfirmed; the PR still shows ${remote}. Inspect the outcome and resume to retry this exact commit.`;
+}
+
+export function needsFeedbackRecheck(task: Task, pr: PullRequest) {
+  const revision = task.feedbackRecheck === true ? task.revision : task.feedbackRecheck;
+  return revision?.head === pr.head && sameOpenTarget(task.pr, pr);
 }
 
 export function needsReviewChecks(task: Task, pr: PullRequest) {
