@@ -35,6 +35,18 @@ const runtime = (mode: string, usageStore?: Store, resumeFile?: string) =>
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
+const interiorOrders = ['before', 'after', 'omitted'];
+const incomparableOrders = ['cumulative', 'exact-first', 'exact-second', 'no-tail'].flatMap(
+  (tail) => ['first-first', 'second-first'].map((order) => `incomparable-${tail}:${tail}:${order}`),
+);
+const paddingOrders = [
+  'five-two-gap',
+  'five-two-touch',
+  'five-two-outside',
+  'five-two-gap-reverse',
+  'five-two-gap-swapped',
+];
+
 it.each([
   'pair',
   'maximum',
@@ -69,6 +81,7 @@ it.each([
     'pad-last:extra-span-cross-padding:five-outside',
     'pad-last:extra-span-cross-padding:five-inside-reverse',
     'pad-last:extra-span-cross-padding:five-outside-reverse',
+    ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
     'pad-last:extra-call-cross-padding',
@@ -88,7 +101,9 @@ it.each([
   const path = join(dir, 'daddyloop.sqlite');
   const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
   const resumeFile =
-    order.includes(':five-') && !order.endsWith('-reverse') ? join(dir, 'resume') : undefined;
+    order.includes(':five-') && !order.endsWith('-reverse') && !order.endsWith('-swapped')
+      ? join(dir, 'resume')
+      : undefined;
   const agent = registry(f.store, runtime('direct-usage:' + order, undefined, resumeFile));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
@@ -102,9 +117,35 @@ it.each([
         }),
       );
       writeFileSync(resumeFile, '');
+      if (order.includes(':five-two-')) {
+        await vi.waitFor(() =>
+          expect(
+            f.store
+              .events(f.task.id)
+              .some(
+                (event) =>
+                  event.type === 'runtime.text' &&
+                  (event.data as { delta?: string }).delta === 'first padding call sent',
+              ),
+          ).toBe(true),
+        );
+        expect.soft(f.store.db.prepare(query).get(id)).toMatchObject({
+          ...windowEvidenceMeasurement('disjoint-breakdown:nested:pad-last:extra-span'),
+          status: 'running',
+        });
+        writeFileSync(resumeFile + '-second', '');
+      }
     }
     await vi.waitFor(() =>
-      expect(f.store.events(f.task.id).some((event) => event.type === 'runtime.text')).toBe(true),
+      expect(
+        f.store
+          .events(f.task.id)
+          .some(
+            (event) =>
+              event.type === 'runtime.text' &&
+              (event.data as { delta?: string }).delta === 'samples sent',
+          ),
+      ).toBe(true),
     );
     const calls =
       order.startsWith('leading-reset:') || order.startsWith('repeat-point:')
@@ -518,6 +559,7 @@ it.each([
     'pad-last:extra-span-cross-padding:five-outside',
     'pad-last:extra-span-cross-padding:five-inside-reverse',
     'pad-last:extra-span-cross-padding:five-outside-reverse',
+    ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
     'pad-last:extra-call-cross-padding',
@@ -545,6 +587,8 @@ it.each([
     ),
     'copy-origin:extend-short-detached:positive-first:marker-late',
     'copy-origin:extend-short-bridged:positive-first:marker-late',
+    ...interiorOrders.map((order) => `copy-origin:interior-${order}:positive-first:marker-late`),
+    ...incomparableOrders.map((order) => `copy-origin:${order}:marker-late`),
     ...['012', '021', '102', '120', '201', '210'].map(
       (order) => `own-zero:positive-${order}:marker-late`,
     ),
@@ -680,11 +724,24 @@ function windowEvidenceMeasurement(mode: string) {
       output_tokens: 72,
       total_tokens: 314,
     };
+  if (mode.includes(':copy-origin:interior-')) return measurement(4);
+  if (mode.includes(':incomparable-')) {
+    if (mode.includes(':no-tail:')) return measurement(2);
+    if (mode.includes(':exact-first:')) return measurement(4);
+    return {
+      ...measurement(2),
+      input_tokens: 340,
+      cached_input_tokens: mode.includes(':exact-second:') ? 110 : 100,
+      output_tokens: mode.includes(':exact-second:') ? 126 : 120,
+      total_tokens: 479,
+    };
+  }
   if (mode.includes(':copy-origin:')) return measurement(mode.includes(':detached:') ? 1 : 2);
   if (mode.endsWith(':tie-raised')) return { ...measurement(4), total_tokens: 525 };
   if (mode.includes('terminal-path:gap-end:'))
     return measurement(
-      mode.includes(':owner-') ||
+      mode.includes(':legacy-shortcut-') ||
+        mode.includes(':owner-') ||
         mode.includes(':merge-gap-') ||
         mode.includes(':replay-new-before-')
         ? 4
@@ -709,7 +766,7 @@ function windowEvidenceMeasurement(mode: string) {
       output_tokens: 131,
       total_tokens: 575,
     };
-  if (mode.includes(':five-outside'))
+  if (mode.includes(':five-outside') || mode.includes(':five-two-outside'))
     return {
       ...measurement(4),
       input_tokens: 444,
@@ -926,6 +983,16 @@ it.each([
       `legacy-return-b-legacy-${time}`,
     ]),
     'legacy-return-a-current-resume',
+    ...['resume', 'during'].flatMap((when) => [
+      `legacy-shortcut-fork-legacy-${when}`,
+      `legacy-shortcut-fork-oldest-legacy-${when}`,
+      `legacy-zero-end-fork-legacy-${when}`,
+      `legacy-zero-end-fork-oldest-legacy-${when}`,
+    ]),
+    'legacy-shortcut-fork-current-resume',
+    'legacy-shortcut-fork-plain-legacy-resume',
+    'legacy-shortcut-chain-legacy-resume',
+    'legacy-zero-end-chain-legacy-resume',
     'self-reset-historical-early',
     'self-reset-historical-late',
     'self-reset-own-fork-early',
@@ -1007,6 +1074,8 @@ it.each([
     ),
     'copy-origin:extend-short-detached:positive-first:cancel-marker',
     'copy-origin:extend-short-bridged:positive-first:cancel-marker',
+    ...interiorOrders.map((order) => `copy-origin:interior-${order}:positive-first:cancel-marker`),
+    ...incomparableOrders.map((order) => `copy-origin:${order}:cancel-marker`),
     ...['extend-cumulative', 'extend-exact'].flatMap((kind) =>
       ['marker', 'marker-late'].map(
         (marker) => `copy-origin:${kind}:positive-first:cancel-${marker}`,
@@ -1224,7 +1293,8 @@ async function verifySuccessorUsage(
     mode.endsWith(':old-tail') ||
     mode.endsWith(':tail-control') ||
     mode.includes(':owner-') ||
-    mode.includes(':merge-gap-');
+    mode.includes(':merge-gap-') ||
+    mode.includes(':legacy-shortcut-');
   const expectedCalls = gap
     ? mode.endsWith(':linked') ||
       oldTail ||
@@ -1250,6 +1320,8 @@ async function verifySuccessorUsage(
         mode.includes(':upgrade-ancient-') ||
         mode.includes(':legacy-owner-') ||
         mode.includes(':legacy-first-') ||
+        mode.includes(':legacy-shortcut-') ||
+        mode.includes(':legacy-zero-end-') ||
         mode.includes(':legacy-return-') ||
         mode.includes(':successor-') ||
         mode.includes(':replay-')
@@ -1261,27 +1333,30 @@ async function verifySuccessorUsage(
             'utf8',
           ),
         );
-        const history = mode.includes(':legacy-first-')
-          ? mode.includes('-oldest-')
-            ? 'ancient'
-            : 'gap'
-          : mode.includes(':legacy-return-a')
-            ? 'ancient-return-a'
-            : mode.includes(':legacy-return-b')
-              ? 'ancient-owner-b'
-              : mode.includes(':legacy-owner-a')
-                ? 'ancient-owner-a'
-                : mode.includes(':legacy-owner-b')
+        const history =
+          mode.includes(':legacy-shortcut-') || mode.includes(':legacy-zero-end-')
+            ? `${mode.includes(':legacy-zero-end-') ? 'zero' : mode.includes('-plain-') ? 'plain' : 'shortcut'}-${mode.includes('-oldest-') ? '31e8f49' : '495169bb'}`
+            : mode.includes(':legacy-first-')
+              ? mode.includes('-oldest-')
+                ? 'ancient'
+                : 'gap'
+              : mode.includes(':legacy-return-a')
+                ? 'ancient-return-a'
+                : mode.includes(':legacy-return-b')
                   ? 'ancient-owner-b'
-                  : mode.includes(':upgrade-ancient-')
-                    ? 'ancient'
-                    : mode.includes(':successor-')
-                      ? 'gap'
-                      : mode.includes(':upgrade-seen-')
-                        ? 'seen'
-                        : mode.includes(':replay-new')
-                          ? 'new'
-                          : 'echo';
+                  : mode.includes(':legacy-owner-a')
+                    ? 'ancient-owner-a'
+                    : mode.includes(':legacy-owner-b')
+                      ? 'ancient-owner-b'
+                      : mode.includes(':upgrade-ancient-')
+                        ? 'ancient'
+                        : mode.includes(':successor-')
+                          ? 'gap'
+                          : mode.includes(':upgrade-seen-')
+                            ? 'seen'
+                            : mode.includes(':replay-new')
+                              ? 'new'
+                              : 'echo';
         store.setSetting(key, records[history]);
       } else {
         const { turnEvidence: _omitted, ...baseline } = saved!.baseline;
@@ -1307,6 +1382,8 @@ async function verifySuccessorUsage(
       mode.includes(':upgrade-ancient-fork') ||
       mode.includes(':legacy-owner-b') ||
       mode.includes(':legacy-first-fork-') ||
+      mode.includes(':legacy-shortcut-fork-') ||
+      mode.includes(':legacy-zero-end-fork-') ||
       mode.includes(':legacy-return-b-')
         ? measurement(1)
         : measurement(expectedCalls, mode.includes(':successor-fork-') ? 'partial' : 'complete')),

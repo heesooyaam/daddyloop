@@ -355,31 +355,58 @@ function legacyTurnCalls(
   history: UsageIncrements,
   first: UsageSnapshot | undefined,
   latest: UsageSnapshot,
+  reported: UsageSnapshot[],
 ): UsageIncrements {
   const calls: UsageIncrements = new Map();
   rememberIncrement(calls, latest);
   if (!first) return calls;
   rememberIncrement(calls, first);
 
-  // The checkpoint names these two reports as belonging to its turn.
-  // A shortest bridge between them can recover coverage without treating
-  // every older route into the saved end as a competing call by that turn.
-  const beforeLast = previousCounts(latest);
-  if (!beforeLast) return calls;
-  const start = countsKey(first.total);
-  const end = countsKey(beforeLast);
-  const pending = new Set([start]);
-  const predecessors = new Map<string, { from: string; sample: UsageSnapshot }>();
-  for (const point of pending) {
-    if (point === end) break;
-    for (const [next, sample] of history.get(point) ?? []) {
-      if (pending.has(next) || countsRegressed(beforeLast, sample.total)) continue;
-      predecessors.set(next, { from: point, sample });
-      pending.add(next);
-    }
+  // The legacy checkpoint pins the first and last reports. Reports repeated
+  // by its turn are evidence for the intervening path even if they do not
+  // increase the saved total.
+  const repeated: UsageIncrements = new Map();
+  for (const sample of reported) {
+    const previous = previousCounts(sample);
+    if (previous && history.get(countsKey(previous))?.has(countsKey(sample.total)))
+      rememberIncrement(repeated, sample);
   }
+
+  const beforeLast = previousCounts(latest);
+  const end = countsKey(beforeLast ?? latest.total);
+  const start = countsKey(first.total);
+  if (!beforeLast) {
+    // A cumulative end does not identify a final model call. Use the
+    // repeated calls reachable from the first report inside the saved span.
+    const pending = new Set([start]);
+    for (const point of pending) {
+      for (const [next, sample] of repeated.get(point) ?? []) {
+        if (countsRegressed(latest.total, sample.total)) continue;
+        rememberIncrement(calls, sample);
+        pending.add(next);
+      }
+    }
+    return calls;
+  }
+
+  const bridge = (graph: UsageIncrements) => {
+    const pending = new Set([start]);
+    const predecessors = new Map<string, { from: string; sample: UsageSnapshot }>();
+    for (const point of pending) {
+      if (point === end) break;
+      for (const [next, sample] of graph.get(point) ?? []) {
+        if (pending.has(next) || countsRegressed(beforeLast, sample.total)) continue;
+        predecessors.set(next, { from: point, sample });
+        pending.add(next);
+      }
+    }
+    return pending.has(end) ? predecessors : undefined;
+  };
+  // Prefer a complete path reported by this turn to a shorter archived
+  // path. The historical graph is a fallback for older incomplete records.
+  const predecessors = bridge(repeated) ?? bridge(history);
   for (let point = end; point !== start;) {
-    const edge = predecessors.get(point);
+    const edge = predecessors?.get(point);
     if (!edge) break;
     rememberIncrement(calls, edge.sample);
     point = edge.from;
@@ -496,13 +523,22 @@ function measuredGrowth(
     const modelCalls = range.filter((interval) => interval.modelCall);
     const compatibleSpans = range.filter((span) => {
       if (span.modelCall) return false;
-      const overlappingComponents = new Set(
-        modelCalls
-          .filter((call) => !endsBefore(span, call) && !endsBefore(call, span))
-          .map((call) => call.component),
+      const overlapping = modelCalls.filter(
+        (call) => !endsBefore(span, call) && !endsBefore(call, span),
       );
+      if (!overlapping.length) return true;
       return (
-        overlappingComponents.size === 0 || (allowSpanResiduals && overlappingComponents.size === 1)
+        allowSpanResiduals &&
+        overlapping.every((call, index) =>
+          overlapping
+            .slice(index + 1)
+            .every(
+              (other) =>
+                call.component === other.component ||
+                endsBefore(call, other) ||
+                endsBefore(other, call),
+            ),
+        )
       );
     });
     // Exact calls can cover parts of a compatible span. Keep its residual
@@ -645,7 +681,7 @@ export function selectUsageBoundary(
     // evidence from the predecessor.
     terminalIncrements = savedEvidence
       ? new Map()
-      : legacyTurnCalls(history.increments, confirmed.first, confirmed.latest);
+      : legacyTurnCalls(history.increments, confirmed.first, confirmed.latest, candidates);
     if (savedEvidence)
       for (const sample of savedEvidence.calls) rememberIncrement(terminalIncrements, sample);
     for (const sample of refinements) rememberIncrement(terminalIncrements, sample);
@@ -1025,28 +1061,44 @@ export function trackUsage(
       return sources && [...(origins.get(to) ?? [])].some((source) => sources.has(source));
     };
     const continuations: UsageInterval[] = [];
+    const continuationOrigins = new Map<UsageInterval, Set<string>>();
+    const continuationCovered = new Set<string>();
     const tips = new Map<string, Counts>();
     for (const [key, sample] of workSamples) {
       if (later.has(key) || !before.has(key) || historicalReport(sample)) continue;
       if (!replayOnly(key) && !fromStart?.has(key)) {
         const previous = previousCounts(sample);
         const limit = previous ?? sample.total;
-        let tip: Counts | undefined;
-        for (const candidate of tips.values()) {
-          if (
-            !sameCounts(candidate, sample.total) &&
-            !countsRegressed(limit, candidate) &&
-            (!tip || !countsRegressed(candidate, tip))
-          )
-            tip = candidate;
-        }
-        // A separately witnessed call start fixes its own origin. An
-        // unwitnessed last-call start inside the span does not cut it off.
-        if (tip && (!previous || !workSamples.has(countsKey(previous)))) {
-          continuations.push({ start: tip, end: sample.total });
-          replayPoints.add(key);
-          measuredFromReplay.add(key);
-          for (const source of origins.get(countsKey(tip)) ?? []) rememberOrigin(source, key);
+        if (!previous || !workSamples.has(countsKey(previous))) {
+          let originSet = new Set<string>();
+          const enclosing = continuations.filter(
+            ({ start, end }) =>
+              !countsRegressed(sample.total, start) && !countsRegressed(end, sample.total),
+          );
+          for (const interval of enclosing) {
+            for (const source of continuationOrigins.get(interval) ?? []) originSet.add(source);
+          }
+          if (!originSet.size) {
+            let lowerBound: Counts | undefined;
+            for (const [source, tip] of tips) {
+              if (sameCounts(tip, sample.total) || countsRegressed(limit, tip)) continue;
+              originSet.add(source);
+              lowerBound = lowerBound ? strongestCounts(lowerBound, tip) : tip;
+            }
+            if (lowerBound) {
+              // Subtract the largest possible starting value of each
+              // counter. The result is supported by every compatible tip.
+              const interval = { start: lowerBound, end: sample.total };
+              continuations.push(interval);
+              continuationOrigins.set(interval, originSet);
+            }
+          }
+          if (originSet.size) {
+            continuationCovered.add(key);
+            replayPoints.add(key);
+            measuredFromReplay.add(key);
+            for (const source of originSet) rememberOrigin(source, key);
+          }
         }
       }
       if (!replayOnly(key) || !measuredFromReplay.has(key)) continue;
@@ -1059,6 +1111,7 @@ export function trackUsage(
       ({ start, end }) =>
         !later.has(countsKey(start)) &&
         !later.has(countsKey(end)) &&
+        !continuationCovered.has(countsKey(end)) &&
         (!replayOnly(countsKey(end)) || sharesOrigin(countsKey(start), countsKey(end))),
     );
     beforeWindow.push(...continuations);
@@ -1073,6 +1126,7 @@ export function trackUsage(
         previous &&
         !sameCounts(point, previous) &&
         !countsRegressed(point, previous) &&
+        !continuationCovered.has(key) &&
         (!replayOnly(key) || sharesOrigin(countsKey(previous), key))
       )
         beforeWindow.push({ start: previous, end: point });
