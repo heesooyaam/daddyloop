@@ -931,8 +931,13 @@ export class Worker {
         return;
       }
       if (job.kind === 'review' && task.previousPublishedReview) {
+        if (!task.reviewAdmission && !(await this.engine.refreshOpenReviewSources(job))) {
+          job.status = 'cancelled';
+          return;
+        }
         const current = store.getTask(task.id);
         task.feedback = current.feedback;
+        task.sourcePublishedFeedback = current.sourcePublishedFeedback;
         task.earlierPublishedFeedback = current.earlierPublishedFeedback;
       }
       if (abort.signal.aborted) {
@@ -940,8 +945,10 @@ export class Worker {
         return;
       }
       const publications =
-        job.kind === 'verify_merge' || (job.kind === 'review' && !isTicket(task))
-          ? sourcePublications(task)
+        job.kind === 'verify_merge' ||
+        job.kind === 'fix' ||
+        (job.kind === 'review' && !isTicket(task))
+          ? sourcePublications(task, job)
           : [];
       const reviewTools = publications.length ? [...tools, sourceReviewTool] : tools;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
@@ -1017,7 +1024,7 @@ export class Worker {
               if (
                 !reviewTools.includes(sourceReviewTool) ||
                 current.generation !== job.generation ||
-                current.state !== 'reviewing' ||
+                current.state !== (job.kind === 'fix' ? 'fixing' : 'reviewing') ||
                 !sameRevision(current.revision, task.revision) ||
                 current.pr?.mergeCommit !== task.pr?.mergeCommit ||
                 (current.groupId &&

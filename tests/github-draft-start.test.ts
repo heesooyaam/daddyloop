@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Store } from '../src/core/store.js';
 import { Worker } from '../src/runtime/worker.js';
-import { Workspaces } from '../src/runtime/workspaces.js';
+import { Workspaces, git } from '../src/runtime/workspaces.js';
 import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { fixture } from './helpers.js';
@@ -45,7 +45,8 @@ async function reviewFixture() {
   };
   const reviews: Native[] = [];
   const posts: string[] = [];
-  const comments: { id: number; body: string; html_url: string }[] = [];
+  const comments: { id: number; body: string; html_url: string; path?: string; line?: number }[] =
+    [];
   const secondComments: typeof comments = [];
   const thirdComments: typeof comments = [];
   const writeAttempts: string[] = [];
@@ -54,6 +55,10 @@ async function reviewFixture() {
     pageTwo: false,
     readFailure: false,
     directReadFailure: false,
+    directState: undefined as string | undefined,
+    directBody: undefined as string | undefined,
+    commentsStatus: 200,
+    planDirectory: undefined as string | undefined,
     incompleteComments: false,
     missing: undefined as 'review' | 'comments' | undefined,
     firstPostStatus: 502,
@@ -71,25 +76,31 @@ async function reviewFixture() {
       if (options.directReadFailure) return new Response(null, { status: 503 });
       const review = reviews.find((review) => pathname.endsWith('/' + review.id));
       return review && options.missing !== 'review'
-        ? Response.json(review)
+        ? Response.json({
+            ...review,
+            state: options.directState ?? review.state,
+            body: options.directBody ?? review.body,
+          })
         : new Response(null, { status: 404 });
     }
-    if (pathname.endsWith('/comments'))
-      return options.missing === 'comments'
-        ? new Response(null, { status: 404 })
-        : Response.json(
-            pathname.endsWith('/100/comments')
-              ? [{ id: 700, body: 'Unrelated publication', html_url: task.ref.url }]
-              : pathname.endsWith('/123/comments')
-                ? options.incompleteComments
-                  ? []
-                  : comments
-                : pathname.endsWith('/124/comments')
-                  ? secondComments
-                  : pathname.endsWith('/125/comments')
-                    ? thirdComments
-                    : [],
-          );
+    if (pathname.endsWith('/comments')) {
+      if (options.missing === 'comments') return new Response(null, { status: 404 });
+      if (options.commentsStatus !== 200)
+        return new Response(null, { status: options.commentsStatus });
+      const entries = pathname.endsWith('/100/comments')
+        ? [{ id: 700, body: 'Unrelated publication', html_url: task.ref.url }]
+        : pathname.endsWith('/123/comments')
+          ? options.incompleteComments
+            ? []
+            : comments
+          : pathname.endsWith('/124/comments')
+            ? secondComments
+            : pathname.endsWith('/125/comments')
+              ? thirdComments
+              : [];
+      const start = (Number(endpoint.searchParams.get('page') ?? 1) - 1) * 100;
+      return Response.json(entries.slice(start, start + 100));
+    }
     if (init?.method === 'GET' && pathname.endsWith('/reviews')) {
       if (options.readFailure) return new Response(null, { status: 503 });
       if (options.hidden) return Response.json([]);
@@ -191,6 +202,40 @@ async function reviewFixture() {
       pending.retryAt = Date.now() - 1;
       store.saveTask(saved);
     },
+    async usePlanWorkspace() {
+      const plan = join(dir, 'plan');
+      mkdirSync(plan);
+      await git(['init', '-q'], plan);
+      const commit = (title: string) =>
+        git(
+          [
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=fixture@localhost',
+            'commit',
+            '--allow-empty',
+            '-m',
+            title,
+          ],
+          plan,
+        );
+      await commit('Base');
+      const base = await git(['rev-parse', 'HEAD'], plan);
+      writeFileSync(join(plan, 'plan.md'), '# Fixture plan\nReview the original findings.\n');
+      await git(['add', 'plan.md'], plan);
+      await commit('Plan');
+      const head = await git(['rev-parse', 'HEAD'], plan);
+      Object.assign(remote, { head, base, start: base });
+      const saved = store.getTask(task.id);
+      store.saveTask({
+        ...saved,
+        kind: 'plan',
+        revision: { head, base, start: base },
+        pr: { ...remote },
+      });
+      options.planDirectory = plan;
+    },
     capture() {
       const path = join(dir, 'interrupted.db');
       store.db.prepare('VACUUM INTO ?').run(path);
@@ -212,7 +257,9 @@ async function reviewFixture() {
 
 function reviewer(f: Awaited<ReturnType<typeof reviewFixture>>, engine = f.engine) {
   const workspaces = new Workspaces('/tmp');
-  const prepare = vi.spyOn(workspaces, 'prepare').mockResolvedValue('/tmp');
+  const prepare = vi
+    .spyOn(workspaces, 'prepare')
+    .mockResolvedValue(f.options.planDirectory ?? '/tmp');
   const prepareConflict = vi.spyOn(workspaces, 'prepareConflict').mockResolvedValue(undefined);
   const runtime = {
     run: vi.fn<ConstructorParameters<typeof Worker>[2]['run']>(async () => ({
@@ -233,6 +280,23 @@ function reviewer(f: Awaited<ReturnType<typeof reviewFixture>>, engine = f.engin
   };
   const worker = new Worker(engine, workspaces, runtime, runtime, () => resources, 0);
   return { worker, workspaces, prepare, prepareConflict, resources, run: runtime.run };
+}
+
+async function prepareTwoPublications(f: Awaited<ReturnType<typeof reviewFixture>>) {
+  await holdEarlyPublication(f);
+  await f.engine.review(f.task.id, true);
+  f.reviews[1].state = 'COMMENTED';
+  f.secondComments.push({ id: 700, body: 'Second **note**', html_url: f.task.ref.url });
+  const wait = reviewer(f);
+  try {
+    await wait.worker.tick();
+    await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+    expect(wait.run).not.toHaveBeenCalled();
+  } finally {
+    await wait.worker.stop();
+  }
+  await f.engine.review(f.task.id, true);
+  expect(f.store.getTask(f.task.id).review?.id).toBe('125');
 }
 
 it.each(['during recovery', 'during workspace preparation'] as const)(
@@ -2684,6 +2748,597 @@ it('records decisions for applicable publications and the current draft', async 
     f.close();
   }
 });
+
+it.each(['published header', 'listed owner summary'] as const)(
+  'preserves review evidence before the first launch after a %s',
+  async (kind) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.options.pageTwo = true;
+      if (kind === 'published header') {
+        f.options.directState = 'COMMENTED';
+        f.options.commentsStatus = 503;
+      } else {
+        f.options.directBody = f.posts[0];
+        f.reviews[0].body =
+          'Owner added **condition**\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
+      }
+      f.due();
+      await f.engine.review(f.task.id);
+      f.restart();
+      f.options.directState = 'PENDING';
+      f.options.commentsStatus = 200;
+      const { worker, run } = reviewer(f);
+      try {
+        await worker.tick();
+        if (f.store.getTask(f.task.id).draftStart) {
+          f.due();
+          await worker.tick();
+        }
+        expect(run).not.toHaveBeenCalled();
+        expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([503, 404, 'owner edit'] as const)(
+  'retains a successful review header independently of the comments endpoint (%s)',
+  async (response) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const { worker, run } = reviewer(f);
+      let checked = false;
+      run.mockImplementationOnce(async (input) => {
+        f.comments.push({ id: 456, body: 'Known note', html_url: f.task.ref.url });
+        await input.onTool('read_review', {}, 'first');
+        if (response === 'owner edit') {
+          f.reviews[0].body = 'Owner added **condition**\n\n' + tag(input.task.review!.marker);
+          f.options.incompleteComments = true;
+        } else {
+          f.options.directState = 'COMMENTED';
+          f.options.commentsStatus = response;
+        }
+        await expect(input.onTool('read_review', {}, 'header-only')).rejects.toBeDefined();
+        f.options.directState = 'PENDING';
+        f.options.directBody = f.posts[0];
+        f.options.commentsStatus = 200;
+        f.options.incompleteComments = false;
+        await expect(
+          input.onTool('set_summary', { body: 'Reviewed' }, 'cannot-replace'),
+        ).rejects.toMatchObject({ code: 'github_read_unavailable' });
+        checked = true;
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Kept the original' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(checked).toBe(true));
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['report', 'manual publication', 'service publication', 'same account'] as const)(
+  'requires the active account when reviewing and publishing the original ID (%s)',
+  async (change) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const { worker, run } = reviewer(f);
+      run.mockImplementationOnce(async (input) => {
+        await input.onTool('read_review', {}, 'draft');
+        if (change === 'report') f.options.owner = 77;
+        return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe(
+            change === 'report' ? 'needs_input' : 'awaiting_publication',
+          ),
+        );
+      } finally {
+        await worker.stop();
+      }
+      f.restart();
+      if (change !== 'same account') f.options.owner = 77;
+      if (change === 'service publication')
+        await expect(f.engine.publish(f.task.id)).rejects.toMatchObject({ code: 'draft_changed' });
+      else {
+        f.reviews[0].state = 'COMMENTED';
+        if (change === 'same account') await f.engine.reconcile(f.task.id);
+        else
+          await expect(f.engine.reconcile(f.task.id)).rejects.toMatchObject({
+            code: 'draft_changed',
+          });
+      }
+      const saved = f.store.getTask(f.task.id);
+      expect(saved.review?.id).toBe('123');
+      if (change === 'same account') expect(saved.state).toBe('complete');
+      else expect(saved.state).not.toBe('complete');
+      expect(f.writeAttempts).toEqual(['POST']);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['visible', 'recovered'],
+  ['temporarily hidden', 'recovered'],
+  ['visible', 'no receipt'],
+  ['absent', 'completed'],
+] as const)(
+  'does not waive a merged finding on a false removal receipt (%s, %s)',
+  async (visibility, receipt) => {
+    const f = await reviewFixture();
+    try {
+      await holdEarlyPublication(f);
+      const task = f.store.getTask(f.task.id);
+      // Simulate the legacy snapshot after the old tool pruned the comment.
+      if (receipt !== 'no receipt') {
+        const marker = task.review!.marker;
+        const operationId = marker + ':old-job:remove_comment:legacy:hash';
+        f.store.db
+          .prepare("INSERT INTO operations VALUES (?,?,'done','',?)")
+          .run(operationId, task.id, '{"id":"456"}');
+        f.store.event(task.id, 'operation.' + receipt, { operationId });
+        f.store.decision(task, { commentId: '456', outcome: 'withdrawn', reason: 'Obsolete' });
+        task.snapshot!.comments = [];
+        const saved = f.store.db
+          .prepare("SELECT key FROM settings WHERE key GLOB 'review.observation:*'")
+          .get()!;
+        f.store.setSetting(String(saved.key), { snapshot: task.snapshot, version: 3 });
+        f.store.saveTask(task);
+      }
+      if (receipt === 'completed') f.comments.pop();
+      f.restart();
+      f.options.incompleteComments = visibility === 'temporarily hidden';
+      Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+      await f.engine.action(task.id, 'verify-merge');
+      const { worker, run } = reviewer(f);
+      run.mockResolvedValue({
+        status: 'completed',
+        checkedHead: f.remote.head,
+        summary: 'Checked no findings',
+        verifiedCommentIds: [],
+      });
+      try {
+        await worker.tick();
+        if (visibility === 'temporarily hidden') {
+          expect(run).not.toHaveBeenCalled();
+          expect(f.store.getTask(task.id).state).not.toBe('complete');
+          const [pending] = f.store.activeJobs(task.id);
+          f.store.saveJob({ ...pending, notBefore: undefined });
+          f.options.incompleteComments = false;
+          await worker.tick();
+        }
+        await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() =>
+          expect(f.store.getTask(task.id).state).toBe(
+            receipt === 'completed' ? 'complete' : 'needs_input',
+          ),
+        );
+        if (receipt !== 'completed')
+          expect(run.mock.calls[0][0].task.snapshot?.comments).toMatchObject([{ id: '456' }]);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['unchanged', 'open', 'merged'] as const)(
+  'binds verified decisions to the source Markdown seen by the reviewer (%s)',
+  async (route) => {
+    const f = await reviewFixture();
+    try {
+      await prepareTwoPublications(f);
+      const first = reviewer(f);
+      first.run.mockImplementationOnce(async (input) => {
+        if (route !== 'unchanged') f.comments[0].body = 'Updated **owner note**';
+        expect(
+          await input.onTool(
+            'record_decision',
+            {
+              commentId: '456',
+              outcome: 'verified',
+              reason: 'Reviewed the source',
+            },
+            'decision',
+          ),
+        ).toMatchObject({ commentId: '456' });
+        return {
+          status: 'completed',
+          checkedHead: f.remote.head,
+          summary: 'First review',
+          verifiedCommentIds: ['700'],
+        };
+      });
+      try {
+        await first.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe(
+            route === 'unchanged' ? 'awaiting_publication' : 'needs_input',
+          ),
+        );
+      } finally {
+        await first.worker.stop();
+      }
+      f.restart();
+      if (route === 'unchanged') {
+        await f.engine.publish(f.task.id);
+        expect(f.store.getTask(f.task.id).state).toBe('complete');
+      } else {
+        if (route === 'merged') {
+          Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+          await f.engine.action(f.task.id, 'verify-merge');
+        } else await f.engine.review(f.task.id, true);
+        const next = reviewer(f);
+        next.run.mockResolvedValue({
+          status: 'completed',
+          checkedHead: f.remote.head,
+          summary: 'Only verified 700',
+          verifiedCommentIds: ['700'],
+        });
+        try {
+          await next.worker.tick();
+          await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
+          await vi.waitFor(() =>
+            expect(f.store.getTask(f.task.id)).toMatchObject({
+              state: 'needs_input',
+              reason: expect.stringContaining('not verified all'),
+            }),
+          );
+          expect(next.run.mock.calls[0][0].prompt).toContain('Updated **owner note**');
+        } finally {
+          await next.worker.stop();
+        }
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['clean', 'ready'],
+  ['clean', 'wait'],
+  ['findings', 'ready'],
+  ['findings', 'wait'],
+] as const)(
+  'continues a published %s review with the same sources after mergeability (%s)',
+  async (result, timing) => {
+    const f = await reviewFixture();
+    try {
+      f.enableAutoMerge();
+      f.remote.mergeable = true;
+      await prepareTwoPublications(f);
+      const review = reviewer(f);
+      review.run.mockImplementationOnce(async () => {
+        if (result === 'findings')
+          f.thirdComments.push({ id: 800, body: 'Later fix', html_url: f.task.ref.url });
+        return {
+          status: 'completed',
+          checkedHead: f.remote.head,
+          summary: 'Verified both sources',
+          verifiedCommentIds: ['456', '700'],
+        };
+      });
+      try {
+        await review.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      f.remote.mergeable = timing === 'wait' ? null : true;
+      await f.engine.publish(f.task.id);
+      if (timing === 'wait') {
+        expect(f.store.getTask(f.task.id)).toMatchObject({
+          state: 'awaiting_publication',
+          feedback: { status: 'published' },
+        });
+        f.restart();
+        f.remote.mergeable = true;
+        await f.engine.reconcile(f.task.id);
+      }
+      expect(f.store.getTask(f.task.id).state).toBe(
+        result === 'clean' ? 'awaiting_merge' : 'fixing',
+      );
+      if (result === 'findings')
+        expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'fix' }]);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['CI passing', 'unchanged'],
+  ['CI passing', 'changed'],
+  ['waive-checks', 'unchanged'],
+  ['waive-checks', 'changed'],
+  ['approve-plan', 'unchanged'],
+  ['approve-plan', 'changed'],
+] as const)(
+  'checks original publications after publishing and waiting for %s (%s)',
+  async (gate, scope) => {
+    const f = await reviewFixture();
+    try {
+      if (gate === 'approve-plan') await f.usePlanWorkspace();
+      await prepareTwoPublications(f);
+      const review = reviewer(f);
+      review.run.mockResolvedValue({
+        status: 'completed',
+        checkedHead: f.remote.head,
+        summary: 'Verified both',
+        verifiedCommentIds: ['456', '700'],
+      });
+      try {
+        await review.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      if (gate !== 'approve-plan') f.remote.checks = 'missing';
+      await f.engine.publish(f.task.id);
+      expect(f.store.getTask(f.task.id).state).toBe(
+        gate === 'approve-plan' ? 'awaiting_plan_approval' : 'awaiting_checks',
+      );
+      f.restart();
+      if (scope === 'changed')
+        f.comments.push({ id: 789, body: 'Late **source note**', html_url: f.task.ref.url });
+      if (gate === 'CI passing') {
+        f.remote.checks = 'passing';
+        await f.engine.reconcile(f.task.id);
+      } else await f.engine.action(f.task.id, gate, 'Owner confirmed');
+      const saved = f.store.getTask(f.task.id);
+      expect(saved.state).toBe(scope === 'changed' ? 'needs_input' : 'complete');
+      if (scope === 'changed')
+        expect(saved.earlierPublishedFeedback?.[0]?.comments).toMatchObject([
+          { id: '456' },
+          { id: '789' },
+        ]);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['initial', 'retry'] as const)(
+  'refreshes source Markdown after workspace preparation for the %s open reviewer',
+  async (timing) => {
+    const f = await reviewFixture();
+    try {
+      await prepareTwoPublications(f);
+      if (timing === 'retry') {
+        const first = reviewer(f);
+        try {
+          await first.worker.tick();
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+        } finally {
+          await first.worker.stop();
+        }
+        f.restart();
+        await f.engine.review(f.task.id, true);
+      }
+      const { worker, prepare, run } = reviewer(f);
+      prepare.mockImplementationOnce(async () => {
+        f.comments[0].body = 'Fresh **source Markdown**';
+        return '/tmp';
+      });
+      let received: unknown;
+      run.mockImplementationOnce(async (input) => {
+        received = await input.onTool(
+          'read_source_review',
+          { publication: 1, commentId: '456' },
+          'source',
+        );
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Checked the input' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(received).toMatchObject({ markdown: 'Fresh **source Markdown**' }),
+        );
+        expect(run.mock.calls[0][0].prompt).toContain('Fresh **source Markdown**');
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['service publication', 'manual publication', 'CI'] as const)(
+  'starts the author with long recovered feedback after %s',
+  async (phase) => {
+    const f = await reviewFixture();
+    try {
+      const addLong = () => {
+        for (let id = 1000; id < 1032; id++)
+          f.comments.push({
+            id,
+            body: 'Known **finding** ' + 'x'.repeat(35000),
+            html_url: f.task.ref.url,
+          });
+      };
+      if (phase === 'CI') {
+        await holdEarlyPublication(f);
+        addLong();
+        f.remote.checks = 'failing';
+        await f.engine.review(f.task.id, true);
+      } else {
+        await f.engine.review(f.task.id);
+        f.options.hidden = false;
+        f.due();
+        await f.engine.review(f.task.id);
+        const review = reviewer(f);
+        review.run.mockImplementationOnce(async () => {
+          addLong();
+          return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+        });
+        try {
+          await review.worker.tick();
+          await vi.waitFor(() =>
+            expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+          );
+        } finally {
+          await review.worker.stop();
+        }
+        if (phase === 'service publication') await f.engine.publish(f.task.id);
+        else {
+          f.reviews[0].state = 'COMMENTED';
+          await f.engine.reconcile(f.task.id);
+        }
+      }
+      f.restart();
+      const { worker, run } = reviewer(f);
+      let verified = false;
+      run.mockImplementationOnce(async (input) => {
+        const expected = f.comments.map(({ id, body }) => ({
+          publication: 1,
+          commentId: String(id),
+          digest: createHash('sha256').update(body).digest('hex'),
+        }));
+        const runtime = new CodexRuntime({
+          executable: process.execPath,
+          args: [
+            resolve('tests/fixtures/fake-codex.mjs'),
+            'input-limit-sources',
+            '',
+            JSON.stringify(expected),
+          ],
+          timeoutMs: 12000,
+        });
+        const result = await runtime.run(input);
+        expect(result.summary).toBe('Verified callback ordering');
+        expect(input.job.kind).toBe('fix');
+        expect(input.prompt.length).toBeLessThan(1048576);
+        verified = true;
+        return { ...result, status: 'incomplete' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(verified).toBe(true), { timeout: 12500 });
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['open', 'long'],
+  ['merged', 'long'],
+  ['open', 'short'],
+] as const)(
+  'starts Codex with a paginated source index on a %s PR (%s paths)',
+  async (route, length) => {
+    const f = await reviewFixture();
+    try {
+      await holdEarlyPublication(f);
+      const path = length === 'long' ? 'folder/'.repeat(112) + 'example.ts' : 'example.ts';
+      Object.assign(f.comments[0], { body: 'Short **note**', line: 1, path });
+      for (let line = 2; line <= 1250; line++)
+        f.comments.push({
+          id: 5000 + line,
+          body: 'Short **note**',
+          line,
+          path,
+          html_url: f.task.ref.url,
+        });
+      if (route === 'merged') {
+        Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+        await f.engine.action(f.task.id, 'verify-merge');
+      } else await f.engine.review(f.task.id, true);
+      const { worker, run } = reviewer(f);
+      let verified = false;
+      run.mockImplementationOnce(async (input) => {
+        const expected = [f.comments[0], f.comments[624], f.comments.at(-1)!].map(
+          ({ id, body }) => ({
+            publication: 1,
+            commentId: String(id),
+            digest: createHash('sha256').update(body).digest('hex'),
+          }),
+        );
+        const runtime = new CodexRuntime({
+          executable: process.execPath,
+          args: [
+            resolve('tests/fixtures/fake-codex.mjs'),
+            'input-limit-sources',
+            '',
+            JSON.stringify(expected),
+          ],
+          timeoutMs: 12000,
+        });
+        const result = await runtime.run(input);
+        expect(result.summary).toBe('Verified callback ordering');
+        expect(input.prompt.length).toBeLessThan(1048576);
+        if (length === 'long') {
+          const entries: unknown[] = [];
+          let offset: number | null = 0;
+          while (offset !== null) {
+            const page = (await input.onTool(
+              'read_source_review',
+              { publication: 1, list: true, offset },
+              'list',
+            )) as { comments: unknown[]; nextOffset: number | null };
+            entries.push(...page.comments);
+            offset = page.nextOffset;
+          }
+          expect(entries).toEqual(
+            f.comments.map(({ id, line, path }) => ({
+              id: String(id),
+              location: { line, path, side: 'RIGHT' },
+            })),
+          );
+        } else {
+          expect(input.prompt).toContain('"id": "6250"');
+          expect(input.prompt).toContain('"line": 1250');
+        }
+        verified = true;
+        return { ...result, status: 'incomplete' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(verified).toBe(true), { timeout: 12500 });
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
 
 it.each([
   ['conflict', 'full'],

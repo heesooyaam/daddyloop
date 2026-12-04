@@ -28,7 +28,11 @@ export interface ReviewProvider {
     occupied: boolean;
   }>;
   postReview?(ref: PRRef, revision: Revision, marker: string, owner: string): Promise<ReviewHandle>;
-  getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot>;
+  getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    observeHeader?: (snapshot: ReviewSnapshot) => void,
+  ): Promise<ReviewSnapshot>;
   discardSupersededDraft?(
     ref: PRRef,
     review: ReviewHandle,

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { GitHubRetryError } from '../providers/github-quota.js';
 import { AppError, type ReviewSnapshot } from './types.js';
 
@@ -35,3 +36,6 @@ export function assertReviewNotDismissed(current: ReviewSnapshot) {
       'GitHub dismissed the original review. Inspect the preserved review before continuing.',
     );
 }
+
+export const reviewCommentDigest = (body: string) =>
+  createHash('sha256').update(body).digest('hex');

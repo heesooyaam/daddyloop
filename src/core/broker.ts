@@ -15,7 +15,11 @@ import {
 import type { Store } from './store.js';
 import { readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
-import { assertConsistentReview, assertReviewNotDismissed } from './review-evidence.js';
+import {
+  assertConsistentReview,
+  assertReviewNotDismissed,
+  reviewCommentDigest,
+} from './review-evidence.js';
 import { sameOpenTarget, sameReviewTarget } from './pr-routing.js';
 import { GitHubRetryError } from '../providers/github-quota.js';
 import { assertDraft, tag, type ReviewProvider } from '../providers/provider.js';
@@ -76,6 +80,12 @@ type ReviewObservation = {
   snapshot: ReviewSnapshot;
   version: number;
   encountered?: ReviewComment[];
+  terminalState?: 'published' | 'dismissed';
+};
+
+type ReviewHeaderEvidence = {
+  draftBody?: string;
+  superseded?: string[];
   terminalState?: 'published' | 'dismissed';
 };
 
@@ -161,6 +171,7 @@ export class Broker {
     if (!this.hasReviewObservation(task, handle)) return provider.getReview(prRef(task), handle);
     const snapshot = await this.readReviewObservation(task, handle, previous, provider);
     assertReviewNotDismissed(snapshot);
+    await this.confirmReviewAccount(task, handle);
     return snapshot;
   }
 
@@ -174,6 +185,35 @@ export class Broker {
         'draft_changed',
         'Reconnect the original GitHub account to use this review.',
       );
+  }
+
+  private deletionEvidence(taskId: string, marker?: string) {
+    const prefix = marker ? marker + ':' : 'daddyloop:' + taskId + ':';
+    const rows = this.store.db
+      .prepare(
+        `SELECT op.id, op.result, (
+        SELECT type FROM events WHERE task_id=op.task_id AND json_extract(data, '$.operationId')=op.id
+          AND type IN ('operation.completed', 'operation.recovered')
+        ORDER BY id DESC LIMIT 1
+      ) AS event FROM operations op WHERE op.task_id=? AND op.status='done' AND op.id GLOB ?`,
+      )
+      .all(taskId, prefix + '*:remove_comment:*');
+    const removed = new Set<string>();
+    const suspect = new Set<string>();
+    for (const row of rows) {
+      const parts = String(row.id).slice(prefix.length).split(':');
+      if (parts[marker ? 1 : 3] !== 'remove_comment') continue;
+      const result = JSON.parse(String(row.result)) as { id?: string; confirmed?: boolean } | null;
+      if (!result?.id) continue;
+      if (result.confirmed || row.event === 'operation.completed') removed.add(result.id);
+      else suspect.add(result.id);
+    }
+    for (const id of removed) suspect.delete(id);
+    return { removed, suspect };
+  }
+
+  unconfirmedDeletionIds(task: Task) {
+    return this.deletionEvidence(task.id).suspect;
   }
 
   async readReviewObservation(
@@ -203,8 +243,7 @@ export class Broker {
     const pinned = this.store.getTask(task.id);
     const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
     const observed = this.store.setting<ReviewObservation>(key);
-    const snapshot = await provider.getReview(ref, handle);
-    const observation = this.store.transaction(() => {
+    const ensureCurrent = () => {
       const latest = this.store.getTask(task.id);
       const latestGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
       if (
@@ -217,6 +256,57 @@ export class Broker {
         (latestGroup?.daddyState === 'paused' && task.state !== 'paused')
       )
         throw new AppError('stale_task', 'The task changed while reading the original review');
+      return latest;
+    };
+    const headerKey = 'review.header:' + key;
+    let initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
+    const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
+    const recordHeader = (header: ReviewSnapshot) => {
+      ensureCurrent();
+      if (header.authorId !== handle.authorId || !sameRevision(header.revision, handle.revision))
+        throw new AppError('draft_changed', 'The original GitHub review changed owner or commit.');
+      const current = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
+      if (header.dismissed) current.terminalState = 'dismissed';
+      else if (header.status === 'published') current.terminalState ??= 'published';
+      if (header.status === 'draft') {
+        const lastBody =
+          current.draftBody ??
+          handle.observedBody ??
+          (observed?.snapshot.status === 'draft' ? observed.snapshot.body : undefined) ??
+          (previous?.status === 'draft' ? previous.body : undefined);
+        const old = new Set(current.superseded);
+        if (
+          header.body !== lastBody &&
+          (current.draftBody === initialHeader?.draftBody || !current.draftBody) &&
+          !old.has(reviewCommentDigest(header.body)) &&
+          !(lastBody && lastBody !== placeholder && header.body === placeholder)
+        ) {
+          if (lastBody !== undefined) old.add(reviewCommentDigest(lastBody));
+          current.draftBody = header.body;
+          current.superseded = [...old];
+        } else current.draftBody = lastBody;
+      }
+      this.store.setSetting(headerKey, current);
+    };
+    if (handle.observedBody !== undefined && !initialHeader?.draftBody) {
+      recordHeader({
+        status: 'draft',
+        body: handle.observedBody,
+        authorId: handle.authorId,
+        revision: handle.revision,
+        url: ref.url,
+        comments: [],
+      });
+      initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
+    }
+    let headerObserved = false;
+    const snapshot = await provider.getReview(ref, handle, (header) => {
+      recordHeader(header);
+      headerObserved = true;
+    });
+    if (!headerObserved && snapshot.authorId) recordHeader(snapshot);
+    const observation = this.store.transaction(() => {
+      const latest = ensureCurrent();
       const current = this.store.setting<typeof observed>(key);
       const snapshots = [previous, current?.snapshot] as const;
       const known = previous?.status === 'published' ? previous : (current?.snapshot ?? previous);
@@ -229,7 +319,9 @@ export class Broker {
         if (current?.snapshot.dismissed) assertReviewNotDismissed(current.snapshot);
         if (previous?.dismissed) assertReviewNotDismissed(previous);
       }
+      const header = this.store.setting<ReviewHeaderEvidence>(headerKey);
       const terminalStates = [
+        header?.terminalState,
         handle.observedState,
         current?.terminalState,
         ...[...snapshots, snapshot].map((item) =>
@@ -241,7 +333,6 @@ export class Broker {
         : terminalStates.includes('published')
           ? 'published'
           : undefined;
-      const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
       // A fulfilled removal is durable before the cached snapshot or decision is updated.
       const prefix = handle.marker + ':';
       const confirmed = this.store.db
@@ -250,33 +341,14 @@ export class Broker {
         )
         .all(task.id, prefix + '*');
       const required = new Map<string, ReviewComment>();
-      const removed = new Set<string>();
-      const suspect = new Set<string>();
-      const lastReceiptEvent = this.store.db.prepare(
-        `SELECT type FROM events WHERE task_id=? AND json_extract(data, '$.operationId')=?
-         AND type IN ('operation.completed', 'operation.recovered')
-         ORDER BY id DESC LIMIT 1`,
-      );
+      const { removed, suspect } = this.deletionEvidence(task.id, handle.marker);
       for (const prior of [previous?.comments, current?.snapshot.comments, current?.encountered])
         for (const comment of prior ?? []) required.set(comment.id, comment);
       for (const row of confirmed) {
-        const [part, tool, ...rest] = String(row.id).slice(prefix.length).split(':');
+        const [part, , ...rest] = String(row.id).slice(prefix.length).split(':');
         if (part === 'comment' && !rest.length) {
           const comment = JSON.parse(String(row.result)) as ReviewComment | null;
           if (comment?.id && typeof comment.body === 'string') required.set(comment.id, comment);
-        } else if (tool === 'remove_comment' && rest.length >= 2) {
-          const result = JSON.parse(String(row.result)) as {
-            id?: string;
-            confirmed?: boolean;
-          } | null;
-          if (result?.id) {
-            if (
-              result.confirmed ||
-              lastReceiptEvent.get(task.id, row.id)?.type === 'operation.completed'
-            )
-              removed.add(result.id);
-            else suspect.add(result.id);
-          }
         }
       }
       for (const id of removed) required.delete(id);
@@ -287,6 +359,9 @@ export class Broker {
         for (const prior of snapshots)
           assertConsistentReview(prior && { ...prior, comments: [] }, snapshot, placeholder);
         if (
+          (snapshot.status === 'draft' &&
+            header?.draftBody !== undefined &&
+            snapshot.body !== header.draftBody) ||
           (terminalState === 'dismissed' && !snapshot.dismissed) ||
           (terminalState === 'published' &&
             snapshot.status !== 'published' &&
@@ -676,24 +751,34 @@ export class Broker {
           'The author may accept or dispute feedback but cannot resolve it',
           403,
         );
-      if (
-        original &&
-        data.commentId &&
-        !snapshot.comments.some((comment) => comment.id === data.commentId) &&
-        !(
-          job.role === 'reviewer' &&
-          job.kind === 'review' &&
-          task.previousPublishedReview?.revision.head === task.revision?.head &&
-          [task.feedback, ...(task.earlierPublishedFeedback ?? [])].some(
-            (publication) =>
-              publication?.status === 'published' &&
-              publication.revision.head === task.revision?.head &&
-              publication.comments.some((comment) => comment.id === data.commentId),
-          )
-        )
-      )
+      const currentComment = snapshot.comments.find((comment) => comment.id === data.commentId);
+      const sourceComment =
+        job.role === 'reviewer' &&
+        job.kind === 'review' &&
+        task.previousPublishedReview?.revision.head === task.revision?.head
+          ? [
+              task.sourcePublishedFeedback ?? task.feedback,
+              ...(task.earlierPublishedFeedback ?? []),
+            ]
+              .filter(
+                (publication) =>
+                  publication?.status === 'published' &&
+                  publication.revision.head === task.revision?.head,
+              )
+              .flatMap((publication) => publication?.comments ?? [])
+              .find((comment) => comment.id === data.commentId)
+          : undefined;
+      if (original && data.commentId && !currentComment && !sourceComment)
         throw new AppError('comment_not_owned', 'The comment is not part of this review', 404);
-      return this.store.decision(task, data);
+      const witnessed =
+        seen?.comments.find((comment) => comment.id === data.commentId) ??
+        sourceComment ??
+        currentComment;
+      return this.store.decision(task, {
+        ...data,
+        ...(data.outcome === 'verified' &&
+          witnessed && { commentDigest: reviewCommentDigest(witnessed.body) }),
+      });
     }
     assertDraft(snapshot);
     const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
@@ -867,7 +952,15 @@ export class Broker {
         return s.body === next ? { found: true, value: null } : { found: false };
       },
     );
-    if (original && seen) this.store.setSetting(seenKey, { ...seen, body: next });
+    if (original) {
+      const headerKey = 'review.header:' + this.reviewObservationKey(task, handle);
+      const header = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
+      const superseded = new Set(header.superseded);
+      if (header.draftBody !== undefined) superseded.add(reviewCommentDigest(header.draftBody));
+      superseded.delete(reviewCommentDigest(next));
+      this.store.setSetting(headerKey, { ...header, draftBody: next, superseded: [...superseded] });
+      if (seen) this.store.setSetting(seenKey, { ...seen, body: next });
+    }
     return { summaryUpdated: true };
   }
   hasUnsettledDraftWrites(task: Task, draft: ReviewSnapshot, publishing = false) {

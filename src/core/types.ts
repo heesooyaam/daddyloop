@@ -205,6 +205,7 @@ export interface ReviewHandle {
   marker: string;
   revision: Revision;
   observedState?: 'published' | 'dismissed';
+  observedBody?: string;
   authorId?: string;
   createdAt?: string;
   baselineNoteId?: number;
@@ -387,6 +388,7 @@ export interface Task {
   previousPublishedReview?: ReviewHandle;
   earlierPublishedReviews?: ReviewHandle[];
   earlierPublishedFeedback?: ReviewSnapshot[];
+  sourcePublishedFeedback?: ReviewSnapshot;
   createdAt: string;
   updatedAt: string;
 }
@@ -428,6 +430,7 @@ export interface Decision {
   id: string;
   taskId: string;
   commentId?: string;
+  commentDigest?: string;
   outcome: 'withdrawn' | 'deferred' | 'rejected' | 'accepted' | 'verified' | 'disputed';
   reason: string;
   head: string;

@@ -221,19 +221,23 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
     material.workerReport = undefined;
     remaining = remainingBudget();
   }
-  if (
-    remaining < 0 &&
-    (job.kind === 'review' || job.kind === 'verify_merge') &&
-    sourcePublications(task).length
-  ) {
-    material = {
-      ...material,
-      nativeReview: task.snapshot?.status === 'published' ? undefined : task.snapshot,
-      previousPublishedFeedback: undefined,
-      earlierPublishedFeedback: undefined,
-      sourceReviews: sourceReviewIndex(sourcePublications(task)),
-    };
-    remaining = remainingBudget();
+  if (remaining < 0 && ['review', 'verify_merge', 'fix'].includes(job.kind)) {
+    const publications = sourcePublications(task, job);
+    if (publications.length) {
+      material = {
+        ...material,
+        nativeReview: task.snapshot?.status === 'published' ? undefined : task.snapshot,
+        previousPublishedFeedback: undefined,
+        earlierPublishedFeedback: undefined,
+        publishedFeedback: undefined,
+        sourceReviews: sourceReviewIndex(publications),
+      };
+      remaining = remainingBudget();
+      if (remaining < 0) {
+        material.sourceReviews = sourceReviewIndex(publications, false);
+        remaining = remainingBudget();
+      }
+    }
   }
   if (remaining < 0) return render(material) + suffix;
   const prompt = render({

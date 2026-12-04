@@ -266,7 +266,11 @@ export class GitHubProvider implements ReviewProvider {
           ? ('dismissed' as const)
           : ('published' as const);
     return {
-      match: review && { ...this.handle(review, marker), ...(observedState && { observedState }) },
+      match: review && {
+        ...this.handle(review, marker),
+        ...(observedState && { observedState }),
+        ...(review.state === 'PENDING' && review.body && { observedBody: review.body }),
+      },
       occupied: ours.some((review) => review.state === 'PENDING'),
     };
   }
@@ -325,15 +329,17 @@ export class GitHubProvider implements ReviewProvider {
       throw new AppError('draft_create_unconfirmed', 'GitHub did not confirm the requested draft.');
     return this.handle(review, marker, revision);
   }
-  async getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot> {
+  async getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    observeHeader?: (snapshot: ReviewSnapshot) => void,
+  ): Promise<ReviewSnapshot> {
     try {
-      const [value, comments] = await Promise.all([
-        this.http.request<GHReview>('GET', `${path(ref)}/reviews/${review.id}`),
-        this.http.pages<GHComment>(`${path(ref)}/reviews/${review.id}/comments`),
-      ]);
+      const url = `${path(ref)}/reviews/${review.id}`;
+      const value = await this.http.request<GHReview>('GET', url);
       if (!value || String(value.id) !== review.id)
         throw new AppError('provider_shape', 'GitHub returned an unexpected review ID', 502);
-      return {
+      const header: ReviewSnapshot = {
         status:
           value.state === 'PENDING'
             ? 'draft'
@@ -343,10 +349,13 @@ export class GitHubProvider implements ReviewProvider {
         ...(value.state === 'DISMISSED' ? { dismissed: true as const } : {}),
         body: value.body ?? '',
         authorId: String(value.user.id),
-        comments: comments.map(comment),
+        comments: [],
         url: value.html_url ?? ref.url,
         revision: { ...review.revision, head: value.commit_id },
       };
+      observeHeader?.(header);
+      const comments = await this.http.pages<GHComment>(url + '/comments');
+      return { ...header, comments: comments.map(comment) };
     } catch (error) {
       if (error instanceof AppError && error.code === 'provider_404')
         return {

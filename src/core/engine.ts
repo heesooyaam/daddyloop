@@ -29,7 +29,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
 import { Broker } from './broker.js';
-import { assertReviewNotDismissed } from './review-evidence.js';
+import { assertReviewNotDismissed, reviewCommentDigest } from './review-evidence.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -1180,7 +1180,7 @@ export class Engine {
             }
             task.pr = earlier.pr;
           }
-          if (previous) task.feedback = previous.snapshot;
+          if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
           task.earlierPublishedFeedback = earlier.snapshots.length ? earlier.snapshots : undefined;
           if ((await this.provider(ref).reviewAccount?.()) !== owner)
             throw new AppError('draft_changed', draftInspectionRequired);
@@ -1611,6 +1611,7 @@ export class Engine {
     if (!pr || !sameReviewTarget(task.pr, pr) || task.revision?.head !== pr.head) {
       delete task.earlierPublishedReviews;
       delete task.earlierPublishedFeedback;
+      delete task.sourcePublishedFeedback;
       if (!pr || !sameReviewTarget(task.pr, pr)) delete task.previousPublishedReview;
     }
     delete task.reviewLessonProof;
@@ -2295,16 +2296,22 @@ export class Engine {
       return true;
     const previous = await this.readPreviousPublication(task, pr);
     const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+    const baseline =
+      task.sourcePublishedFeedback ??
+      (task.snapshot?.status === 'published' && isDeepStrictEqual(task.feedback, task.snapshot)
+        ? this.store.setting<ReviewSnapshot>(
+            'review.archive:' + task.id + ':' + task.previousPublishedReview.id,
+          )
+        : task.feedback);
     if (
-      (!previous ||
-        isDeepStrictEqual(task.feedback, JSON.parse(JSON.stringify(previous.snapshot)))) &&
+      (!previous || isDeepStrictEqual(baseline, JSON.parse(JSON.stringify(previous.snapshot)))) &&
       isDeepStrictEqual(
         task.earlierPublishedFeedback ?? [],
         JSON.parse(JSON.stringify(earlier.snapshots)),
       )
     )
       return true;
-    if (previous) task.feedback = previous.snapshot;
+    if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
     task.earlierPublishedFeedback = earlier.snapshots;
     task.reviewFinished = false;
     this.state(
@@ -2313,6 +2320,44 @@ export class Engine {
       'The published review changed during verification. Retry with the current findings.',
     );
     return false;
+  }
+
+  async refreshOpenReviewSources(job: Job) {
+    return this.lock(job.taskId, async () => {
+      const task = this.store.getTask(job.taskId);
+      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        task.generation !== job.generation ||
+        task.state !== 'reviewing' ||
+        group?.generation !== job.groupGeneration ||
+        !this.currentReviewStart(task)
+      )
+        return false;
+      if (
+        !task.previousPublishedReview ||
+        task.previousPublishedReview.revision.head !== task.revision?.head
+      )
+        return true;
+      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      if (
+        !sameOpenTarget(task.pr, pr) ||
+        !sameReviewTarget(task.pr, pr) ||
+        !sameRevision(task.revision, pr) ||
+        pr.draft
+      )
+        throw new AppError('draft_changed', draftInspectionRequired);
+      const previous = await this.readPreviousPublication(task, pr);
+      const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+      if (
+        !this.currentReviewStart(task) ||
+        (task.groupId && this.store.getGroup(task.groupId).generation !== job.groupGeneration)
+      )
+        return false;
+      if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
+      task.earlierPublishedFeedback = earlier.snapshots;
+      this.store.saveTask(task);
+      return true;
+    });
   }
 
   async readMergePublications(task: Task, pr: PullRequest) {
@@ -3375,18 +3420,27 @@ export class Engine {
 
   private hasUnverifiedFindings(task: Task, verified: Set<string>, feedback = task.feedback) {
     const decisions = this.store.decisions(task.id);
-    const exempt = new Set(
-      decisions
-        .filter(
-          (d) =>
-            ['withdrawn', 'deferred', 'rejected'].includes(d.outcome) ||
-            (d.outcome === 'verified' && d.head === task.revision?.head),
-        )
-        .map((d) => d.commentId),
+    const suspect = this.broker.unconfirmedDeletionIds(task);
+    const observed =
+      (task.review && this.broker.hasReviewObservation(task, task.review)) ||
+      !!task.previousPublishedReview;
+    return (
+      feedback?.comments.some(
+        (comment) =>
+          !verified.has(comment.id) &&
+          !decisions.some(
+            (decision) =>
+              decision.commentId === comment.id &&
+              ((['withdrawn', 'deferred', 'rejected'].includes(decision.outcome) &&
+                !suspect.has(comment.id)) ||
+                (decision.outcome === 'verified' &&
+                  decision.head === task.revision?.head &&
+                  (decision.commentDigest
+                    ? decision.commentDigest === reviewCommentDigest(comment.body)
+                    : !observed))),
+          ),
+      ) ?? false
     );
-    const unresolved =
-      feedback?.comments.filter((c) => !verified.has(c.id) && !exempt.has(c.id)) ?? [];
-    return unresolved.length > 0;
   }
   finishReviewedTask(
     task: Task,
@@ -3500,6 +3554,8 @@ export class Engine {
     const gate = completionGate(task);
     if (gate) this.state(task, gate.state, gate.reason);
     else {
+      if (task.pr?.state === 'open' && !(await this.confirmOpenReviewSources(task, task.pr)))
+        return;
       if (task.kind === 'plan') task.approvedAt = now();
       delete task.mergeVerificationActive;
       if (this.heldMergeReviewId(task)) {
@@ -4577,12 +4633,21 @@ export class Engine {
         task.reviewLessonProof = await attestReviewLesson(this.store, task, job, snapshot);
         task.reviewFinished = true;
         delete task.openReviewQuestion;
-        for (const id of verified)
+        for (const id of verified) {
+          const comment = [
+            task.sourcePublishedFeedback ?? task.feedback,
+            ...(task.earlierPublishedFeedback ?? []),
+            snapshot,
+          ]
+            .flatMap((source) => source?.comments ?? [])
+            .find((item) => item.id === id);
           this.store.decision(task, {
             commentId: id,
             outcome: 'verified',
             reason: `Verified by the independent reviewer in round ${task.round}`,
+            ...(comment && { commentDigest: reviewCommentDigest(comment.body) }),
           });
+        }
         this.state(
           task,
           'awaiting_publication',
@@ -4858,6 +4923,8 @@ export class Engine {
           task.approvedAt = now();
           await this.finish(task);
         } else {
+          if (current.state === 'open' && !(await this.confirmOpenReviewSources(task, current)))
+            return task;
           task.approvedAt = now();
           task.pr = current;
           if (task.mergeVerificationActive) await this.finish(task);
@@ -4890,6 +4957,12 @@ export class Engine {
           (this.heldMergeReviewId(task) ||
             (task.mergeVerificationActive && task.previousPublishedReview)) &&
           !(await this.confirmHeldMerge(task, current))
+        )
+          return task;
+        if (
+          task.state === 'awaiting_checks' &&
+          current.state === 'open' &&
+          !(await this.confirmOpenReviewSources(task, current))
         )
           return task;
         task.checksWaivedAt = now();
