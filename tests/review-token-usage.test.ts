@@ -62,6 +62,10 @@ it.each([
     'pad-last:extra-span-touch',
     'pad-last:extra-span-shift',
     'pad-last:extra-call-touch',
+    'pad-last:extra-span-overlap',
+    'pad-last:extra-call-overlap',
+    'pad-last:extra-span-cross-padding',
+    'pad-last:extra-call-cross-padding',
   ].map((order) => `disjoint-breakdown:nested:${order}`),
   'disjoint-breakdown:high',
   'disjoint-breakdown:low',
@@ -490,6 +494,10 @@ it.each([
     'pad-last:extra-span-touch',
     'pad-last:extra-span-shift',
     'pad-last:extra-call-touch',
+    'pad-last:extra-span-overlap',
+    'pad-last:extra-call-overlap',
+    'pad-last:extra-span-cross-padding',
+    'pad-last:extra-call-cross-padding',
   ].map((order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}`),
   ...['call:order-first', 'call:order-last', 'call:order-extend', 'call:order-first-extend'].map(
     (order) => `compact-usage-window-handoff:seen-call:both-seen:outer:${order}`,
@@ -505,6 +513,8 @@ it.each([
       ['marker', 'marker-late'].map((marker) => `copy-origin:${kind}:positive-first:${marker}`),
     ),
     'copy-origin:detached:positive-last:marker-late',
+    'copy-origin:extend-cumulative:positive-first:marker-late',
+    'copy-origin:extend-exact:positive-first:marker-late',
     ...['012', '021', '102', '120', '201', '210'].map(
       (order) => `own-zero:positive-${order}:marker-late`,
     ),
@@ -621,7 +631,17 @@ function measurement(calls: number, coverage = 'partial') {
 function windowEvidenceMeasurement(mode: string) {
   if (mode.includes('boundary-variants:'))
     return mode.endsWith(':own-zero') ? measurement(0, 'complete') : unknown;
-  if (mode.includes(':self-reset-')) return measurement(4);
+  if (mode.includes(':self-reset-'))
+    return measurement(mode.includes(':self-reset-own-fork-') ? 5 : 4);
+  if (mode.includes(':legacy-owner-')) return measurement(3, 'complete');
+  if (mode.includes(':copy-origin:gap-') && !mode.includes(':gap-bridged:'))
+    return {
+      ...measurement(1),
+      input_tokens: 140,
+      cached_input_tokens: 35,
+      output_tokens: 42,
+      total_tokens: 183,
+    };
   if (mode.includes(':copy-origin:')) return measurement(mode.includes(':detached:') ? 1 : 2);
   if (mode.endsWith(':tie-raised')) return { ...measurement(4), total_tokens: 525 };
   if (mode.includes('terminal-path:gap-end:'))
@@ -841,6 +861,16 @@ it.each([
     'replay-variant-before:copy-last',
     'replay-variant-before:only-new',
     'self-reset-control',
+    'self-reset-historical-early',
+    'self-reset-historical-late',
+    'self-reset-own-fork-early',
+    'self-reset-own-fork-late',
+    'legacy-owner-a-legacy-control',
+    'legacy-owner-a-legacy-resume',
+    'legacy-owner-a-legacy-during',
+    'legacy-owner-a-current-resume',
+    'legacy-owner-b-legacy-resume',
+    'legacy-owner-b-legacy-during',
     'self-reset-end-resume',
     'self-reset-end-during',
     'self-reset-new-resume',
@@ -905,6 +935,14 @@ it.each([
       ),
     ),
     'copy-origin:detached:positive-last:cancel-marker-late',
+    ...['extend-cumulative', 'extend-exact'].flatMap((kind) =>
+      ['marker', 'marker-late'].map(
+        (marker) => `copy-origin:${kind}:positive-first:cancel-${marker}`,
+      ),
+    ),
+    ...['gap-control', 'gap-echo-first', 'gap-echo-last', 'gap-bridged'].map(
+      (kind) => `copy-origin:${kind}:positive-first:cancel-marker`,
+    ),
     ...['012', '021', '102', '120', '201', '210'].map(
       (order) => `own-zero:positive-${order}:cancel-marker-late`,
     ),
@@ -1089,6 +1127,7 @@ async function verifySuccessorUsage(
     mode.endsWith(':merge-gap-before') ||
     mode.endsWith(':merge-gap-linked-before') ||
     mode.includes(':replay-variant-') ||
+    mode.includes(':self-reset-own-fork-') ||
     (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend'))) ||
     (mode.includes(':late-edge:') && !mode.endsWith(':control'));
   const suffix =
@@ -1136,6 +1175,7 @@ async function verifySuccessorUsage(
       if (
         mode.includes(':upgrade-seen-') ||
         mode.includes(':upgrade-ancient-') ||
+        mode.includes(':legacy-owner-') ||
         mode.includes(':successor-') ||
         mode.includes(':replay-')
       ) {
@@ -1146,15 +1186,19 @@ async function verifySuccessorUsage(
             'utf8',
           ),
         );
-        const history = mode.includes(':upgrade-ancient-')
-          ? 'ancient'
-          : mode.includes(':successor-')
-            ? 'gap'
-            : mode.includes(':upgrade-seen-')
-              ? 'seen'
-              : mode.includes(':replay-new')
-                ? 'new'
-                : 'echo';
+        const history = mode.includes(':legacy-owner-a')
+          ? 'ancient-owner-a'
+          : mode.includes(':legacy-owner-b')
+            ? 'ancient-owner-b'
+            : mode.includes(':upgrade-ancient-')
+              ? 'ancient'
+              : mode.includes(':successor-')
+                ? 'gap'
+                : mode.includes(':upgrade-seen-')
+                  ? 'seen'
+                  : mode.includes(':replay-new')
+                    ? 'new'
+                    : 'echo';
         store.setSetting(key, records[history]);
       } else {
         const { turnEvidence: _omitted, ...baseline } = saved!.baseline;
@@ -1177,7 +1221,8 @@ async function verifySuccessorUsage(
       mode.endsWith(':merge-gap-linked-after') ||
       mode.includes(':upgrade-fork') ||
       mode.includes(':upgrade-seen-fork') ||
-      mode.includes(':upgrade-ancient-fork')
+      mode.includes(':upgrade-ancient-fork') ||
+      mode.includes(':legacy-owner-b')
         ? measurement(1)
         : measurement(expectedCalls, mode.includes(':successor-fork-') ? 'partial' : 'complete')),
       turn_id: 'turn-third',

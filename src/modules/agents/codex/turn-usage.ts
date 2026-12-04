@@ -351,6 +351,26 @@ function terminalUsage(
   return terminal;
 }
 
+function callsEndingAt(increments: UsageIncrements, end: string): UsageIncrements {
+  const incoming = new Map<string, Map<string, UsageSnapshot>>();
+  for (const [source, targets] of increments) {
+    for (const [target, sample] of targets) {
+      const entries = incoming.get(target) ?? new Map<string, UsageSnapshot>();
+      entries.set(source, sample);
+      incoming.set(target, entries);
+    }
+  }
+  const ancestry: UsageIncrements = new Map();
+  const points = new Set([end]);
+  for (const point of points) {
+    for (const [source, sample] of incoming.get(point) ?? []) {
+      rememberIncrement(ancestry, sample);
+      points.add(source);
+    }
+  }
+  return ancestry;
+}
+
 function hasUnresolvedTerminal(
   increments: UsageIncrements,
   root: string,
@@ -456,7 +476,14 @@ function measuredGrowth(
   const disjoint: UsageInterval[] = [];
   const alternatives = ranges.map((range) => {
     const mixed = union(range);
-    const calls = union(range.filter((interval) => interval.modelCall));
+    const modelCalls = range.filter((interval) => interval.modelCall);
+    const calls = union(
+      range.filter(
+        (interval) =>
+          interval.modelCall ||
+          modelCalls.every((call) => endsBefore(interval, call) || endsBefore(call, interval)),
+      ),
+    );
     disjoint.push(
       ...(sumIntervals(calls).totalTokens >= sumIntervals(mixed).totalTokens && calls.length
         ? calls
@@ -587,9 +614,15 @@ export function selectUsageBoundary(
       })
     : [...observed.values()];
   let terminalIncrements = baseline.increments;
-  if (savedEvidence) {
-    terminalIncrements = new Map();
-    for (const sample of savedEvidence.calls) rememberIncrement(terminalIncrements, sample);
+  if (savedSeries && history) {
+    // Older checkpoints mix evidence from several turns. Their saved end
+    // supports incoming paths, but unrelated historical exits are not live
+    // evidence from the predecessor.
+    terminalIncrements = savedEvidence
+      ? new Map()
+      : callsEndingAt(history.increments, countsKey(confirmed.latest.total));
+    if (savedEvidence)
+      for (const sample of savedEvidence.calls) rememberIncrement(terminalIncrements, sample);
     for (const sample of refinements) rememberIncrement(terminalIncrements, sample);
   }
   let terminalRoot = anchoredStart ? countsKey(anchoredStart) : root;
@@ -939,19 +972,62 @@ export function trackUsage(
           sameCounts(point, startingUsage.latest.total) ||
           countsRegressed(startingUsage.latest.total, point);
     const replayPoints = new Set(replayStarts.keys());
-    for (const key of replayPoints) {
-      for (const end of evidence.increments.get(key)?.keys() ?? []) {
-        if (workSamples.has(end)) replayPoints.add(end);
-      }
-    }
     const fromStart = start && reachableUsage(evidence.increments, [countsKey(start)]);
-    const replayOnly = (key: string) => replayPoints.has(key) && !fromStart?.has(key);
+    const origins = new Map<string, Set<string>>();
+    const measuredFromReplay = new Set<string>();
+    const rememberOrigin = (source: string, from: string) => {
+      const path = new Set([from]);
+      for (const key of path) {
+        const atPoint = origins.get(key) ?? new Set<string>();
+        atPoint.add(source);
+        origins.set(key, atPoint);
+        for (const end of evidence.increments.get(key)?.keys() ?? []) {
+          if (workSamples.has(end)) {
+            path.add(end);
+            replayPoints.add(end);
+            measuredFromReplay.add(end);
+          }
+        }
+      }
+    };
+    for (const [source, point] of replayStarts) {
+      if ((start && sameCounts(point, start)) || fromStart?.has(source)) continue;
+      rememberOrigin(source, source);
+    }
+    const replayOnly = (key: string) => origins.has(key) && !fromStart?.has(key);
+    const sharesOrigin = (from: string, to: string) => {
+      const sources = origins.get(from);
+      return sources && [...(origins.get(to) ?? [])].some((source) => sources.has(source));
+    };
+    const continuations: UsageInterval[] = [];
+    let tip: UsageSnapshot | undefined;
+    for (const [key, sample] of workSamples) {
+      if (later.has(key) || !before.has(key) || historicalReport(sample)) continue;
+      if (
+        tip &&
+        !replayOnly(key) &&
+        !fromStart?.has(key) &&
+        !previousCounts(sample) &&
+        !sameCounts(tip.total, sample.total) &&
+        !countsRegressed(sample.total, tip.total)
+      ) {
+        const tipOrigins = origins.get(countsKey(tip.total));
+        if (tipOrigins) {
+          continuations.push({ start: tip.total, end: sample.total });
+          replayPoints.add(key);
+          measuredFromReplay.add(key);
+          for (const source of tipOrigins) rememberOrigin(source, key);
+        }
+      }
+      tip = replayOnly(key) && measuredFromReplay.has(key) ? sample : undefined;
+    }
     const beforeWindow = evidence.forward.filter(
       ({ start, end }) =>
         !later.has(countsKey(start)) &&
         !later.has(countsKey(end)) &&
-        (!replayOnly(countsKey(end)) || replayPoints.has(countsKey(start))),
+        (!replayOnly(countsKey(end)) || sharesOrigin(countsKey(start), countsKey(end))),
     );
+    beforeWindow.push(...continuations);
     let previous: Counts | undefined;
     for (const [key, point] of evidence.points) {
       if (workSamples.has(key) && before.has(key) && atOrAfterStart(point)) previous = point;
@@ -963,7 +1039,7 @@ export function trackUsage(
         previous &&
         !sameCounts(point, previous) &&
         !countsRegressed(point, previous) &&
-        (!replayOnly(key) || replayPoints.has(countsKey(previous)))
+        (!replayOnly(key) || sharesOrigin(countsKey(previous), key))
       )
         beforeWindow.push({ start: previous, end: point });
       previous = point;
@@ -1048,14 +1124,15 @@ export function trackUsage(
   const hasUnresolvedWindowEnd = () => {
     if (!inheritedReset) return false;
     const root = countsKey(inheritedReset);
-    const after = reachableUsage(increments, [root]);
+    const windowCalls = beforeReset?.increments ?? increments;
+    const after = reachableUsage(windowCalls, [root]);
     // A confirmed start belongs to this turn. Branches in its predecessor
     // have already been resolved at the handoff.
     const start = coveredFromStart && startingTotal && countsKey(startingTotal.total);
     if (start) {
       return hasUnresolvedTerminal(workIncrements, start, workSamples.keys());
     }
-    return after.size > 0 && !terminalUsage(increments, root, after);
+    return after.size > 0 && !terminalUsage(windowCalls, root, after);
   };
   return {
     observe(received: UsageSnapshot): RunTurnUsage | undefined {

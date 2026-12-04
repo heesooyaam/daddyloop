@@ -156,6 +156,11 @@ const cumulativePadding = (id) => {
   });
 };
 const replayPredecessor = (id) => {
+  if (mode.includes(':legacy-owner-a') && !mode.endsWith('-control')) windowUsage(id, 3, 0);
+  if (mode.includes(':legacy-owner-b')) {
+    windowUsage(id, 3, 0);
+    oldBranch(id);
+  }
   if (mode.includes(':replay-end') || mode.includes(':self-reset-end')) windowUsage(id, 5);
   if (
     mode.includes(':replay-old') ||
@@ -182,9 +187,21 @@ const nestedCalls = (id) => {
   windowUsage(id, 12, mode.endsWith(':span') ? 0 : 2);
   if (mode.includes(':pad-last')) cumulativePadding(id);
   if (mode.includes(':extra-')) {
-    const start = mode.endsWith('-touch') ? 9438 : mode.endsWith('-shift') ? 9437 : 9200;
+    const crossPadding = mode.endsWith('-cross-padding');
+    const start = crossPadding
+      ? 9449
+      : mode.endsWith('-overlap')
+        ? 9439
+        : mode.endsWith('-touch')
+          ? 9438
+          : mode.endsWith('-shift')
+            ? 9437
+            : 9200;
+    const inputTokens = crossPadding ? 960 : 700;
+    const cachedInputTokens = crossPadding ? 240 : 175;
+    const outputTokens = crossPadding ? 288 : 210;
     sendUsage(id, {
-      total: { inputTokens: 700, cachedInputTokens: 175, outputTokens: 210, totalTokens: start },
+      total: { inputTokens, cachedInputTokens, outputTokens, totalTokens: start },
       last: counts(0),
     });
     const last = mode.includes(':extra-call')
@@ -192,9 +209,9 @@ const nestedCalls = (id) => {
       : counts(0);
     sendUsage(id, {
       total: {
-        inputTokens: 740,
-        cachedInputTokens: 185,
-        outputTokens: 222,
+        inputTokens: inputTokens + 40,
+        cachedInputTokens: cachedInputTokens + 10,
+        outputTokens: outputTokens + 12,
         totalTokens: start + 52,
       },
       last,
@@ -232,6 +249,11 @@ const gapBranch = (id) =>
 const gapFork = (id) =>
   sendUsage(id, {
     total: { ...counts(0, 8791), inputTokens: 450, cachedInputTokens: 113, outputTokens: 135 },
+    last: { ...counts(0, 75), inputTokens: 50, cachedInputTokens: 13, outputTokens: 15 },
+  });
+const secondResetExit = (id) =>
+  sendUsage(id, {
+    total: { ...counts(0, 8922), inputTokens: 550, cachedInputTokens: 138, outputTokens: 165 },
     last: { ...counts(0, 75), inputTokens: 50, cachedInputTokens: 13, outputTokens: 15 },
   });
 const oldBranch = (id) =>
@@ -854,14 +876,15 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         } else if (mode.includes(':terminal-path:work-order:') || mode.includes(':gap-end:')) {
           if (mode.includes(':self-reset-')) {
             if (mode.includes(':self-reset-new')) historicalCallPoint(id, 6);
-            else windowUsage(id, 6);
+            else if (!mode.includes(':self-reset-own-fork-')) windowUsage(id, 6);
+            if (mode.includes(':self-reset-historical-')) secondResetExit(id);
             largeMarker(id);
             sendUsage(id, { total: counts(1, 16515), last: counts(1) });
             sendUsage(id, { total: counts(2, 16646), last: counts(1) });
           } else {
             if (mode.includes(':replay-new')) historicalCallPoint(id, 6);
             else if (mode.includes(':replay-')) windowUsage(id, 6);
-            if (mode.endsWith(':owner-old')) oldBranch(id);
+            if (mode.endsWith(':owner-old') || mode.includes(':legacy-owner-a')) oldBranch(id);
             if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) insidePair(id);
             refineWindow(id);
             if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 3);
@@ -949,8 +972,17 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           });
       } else if (checkpointConsumer || compactHandoff) {
         if (mode.includes(':self-reset-')) {
-          fullWindow(id);
+          if (!mode.endsWith('-late')) fullWindow(id);
           for (const n of [1, 2, 3, 4, 5]) windowUsage(id, n);
+          if (mode.includes(':self-reset-own-fork-')) {
+            windowUsage(id, 6);
+            secondResetExit(id);
+          }
+          if (mode.endsWith('-late')) fullWindow(id);
+        } else if (mode.includes(':legacy-owner-')) {
+          windowUsage(id, 3, 0);
+          windowUsage(id, 4);
+          windowUsage(id, 5);
         } else if (mode.includes(':gap-end:owner-')) {
           windowUsage(id, 3);
           windowUsage(id, 4);
@@ -1065,14 +1097,29 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                 sendUsage(id, { total: counts(3, 16777), last: counts(1) });
             } else {
               if (mode.includes(':copy-origin:')) {
-                if (compactHandoff) windowUsage(id, 2, 0);
-                if (mode.includes(':own-bridge:')) windowUsage(id, 3);
+                if (compactHandoff && !mode.includes(':gap-')) windowUsage(id, 2, 0);
+                if (mode.includes(':gap-echo-first:')) windowUsage(id, 2);
+                if (mode.includes(':gap-')) prefixCall(id);
+                if (mode.includes(':gap-bridged:'))
+                  sendUsage(id, {
+                    total: counts(3, 8585),
+                    last: {
+                      inputTokens: 60,
+                      cachedInputTokens: 15,
+                      outputTokens: 18,
+                      totalTokens: 79,
+                    },
+                  });
+                else if (mode.includes(':own-bridge:')) windowUsage(id, 3);
                 else historicalCallPoint(id, 3);
                 const positive = () => windowUsage(id, 4, mode.includes(':direct:') ? 2 : 1);
                 if (mode.includes(':positive-first:')) positive();
                 windowUsage(id, 4, 0);
                 previousCall(id);
                 if (!mode.includes(':positive-first:')) positive();
+                if (mode.includes(':extend-cumulative:')) windowUsage(id, 5, 0);
+                if (mode.includes(':extend-exact:')) windowUsage(id, 5);
+                if (mode.includes(':gap-echo-last:')) windowUsage(id, 2);
               } else if (mode.includes(':positive-')) {
                 // In the continuation, explicitly observe the starting point.
                 if (compactHandoff) windowUsage(id, 2, 0);
