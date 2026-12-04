@@ -140,11 +140,37 @@ const interleavedUsage = (id) => {
   windowUsage(id, 1);
   windowUsage(id, 2);
 };
+const cumulativePadding = (id) => {
+  sendUsage(id, {
+    total: { inputTokens: 990, cachedInputTokens: 248, outputTokens: 298, totalTokens: 9490 },
+    last: counts(0),
+  });
+  sendUsage(id, {
+    total: { inputTokens: 1210, cachedInputTokens: 303, outputTokens: 363, totalTokens: 9775 },
+    last: counts(0),
+  });
+};
+const replayPredecessor = (id) => {
+  if (mode.includes(':replay-end')) windowUsage(id, 5);
+  if (mode.includes(':replay-old') || mode.includes(':replay-new')) windowUsage(id, 6);
+};
+const secondJoin = (id) =>
+  sendUsage(id, {
+    total: counts(5, 8847),
+    last: { inputTokens: 50, cachedInputTokens: 12, outputTokens: 15, totalTokens: 56 },
+  });
+const joinPoint = (id) =>
+  sendUsage(id, {
+    total: { inputTokens: 450, cachedInputTokens: 113, outputTokens: 135, totalTokens: 8791 },
+    last: counts(0),
+  });
 const nestedCalls = (id) => {
   const cross = mode.endsWith(':crossing');
   const start = cross ? 9700 : mode.endsWith(':separate') ? 9800 : 9570;
+  if (mode.endsWith(':pad-first')) cumulativePadding(id);
   windowUsage(id, 10);
   windowUsage(id, 12, mode.endsWith(':span') ? 0 : 2);
+  if (mode.endsWith(':pad-last')) cumulativePadding(id);
   fullWindow(id);
   sendUsage(id, {
     total: {
@@ -357,6 +383,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
     }
     if (m.method === 'thread/resume' && checkpointSuccessor && mode.includes(':gap-end:')) {
+      if (mode.endsWith('-resume')) replayPredecessor('turn-second');
+      if (mode.endsWith(':merge-gap-after')) secondJoin('turn-second');
+      if (mode.includes(':upgrade-')) {
+        windowUsage('turn-second', 4, 0);
+        windowUsage('turn-second', 5);
+        if (mode.includes(':upgrade-fork')) gapFork('turn-second');
+      }
       if (mode.endsWith(':repeat')) windowUsage('turn-second', 5);
       if (mode.endsWith(':fork-gap-after')) gapFork('turn-second');
       if (mode.endsWith(':linked')) windowUsage('turn-second', 6);
@@ -783,6 +816,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           fullWindow(id);
           windowUsage(id, 1);
         } else if (mode.includes(':terminal-path:work-order:') || mode.includes(':gap-end:')) {
+          if (mode.includes(':replay-new')) historicalCallPoint(id, 6);
+          else if (mode.includes(':replay-')) windowUsage(id, 6);
           if (mode.endsWith(':owner-old')) oldBranch(id);
           if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) insidePair(id);
           refineWindow(id);
@@ -845,6 +880,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                   : mode.endsWith(':zero')
                     ? 4
                     : 5;
+        if (mode.endsWith('-during')) {
+          send({ id: m.id, result: { turn: { id } } });
+          windowUsage(id, first);
+          replayPredecessor('turn-second');
+          windowUsage(id, first + 1);
+          complete(id);
+          return;
+        }
         windowUsage(id, first);
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
@@ -856,6 +899,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           if (!mode.includes(':gap-end:tail-') && !mode.endsWith(':old-tail')) windowUsage(id, 3);
           windowUsage(id, 5);
           if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 6);
+          if (mode.includes(':replay-')) windowUsage(id, 4);
+          if (mode.includes(':merge-gap-')) {
+            windowUsage(id, 4, 0);
+            joinPoint(id);
+            if (mode.endsWith(':merge-gap-before')) secondJoin(id);
+            windowUsage(id, 6);
+          }
           if (mode.endsWith(':branch-early')) gapBranch(id);
           if (mode.includes(':fork-gap-')) windowUsage(id, 4, 0);
           if (mode.endsWith(':fork-gap-before')) gapFork(id);
@@ -943,8 +993,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
               if (mode.endsWith('two-calls'))
                 sendUsage(id, { total: counts(3, 16777), last: counts(1) });
             } else {
+              if (mode.includes(':reverse-zero:')) windowUsage(id, 4, 0);
               previousCall(id);
-              if (mode.includes(':own-zero:')) windowUsage(id, 4, 0);
+              if (mode.includes(':own-zero:') && !mode.includes(':reverse-zero:'))
+                windowUsage(id, 4, 0);
               if (mode.endsWith('marker-late')) largeMarker(id);
             }
           } else if (!mode.endsWith(':control')) {
@@ -964,9 +1016,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
             if (mode.endsWith(':bridged')) windowUsage(id, 3);
             if (mode.includes(':prefix-') && mode.endsWith('-first')) prefixCall(id);
             const outer = () => windowUsage(id, 6, mode.includes(':outer:span') ? 0 : 4);
-            if (mode.includes(':outer:') && mode.endsWith('-first')) outer();
+            const outerFirst = mode.endsWith('-first') || mode.endsWith('-first-extend');
+            if (mode.includes(':outer:') && outerFirst) outer();
             for (const n of mode.endsWith('reverse') ? [5, 4] : [4, 5]) windowUsage(id, n);
-            if (mode.includes(':outer:') && !mode.endsWith('-first')) outer();
+            if (mode.includes(':outer:') && !outerFirst) outer();
+            if (mode.endsWith('-extend')) windowUsage(id, 7);
             if (mode.endsWith('-repeat')) {
               windowUsage(id, 4);
               windowUsage(id, 5);

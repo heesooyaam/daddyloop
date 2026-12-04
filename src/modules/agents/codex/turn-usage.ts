@@ -360,9 +360,20 @@ function hasUnresolvedTerminal(
   if (reached.size > 0 && !terminalUsage(increments, root, reached)) return true;
   const observedPoints = [...observed];
   const otherPoints = reachableUsage(increments, observedPoints);
-  for (const point of new Set([...observedPoints, ...otherPoints.keys()])) {
-    if (point === root || reached.has(point) || (increments.get(point)?.size ?? 0) < 2) continue;
-    if (!terminalUsage(increments, point, reachableUsage(increments, [point]))) return true;
+  const allPoints = new Set([...observedPoints, ...otherPoints.keys()]);
+  const incoming = new Map<string, number>();
+  for (const point of allPoints) {
+    for (const target of increments.get(point)?.keys() ?? [])
+      incoming.set(target, (incoming.get(target) ?? 0) + 1);
+  }
+  for (const point of allPoints) {
+    if (point === root || reached.has(point)) continue;
+    const outgoing = increments.get(point)?.size ?? 0;
+    // Several calls ending here can share the endpoint. One later call
+    // cannot establish that every path continued beyond it.
+    if (outgoing > 0 && (incoming.get(point) ?? 0) > outgoing) return true;
+    if (outgoing > 1 && !terminalUsage(increments, point, reachableUsage(increments, [point])))
+      return true;
   }
   return false;
 }
@@ -408,20 +419,31 @@ function measuredGrowth(
     if (interval.modelCall) interval.component = root(countsKey(interval.start));
   }
   intervals.sort((a, b) => compareCounts(a.start, b.start));
-  const disjoint: UsageInterval[] = [];
-  for (const interval of intervals) {
-    const uncovered = disjoint.reduce(
-      (remaining, known) => remaining.flatMap((part) => subtractInterval(part, known)),
-      [interval],
-    );
-    disjoint.push(...uncovered);
-  }
+  const union = (ranges: UsageInterval[]) => {
+    const disjoint: UsageInterval[] = [];
+    for (const interval of ranges) {
+      const uncovered = disjoint.reduce(
+        (remaining, known) => remaining.flatMap((part) => subtractInterval(part, known)),
+        [interval],
+      );
+      disjoint.push(...uncovered);
+    }
+    return disjoint;
+  };
+  const mixed = union(intervals);
+  const calls = union(intervals.filter((interval) => interval.modelCall));
+  // A cumulative span can cover calls in one series. When several series
+  // have been measured independently, their total is still a lower bound.
+  const mixedCounts = sumIntervals(mixed);
+  const callCounts = sumIntervals(calls);
+  const preferCalls = callCounts.totalTokens > mixedCounts.totalTokens;
+  const disjoint = preferCalls ? calls : mixed;
   if (!disjoint.length) return;
   const end = disjoint.reduce(
     (latest, interval) => (compareCounts(interval.end, latest) > 0 ? interval.end : latest),
     disjoint[0].end,
   );
-  return { counts: sumIntervals(disjoint), end, intervals: disjoint };
+  return { counts: preferCalls ? callCounts : mixedCounts, end, intervals: disjoint };
 }
 
 function subtractInterval(interval: UsageInterval, known: UsageInterval): UsageInterval[] {
@@ -491,37 +513,30 @@ export function selectUsageBoundary(
   const observed = boundaryObservations(confirmed, candidates);
   const before = pointsBeforeReset(marker, new Map(), baseline.increments, observed, after);
   const savedEvidence = savedSeries && confirmed.turnEvidence;
+  const history = savedSeries ? restoreUsageBoundary(confirmed) : undefined;
+  const refinements = savedSeries
+    ? candidates.filter((sample) => {
+        if (sample.contextFull || before.has(countsKey(sample.total))) return false;
+        const previous = previousCounts(sample);
+        return previous
+          ? !history?.increments.get(countsKey(previous))?.has(countsKey(sample.total))
+          : !history?.pointReports.has(pointReportKey(sample));
+      })
+    : [...observed.values()];
   let terminalIncrements = baseline.increments;
   if (savedEvidence) {
     terminalIncrements = new Map();
     for (const sample of savedEvidence.calls) rememberIncrement(terminalIncrements, sample);
-    const history = restoreUsageBoundary(confirmed).increments;
-    for (const sample of candidates) {
-      const previous = previousCounts(sample);
-      if (
-        previous &&
-        !before.has(countsKey(sample.total)) &&
-        !history.get(countsKey(previous))?.has(countsKey(sample.total))
-      )
-        rememberIncrement(terminalIncrements, sample);
-    }
+    for (const sample of refinements) rememberIncrement(terminalIncrements, sample);
   }
   let terminalRoot = anchoredStart ? countsKey(anchoredStart) : root;
   let reachable = reachableUsage(terminalIncrements, [terminalRoot]);
   const ambiguousPrefix =
     anchoredStart &&
-    hasUnresolvedTerminal(
-      terminalIncrements,
-      terminalRoot,
-      savedEvidence
-        ? [
-            ...savedEvidence.points,
-            ...candidates
-              .filter((sample) => !sample.contextFull && !before.has(countsKey(sample.total)))
-              .map((sample) => countsKey(sample.total)),
-          ]
-        : [],
-    );
+    hasUnresolvedTerminal(terminalIncrements, terminalRoot, [
+      ...(savedEvidence ? savedEvidence.points : []),
+      ...refinements.map((sample) => countsKey(sample.total)),
+    ]);
   if (savedSeries) {
     const savedEnd = countsKey(confirmed.latest.total);
     // A completed checkpoint can prove its end even if individual calls
@@ -534,19 +549,21 @@ export function selectUsageBoundary(
   const terminal = terminalUsage(terminalIncrements, terminalRoot, reachable);
   // A point in the previous series cannot replace the reset or the last
   // confirmed total reached from it, even when it arrives later.
-  const selected = before.has(countsKey(baseline.latest.total))
-    ? {
-        ...baseline,
-        latest: terminal ??
-          (savedSeries ? confirmed.latest : undefined) ?? {
-            contextFull: true,
-            total: marker,
-            last: undefined,
-            lastIsZero: undefined,
-          },
-      }
-    : baseline;
-  const refinements = savedSeries ? candidates : [...observed.values()];
+  const selected =
+    savedEvidence && savedSeries
+      ? { ...baseline, latest: terminal ?? confirmed.latest }
+      : before.has(countsKey(baseline.latest.total))
+        ? {
+            ...baseline,
+            latest: terminal ??
+              (savedSeries ? confirmed.latest : undefined) ?? {
+                contextFull: true,
+                total: marker,
+                last: undefined,
+                lastIsZero: undefined,
+              },
+          }
+        : baseline;
   const confirmedEnd = terminal?.total ?? (savedSeries ? confirmed.latest.total : undefined);
   const uncertain =
     ambiguousPrefix ||
@@ -808,6 +825,13 @@ export function trackUsage(
         }
       }
       const points = new Map([...workSamples].map(([key, sample]) => [key, sample.total]));
+      points.set(countsKey(baseline), baseline);
+      if (anchored) {
+        for (const [source, targets] of workIncrements) {
+          if (source !== countsKey(baseline) && !connected.has(source)) continue;
+          for (const sample of targets.values()) rememberIncrement(detached, sample);
+        }
+      }
       const growth = measuredGrowth(points, detached, anchored ? [anchored] : [], replayStarts);
       hasDetachedGrowth =
         !!growth &&
@@ -914,11 +938,19 @@ export function trackUsage(
         earlierGrowth?.intervals ?? [],
       );
       const combined = sumIntervals([...accounted, ...additional]);
-      return record(
-        earlierGrowth && earlierGrowth.counts.totalTokens > combined.totalTokens
-          ? earlierGrowth.counts
-          : combined,
+      const earlierCalls = measuredGrowth(earlierPoints, evidence.increments, [], earlierStarts);
+      const uncoveredCalls = laterGrowth.intervals.reduce(
+        (remaining, known) => remaining.flatMap((interval) => subtractInterval(interval, known)),
+        earlierCalls?.intervals ?? [],
       );
+      const measured = sumIntervals([...uncoveredCalls, ...laterGrowth.intervals]);
+      // Preserve separately witnessed calls when a cumulative span fits
+      // one possible series but covers less than the direct measurements.
+      const supported = [earlierGrowth?.counts, measured].reduce<Counts>(
+        (best, counts) => (counts && counts.totalTokens > best.totalTokens ? counts : best),
+        combined,
+      );
+      return record(supported);
     }
     if (earlierGrowth) return record(earlierGrowth.counts);
     if (
@@ -969,7 +1001,7 @@ export function trackUsage(
           boundarySaw(boundary, total) &&
           (priorOld.has(key) || total.totalTokens < beforeReset.marker.totalTokens)
         ) {
-          if (received.lastIsZero === true && replayStarts.has(key)) {
+          if (received.lastIsZero === true) {
             observeLast(key, received);
             return recomputeAroundReset(beforeReset);
           }
@@ -1003,7 +1035,10 @@ export function trackUsage(
         const points = new Map(start ? coveredPoints : workPoints);
         const copied = new Set<string>();
         for (const [key, sample] of workSamples) {
-          const zeroAtCopy = sample.lastIsZero && replayStarts.has(key);
+          const zeroAtCopy =
+            zeroWorkPoints.has(key) &&
+            replayStarts.has(key) &&
+            (sample.lastIsZero || historicalReport(sample));
           if (!zeroAtCopy && (!historicalReport(sample) || novelVariants.has(key))) continue;
           copied.add(key);
           points.delete(key);

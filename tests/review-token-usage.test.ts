@@ -48,7 +48,7 @@ it.each([
   'overlap:middle',
   'overlap:late',
   ...['control', 'before', 'after'].map((order) => `repeat-point:${order}`),
-  ...['atomic', 'span', 'separate', 'crossing'].map(
+  ...['atomic', 'span', 'separate', 'crossing', 'pad-first', 'pad-last'].map(
     (order) => `disjoint-breakdown:nested:${order}`,
   ),
   'disjoint-breakdown:high',
@@ -465,15 +465,20 @@ it.each([
   ...['input-gap', 'input-touch', 'input-cross', 'input-end-control', 'input-end-mismatch'].map(
     (order) => `compact-usage-window-handoff:disjoint-breakdown:${order}`,
   ),
-  ...['atomic', 'span', 'crossing'].map(
+  ...['atomic', 'span', 'crossing', 'pad-first', 'pad-last'].map(
     (order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}`,
   ),
-  ...['call:order-first', 'call:order-last'].map(
+  ...['call:order-first', 'call:order-last', 'call:order-extend', 'call:order-first-extend'].map(
     (order) => `compact-usage-window-handoff:seen-call:both-seen:outer:${order}`,
   ),
-  ...['bridge:two-calls', 'bridge:copy-first', 'own-zero:marker', 'own-zero:marker-late'].map(
-    (order) => `compact-usage-window-handoff:stored-copies:isolated:${order}`,
-  ),
+  ...[
+    'bridge:two-calls',
+    'bridge:copy-first',
+    'own-zero:marker',
+    'own-zero:marker-late',
+    'own-zero:reverse-zero:marker',
+    'own-zero:reverse-zero:marker-late',
+  ].map((order) => `compact-usage-window-handoff:stored-copies:isolated:${order}`),
   ...['prefix-zero-first', 'prefix-positive-last', 'forward', 'reverse', 'bridged'].map(
     (order) => `compact-usage-window-handoff:seen-call:both-seen:${order}`,
   ),
@@ -588,13 +593,17 @@ function windowEvidenceMeasurement(mode: string) {
     return mode.endsWith(':own-zero') ? measurement(0, 'complete') : unknown;
   if (mode.includes('terminal-path:gap-end:'))
     return measurement(
-      mode.includes(':owner-') ? 4 : 3,
-      mode.endsWith(':branch-early') || mode.endsWith(':fork-gap-before') ? 'partial' : 'complete',
+      mode.includes(':owner-') || mode.includes(':merge-gap-') ? 4 : 3,
+      mode.endsWith(':branch-early') ||
+        mode.endsWith(':fork-gap-before') ||
+        mode.endsWith(':merge-gap-before')
+        ? 'partial'
+        : 'complete',
     );
   if (mode.includes(':outer:'))
     return mode.includes(':outer:span')
       ? measurement(4, mode.includes(':cancel-') ? 'partial' : 'complete')
-      : measurement(5);
+      : measurement(mode.endsWith('-extend') ? 6 : 5);
   if (mode.includes(':isolated:own-zero:')) return measurement(0);
   if (mode.includes(':isolated:bridge:') && mode.endsWith('two-calls')) return measurement(2);
   if (mode.includes(':nested:span')) return measurement(3);
@@ -768,6 +777,17 @@ it.each([
     'branch-chain',
     'old-tail',
     'tail-control',
+    'merge-gap-before',
+    'merge-gap-after',
+    'merge-gap-control',
+    'upgrade-fork-current',
+    'upgrade-fork-legacy',
+    'upgrade-chain-current',
+    'upgrade-chain-legacy',
+    'replay-control',
+    ...['end', 'old', 'new'].flatMap((kind) =>
+      ['resume', 'during'].map((order) => `replay-${kind}-${order}`),
+    ),
     'fork-gap-before',
     'fork-gap-after',
     'fork-gap-control',
@@ -782,6 +802,10 @@ it.each([
     'call:order-first',
     'call:order-last',
     'call:order-repeat',
+    'call:order-extend',
+    'call:cancel-order-extend',
+    'call:order-first-extend',
+    'call:cancel-order-first-extend',
     'call:cancel-order-first',
     'call:cancel-order-last',
     'span:order-first',
@@ -802,6 +826,8 @@ it.each([
     'bridge:copy-first',
     'own-zero:cancel-marker',
     'own-zero:cancel-marker-late',
+    'own-zero:reverse-zero:cancel-marker',
+    'own-zero:reverse-zero:cancel-marker-late',
   ].map((order) => `stored-copies:isolated:${order}`),
   'stored-copies:zero:marker:legacy',
   'stored-copies:missing-last:cancel-marker',
@@ -910,7 +936,7 @@ it.each([
         await vi.waitFor(() =>
           expect(store.events(task.id).some((event) => event.type === 'runtime.text')).toBe(true),
         );
-        if (mode.includes(':prefix-') || mode.includes(':isolated:')) {
+        if (mode.includes(':prefix-') || mode.includes(':isolated:') || mode.includes(':outer:')) {
           expect.soft(store.db.prepare(query).get(id)).toMatchObject({
             turn_id: 'turn-second',
             status: 'running',
@@ -980,6 +1006,7 @@ async function verifySuccessorUsage(
     unprovenReset ||
     mode.endsWith(':branch-early') ||
     mode.endsWith(':fork-gap-before') ||
+    mode.endsWith(':merge-gap-before') ||
     (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend'))) ||
     (mode.includes(':late-edge:') && !mode.endsWith(':control'));
   const suffix =
@@ -1000,9 +1027,12 @@ async function verifySuccessorUsage(
                   : '';
   const gap = mode.includes(':gap-end:');
   const oldTail =
-    mode.endsWith(':old-tail') || mode.endsWith(':tail-control') || mode.includes(':owner-');
+    mode.endsWith(':old-tail') ||
+    mode.endsWith(':tail-control') ||
+    mode.includes(':owner-') ||
+    mode.includes(':merge-gap-');
   const expectedCalls = gap
-    ? mode.endsWith(':linked') || oldTail
+    ? mode.endsWith(':linked') || oldTail || mode.includes(':replay-new')
       ? 2
       : 3
     : suffix === ':rejoin-next'
@@ -1014,7 +1044,12 @@ async function verifySuccessorUsage(
   );
   const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
-    const saved = store.setting('codex.reviewUsage:thread-fixture');
+    const key = 'codex.reviewUsage:thread-fixture';
+    const saved = store.setting<{ turnId: string; baseline: Record<string, unknown> }>(key);
+    if (mode.includes(':upgrade-') && mode.endsWith('-legacy')) {
+      const { turnEvidence: _omitted, ...baseline } = saved!.baseline;
+      store.setSetting(key, { turnId: saved!.turnId, baseline });
+    }
     const task = await engine.create({
       ...previous,
       ref: { ...previous.ref, number: 3, url: 'https://demo.local/pull/3' },
@@ -1026,7 +1061,9 @@ async function verifySuccessorUsage(
       ...(ambiguous ||
       mode.endsWith(':detached') ||
       mode.endsWith(':branch-late') ||
-      mode.endsWith(':fork-gap-after')
+      mode.endsWith(':fork-gap-after') ||
+      mode.endsWith(':merge-gap-after') ||
+      mode.includes(':upgrade-fork')
         ? measurement(1)
         : measurement(expectedCalls, 'complete')),
       turn_id: 'turn-third',
