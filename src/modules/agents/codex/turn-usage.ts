@@ -193,27 +193,29 @@ interface ResetEvidence {
 
 // A last-call edge proves membership in a series in either direction.
 function pointsBeforeReset(
-  evidence: ResetEvidence,
+  marker: Counts,
+  oldPoints: ReadonlyMap<string, Counts>,
+  increments: UsageIncrements,
   observed: Map<string, UsageSnapshot>,
   after: Map<string, UsageSnapshot>,
 ) {
-  const before = new Set([...evidence.points.keys()].filter((key) => !after.has(key)));
+  const before = new Set([...oldPoints.keys()].filter((key) => !after.has(key)));
   const newSeries = [...after.values()];
   const newCalls = newSeries.flatMap((sample) => {
     const start = previousCounts(sample);
-    return start && (sameCounts(start, evidence.marker) || after.has(countsKey(start)))
+    return start && (sameCounts(start, marker) || after.has(countsKey(start)))
       ? [{ start, end: sample.total }]
       : [];
   });
   // An observed call boundary must fit the chain and stay outside the
   // interior of every call confirmed in that series.
   const excludesNewSeries = (point: Counts) =>
-    countsRegressed(point, evidence.marker) ||
+    countsRegressed(point, marker) ||
     newSeries.some(({ total }) => countsRegressed(point, total) && countsRegressed(total, point)) ||
     newCalls.some(
       ({ start, end }) =>
-        start.totalTokens < point.totalTokens &&
-        point.totalTokens < end.totalTokens &&
+        !sameCounts(point, start) &&
+        !sameCounts(point, end) &&
         !countsRegressed(point, start) &&
         !countsRegressed(end, point),
     );
@@ -226,13 +228,13 @@ function pointsBeforeReset(
     points.add(to);
     neighbors.set(from, points);
   };
-  for (const [from, targets] of evidence.increments) {
+  for (const [from, targets] of increments) {
     if (after.has(from)) continue;
     for (const [to, sample] of targets) {
       if (!observed.has(to) || after.has(to)) continue;
       const previous = previousCounts(sample);
       if (previous && excludesNewSeries(previous)) before.add(to);
-      if (!observed.has(from) && !evidence.points.has(from)) continue;
+      if (!observed.has(from) && !oldPoints.has(from)) continue;
       connect(from, to);
       connect(to, from);
     }
@@ -246,6 +248,18 @@ function pointsBeforeReset(
     }
   }
   return before;
+}
+
+// Distinct cumulative totals separate intervals even across different series.
+function endsBefore(left: UsageInterval, right: UsageInterval) {
+  return left.end.totalTokens < right.start.totalTokens || !countsRegressed(right.start, left.end);
+}
+
+function hasCallFork(increments: UsageIncrements, root: string, reached: Iterable<string>) {
+  for (const key of [root, ...reached]) {
+    if ((increments.get(key)?.size ?? 0) > 1) return true;
+  }
+  return false;
 }
 
 function measuredGrowth(
@@ -271,7 +285,7 @@ function measuredGrowth(
   const disjoint: UsageInterval[] = [];
   for (const interval of intervals) {
     const previous = disjoint.at(-1);
-    if (!previous || !countsRegressed(interval.start, previous.end)) disjoint.push(interval);
+    if (!previous || endsBefore(previous, interval)) disjoint.push(interval);
     else if (
       !countsRegressed(interval.start, previous.start) &&
       !countsRegressed(interval.end, previous.end)
@@ -283,8 +297,7 @@ function measuredGrowth(
 }
 
 function subtractInterval(interval: UsageInterval, known: UsageInterval): UsageInterval[] {
-  if (!countsRegressed(interval.start, known.end) || !countsRegressed(known.start, interval.end))
-    return [interval];
+  if (endsBefore(known, interval) || endsBefore(interval, known)) return [interval];
 
   const remainder: UsageInterval[] = [];
   if (
@@ -321,10 +334,19 @@ export function ambiguousWindowBoundary(
 ) {
   const reset = baseline.reset;
   if (!reset || (confirmed?.reset && sameCounts(reset, confirmed.reset))) return false;
+  const root = countsKey(reset);
+  const after = reachableUsage(baseline.increments, [root]);
+  if (hasCallFork(baseline.increments, root, after.keys())) return true;
+  const observed = new Map(
+    candidates
+      .filter((sample) => !sample.contextFull)
+      .map((sample) => [countsKey(sample.total), sample]),
+  );
+  const before = pointsBeforeReset(reset, new Map(), baseline.increments, observed, after);
   const linked = linkedUsage(baseline.increments, reset);
-  return candidates.some(
-    (sample) =>
-      !sample.contextFull &&
+  return [...observed].some(
+    ([key, sample]) =>
+      !before.has(key) &&
       sample.total.totalTokens > reset.totalTokens &&
       !countsRegressed(limit, sample.total) &&
       (!linked || countsRegressed(linked.total, sample.total)),
@@ -462,8 +484,15 @@ export function trackUsage(
     return retain(subtractCounts(total, baseline));
   };
   const recomputeAroundReset = (evidence: ResetEvidence): RunTurnUsage | undefined => {
-    const later = reachableUsage(evidence.increments, [countsKey(evidence.marker)]);
-    const before = pointsBeforeReset(evidence, workSamples, later);
+    const root = countsKey(evidence.marker);
+    const later = reachableUsage(evidence.increments, [root]);
+    const before = pointsBeforeReset(
+      evidence.marker,
+      evidence.points,
+      evidence.increments,
+      workSamples,
+      later,
+    );
     evidence.before = before;
     const earlierPoints = new Map<string, Counts>();
     const laterPoints = new Map<string, Counts>();
@@ -503,6 +532,7 @@ export function trackUsage(
     evidence.end =
       terminal &&
       !unresolved &&
+      !hasCallFork(evidence.increments, root, later.keys()) &&
       [...laterPoints.values()].every((point) => !countsRegressed(terminal.total, point))
         ? terminal
         : undefined;
@@ -550,8 +580,8 @@ export function trackUsage(
         if (beforeReset) {
           const key = countsKey(total);
           const zeroPoint = observeLast(key, received);
+          if (!workSamples.has(key)) beforeReset.afterMarker.set(key, total);
           workSamples.set(key, zeroPoint ?? received);
-          beforeReset.afterMarker.set(key, total);
           rememberIncrement(beforeReset.increments, received);
           return recomputeAroundReset(beforeReset);
         }

@@ -47,6 +47,9 @@ it.each([
   'direct-bridge:last',
   'overlap:middle',
   'overlap:late',
+  ...['control', 'before', 'after'].map((order) => `repeat-point:${order}`),
+  'disjoint-breakdown:high',
+  'disjoint-breakdown:low',
 ])('retains a directly measured interval when cancelled (%s)', async (order) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
   const path = join(dir, 'daddyloop.sqlite');
@@ -59,9 +62,15 @@ it.each([
     await vi.waitFor(() =>
       expect(f.store.events(f.task.id).some((event) => event.type === 'runtime.text')).toBe(true),
     );
+    const calls =
+      order.startsWith('leading-reset:') || order.startsWith('repeat-point:')
+        ? 1
+        : order.startsWith('overlap:') || order.startsWith('disjoint-breakdown:')
+          ? 4
+          : 2;
     const expected = {
       turn_id: 'turn-fixture',
-      ...measurement(order.startsWith('leading-reset:') ? 1 : order.startsWith('overlap:') ? 4 : 2),
+      ...measurement(calls),
     };
     expect(f.store.db.prepare(query).get(id)).toMatchObject({ ...expected, status: 'running' });
     await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
@@ -417,6 +426,12 @@ it.each([
   ...['middle', 'last'].map(
     (order) => `compact-usage-window-handoff:direct-after-marker:bridge:${order}`,
   ),
+  ...['control', 'before', 'after'].map(
+    (order) => `compact-usage-window-handoff:repeat-point:${order}`,
+  ),
+  ...['control', 'with-old'].map(
+    (order) => `compact-usage-window-handoff:predecessor-window:${order}`,
+  ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
   ...[
@@ -518,12 +533,22 @@ function measurement(calls: number, coverage = 'partial') {
 }
 
 function windowEvidenceMeasurement(mode: string) {
+  if (mode.includes(':repeat-point:')) return measurement(1);
+  if (mode.includes('predecessor-window:')) return measurement(3, 'complete');
+  if (mode.includes(':terminal-path:')) return measurement(3);
+  if (mode.includes(':refined-boundary:')) {
+    if (mode.endsWith(':copies')) return unknown;
+    if (mode.endsWith(':zero')) return measurement(0);
+    return measurement(1, mode.endsWith('-marker') ? 'partial' : 'complete');
+  }
   if (mode.includes(':refine-reset:'))
     return mode.includes(':repeat:') || mode.includes(':saved-repeat:')
       ? measurement(2, 'complete')
       : measurement(1);
   if (mode.includes(':old-window-tail:'))
-    return measurement(mode.includes(':unproven-reset:') ? 1 : 3);
+    return measurement(
+      mode.includes(':unproven-reset:') ? 1 : mode.includes(':exact-boundary:') ? 2 : 3,
+    );
   if (mode.includes(':split-window:')) return measurement(mode.endsWith(':extra') ? 3 : 2);
   if (mode.includes(':direct-after-marker:'))
     return measurement(mode.endsWith(':pair') || mode.includes(':bridge:') ? 2 : 5);
@@ -599,6 +624,14 @@ it.each([
     ['control', 'echo'].map((order) => `known-zero:refine-reset:double:${delivery}:${order}`),
   ),
   ...['first', 'last'].map((order) => `known-zero:refine-reset:saved-repeat:${order}`),
+  ...['own', 'echo', 'before-marker', 'after-marker', 'zero', 'copies'].map(
+    (order) => `known-zero:refine-reset:double:before:refined-boundary:${order}`,
+  ),
+  ...['control', 'with-old'].map((order) => `predecessor-window:${order}`),
+  ...['chain', 'fork'].map((order) => `crash-before:terminal-path:${order}`),
+  ...['shared-total', 'exact-boundary'].flatMap((kind) =>
+    ['early', 'late'].map((order) => `crash-before:old-window-tail:${kind}:${order}`),
+  ),
   ...['early', 'late'].map((order) => `crash-before:old-window-tail:inside-call:${order}`),
   ...['before', 'after'].flatMap((delivery) =>
     ['first', 'last'].map((order) => `known-zero:refine-reset:${delivery}:${order}`),
@@ -685,6 +718,7 @@ it.each([
         mode.includes(':forward-boundary:') ||
         mode.includes(':boundary-reclassify:') ||
         mode.includes(':old-window-tail:') ||
+        mode.includes(':terminal-path:') ||
         mode.endsWith(':window-gap:middle') ||
         (mode.includes(':zero-proof:') && mode.endsWith('transition'))
       ) {
@@ -711,7 +745,10 @@ async function verifySuccessorUsage(
   const engine = new Engine(store, () => new DemoProvider(store));
   const unprovenReset = mode.includes(':unproven-reset:');
   const ambiguous =
-    mode.endsWith('high-replay') || mode.endsWith(':window-gap:middle') || unprovenReset;
+    mode.endsWith('high-replay') ||
+    mode.endsWith(':window-gap:middle') ||
+    unprovenReset ||
+    mode.endsWith(':terminal-path:fork');
   const suffix = unprovenReset
     ? ':unproven-reset'
     : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')

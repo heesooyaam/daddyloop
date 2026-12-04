@@ -200,7 +200,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       return trackUsage(
         activeThread,
         id,
-        useSaved ? confirmedBoundary : preceding && serializeUsageBoundary(preceding),
+        preceding && serializeUsageBoundary(preceding),
         !input.threadId,
         !!useSaved,
       );
@@ -238,8 +238,16 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       crossedReset: boolean,
       preceding: UsageSnapshot[],
     ) => {
-      if (crossedReset && preceding.some((prior) => sameCounts(prior.total, snapshot.total)))
-        return;
+      if (preceding.some((prior) => sameCounts(prior.total, snapshot.total))) {
+        if (crossedReset) return;
+        const latest = foldBoundary(candidates)?.latest.total;
+        if (
+          latest &&
+          !sameCounts(latest, snapshot.total) &&
+          !countsRegressed(latest, snapshot.total)
+        )
+          return;
+      }
       const limit = workBoundaryLimit(snapshot, preceding);
       if (
         crossedReset &&
