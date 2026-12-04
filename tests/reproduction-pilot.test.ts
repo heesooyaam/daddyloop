@@ -574,6 +574,26 @@ it.each([
     pause: 'restore-pending-unproved-base',
     alreadyPassing: false,
   },
+  ...(['legacy-direct-merge', 'legacy-partial-merge'] as const).flatMap((repair) =>
+    (
+      [
+        'session-chat-pause-lineage-completed',
+        'session-chat-pause-lineage-incomplete',
+        'session-chat-pause-lineage-failed',
+        'session-chat-pause-lineage-detached',
+        'session-profile-chat-order-before',
+        'session-profile-chat-order-after',
+        'session-profile-chat-order-wrong-receipt',
+        'session-profile-chat-failure-early',
+        'session-profile-chat-failure-late',
+        'session-profile-worker-chat-failure-early',
+        'session-profile-worker-chat-failure-late',
+        'restore-pending-timeout-committed',
+        'restore-pending-timeout-with-event',
+        'restore-pending-timeout-no-link',
+      ] as const
+    ).map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
+  ),
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -643,6 +663,8 @@ it.each([
         pause.endsWith('-no-link') ||
         pause.endsWith('-wrong-run') ||
         pause.endsWith('-unproved-base') ||
+        pause.endsWith('-wrong-receipt') ||
+        pause.endsWith('-lineage-detached') ||
         pause === 'session-profile-detached' ||
         standaloneMerge ||
         repair === 'external' ||
@@ -902,16 +924,38 @@ it.each([
         return replacementId;
       }
 
+      let nextChat: Promise<unknown> | undefined;
+      let firstChatId: string | undefined;
       async function finishChat(
         id: string,
-        outcome: 'completed' | 'incomplete' | 'failed' = 'completed',
+        outcome: 'completed' | 'incomplete' | 'failed' | 'failed-after-reply' = 'completed',
       ) {
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
-          if (outcome === 'failed') throw new AppError('agent_failed', 'The chat agent stopped');
+          const error = new AppError('agent_failed', 'The chat agent stopped');
+          if (outcome === 'failed') throw error;
+          if (outcome === 'failed-after-reply') {
+            const saveTask = f.store.saveTask.bind(f.store);
+            const spy = vi.spyOn(f.store, 'saveTask').mockImplementation((task) => {
+              if (task.state === 'needs_input' && f.store.messageById(task.id, id)) {
+                spy.mockRestore();
+                throw error;
+              }
+              return saveTask(task);
+            });
+          }
+          if (pause.includes('-chat-order-') && !firstChatId) {
+            firstChatId = id;
+            if (!pause.endsWith('-after')) {
+              vi.spyOn(provider, 'getPR').mockImplementationOnce(async () => {
+                nextChat = f.engine.chat(task.id, 'author', 'Explain a second point');
+                return remote;
+              });
+            }
+          }
           return {
             ...result('Explained the published findings after the restart'),
-            status: outcome,
+            status: outcome === 'failed-after-reply' ? 'incomplete' : outcome,
           };
         });
         await f.worker.tick();
@@ -919,22 +963,27 @@ it.each([
       }
 
       let replacementChatId: string | undefined;
-      if (pause.startsWith('session-profile-') || needsDependency) {
+      const pauseAfterChat = pause.startsWith('session-chat-pause-lineage-');
+      if (pause.startsWith('session-profile-') || needsDependency || pauseAfterChat) {
         if (needsDependency) await setDependency([prerequisite.id], 'hold-replacement-fix');
         const chatRole = pause.includes('-worker-') ? 'author' : 'reviewer';
         replacementChatId = await runChat(
           chatRole,
-          pause.endsWith('-before') && !pause.includes('-chat-switch-'),
+          pause.endsWith('-before') && !/chat-(switch|order)-/.test(pause),
         );
         const incomplete =
           pause.includes('-chat-incomplete') ||
           pause.includes('-chat-again-') ||
-          pause.includes('-chat-switch-');
-        const outcome = pause.endsWith('-chat-failed')
-          ? 'failed'
-          : incomplete
-            ? 'incomplete'
-            : 'completed';
+          pause.includes('-chat-switch-') ||
+          pause.includes('-chat-order-') ||
+          (pauseAfterChat && !pause.endsWith('-completed'));
+        const outcome = pause.endsWith('-failure-late')
+          ? 'failed-after-reply'
+          : /(-chat-failed|-lineage-failed|-failure-early)$/.test(pause)
+            ? 'failed'
+            : incomplete
+              ? 'incomplete'
+              : 'completed';
         if (replacementChatId) await finishChat(replacementChatId, outcome);
         if (outcome !== 'completed') {
           expect(f.store.getTask(task.id).state).toBe('needs_input');
@@ -943,6 +992,51 @@ it.each([
           );
         }
       }
+      if (pause.includes('-chat-failure-')) {
+        const failed = f.store.jobs(task.id).find(({ id }) => id === replacementChatId)!;
+        expect(failed).toMatchObject({ status: 'failed', errorCode: 'agent_failed' });
+        expect(!!f.store.messageById(task.id, failed.id)).toBe(pause.endsWith('-late'));
+      }
+      if (pause.includes('-chat-order-')) {
+        const after = pause.endsWith('-after');
+        if (after) await f.engine.chat(task.id, 'author', 'Explain a second point');
+        await nextChat;
+        const second = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+        const events = f.store.events(task.id);
+        const firstCompleted = events.find(
+          (event) => event.type === 'job.completed' && event.runId === firstChatId,
+        )!;
+        const secondQueued = events.find(
+          (event) => event.type === 'job.queued' && event.runId === second.id,
+        )!;
+        if (!after) {
+          const needsInput = events.findLast((event) => event.type === 'task.state')!;
+          expect(needsInput.data).toMatchObject({ state: 'needs_input' });
+          expect(needsInput.id).toBeLessThan(secondQueued.id);
+        }
+        expect(firstCompleted.id < secondQueued.id).toBe(after);
+        await finishChat(second.id);
+        if (pause.endsWith('-wrong-receipt'))
+          f.store.db
+            .prepare('UPDATE events SET run_id=? WHERE id=?')
+            .run(second.id, firstCompleted.id);
+      }
+      if (pauseAfterChat) {
+        const previous = f.store.jobs(task.id).find(({ id }) => id === finalFix.id)!;
+        const beforePause = f.store.getTask(task.id).state;
+        await f.daddy.pause(group.id);
+        await f.daddy.resume(group.id);
+        finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+        expect(finalFix.id).not.toBe(previous.id);
+        expect(finalFix).toMatchObject({
+          firstAttemptId: previous.firstAttemptId,
+          generation: previous.generation + 1,
+        });
+        expect(f.store.getTask(task.id).state).toBe(beforePause);
+        if (pause.endsWith('-lineage-detached'))
+          f.store.saveJob({ ...finalFix, firstAttemptId: 'unrelated-fix' });
+      }
+
       if (pause.includes('-chat-again-')) {
         await f.engine.chat(task.id, 'author', 'Explain a second point');
         await finishChat(
@@ -1035,8 +1129,9 @@ it.each([
       }
       if (restoringPending) {
         f.store.saveTask({ ...f.store.getTask(task.id), authorWorktree: f.dir });
+        const autoRetry = pause.startsWith('restore-pending-timeout-');
         f.agentRuntime.run.mockImplementationOnce(async () => {
-          f.daddy.taskAutoMerge(group.id, task.id, 'off');
+          if (!autoRetry) f.daddy.taskAutoMerge(group.id, task.id, 'off');
           throw new AppError('run_timeout', 'Stopped the running fix on the original base');
         });
         await f.worker.tick();
@@ -1044,12 +1139,41 @@ it.each([
         expect(f.store.jobs(task.id).find(({ id }) => id === firstFix.id)?.errorCode).toBe(
           'run_timeout',
         );
-        f.daddy.taskAutoMerge(group.id, task.id, 'on');
-        await f.engine.action(task.id, 'resume');
+        if (autoRetry) {
+          const retry = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+          expect(retry).toMatchObject({ timeoutRetry: true, status: 'queued' });
+          const events = f.store.events(task.id);
+          const continuation = events.find(
+            ({ type, runId }) => type === 'conflict.timeout_retry' && runId === retry.id,
+          )!;
+          expect(continuation.data).toMatchObject({ previousRun: firstFix.id });
+          const failed = events.find(
+            ({ type, runId }) => type === 'job.failed' && runId === firstFix.id,
+          )!;
+          expect(continuation.id).toBeLessThan(failed.id);
+          // Keep the durable state at the earlier cutoff, before Worker journals the failure.
+          if (!pause.endsWith('-with-event'))
+            f.store.db.prepare('DELETE FROM events WHERE id=?').run(failed.id);
+          if (pause.endsWith('-no-link'))
+            f.store.db.prepare('DELETE FROM events WHERE id=?').run(continuation.id);
+          f.store.saveJob({ ...retry, notBefore: undefined });
+        } else {
+          f.daddy.taskAutoMerge(group.id, task.id, 'on');
+          await f.engine.action(task.id, 'resume');
+        }
         setRemote({ base: versions.newerUpstream, start: versions.newerUpstream });
+        if (autoRetry)
+          vi.mocked(f.checkouts.prepareConflict).mockRejectedValueOnce(
+            new AppError(
+              'workspace_diverged',
+              'The worker copy has no pending merge of the expected target commit.',
+            ),
+          );
         await f.worker.tick();
         await f.worker.waitForGroup(group.id);
-        expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
+        expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe(
+          autoRetry ? 'workspace_diverged' : 'stale_revision',
+        );
         await f.engine.reconcile(task.id);
         vi.mocked(f.checkouts.prepareConflict).mockRejectedValueOnce(
           new AppError('workspace_diverged', 'The saved merge was prepared on the original base'),
