@@ -351,24 +351,40 @@ function terminalUsage(
   return terminal;
 }
 
-function callsEndingAt(increments: UsageIncrements, end: string): UsageIncrements {
-  const incoming = new Map<string, Map<string, UsageSnapshot>>();
-  for (const [source, targets] of increments) {
-    for (const [target, sample] of targets) {
-      const entries = incoming.get(target) ?? new Map<string, UsageSnapshot>();
-      entries.set(source, sample);
-      incoming.set(target, entries);
+function legacyTurnCalls(
+  history: UsageIncrements,
+  first: UsageSnapshot | undefined,
+  latest: UsageSnapshot,
+): UsageIncrements {
+  const calls: UsageIncrements = new Map();
+  rememberIncrement(calls, latest);
+  if (!first) return calls;
+  rememberIncrement(calls, first);
+
+  // The checkpoint names these two reports as belonging to its turn.
+  // A shortest bridge between them can recover coverage without treating
+  // every older route into the saved end as a competing call by that turn.
+  const beforeLast = previousCounts(latest);
+  if (!beforeLast) return calls;
+  const start = countsKey(first.total);
+  const end = countsKey(beforeLast);
+  const pending = new Set([start]);
+  const predecessors = new Map<string, { from: string; sample: UsageSnapshot }>();
+  for (const point of pending) {
+    if (point === end) break;
+    for (const [next, sample] of history.get(point) ?? []) {
+      if (pending.has(next) || countsRegressed(beforeLast, sample.total)) continue;
+      predecessors.set(next, { from: point, sample });
+      pending.add(next);
     }
   }
-  const ancestry: UsageIncrements = new Map();
-  const points = new Set([end]);
-  for (const point of points) {
-    for (const [source, sample] of incoming.get(point) ?? []) {
-      rememberIncrement(ancestry, sample);
-      points.add(source);
-    }
+  for (let point = end; point !== start;) {
+    const edge = predecessors.get(point);
+    if (!edge) break;
+    rememberIncrement(calls, edge.sample);
+    point = edge.from;
   }
-  return ancestry;
+  return calls;
 }
 
 function hasUnresolvedTerminal(
@@ -407,6 +423,7 @@ function measuredGrowth(
   increments: UsageIncrements,
   forward: UsageInterval[],
   replayStarts?: ReadonlyMap<string, Counts>,
+  allowSpanResiduals = true,
 ) {
   const intervals: UsageInterval[] = [];
   for (const [key, targets] of increments) {
@@ -477,13 +494,20 @@ function measuredGrowth(
   const alternatives = ranges.map((range) => {
     const mixed = union(range);
     const modelCalls = range.filter((interval) => interval.modelCall);
-    const calls = union(
-      range.filter(
-        (interval) =>
-          interval.modelCall ||
-          modelCalls.every((call) => endsBefore(interval, call) || endsBefore(call, interval)),
-      ),
-    );
+    const compatibleSpans = range.filter((span) => {
+      if (span.modelCall) return false;
+      const overlappingComponents = new Set(
+        modelCalls
+          .filter((call) => !endsBefore(span, call) && !endsBefore(call, span))
+          .map((call) => call.component),
+      );
+      return (
+        overlappingComponents.size === 0 || (allowSpanResiduals && overlappingComponents.size === 1)
+      );
+    });
+    // Exact calls can cover parts of a compatible span. Keep its residual
+    // measurements without using a single span to cover independent series.
+    const calls = union([...modelCalls, ...compatibleSpans]);
     disjoint.push(
       ...(sumIntervals(calls).totalTokens >= sumIntervals(mixed).totalTokens && calls.length
         ? calls
@@ -599,7 +623,8 @@ export function selectUsageBoundary(
   const root = countsKey(marker);
   const after = reachableUsage(baseline.increments, [root]);
   const savedSeries = confirmed?.reset && sameCounts(marker, confirmed.reset);
-  const anchoredStart = savedSeries && confirmed.seriesStart;
+  const anchoredStart =
+    savedSeries && (confirmed.seriesStart ?? (confirmed.first && previousCounts(confirmed.first)));
   const observed = boundaryObservations(confirmed, candidates);
   const before = pointsBeforeReset(marker, new Map(), baseline.increments, observed, after);
   const savedEvidence = savedSeries && confirmed.turnEvidence;
@@ -620,7 +645,7 @@ export function selectUsageBoundary(
     // evidence from the predecessor.
     terminalIncrements = savedEvidence
       ? new Map()
-      : callsEndingAt(history.increments, countsKey(confirmed.latest.total));
+      : legacyTurnCalls(history.increments, confirmed.first, confirmed.latest);
     if (savedEvidence)
       for (const sample of savedEvidence.calls) rememberIncrement(terminalIncrements, sample);
     for (const sample of refinements) rememberIncrement(terminalIncrements, sample);
@@ -1000,26 +1025,35 @@ export function trackUsage(
       return sources && [...(origins.get(to) ?? [])].some((source) => sources.has(source));
     };
     const continuations: UsageInterval[] = [];
-    let tip: UsageSnapshot | undefined;
+    const tips = new Map<string, Counts>();
     for (const [key, sample] of workSamples) {
       if (later.has(key) || !before.has(key) || historicalReport(sample)) continue;
-      if (
-        tip &&
-        !replayOnly(key) &&
-        !fromStart?.has(key) &&
-        !previousCounts(sample) &&
-        !sameCounts(tip.total, sample.total) &&
-        !countsRegressed(sample.total, tip.total)
-      ) {
-        const tipOrigins = origins.get(countsKey(tip.total));
-        if (tipOrigins) {
-          continuations.push({ start: tip.total, end: sample.total });
+      if (!replayOnly(key) && !fromStart?.has(key)) {
+        const previous = previousCounts(sample);
+        const limit = previous ?? sample.total;
+        let tip: Counts | undefined;
+        for (const candidate of tips.values()) {
+          if (
+            !sameCounts(candidate, sample.total) &&
+            !countsRegressed(limit, candidate) &&
+            (!tip || !countsRegressed(candidate, tip))
+          )
+            tip = candidate;
+        }
+        // A separately witnessed call start fixes its own origin. An
+        // unwitnessed last-call start inside the span does not cut it off.
+        if (tip && (!previous || !workSamples.has(countsKey(previous)))) {
+          continuations.push({ start: tip, end: sample.total });
           replayPoints.add(key);
           measuredFromReplay.add(key);
-          for (const source of tipOrigins) rememberOrigin(source, key);
+          for (const source of origins.get(countsKey(tip)) ?? []) rememberOrigin(source, key);
         }
       }
-      tip = replayOnly(key) && measuredFromReplay.has(key) ? sample : undefined;
+      if (!replayOnly(key) || !measuredFromReplay.has(key)) continue;
+      for (const source of origins.get(key) ?? []) {
+        const current = tips.get(source);
+        if (!current || !countsRegressed(sample.total, current)) tips.set(source, sample.total);
+      }
     }
     const beforeWindow = evidence.forward.filter(
       ({ start, end }) =>
@@ -1094,6 +1128,7 @@ export function trackUsage(
         evidence.increments,
         provedIntervals,
         earlierStarts,
+        false,
       );
       const accounted = [...(provedGrowth?.intervals ?? []), ...laterGrowth.intervals];
       const alternatives = earlierGrowth?.alternatives ?? [];
@@ -1180,6 +1215,7 @@ export function trackUsage(
       // A late marker can confirm that the original starting total was in a
       // different series, even if every observed work point is already linked.
       if (
+        (inheritedReset !== undefined && !beforeReset) ||
         (start && !sameCounts(start, total) && !after.has(countsKey(start))) ||
         !linked ||
         !latest ||

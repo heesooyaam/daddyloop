@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -155,8 +155,40 @@ const cumulativePadding = (id) => {
     last: counts(0),
   });
 };
+const returnBranch = (id) =>
+  sendUsage(id, {
+    total: counts(4, 8716),
+    last: { inputTokens: 50, cachedInputTokens: 12, outputTokens: 15, totalTokens: 56 },
+  });
+const paddingCall = (id) => {
+  const outside = mode.includes(':five-outside');
+  const start = outside
+    ? { inputTokens: 950, cachedInputTokens: 237, outputTokens: 400, totalTokens: 9440 }
+    : { inputTokens: 976, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9470 };
+  sendUsage(id, { total: start, last: counts(0) });
+  sendUsage(id, {
+    total: {
+      inputTokens: start.inputTokens + 4,
+      cachedInputTokens: start.cachedInputTokens + 1,
+      outputTokens: start.outputTokens + 1,
+      totalTokens: start.totalTokens + 5,
+    },
+    last: { inputTokens: 4, cachedInputTokens: 1, outputTokens: 1, totalTokens: 5 },
+  });
+};
 const replayPredecessor = (id) => {
   if (mode.includes(':legacy-owner-a') && !mode.endsWith('-control')) windowUsage(id, 3, 0);
+  if (mode.includes(':legacy-first-')) {
+    windowUsage(id, 3);
+    if (mode.includes(':legacy-first-fork-')) prefixCall(id);
+  }
+  if (mode.includes(':legacy-return-')) {
+    windowUsage(id, 3, 0);
+    if (mode.includes(':legacy-return-b-')) {
+      oldBranch(id);
+      returnBranch(id);
+    }
+  }
   if (mode.includes(':legacy-owner-b')) {
     windowUsage(id, 3, 0);
     oldBranch(id);
@@ -185,21 +217,25 @@ const nestedCalls = (id) => {
   if (mode.endsWith(':pad-first')) cumulativePadding(id);
   windowUsage(id, 10);
   windowUsage(id, 12, mode.endsWith(':span') ? 0 : 2);
-  if (mode.includes(':pad-last')) cumulativePadding(id);
+  if (mode.includes(':pad-last') && !mode.includes(':without-padding')) cumulativePadding(id);
+  if (mode.includes(':five-') && mode.endsWith('-reverse')) paddingCall(id);
   if (mode.includes(':extra-')) {
-    const crossPadding = mode.endsWith('-cross-padding');
-    const start = crossPadding
-      ? 9449
-      : mode.endsWith('-overlap')
-        ? 9439
-        : mode.endsWith('-touch')
-          ? 9438
-          : mode.endsWith('-shift')
-            ? 9437
-            : 9200;
-    const inputTokens = crossPadding ? 960 : 700;
-    const cachedInputTokens = crossPadding ? 240 : 175;
-    const outputTokens = crossPadding ? 288 : 210;
+    const partial = mode.includes(':partial-padding');
+    const crossPadding = mode.includes('-cross-padding');
+    const start = partial
+      ? 9451
+      : crossPadding
+        ? 9449
+        : mode.endsWith('-overlap')
+          ? 9439
+          : mode.endsWith('-touch')
+            ? 9438
+            : mode.endsWith('-shift')
+              ? 9437
+              : 9200;
+    const inputTokens = partial ? 961 : crossPadding ? 960 : 700;
+    const cachedInputTokens = partial ? 241 : crossPadding ? 240 : 175;
+    const outputTokens = partial ? 289 : crossPadding ? 288 : 210;
     sendUsage(id, {
       total: { inputTokens, cachedInputTokens, outputTokens, totalTokens: start },
       last: counts(0),
@@ -238,6 +274,7 @@ const nestedCalls = (id) => {
   });
   windowUsage(id, 1);
   windowUsage(id, 2);
+  if (mode.includes(':five-') && !mode.endsWith('-reverse') && !process.argv[4]) paddingCall(id);
 };
 const gapBranch = (id) =>
   sendUsage(id, {
@@ -629,6 +666,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         interleavedUsage(turnId);
       } else if (mode.includes(':disjoint-breakdown:')) {
         disjointBreakdown(turnId);
+        if (process.argv[4]) {
+          while (!existsSync(process.argv[4]))
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          paddingCall(turnId);
+        }
       } else if (mode.includes(':overlap:')) {
         windowUsage(turnId, 10);
         windowUsage(turnId, 12, 0);
@@ -876,15 +918,26 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         } else if (mode.includes(':terminal-path:work-order:') || mode.includes(':gap-end:')) {
           if (mode.includes(':self-reset-')) {
             if (mode.includes(':self-reset-new')) historicalCallPoint(id, 6);
-            else if (!mode.includes(':self-reset-own-fork-')) windowUsage(id, 6);
+            else if (
+              !mode.includes(':self-reset-own-fork-') &&
+              !mode.includes(':self-reset-lower-')
+            )
+              windowUsage(id, 6);
             if (mode.includes(':self-reset-historical-')) secondResetExit(id);
+            if (mode.includes(':self-reset-lower-a-')) oldBranch(id);
             largeMarker(id);
             sendUsage(id, { total: counts(1, 16515), last: counts(1) });
             sendUsage(id, { total: counts(2, 16646), last: counts(1) });
           } else {
             if (mode.includes(':replay-new')) historicalCallPoint(id, 6);
             else if (mode.includes(':replay-')) windowUsage(id, 6);
-            if (mode.endsWith(':owner-old') || mode.includes(':legacy-owner-a')) oldBranch(id);
+            if (
+              mode.endsWith(':owner-old') ||
+              mode.includes(':legacy-owner-a') ||
+              mode.includes(':legacy-return-a-')
+            )
+              oldBranch(id);
+            if (mode.includes(':legacy-return-a-')) returnBranch(id);
             if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) insidePair(id);
             refineWindow(id);
             if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 3);
@@ -978,8 +1031,9 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
             windowUsage(id, 6);
             secondResetExit(id);
           }
+          if (mode.includes(':self-reset-lower-b-')) oldBranch(id);
           if (mode.endsWith('-late')) fullWindow(id);
-        } else if (mode.includes(':legacy-owner-')) {
+        } else if (mode.includes(':legacy-owner-') || mode.includes(':legacy-return-')) {
           windowUsage(id, 3, 0);
           windowUsage(id, 4);
           windowUsage(id, 5);
@@ -1098,6 +1152,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
             } else {
               if (mode.includes(':copy-origin:')) {
                 if (compactHandoff && !mode.includes(':gap-')) windowUsage(id, 2, 0);
+                if (mode.includes(':short-before:')) prefixCall(id);
                 if (mode.includes(':gap-echo-first:')) windowUsage(id, 2);
                 if (mode.includes(':gap-')) prefixCall(id);
                 if (mode.includes(':gap-bridged:'))
@@ -1117,8 +1172,36 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                 windowUsage(id, 4, 0);
                 previousCall(id);
                 if (!mode.includes(':positive-first:')) positive();
+                if (mode.includes(':short-between:')) prefixCall(id);
                 if (mode.includes(':extend-cumulative:')) windowUsage(id, 5, 0);
                 if (mode.includes(':extend-exact:')) windowUsage(id, 5);
+                if (mode.includes(':extend-short-')) {
+                  if (mode.includes(':extend-short-bridged:'))
+                    sendUsage(id, {
+                      total: {
+                        inputTokens: 460,
+                        cachedInputTokens: 115,
+                        outputTokens: 138,
+                        totalTokens: 8795,
+                      },
+                      last: {
+                        inputTokens: 60,
+                        cachedInputTokens: 15,
+                        outputTokens: 18,
+                        totalTokens: 79,
+                      },
+                    });
+                  sendUsage(id, {
+                    total: counts(5, 8847),
+                    last: {
+                      inputTokens: 40,
+                      cachedInputTokens: 10,
+                      outputTokens: 12,
+                      totalTokens: 52,
+                    },
+                  });
+                }
+                if (mode.includes(':short-after:')) prefixCall(id);
                 if (mode.includes(':gap-echo-last:')) windowUsage(id, 2);
               } else if (mode.includes(':positive-')) {
                 // In the continuation, explicitly observe the starting point.
