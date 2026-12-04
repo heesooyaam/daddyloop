@@ -53,6 +53,7 @@ it.each([
   'disjoint-breakdown:input-gap',
   'disjoint-breakdown:input-touch',
   'disjoint-breakdown:input-cross',
+  ...['input-end-control', 'input-end-mismatch'].map((order) => `disjoint-breakdown:${order}`),
   ...['control', 'middle', 'shift', 'incompatible', 'incompatible:shift'].map(
     (order) => `interleaved-intervals:${order}`,
   ),
@@ -458,8 +459,17 @@ it.each([
   ),
   ...['marker', 'plain'].map((order) => `compact-usage-window-handoff:stored-copies:zero:${order}`),
   ...['new', 'reverse', 'echo'].map((order) => `compact-usage-window-handoff:seen-call:${order}`),
-  ...['input-gap', 'input-touch', 'input-cross'].map(
+  ...['input-gap', 'input-touch', 'input-cross', 'input-end-control', 'input-end-mismatch'].map(
     (order) => `compact-usage-window-handoff:disjoint-breakdown:${order}`,
+  ),
+  ...['forward', 'reverse', 'bridged'].map(
+    (order) => `compact-usage-window-handoff:seen-call:both-seen:${order}`,
+  ),
+  ...['marker', 'plain'].map(
+    (order) => `compact-usage-window-handoff:stored-copies:isolated:${order}`,
+  ),
+  ...['forward', 'reverse', 'own-zero'].map(
+    (order) => `compact-usage-window-handoff:boundary-variants:${order}`,
   ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
@@ -562,6 +572,13 @@ function measurement(calls: number, coverage = 'partial') {
 }
 
 function windowEvidenceMeasurement(mode: string) {
+  if (mode.includes('boundary-variants:'))
+    return mode.endsWith(':own-zero') ? measurement(0, 'complete') : unknown;
+  if (mode.includes('terminal-path:gap-end:')) return measurement(3, 'complete');
+  if (mode.includes('terminal-path:work-order:late-edge:'))
+    return measurement(3, mode.endsWith(':control') ? 'complete' : 'partial');
+  if (mode.includes(':both-seen:'))
+    return mode.endsWith(':bridged') ? measurement(3, 'complete') : measurement(1);
   if (mode.includes('disjoint-breakdown:')) return measurement(4);
   if (mode.includes('interleaved-intervals:')) {
     return mode.endsWith(':control')
@@ -709,6 +726,17 @@ it.each([
         `${source === 'saved' ? '' : 'crash-before:'}predecessor-window:unlinked-start:${source}:${order}`,
     ),
   ),
+  ...['control', 'repeat', 'linked', 'detached'].map((order) => `terminal-path:gap-end:${order}`),
+  ...['control', 'before', 'after'].map((order) => `terminal-path:work-order:late-edge:${order}`),
+  ...['forward', 'reverse', 'cancel-reverse', 'bridged'].map(
+    (order) => `seen-call:both-seen:${order}`,
+  ),
+  ...['plain', 'cancel-marker'].map((order) => `stored-copies:isolated:${order}`),
+  'stored-copies:zero:marker:legacy',
+  'stored-copies:missing-last:cancel-marker',
+  ...['forward', 'reverse', 'zero-only', 'cancel-forward', 'own-zero', 'missing-last'].map(
+    (order) => `boundary-variants:${order}`,
+  ),
   ...['forward', 'reverse'].flatMap((delivery) =>
     ['chain', 'fork'].map((order) => `terminal-path:work-order:${delivery}:${order}`),
   ),
@@ -762,6 +790,14 @@ it.each([
       await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe(status));
       if (mode.startsWith('crash-')) {
         expect(f.store.jobs(f.task.id)[0].error).toContain('Interrupted while saving Codex usage');
+      }
+      if (mode.endsWith(':marker:legacy')) {
+        const key = 'codex.reviewUsage:thread-fixture';
+        const checkpoint = f.store.setting<{ turnId: string; baseline: Record<string, unknown> }>(
+          key,
+        )!;
+        const { pointReports: _unused, ...baseline } = checkpoint.baseline;
+        f.store.setSetting(key, { turnId: checkpoint.turnId, baseline });
       }
       if (mode.startsWith('legacy:')) {
         const key = 'codex.reviewUsage:thread-fixture';
@@ -864,7 +900,8 @@ async function verifySuccessorUsage(
     mode.endsWith('high-replay') ||
     mode.endsWith(':window-gap:middle') ||
     unprovenReset ||
-    (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend')));
+    (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend'))) ||
+    (mode.includes(':late-edge:') && !mode.endsWith(':control'));
   const suffix =
     mode.includes('terminal-path:work-order:') || mode.endsWith(':fourth')
       ? ':rejoined'
@@ -881,7 +918,18 @@ async function verifySuccessorUsage(
                 : mode.includes(':zero-proof:')
                   ? ':zero'
                   : '';
-  const agent = registry(store, runtime('window-checkpoint-c' + suffix, store));
+  const gap = mode.includes(':gap-end:');
+  const expectedCalls = gap
+    ? mode.endsWith(':linked')
+      ? 2
+      : 3
+    : suffix === ':rejoin-next'
+      ? 3
+      : 2;
+  const agent = registry(
+    store,
+    runtime('window-checkpoint-c' + (gap ? ':gap-end:' + mode.split(':').at(-1) : suffix), store),
+  );
   const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
     const saved = store.setting('codex.reviewUsage:thread-fixture');
@@ -893,7 +941,9 @@ async function verifySuccessorUsage(
     await worker.tick();
     await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
     expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
-      ...(ambiguous ? measurement(1) : measurement(suffix === ':rejoin-next' ? 3 : 2, 'complete')),
+      ...(ambiguous || mode.endsWith(':detached')
+        ? measurement(1)
+        : measurement(expectedCalls, 'complete')),
       turn_id: 'turn-third',
     });
     if (ambiguous) expect(saved).toBeFalsy();
@@ -904,7 +954,7 @@ async function verifySuccessorUsage(
           latest: {
             total: {
               totalTokens:
-                suffix === ':rejoined' || suffix === ':rejoin-next'
+                gap || suffix === ':rejoined' || suffix === ':rejoin-next'
                   ? 8847
                   : suffix === ':high'
                     ? 8978

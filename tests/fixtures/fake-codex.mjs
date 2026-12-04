@@ -89,7 +89,7 @@ const insidePair = (id, sharedTotals = false, last = 1) => {
       cachedInputTokens: 77,
       outputTokens: 92,
     },
-    last: counts(last),
+    last: last === null ? undefined : counts(last),
   });
   sendUsage(id, {
     total: {
@@ -98,7 +98,7 @@ const insidePair = (id, sharedTotals = false, last = 1) => {
       cachedInputTokens: 52,
       outputTokens: 62,
     },
-    last: counts(last),
+    last: last === null ? undefined : counts(last),
   });
 };
 const rejoinCalls = (id) => {
@@ -149,7 +149,11 @@ const disjointBreakdown = (id) => {
         ? 899
         : mode.endsWith(':input-cross')
           ? 901
-          : 400;
+          : mode.endsWith(':input-end-control')
+            ? 1201
+            : mode.endsWith(':input-end-mismatch')
+              ? 1050
+              : 400;
   const upper = mode.includes(':input-') ? { cachedInputTokens: 275, outputTokens: 350 } : {};
   const lower = mode.includes(':input-') ? { cachedInputTokens: 250, outputTokens: 320 } : {};
   const start = mode.endsWith(':touch')
@@ -173,12 +177,18 @@ const disjointBreakdown = (id) => {
   windowUsage(id, 1);
   windowUsage(id, 2);
 };
-const oldWindowPoint = (id) => sendUsage(id, { total: counts(1, 8253), last: counts(1) });
-const previousCall = (id) =>
+const historicalCallPoint = (id, n) =>
   sendUsage(id, {
-    total: counts(4, 8716),
+    total: counts(n, 8192 + 131 * n),
     last: { inputTokens: 50, cachedInputTokens: 10, outputTokens: 20, totalTokens: 71 },
   });
+const boundaryZeroVariants = (id) => {
+  usage(id, 1);
+  usage(id, 2);
+  if (!mode.endsWith(':own-zero')) usage(id, 2, 0);
+};
+const oldWindowPoint = (id) => sendUsage(id, { total: counts(1, 8253), last: counts(1) });
+const previousCall = (id) => historicalCallPoint(id, 4);
 const unresolvedRefinement = (id) => windowUsage(id, 5, mode.endsWith(':linked') ? 2 : 1);
 const predecessorWindow = (id) => {
   if (mode.includes(':unlinked-start:')) {
@@ -280,6 +290,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (mode === 'window-resume-reverse') fullWindow('turn-fixture');
       }
     }
+    if (m.method === 'thread/resume' && checkpointSuccessor && mode.includes(':gap-end:')) {
+      if (mode.endsWith(':repeat')) windowUsage('turn-second', 5);
+      if (mode.endsWith(':linked')) windowUsage('turn-second', 6);
+      if (mode.endsWith(':detached')) windowUsage('turn-second', 6, 2);
+    }
     if (m.method === 'thread/resume' && checkpointConsumer) {
       if (mode.includes(':unlinked-start:saved:')) unresolvedRefinement('turn-fixture');
       else if (mode.includes(':terminal-path:saved:')) {
@@ -305,6 +320,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
       if (
         knownZero ||
+        mode.includes(':boundary-variants:') ||
         lateWindow ||
         windowGap ||
         oldWindowTail ||
@@ -361,7 +377,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
       if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
-      if (compactHandoff && mode.includes(':stored-copies:zero:')) {
+      if (compactHandoff && mode.includes(':boundary-variants:')) {
+        boundaryZeroVariants(id);
+      } else if (compactHandoff && mode.includes(':stored-copies:isolated:')) {
+        previousCall(id);
+        refineWindow(id);
+      } else if (compactHandoff && mode.includes(':stored-copies:zero:')) {
         predecessorWindow(id);
         insidePair(id);
         insidePair(id, false, 0);
@@ -678,7 +699,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (mode.includes(':terminal-path:saved:')) {
           fullWindow(id);
           windowUsage(id, 1);
-        } else if (mode.includes(':terminal-path:work-order:')) {
+        } else if (mode.includes(':terminal-path:work-order:') || mode.includes(':gap-end:')) {
+          refineWindow(id);
+        } else if (mode.includes(':boundary-variants:')) {
+          boundaryZeroVariants(id);
+        } else if (mode.includes(':stored-copies:isolated:')) {
+          previousCall(id);
           refineWindow(id);
         } else if (
           mode.includes(':stored-copies:') ||
@@ -687,10 +713,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         ) {
           insidePair(id);
           if (mode.includes(':stored-copies:zero:')) insidePair(id, false, 0);
+          if (mode.includes(':stored-copies:missing-last:')) insidePair(id, false, null);
           refineWindow(id);
           windowUsage(id, 3);
         } else if (mode.includes(':seen-call:')) {
           if (!mode.includes(':control')) previousCall(id);
+          if (mode.includes(':both-seen:')) historicalCallPoint(id, 5);
           refineWindow(id);
         } else if (knownZero) {
           if (!mode.includes(':inferred:')) usage(id, 1);
@@ -716,21 +744,31 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, 8);
         windowUsage(id, 9);
       } else if (checkpointSuccessor) {
-        const first = mode.endsWith(':rejoin-next')
-          ? 7
-          : mode.endsWith(':rejoined')
-            ? 6
-            : mode.endsWith(':unproven-reset')
-              ? 10
-              : mode.endsWith(':high')
-                ? 7
-                : mode.endsWith(':zero')
-                  ? 4
-                  : 5;
+        const first =
+          mode.includes(':gap-end:') || mode.endsWith(':rejoin-next')
+            ? 7
+            : mode.endsWith(':rejoined')
+              ? 6
+              : mode.endsWith(':unproven-reset')
+                ? 10
+                : mode.endsWith(':high')
+                  ? 7
+                  : mode.endsWith(':zero')
+                    ? 4
+                    : 5;
         windowUsage(id, first);
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
-        if (mode.includes(':terminal-path:work-order:')) {
+        if (mode.includes(':gap-end:')) {
+          windowUsage(id, 3);
+          windowUsage(id, 5);
+        } else if (mode.includes(':late-edge:')) {
+          windowUsage(id, 3);
+          windowUsage(id, 4);
+          if (mode.endsWith(':before')) windowUsage(id, 4, 2);
+          windowUsage(id, 5);
+          if (mode.endsWith(':after')) windowUsage(id, 4, 2);
+        } else if (mode.includes(':terminal-path:work-order:')) {
           const order = mode.includes(':reverse:') ? [5, 4, 3] : [3, 4, 5];
           for (const n of order) windowUsage(id, n, n === 5 && mode.endsWith(':fork') ? 3 : 1);
         } else if (mode.includes(':terminal-path:saved:')) {
@@ -776,14 +814,34 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           disjointBreakdown(id);
         } else if (mode.includes(':interleaved-intervals:')) {
           interleavedUsage(id);
+        } else if (mode.includes(':boundary-variants:')) {
+          const variants = mode.endsWith(':zero-only')
+            ? [0, 0]
+            : mode.endsWith(':reverse')
+              ? [0, 1]
+              : [1, 0];
+          if (mode.endsWith(':missing-last')) sendUsage(id, { total: counts(2) });
+          for (const last of variants) usage(id, 2, last);
+          if (mode.includes(':cancel-')) {
+            send({ id: m.id, result: { turn: { id } } });
+            send({
+              method: 'item/agentMessage/delta',
+              params: { threadId, turnId: id, delta: 'samples sent' },
+            });
+            return;
+          }
         } else if (mode.includes(':stored-copies:')) {
-          if (mode.endsWith('marker'))
+          if (mode.endsWith('marker') || mode.endsWith('legacy'))
             sendUsage(id, {
               modelContextWindow: 16384,
               total: counts(0, 16384),
               last: counts(0, 16384),
             });
-          if (!mode.endsWith(':control')) insidePair(id, false, mode.includes(':zero:') ? 0 : 1);
+          if (mode.includes(':isolated:')) previousCall(id);
+          else if (!mode.endsWith(':control')) {
+            const last = mode.includes(':missing-last:') ? null : mode.includes(':zero:') ? 0 : 1;
+            insidePair(id, false, last);
+          }
           if (mode.includes(':cancel-')) {
             send({ id: m.id, result: { turn: { id } } });
             send({
@@ -793,10 +851,15 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
             return;
           }
         } else if (mode.includes(':seen-call:')) {
-          if (mode.endsWith(':reverse') || mode.endsWith('cancel-reverse')) windowUsage(id, 4);
-          windowUsage(id, 3);
-          if (mode.endsWith(':echo')) previousCall(id);
-          else if (!mode.endsWith('reverse')) windowUsage(id, 4);
+          if (mode.includes(':both-seen:')) {
+            if (mode.endsWith(':bridged')) windowUsage(id, 3);
+            for (const n of mode.endsWith('reverse') ? [5, 4] : [4, 5]) windowUsage(id, n);
+          } else {
+            if (mode.endsWith(':reverse') || mode.endsWith('cancel-reverse')) windowUsage(id, 4);
+            windowUsage(id, 3);
+            if (mode.endsWith(':echo')) previousCall(id);
+            else if (!mode.endsWith('reverse')) windowUsage(id, 4);
+          }
           if (mode.includes(':cancel-')) {
             send({ id: m.id, result: { turn: { id } } });
             send({
