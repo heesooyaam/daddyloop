@@ -347,9 +347,16 @@ export class Store {
         const startedAt = now();
         job.firstStartedAt ??= job.startedAt ?? startedAt;
         job.startedAt = startedAt;
-        this.saveJob(job);
         if (job.kind === 'chat')
-          this.event(job.taskId, 'job.chat_claimed', { generation: job.generation }, job.id);
+          job.chatClaimEventId = this.event(
+            job.taskId,
+            'job.chat_claimed',
+            {
+              generation: job.generation,
+            },
+            job.id,
+          ).id;
+        this.saveJob(job);
         return job;
       }
     });
@@ -529,7 +536,11 @@ export class Store {
        LIMIT 1`,
       )
       .get(job.taskId, job.id, reply.eventId, before, job.generation);
-    if (boundary || (job.startedAt && reply.at < job.startedAt)) return true;
+    if (boundary) return true;
+    // The row and event commit together. The cursor still orders two records
+    // in the same millisecond if the claim itself is missing from the journal.
+    if (job.chatClaimEventId !== undefined) return reply.eventId <= job.chatClaimEventId;
+    if (job.startedAt && reply.at < job.startedAt) return true;
     if (job.startedAt !== reply.at || !job.firstStartedAt || job.firstStartedAt >= reply.at)
       return false;
     return !this.db

@@ -826,6 +826,9 @@ it.each([
     [
       'session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-format-same-valid',
       'session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-format-paused-valid',
+      ...(['reviewer', 'worker'] as const).map(
+        (role) => `session-chat-pause-lineage-${role}-receipt-same-millisecond` as const,
+      ),
       'session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-format-same-altered',
       ...['before-queue', 'after-queue', 'confirmed', 'fresh'].map(
         (side) =>
@@ -1484,8 +1487,22 @@ it.each([
           return answer;
         });
         const worker = retryWorker ?? f.worker;
-        await worker.tick();
-        await worker.waitForGroup(group.id);
+        const sameMillisecond =
+          pause.endsWith('-receipt-same-millisecond') && id !== replacementChatId;
+        if (sameMillisecond) vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          await worker.tick();
+          await worker.waitForGroup(group.id);
+          if (sameMillisecond) {
+            const job = f.store.jobs(task.id).find((candidate) => candidate.id === id)!;
+            const reply = f.store.recordedAgentReply(task.id, id, Number.MAX_SAFE_INTEGER)!;
+            expect(job.id).not.toBe(job.firstAttemptId);
+            expect(job.firstStartedAt! < job.startedAt!).toBe(true);
+            expect(reply.at).toBe(job.startedAt);
+          }
+        } finally {
+          if (sameMillisecond) vi.useRealTimers();
+        }
       }
 
       let replacementChatId: string | undefined;
@@ -2121,6 +2138,8 @@ it.each([
               chat = f.store.jobs(task.id).find(({ id }) => id === deferred.id)!;
               expect(chat.status).toBe('completed');
               if (unconfirmedLegacy) {
+                // Recreate a job row from before claims had a durable event ID.
+                f.store.saveJob({ ...chat, chatClaimEventId: undefined });
                 expect(chat.firstStartedAt! < chat.startedAt!).toBe(true);
                 const accepted = f.store
                   .events(task.id)
@@ -2582,7 +2601,7 @@ it.each([
               .run(chat.id, lateChat.neighbor, chat.id, task.id, chat.id, lateChat.neighbor);
         }
         if (
-          !cutRetry ||
+          (!cutRetry && (!legacyDelivery || /-(before|after)-queue$/.test(pause))) ||
           pause.includes('-legacy-stale-') ||
           /-cut-(before|after)-(tool-then-attach|attach-then-tool)-/.test(pause) ||
           pause.includes('-cut-before-legacy-')

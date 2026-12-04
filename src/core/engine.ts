@@ -4077,6 +4077,7 @@ export class Engine {
       status: 'queued',
       startedAt: undefined,
       firstStartedAt: undefined,
+      chatClaimEventId: undefined,
       finishedAt: undefined,
       threadId: undefined,
       turnId: undefined,
