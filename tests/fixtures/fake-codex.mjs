@@ -13,6 +13,9 @@ const windowWithoutBaseline = mode.startsWith('compact-usage-window-no-baseline'
 const resumedWindow = mode.startsWith('window-resume-');
 const checkpointProducer = mode.startsWith('window-checkpoint-a');
 const checkpointConsumer = mode.startsWith('window-checkpoint-b');
+const knownZero = mode.includes(':known-zero:');
+const lateWindow = mode.includes(':boundary-reclassify:');
+const windowGap = mode.includes(':window-gap:');
 const checkpointSuccessor = mode.startsWith('window-checkpoint-c');
 const compactHandoff = mode.startsWith('compact-usage-window-handoff:');
 const sharedZero = mode.includes(':zero-proof:');
@@ -138,6 +141,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
     }
     if (m.method === 'thread/resume' && checkpointConsumer) {
+      if (knownZero || lateWindow || windowGap) return;
       if (equalWindowTotals) windowUsage('turn-fixture', 1);
       if (mode.endsWith(':reverse') || zeroMarkerFirst) fullWindow('turn-fixture');
       if (mode.endsWith(':zero-last'))
@@ -183,20 +187,22 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       });
       if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
       if (compactHandoff) {
-        if (!sharedWindowPoint && !sharedZero) {
-          windowUsage(id, 1);
-          windowUsage(id, 2);
+        if (!lateWindow && !windowGap) {
+          if (!sharedWindowPoint && !sharedZero) {
+            windowUsage(id, 1);
+            windowUsage(id, 2);
+          }
+          if (zeroMarkerFirst) fullWindow(id);
+          windowUsage(id, 3, sharedZero && !priorNonzero ? 0 : 1);
+          if (
+            windowOrder === 'before' ||
+            reversedWindow ||
+            sharedWindowPoint ||
+            (sharedZero && !zeroMarkerFirst)
+          )
+            fullWindow(id);
+          if (reversedWindow) windowUsage(id, 5);
         }
-        if (zeroMarkerFirst) fullWindow(id);
-        windowUsage(id, 3, sharedZero && !priorNonzero ? 0 : 1);
-        if (
-          windowOrder === 'before' ||
-          reversedWindow ||
-          sharedWindowPoint ||
-          (sharedZero && !zeroMarkerFirst)
-        )
-          fullWindow(id);
-        if (reversedWindow) windowUsage(id, 5);
       } else if (mode.startsWith('compact-usage-window') && windowOrder) windowSequence(id);
       else if (mode.startsWith('compact-usage-window')) {
         if (!windowWithoutBaseline) fullWindow(id);
@@ -315,7 +321,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       (!compacted || mode === 'compact-overflows-again')
     ) {
       send({ id: m.id, result: { turn: { id: turnId } } });
-      if (overflowOrder) {
+      if (overflowOrder.startsWith('evidence-')) {
+        const zero = overflowOrder.includes('-zero-');
+        const reverse = overflowOrder.includes('-reverse-');
+        usage(turnId, reverse ? 8 : 7);
+        if (overflowOrder.endsWith('-middle')) fullWindow(turnId);
+        if (zero) usage(turnId, 7, 0);
+        else if (reverse) usage(turnId, 7);
+        else {
+          usage(turnId, 10);
+          usage(turnId, 11);
+        }
+        if (overflowOrder.endsWith('-last')) fullWindow(turnId);
+      } else if (overflowOrder) {
         const samples = overflowOrder.startsWith('chain-')
           ? [1, 2, 3]
           : overflowOrder.startsWith('high-')
@@ -409,21 +427,49 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       // Notifications may be delivered before the turn/start response.
       const id = reviewCompaction ? 'turn-after-compact' : turnId;
       if (checkpointProducer) {
-        if (highBoundary) {
-          windowUsage(id, 6);
-          fullWindow(id);
+        if (knownZero) {
+          usage(id, 1);
+          sendUsage(id, {
+            total: counts(2),
+            ...(mode.includes(':missing:') ? {} : { last: counts(0) }),
+          });
+        } else {
+          if (highBoundary) {
+            windowUsage(id, 6);
+            fullWindow(id);
+          }
+          windowUsage(id, 1);
+          windowUsage(id, 2);
+          windowUsage(id, 3);
+          if (mode.endsWith(':before') || mode.includes(':crash-') || reversedWindow)
+            fullWindow(id);
         }
-        windowUsage(id, 1);
-        windowUsage(id, 2);
-        windowUsage(id, 3);
-        if (mode.endsWith(':before') || mode.includes(':crash-') || reversedWindow) fullWindow(id);
       }
       if (checkpointSuccessor) {
         const first = mode.endsWith(':high') ? 7 : mode.endsWith(':zero') ? 4 : 5;
         windowUsage(id, first);
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
-        if (sharedZero) {
+        if (knownZero) {
+          const order = mode.endsWith(':echo')
+            ? [0, 0]
+            : mode.endsWith(':reverse')
+              ? [0, 1]
+              : [1, 0];
+          for (const last of order) usage(id, 2, last);
+        } else if (lateWindow) {
+          windowUsage(id, 2);
+          if (mode.endsWith(':middle')) fullWindow(id);
+          windowUsage(id, 3);
+          windowUsage(id, 1);
+          if (mode.endsWith(':last')) fullWindow(id);
+        } else if (windowGap) {
+          windowUsage(id, 3);
+          if (mode.endsWith(':middle')) fullWindow(id);
+          windowUsage(id, 5);
+          windowUsage(id, 6);
+          if (mode.endsWith(':last')) fullWindow(id);
+        } else if (sharedZero) {
           if (mode.endsWith(':early')) windowUsage(id, 3, 0);
           if (zeroPair || mode.endsWith(':echo')) {
             const calls = mode.endsWith(':reverse-transition') ? [0, 1] : [1, zeroPair ? 0 : 1];

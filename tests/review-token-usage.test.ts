@@ -312,6 +312,41 @@ it.each([
 });
 
 it.each([
+  ['gap-middle', 1],
+  ['gap-last', 4],
+  ['reverse-middle', 1],
+  ['reverse-last', 1],
+  ['zero-middle', 0],
+  ['zero-last', 0],
+] as const)('keeps overflow evidence in the original work row (%s)', async (mode, calls) => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-overflow-usage-'));
+  const path = join(dir, 'daddyloop.sqlite');
+  const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
+  const agent = registry(f.store, runtime('compact-usage-overflow:evidence-' + mode));
+  const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+  try {
+    await worker.tick();
+    const { id } = f.store.jobs(f.task.id)[0];
+    await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+    const copyPath = join(dir, 'copy.sqlite');
+    await backup(f.store.db, copyPath);
+    const copy = new DatabaseSync(copyPath, { readOnly: true });
+    try {
+      expect(copy.prepare(query).all(id)).toEqual([
+        expect.objectContaining({ turn_id: 'turn-after-compact', ...measurement(1, 'complete') }),
+        expect.objectContaining({ turn_id: 'turn-fixture', ...measurement(calls) }),
+      ]);
+    } finally {
+      copy.close();
+    }
+  } finally {
+    await worker.stop();
+    f.store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([
   'compact-success',
   'compact-usage-stale',
   'compact-usage-window',
@@ -340,6 +375,10 @@ it.each([
     (order) => `compact-usage-window-handoff:zero-proof:${order}`,
   ),
   ...['pair', 'maximum'].map((order) => `compact-usage-window-handoff:direct-shared:${order}`),
+  ...['middle', 'last'].flatMap((order) => [
+    `compact-usage-window-handoff:boundary-reclassify:${order}`,
+    `compact-usage-window-handoff:window-gap:${order}`,
+  ]),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
   ...[
@@ -383,21 +422,16 @@ it.each([
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
-        ...(mode.includes(':zero-proof:')
-          ? zeroWindowMeasurement(mode)
-          : mode.includes('shared-window-point') || mode.includes(':direct-shared:')
-            ? partialWindowMeasurement(mode)
-            : mode.includes('reversed-window')
-              ? {
-                  input_tokens: 300,
-                  cached_input_tokens: 75,
-                  output_tokens: 90,
-                  total_tokens: 393,
-                  coverage: 'complete',
-                }
-              : mode === 'compact-usage-only-first'
-                ? unknown
-                : continuation),
+        ...(windowEvidenceMeasurement(mode) ??
+          (mode.includes(':zero-proof:')
+            ? zeroWindowMeasurement(mode)
+            : mode.includes('shared-window-point') || mode.includes(':direct-shared:')
+              ? partialWindowMeasurement(mode)
+              : mode.includes('reversed-window')
+                ? measurement(3, 'complete')
+                : mode === 'compact-usage-only-first'
+                  ? unknown
+                  : continuation)),
       }),
       expect.objectContaining({
         turn_id: 'turn-fixture',
@@ -445,6 +479,13 @@ function measurement(calls: number, coverage = 'partial') {
   };
 }
 
+function windowEvidenceMeasurement(mode: string) {
+  if (mode.includes(':boundary-reclassify:')) return measurement(2);
+  if (mode.includes(':window-gap:')) return measurement(mode.endsWith(':middle') ? 1 : 3);
+  if (mode.startsWith('known-zero:'))
+    return mode.endsWith(':echo') ? unknown : measurement(0, 'complete');
+}
+
 function zeroWindowMeasurement(mode: string) {
   if (mode.endsWith(':early')) return partialWindowMeasurement(':first-point');
   if (mode.endsWith('transition'))
@@ -486,6 +527,14 @@ it.each([
     (order) => `crash-before:zero-proof:${order}:ordered-transition`,
   ),
   'crash-before:zero-proof:reverse-transition',
+  ...['middle', 'last'].flatMap((order) => [
+    `crash-before:boundary-reclassify:${order}`,
+    `crash-before:window-gap:${order}`,
+  ]),
+  ...['zero', 'missing'].flatMap((last) =>
+    ['forward', 'reverse'].map((order) => `known-zero:${last}:${order}`),
+  ),
+  'known-zero:zero:echo',
   ...['pair', 'maximum'].map((order) => `crash-before:direct-shared:${order}`),
 ])('retains the window chain after reopening SQLite (%s)', async (mode) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-usage-chain-'));
@@ -545,33 +594,22 @@ it.each([
       store.saveTask({ ...task, reviewerThreadId: store.getTask(f.task.id).reviewerThreadId });
       await second.tick();
       await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
-      expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
+      expect.soft(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
         turn_id: 'turn-second',
-        ...(mode.endsWith('high-control') || mode.endsWith('high-linked')
-          ? measurement(3)
-          : mode.includes(':zero-proof:')
-            ? zeroWindowMeasurement(mode)
-            : mode.startsWith('legacy:') ||
-                (mode.startsWith('crash-before') && !mode.includes(':equal-total:'))
-              ? partialWindowMeasurement(mode)
-              : mode.startsWith('reversed-window')
-                ? {
-                    input_tokens: 300,
-                    cached_input_tokens: 75,
-                    output_tokens: 90,
-                    total_tokens: 393,
-                    coverage: 'complete',
-                  }
-                : {
-                    input_tokens: 200,
-                    cached_input_tokens: 50,
-                    output_tokens: 60,
-                    total_tokens: 262,
-                    coverage: 'complete',
-                  }),
+        ...(windowEvidenceMeasurement(mode) ??
+          (mode.endsWith('high-control') || mode.endsWith('high-linked')
+            ? measurement(3)
+            : mode.includes(':zero-proof:')
+              ? zeroWindowMeasurement(mode)
+              : mode.startsWith('legacy:') ||
+                  (mode.startsWith('crash-before') && !mode.includes(':equal-total:'))
+                ? partialWindowMeasurement(mode)
+                : measurement(mode.startsWith('reversed-window') ? 3 : 2, 'complete'))),
       });
       if (
         mode.includes(':forward-boundary:') ||
+        mode.includes(':boundary-reclassify:') ||
+        mode.endsWith(':window-gap:middle') ||
         (mode.includes(':zero-proof:') && mode.endsWith('transition'))
       ) {
         successorThread = store.getTask(task.id).reviewerThreadId;
@@ -595,7 +633,14 @@ async function verifySuccessorUsage(
 ) {
   const store = new Store(path);
   const engine = new Engine(store, () => new DemoProvider(store));
-  const suffix = mode.includes('high-') ? ':high' : mode.includes(':zero-proof:') ? ':zero' : '';
+  const ambiguous = mode.endsWith('high-replay') || mode.endsWith(':window-gap:middle');
+  const suffix = mode.includes(':boundary-reclassify:')
+    ? ':zero'
+    : mode.includes('high-') || mode.includes(':window-gap:')
+      ? ':high'
+      : mode.includes(':zero-proof:')
+        ? ':zero'
+        : '';
   const agent = registry(store, runtime('window-checkpoint-c' + suffix, store));
   const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
@@ -608,10 +653,10 @@ async function verifySuccessorUsage(
     await worker.tick();
     await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
     expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
-      ...(mode.endsWith('high-replay') ? measurement(1) : measurement(2, 'complete')),
+      ...(ambiguous ? measurement(1) : measurement(2, 'complete')),
       turn_id: 'turn-third',
     });
-    if (mode.endsWith('high-replay')) expect(saved).toBeFalsy();
+    if (ambiguous) expect(saved).toBeFalsy();
     else
       expect(saved).toMatchObject({
         turnId: 'turn-second',

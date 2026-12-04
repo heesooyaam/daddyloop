@@ -186,7 +186,7 @@ interface ResetEvidence {
   points: Map<string, Counts>;
   increments: UsageIncrements;
   forward: UsageInterval[];
-  pending: UsageSnapshot[];
+  end?: UsageSnapshot;
 }
 
 function measuredGrowth(
@@ -319,6 +319,11 @@ export function trackUsage(
     snapshot = { threadId, turnId, ...counts, coverage: 'partial' };
     return snapshot;
   };
+  const observeLast = (key: string, received: UsageSnapshot) => {
+    if (received.lastIsZero === false) nonzeroWorkPoints.add(key);
+    if (received.lastIsZero === true) zeroWorkPoints.set(key, received);
+    return nonzeroWorkPoints.has(key) ? zeroWorkPoints.get(key) : undefined;
+  };
   const observePoint = (received: UsageSnapshot): TurnUsage | undefined => {
     const { total, lastIsZero } = received;
     const key = countsKey(total);
@@ -346,9 +351,7 @@ export function trackUsage(
         firstMeasured ??= received;
         latest = received;
       }
-      if (lastIsZero === false) nonzeroWorkPoints.add(key);
-      if (lastIsZero === true) zeroWorkPoints.set(key, received);
-      const zeroPoint = nonzeroWorkPoints.has(key) ? zeroWorkPoints.get(key) : undefined;
+      const zeroPoint = observeLast(key, received);
       const growth = measuredGrowth(workPoints, workIncrements, forward);
       const growthEnd = growth && workSamples.get(countsKey(growth.end));
       for (const point of [growthEnd, zeroPoint]) {
@@ -365,46 +368,63 @@ export function trackUsage(
     const previousTotal = latest?.total ?? baseline;
     if (countsRegressed(total, previousTotal)) return;
     coveredPoints.set(key, total);
+    rememberIncrement(workIncrements, received);
+    const zeroPoint = observeLast(key, received);
     const measuredZero =
-      lastIsZero === true && latest?.lastIsZero === false && sameCounts(total, latest.total);
-    latest = received;
+      zeroPoint ||
+      (lastIsZero === true && latest?.lastIsZero === false && sameCounts(total, latest.total));
+    latest = zeroPoint ?? received;
     if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
     firstMeasured ??= received;
     return record(subtractCounts(total, baseline));
   };
   const observeAroundReset = (evidence: ResetEvidence, received: UsageSnapshot) => {
-    evidence.pending.push(received);
+    const key = countsKey(received.total);
+    const zeroPoint = observeLast(key, received);
+    workSamples.set(key, zeroPoint ?? received);
     rememberIncrement(evidence.increments, received);
+    // A late link from the marker can move an already observed point to the new series.
     const earlier = reachableUsage(evidence.increments, evidence.points.keys());
     const later = reachableUsage(evidence.increments, [countsKey(evidence.marker)]);
-    const earlierPoints = new Map(evidence.points);
-    for (const [key, sample] of earlier) {
-      if (!later.has(key)) earlierPoints.set(key, sample.total);
-    }
-
-    let updated: TurnUsage | undefined;
-    if (evidence.start) {
-      for (const [key, sample] of earlier) {
-        if (earlierPoints.has(key))
-          updated = record(subtractCounts(sample.total, evidence.start)) ?? updated;
+    const earlierPoints = new Map<string, Counts>();
+    const laterPoints = new Map<string, Counts>();
+    let end: UsageSnapshot | undefined;
+    let unresolved = false;
+    const beforeWindow = evidence.forward.filter(
+      ({ start, end }) => !later.has(countsKey(start)) && !later.has(countsKey(end)),
+    );
+    for (const [key, sample] of workSamples) {
+      if (later.has(key)) {
+        laterPoints.set(key, sample.total);
+        if (!end || !countsRegressed(sample.total, end.total)) end = sample;
+        continue;
       }
-    } else {
-      const growth = measuredGrowth(earlierPoints, evidence.increments, evidence.forward);
-      if (growth) updated = record(growth.counts);
-    }
 
-    // Keep unclassified observations until a later snapshot supplies a missing link.
-    evidence.pending = evidence.pending.filter((sample) => {
-      const key = countsKey(sample.total);
-      if (earlierPoints.has(key)) {
-        measured.add(key);
-        return false;
-      }
-      if (!later.has(key)) return true;
-      updated = observePoint(sample) ?? updated;
-      return false;
-    });
-    return updated;
+      // An observed pair can prove its own increment while the series is unresolved.
+      earlierPoints.set(key, sample.total);
+      const belongsBefore = evidence.points.has(key) || earlier.has(key);
+      unresolved ||= !belongsBefore;
+      if (belongsBefore && evidence.start && !countsRegressed(sample.total, evidence.start))
+        beforeWindow.push({ start: evidence.start, end: sample.total });
+    }
+    // A verified interval can end below a plausible terminal sample.
+    const terminal = end;
+    evidence.end =
+      terminal &&
+      !unresolved &&
+      [...laterPoints.values()].every((point) => !countsRegressed(terminal.total, point))
+        ? terminal
+        : undefined;
+
+    const earlierGrowth = measuredGrowth(earlierPoints, evidence.increments, beforeWindow);
+    const laterGrowth = measuredGrowth(laterPoints, evidence.increments, []);
+    // Retain a lower bound while snapshots can still move between series.
+    const growth =
+      laterGrowth && (!earlierGrowth || !countsRegressed(laterGrowth.counts, earlierGrowth.counts))
+        ? laterGrowth
+        : earlierGrowth;
+    if (growth) return record(growth.counts);
+    if (zeroPoint) return record(zero);
   };
   return {
     observe(received: UsageSnapshot): TurnUsage | undefined {
@@ -412,7 +432,8 @@ export function trackUsage(
       const { total, contextFull } = received;
       if (!contextFull) {
         rememberIncrement(increments, received);
-        return beforeReset ? observeAroundReset(beforeReset, received) : observePoint(received);
+        if (beforeReset) return observeAroundReset(beforeReset, received);
+        return observePoint(received);
       }
       if (inheritedReset && sameCounts(total, inheritedReset)) return;
       const linked = linkedUsage(increments, total);
@@ -427,7 +448,6 @@ export function trackUsage(
               points,
               increments: new Map(workIncrements),
               forward: [...forward],
-              pending: [],
             }
           : undefined;
         crossedReset ||= firstMeasured !== undefined;
@@ -436,9 +456,11 @@ export function trackUsage(
         latest = undefined;
         firstMeasured = undefined;
         workPoints.clear();
-        workSamples.clear();
-        nonzeroWorkPoints.clear();
-        zeroWorkPoints.clear();
+        if (!beforeReset) {
+          workSamples.clear();
+          nonzeroWorkPoints.clear();
+          zeroWorkPoints.clear();
+        }
         workIncrements.clear();
         forward.length = 0;
         forwardPoint = undefined;
@@ -449,23 +471,28 @@ export function trackUsage(
     },
     crossedReset: () => crossedReset,
     boundary(): UsageBoundary | undefined {
-      const end =
+      const measuredEnd =
         provedEnd && (!latest || !countsRegressed(provedEnd.total, latest.total))
           ? provedEnd
           : latest;
-      if (!end || (!firstMeasured && !provedEnd)) return;
+      const end = beforeReset ? beforeReset.end : measuredEnd;
+      if (!end || (!beforeReset && !firstMeasured && !provedEnd)) return;
       // An interval can end below a plausible terminal sample. In that case the
       // successor must start with its own observed growth until it has a boundary.
       if (
-        [...workSamples.values()].some((sample) => countsRegressed(end.total, sample.total)) ||
-        beforeReset?.pending.length
+        !beforeReset &&
+        [...workSamples.values()].some((sample) => countsRegressed(end.total, sample.total))
       )
         return;
       return serializeUsageBoundary({
         latest: end,
         first: firstMeasured,
         reset: inheritedReset,
-        seen: new Set([...(startingUsage?.seen ?? []), ...measured, ...workPoints.keys()]),
+        seen: new Set([
+          ...(startingUsage?.seen ?? []),
+          ...measured,
+          ...(beforeReset ? workSamples : workPoints).keys(),
+        ]),
         increments,
       });
     },
