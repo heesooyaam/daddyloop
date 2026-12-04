@@ -2317,3 +2317,31 @@ test('saves only edited notification preferences across a newer mention change',
     await expect(modal).toBeHidden();
   }
 });
+
+test('queues the visible issue declaration from the browser even after a standalone HTML tag', async ({
+  page,
+}) => {
+  await login(page);
+  const group = await sessionFixture(page, 'Visible issue declaration');
+  await page.goto('/#session/' + group.id);
+  const issue = 'https://github.com/fixture/planning/issues/42';
+  const requirements =
+    '[Fixture](https://example.org "lead\nGitHub issue: https://github.com/fixture/planning/issues/73\ntail")' +
+    '\n\n<br>\nGitHub issue: ' +
+    issue;
+  await page.getByRole('button', { name: 'Queue a task', exact: true }).click();
+  const form = page.getByRole('dialog', { name: 'Queue task' });
+  await form.getByLabel('Task description').fill(requirements);
+  const response = page.waitForResponse(
+    (result) =>
+      result.url().endsWith('/sessions/' + group.id + '/tasks') &&
+      result.request().method() === 'POST',
+  );
+  await form.getByRole('button', { name: 'Queue task', exact: true }).click();
+  const accepted = await response;
+  expect(accepted.status()).toBe(201);
+  expect(accepted.request().postDataJSON().requirements).toBe(requirements);
+  const { id } = await accepted.json();
+  const { task } = await (await page.request.get('/api/tasks/' + id)).json();
+  expect(task).toMatchObject({ id, requirements, source: { url: issue } });
+});

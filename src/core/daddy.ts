@@ -1947,7 +1947,7 @@ export class Daddy {
             workspace,
             options.title,
             requirements,
-            options.source ?? githubTaskIssue(options.requirements, workspace),
+            options.source ?? issue,
             () => {
               this.active(job, signal);
             },

@@ -1026,3 +1026,112 @@ it.each([false, true])(
     }
   },
 );
+
+it.each([
+  'legacy text',
+  'interrupted text',
+  'interrupted then button',
+  'sessions button',
+  'models back',
+])('keeps the later session after replaying a selection: %s', async (scenario) => {
+  const f = daddyFixture(true);
+  const open = () => {
+    const { api, sent } = transport();
+    const bot = new Telegram(f.engine, api, 'fixture_bot');
+    bot.configure({
+      daddy: f.daddy,
+      catalogue,
+      updates: new UpdateMonitor(f.store, { agents: [] }),
+    });
+    return { bot, sent };
+  };
+  let { bot, sent } = open();
+  const message = (id: number, text: string) => {
+    const value = update(id, text);
+    value.message!.message_id = id;
+    return value;
+  };
+  const button = (id: number, groupId: string): Update => ({
+    update_id: id,
+    callback_query: {
+      id: 'selection-' + id,
+      from: { id: 7 },
+      data: 'dad:open:' + groupId,
+      message: { message_id: id - 1, chat: { id: 7, type: 'private' } },
+    },
+  });
+  try {
+    f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+    const [a, b, c] = ['Session A', 'Session B', 'Session C'].map((title) =>
+      f.daddy.create({ workspaceId: f.workspace.id, title }),
+    );
+    await bot.handle(message(10, '/session ' + a.id));
+    let first = message(12, '/session ' + b.id);
+    if (
+      (scenario.endsWith('button') && !scenario.startsWith('interrupted')) ||
+      scenario === 'models back'
+    ) {
+      await bot.handle(message(11, scenario === 'models back' ? '/models' : '/sessions'));
+      if (scenario === 'models back') await bot.handle(message(11 + 20, '/session ' + b.id));
+      if (scenario === 'models back') await bot.handle(message(11 + 21, '/models'));
+      const keys = sent.filter(({ method }) => method === 'sendMessage').at(-1)?.body
+        .reply_markup as {
+        inline_keyboard: { text: string; callback_data?: string }[][];
+      };
+      first = button(12, b.id);
+      const shown = keys.inline_keyboard
+        .flat()
+        .find(({ text, callback_data }) =>
+          scenario === 'models back'
+            ? text === 'Назад' && callback_data
+            : text === b.title && callback_data,
+        );
+      expect(shown?.callback_data).toBeTruthy();
+      first.callback_query!.data = shown!.callback_data;
+      await bot.handle(first);
+    } else if (scenario.startsWith('interrupted')) {
+      const save = f.store.setSetting.bind(f.store);
+      const interrupt = vi.spyOn(f.store, 'setSetting').mockImplementation((key, value) => {
+        if (key === 'telegram.currentDaddy' && value === b.id)
+          throw new Error('Interrupted selection');
+        save(key, value);
+      });
+      try {
+        await bot.handle(first);
+      } finally {
+        interrupt.mockRestore();
+      }
+    } else await bot.handle(first);
+    if (scenario === 'interrupted then button') await bot.handle(button(14, c.id));
+    else await bot.handle(message(14, '/session ' + c.id));
+    if (scenario === 'legacy text') {
+      for (const [id, groupId] of [
+        [12, b.id],
+        [14, c.id],
+      ] as const)
+        f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:' + id, {
+          groupId,
+        });
+      f.store.db.prepare("DELETE FROM settings WHERE key GLOB 'telegram.selectionVersion:*'").run();
+    }
+    expect(f.store.setting('telegram.currentDaddy')).toBe(c.id);
+    await bot.stop();
+    ({ bot, sent } = open());
+    await bot.handle({ ...first, update_id: 50 });
+    await bot.handle(message(51, '/task --no-plan -- Following'));
+    expect(f.store.tasks(c.id).map(({ requirements }) => requirements)).toEqual(['Following']);
+    expect(f.store.tasks(b.id)).toHaveLength(0);
+    if (first.callback_query) {
+      await bot.handle({
+        ...first,
+        update_id: 52,
+        callback_query: { ...first.callback_query, id: 'new-press' },
+      });
+      await bot.handle(message(53, '/task --no-plan -- New click'));
+      expect(f.store.tasks(b.id).map(({ requirements }) => requirements)).toEqual(['New click']);
+    }
+  } finally {
+    await bot.stop();
+    await f.close();
+  }
+});

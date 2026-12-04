@@ -582,9 +582,16 @@ export class Worker {
         job.status = 'completed';
         return;
       }
-      const startingPR = isTicket(task)
-        ? undefined
-        : await this.engine.provider(prRef(task)).getPR(prRef(task));
+      const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
+      const startingPR = repairingCI
+        ? await this.engine.admitCIFix(job)
+        : isTicket(task)
+          ? undefined
+          : await this.engine.provider(prRef(task)).getPR(prRef(task));
+      if (repairingCI && (!startingPR || abort.signal.aborted)) {
+        if (abort.signal.aborted || job.status !== 'queued') job.status = 'cancelled';
+        return;
+      }
       if (
         startingPR &&
         task.pendingAuthorHead &&
@@ -624,14 +631,6 @@ export class Worker {
       ) {
         job.status = 'cancelled';
         return;
-      }
-      const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
-      if (repairingCI && startingPR) {
-        const admission = await this.engine.admitCIFix(job, startingPR);
-        if (admission !== 'admit' || abort.signal.aborted) {
-          job.status = admission === 'defer' && !abort.signal.aborted ? 'queued' : 'cancelled';
-          return;
-        }
       }
       if (
         startingPR &&
@@ -791,9 +790,8 @@ export class Worker {
         );
       };
       if (repairingCI) {
-        const admission = await this.engine.admitCIFix(job);
-        if (admission !== 'admit' || abort.signal.aborted) {
-          job.status = admission === 'defer' && !abort.signal.aborted ? 'queued' : 'cancelled';
+        if (!(await this.engine.admitCIFix(job)) || abort.signal.aborted) {
+          if (abort.signal.aborted || job.status !== 'queued') job.status = 'cancelled';
           return;
         }
         task = store.getTask(job.taskId);

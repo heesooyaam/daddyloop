@@ -9,6 +9,7 @@ import type { TelegramCard } from '../src/integrations/telegram-text.js';
 import { expect, it, vi } from 'vitest';
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { backup } from 'node:sqlite';
 import { daddyFixture } from './daddy-fixture.js';
 import { profiles, ticketInput } from './planning-fixture.js';
 import type { AgentInput } from '../src/runtime/agent.js';
@@ -1575,7 +1576,9 @@ it('restarts an active shared review while retaining its draft and draft publica
 
 it.each(
   ['http', 'private', 'topic'].flatMap((route) =>
-    ['indented', 'comment', 'inline'].map((format) => ({ route, format })),
+    ['indented', 'comment', 'inline', 'title', 'definition', 'br', 'hr', 'br blank'].map(
+      (format) => ({ route, format }),
+    ),
   ),
 )(
   'delivers the current issue brief and planning instruction to both roles via $route, $format',
@@ -1602,12 +1605,21 @@ it.each(
         indented: '    ' + other,
         comment: '<!--\n' + other + '\n-->',
         inline: 'Example `example starts\n' + other + '\nexample ends`',
+        title: '[Fixture](https://example.org "lead\n' + other + '\ntail")',
+        definition: '[ticket]: https://example.org "lead\n' + other + '\ntail"',
+        br: '<br>',
+        hr: '<hr>',
+        'br blank': '<br>',
       }[format]!;
       const example =
         'Render this example verbatim:\n\n' +
-        literal +
+        (format === 'br' || format === 'hr' || format === 'br blank'
+          ? '<!--\n' + other + '\n-->'
+          : literal) +
         '\n\n    step_one()\n    step_two()\n\nPreserve the relative indentation.';
-      const task = await local('GitHub issue: ' + issue.source.url + '\n' + example);
+      const before = ['br', 'hr', 'br blank'].includes(format) ? literal + '\n' : '';
+      const originalExample = example + (before ? '\n\n' + before : '');
+      const task = await local('GitHub issue: ' + issue.source.url + '\n' + originalExample);
       const start = async (description: string) => {
         if (route === 'http') {
           const response = await controls.post('/tasks', {
@@ -1654,10 +1666,26 @@ it.each(
         [task.requirements, false],
         ['  ' + task.requirements, false],
         [task.requirements.replace('\n', '\r\n'), false],
-        ['Тикет GitHub —\n' + issue.source.url + '/\n' + example, false],
+        ['Тикет GitHub —\n' + issue.source.url + '/\n' + originalExample, false],
         [task.requirements.replace('\n', '\r\n'), true],
-        [example + '\nGitHub issue: ' + issue.source.url, false],
-        [example + '\nGitHub issue: ' + issue.source.url, true],
+        [
+          example +
+            '\n' +
+            (before ? '\n' + before : '') +
+            (format === 'br blank' ? '\n' : '') +
+            'GitHub issue: ' +
+            issue.source.url,
+          false,
+        ],
+        [
+          example +
+            '\n' +
+            (before ? '\n' + before : '') +
+            (format === 'br blank' ? '\n' : '') +
+            'GitHub issue: ' +
+            issue.source.url,
+          true,
+        ],
       ] as const) {
         await answerOldBrief();
         if (saveBrief) await local(description, true);
@@ -1770,6 +1798,10 @@ it.each(
             'after start',
             'question before',
             'question during',
+            'question before outage',
+            'question during outage',
+            'question during restart before return',
+            'question during restart after return',
             'checks changed',
           ].flatMap((change) =>
             ['github', 'gitlab'].map((provider) => ({
@@ -2090,15 +2122,82 @@ it.each(
                 checkDetails: staleDetails,
               });
             }
-            if (change === 'question before') await ask();
+            const outage = change.endsWith('outage');
+            const duringQuestion = change.startsWith('question during');
+            const restart = change.includes('restart');
+            const restoredDirectory = join(f.dir, 'restored');
+            const copyState = async () => {
+              mkdirSync(restoredDirectory, { recursive: true });
+              await backup(f.store.db, join(restoredDirectory, 'state.sqlite'));
+            };
+            const admit = f.engine.admitCIFix.bind(f.engine);
+            let captured: Promise<void> | undefined;
+            if (change.endsWith('before return')) {
+              vi.spyOn(f.engine, 'admitCIFix').mockImplementation(async (job) => {
+                const result = await admit(job);
+                if (f.daddy.group(group.id).daddyState === 'needs_input') {
+                  captured = copyState();
+                  await captured;
+                }
+                return result;
+              });
+            }
+            if (outage) {
+              const getPR = native.getPR.bind(native);
+              vi.spyOn(native, 'getPR').mockImplementation(async (ref) => {
+                if (f.daddy.group(group.id).daddyState === 'needs_input')
+                  throw new AppError('provider_unavailable', 'HTTP 503', 503);
+                return getPR(ref);
+              });
+            }
+            if (change.startsWith('question before')) await ask();
             if (change === 'before target') move();
-            else if (change && change !== 'after start' && change !== 'question before')
+            else if (change && change !== 'after start' && !change.startsWith('question before'))
               prepareWorkspace.mockImplementationOnce(async () => {
-                if (change === 'question during') await ask();
+                if (duringQuestion) await ask();
                 else move();
                 return f.dir;
               });
             await f.worker.tick();
+            if (restart) {
+              if (change.endsWith('before return')) {
+                await vi.waitFor(() => expect(captured).toBeDefined());
+                await captured;
+              } else {
+                await vi.waitFor(() =>
+                  expect(f.store.activeJobs(task.id)).toMatchObject([
+                    { kind: 'fix', status: 'queued' },
+                  ]),
+                );
+                await vi.waitFor(() =>
+                  expect(f.store.activeJobs(task.id)[0]?.finishedAt).toBeDefined(),
+                );
+                await copyState();
+              }
+              const restored = daddyFixture(true, 1, restoredDirectory);
+              try {
+                restored.engine.recoverInterruptedJobs();
+                expect(restored.store.activeJobs(task.id)).toMatchObject([
+                  { kind: 'fix', role: 'author', status: 'queued' },
+                ]);
+                expect(f.agentRuntime.run).not.toHaveBeenCalled();
+                vi.spyOn(restored.checkouts, 'prepare').mockResolvedValue(restoredDirectory);
+                vi.spyOn(restored.checkouts, 'commitFix').mockResolvedValue(original.head);
+                restored.daddy.chat(group.id, 'Continue with the original goal');
+                await restored.worker.tick();
+                await vi.waitFor(() => expect(restored.agentRuntime.run).toHaveBeenCalledOnce());
+                const input = restored.agentRuntime.run.mock.calls[0]![0];
+                expect(input.job.role).toBe('author');
+                expect(input.task.revision?.head).toBe(original.head);
+                expect(restored.store.getTask(task.id).review?.id).toBe(handle.id);
+                expect(
+                  restored.store.jobs(task.id).filter((entry) => entry.kind === 'fix'),
+                ).toHaveLength(1);
+              } finally {
+                await restored.close();
+              }
+              return;
+            }
             if (asks) {
               await vi.waitFor(() =>
                 expect(f.store.activeJobs(task.id)).toMatchObject([

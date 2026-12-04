@@ -14,9 +14,12 @@ import { DemoProvider } from '../src/providers/demo.js';
 import type { AgentInput, SessionInput } from '../src/runtime/agent.js';
 import type { AgentResult, Workspace, Task } from '../src/core/types.js';
 import { healthy, catalogue, profiles } from './planning-fixture.js';
-export function daddyFixture(persist = false, maxAgents = 1) {
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-test-')),
-    store = new Store(persist ? join(dir, 'state.sqlite') : ':memory:');
+export function daddyFixture(
+  persist = false,
+  maxAgents = 1,
+  dir = mkdtempSync(join(tmpdir(), 'daddyloop-test-')),
+) {
+  const store = new Store(persist ? join(dir, 'state.sqlite') : ':memory:');
   const engine = new Engine(store, () => new DemoProvider(store), profiles),
     workspaces = new WorkspaceRegistry(store, [dir]);
   const workspace: Workspace = {

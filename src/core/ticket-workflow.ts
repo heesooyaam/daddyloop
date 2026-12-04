@@ -34,12 +34,26 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
     /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)[ \t]*$/gim,
   );
   const literalRanges: { start: number; end: number }[] = [];
-  const visit = (node: Nodes) => {
-    if (['code', 'inlineCode', 'html'].includes(node.type) && node.position)
-      literalRanges.push({ start: node.position.start.offset!, end: node.position.end.offset! });
-    else if ('children' in node) node.children.forEach(visit);
+  const visit = (node: Nodes, offset: number) => {
+    if (
+      ['code', 'inlineCode', 'html', 'link', 'definition', 'image'].includes(node.type) &&
+      node.position
+    ) {
+      const start = offset + node.position.start.offset!;
+      const end = offset + node.position.end.offset!;
+      // CommonMark can absorb following text into the same raw HTML block.
+      // A standalone line break or horizontal rule ends at its own line.
+      const transparent =
+        node.type === 'html' &&
+        /^(?: {0,3}<(?:br|hr)[ \t]*\/?[ \t]*>[ \t]*(?:\r\n|\r|\n))+/i.exec(text.slice(start, end));
+      if (transparent) {
+        const next = start + transparent[0].length;
+        literalRanges.push({ start, end: next });
+        visit(fromMarkdown(text.slice(next, end)), next);
+      } else literalRanges.push({ start, end });
+    } else if ('children' in node) node.children.forEach((child) => visit(child, offset));
   };
-  visit(fromMarkdown(text));
+  visit(fromMarkdown(text), 0);
   const declared = [...candidates].find(
     (match) =>
       !literalRanges.some(

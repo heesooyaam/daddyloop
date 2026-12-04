@@ -626,12 +626,28 @@ export class TelegramWorkspace {
       ),
     };
   }
+  private get selectionVersionKey() {
+    return `telegram.selectionVersion:${this.botIdentity}:${this.pair()?.userId}`;
+  }
+
+  // The caller records the selection together with the receipt for the input.
+  private selectCurrentSession(groupId: string) {
+    const callbackKey = this.update.getStore()?.selectionCallback;
+    if (callbackKey && this.store.setting(callbackKey)) return;
+    this.store.setSetting('telegram.currentDaddy', groupId);
+    this.store.setSetting(
+      this.selectionVersionKey,
+      (this.store.setting<number>(this.selectionVersionKey) ?? 0) + 1,
+    );
+    if (callbackKey) this.store.setSetting(callbackKey, true);
+  }
+
   async show(groupId: string, destination: Destination, onSelection?: () => void) {
     const group = this.authorize(destination, groupId),
       topic = await this.ensureTopic(group);
     if (destination.chatId === this.pair()?.chatId) {
       this.store.transaction(() => {
-        this.store.setSetting('telegram.currentDaddy', group.id);
+        this.selectCurrentSession(group.id);
         this.store.setSetting(this.creationKey(destination), null);
         onSelection?.();
       });
@@ -1530,9 +1546,19 @@ export class TelegramWorkspace {
         invitation?: string;
         groupId: string;
         completed?: boolean;
+        selectionVersion?: number;
       }>(key);
+      const version = this.store.setting<number>(this.selectionVersionKey) ?? 0;
+      const superseded =
+        previous &&
+        privateChat &&
+        previous.requestId === undefined &&
+        (previous.selectionVersion !== undefined
+          ? previous.selectionVersion !== version
+          : this.hasLaterLegacySelection(key));
       if (
         previous?.completed ||
+        superseded ||
         (previous?.requestId !== undefined &&
           (previous.requestId !== activeChoice?.update.update_id ||
             previous.invitation !== activeChoice?.invitation))
@@ -1544,19 +1570,44 @@ export class TelegramWorkspace {
         groupId: this.findSession(target).id,
         requestId: activeChoice?.update.update_id,
         invitation: activeChoice?.invitation,
+        selectionVersion: privateChat && !activeChoice ? version : undefined,
       };
       if (!previous) this.store.setSetting(key, reply);
       if (reply.requestId !== undefined && activeChoice) {
         await this.runSelected(activeChoice.update, reply.groupId, destination);
       } else if (privateChat) {
-        await this.show(reply.groupId, destination, () =>
-          this.store.setSetting(key, { ...reply, completed: true }),
-        );
+        await this.show(reply.groupId, destination, () => {
+          // The selection write increments the version in the same transaction.
+          if (this.store.setting<number>(this.selectionVersionKey) !== version + 1)
+            throw new Error(this.t('This action expired. Open a fresh card.'));
+          this.store.setSetting(key, { ...reply, completed: true });
+        });
       } else {
         await this.callback('dad:open:' + reply.groupId, destination);
         this.store.setSetting(key, { ...reply, completed: true });
       }
     });
+  }
+
+  private hasLaterLegacySelection(key: string) {
+    const boundary = key.lastIndexOf(':') + 1;
+    const prefix = key.slice(0, boundary);
+    // Older versions have no completion bit. A newer reply matching the selected
+    // session is evidence that replaying this older selection would move it back.
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM settings
+      WHERE key GLOB ? AND CAST(substr(key, ?) AS INTEGER) > ?
+      AND json_extract(value,'$.requestId') IS NULL
+      AND json_extract(value,'$.groupId') = ?
+      AND coalesce(json_extract(value,'$.completed'), 1) = 1 LIMIT 1`,
+      )
+      .get(
+        prefix + '*',
+        boundary + 1,
+        Number(key.slice(boundary)),
+        this.store.setting<string>('telegram.currentDaddy') ?? '',
+      );
   }
 
   private async runSelected(
@@ -1624,8 +1675,10 @@ export class TelegramWorkspace {
         await this.showSessionChoices(update, source);
         return;
       }
-      this.store.setSetting(pendingKey, { ...pending, selected: id });
-      if (source.chatId === pair.chatId) this.store.setSetting('telegram.currentDaddy', id);
+      this.store.transaction(() => {
+        this.store.setSetting(pendingKey, { ...pending, selected: id });
+        if (source.chatId === pair.chatId) this.selectCurrentSession(id);
+      });
       const message = update.message!;
       const context = this.update.getStore();
       const selected = {
@@ -1847,7 +1900,7 @@ export class TelegramWorkspace {
     });
     this.store.setSetting(this.creationKey(destination), null);
     if (destination.chatId === this.pair()?.chatId)
-      this.store.setSetting('telegram.currentDaddy', group.id);
+      this.store.transaction(() => this.selectCurrentSession(group.id));
     if (text)
       this.daddy.chat(group.id, text, undefined, undefined, {
         channel: 'telegram',
@@ -2799,7 +2852,7 @@ export class TelegramWorkspace {
     if (action === 'resume') await this.daddy.resume(id, verified?.generation, this.receipt);
     if (action === 'add') {
       if (destination.chatId === this.pair()?.chatId)
-        this.store.setSetting('telegram.currentDaddy', id);
+        this.store.transaction(() => this.selectCurrentSession(id));
       await this.api.send(
         destination,
         this.t(
@@ -2823,6 +2876,7 @@ export class TelegramWorkspace {
     expectedAgent?: { role: 'daddy' | 'worker'; profile: AgentProfile };
     checkRoute?: () => void;
     commandKey?: string;
+    selectionCallback?: string;
   }>();
 
   private receipt = () => {
@@ -2907,6 +2961,23 @@ export class TelegramWorkspace {
           !callback.data?.startsWith('language:')
         )
           return false;
+        const selectionCallback =
+          'telegram.selectionCallback:' +
+          JSON.stringify([
+            this.botIdentity,
+            pair.userId,
+            destination.chatId,
+            destination.threadId,
+            callback.message?.message_id,
+            callback.id,
+          ]);
+        if (privateChat && this.store.setting(selectionCallback)) {
+          await this.api.call('answerCallbackQuery', { callback_query_id: callback.id });
+          return true;
+        }
+        // A pending command's button keeps its existing durable action receipt.
+        if (privateChat && !callback.data?.startsWith('dad:choose:'))
+          this.update.getStore()!.selectionCallback = selectionCallback;
         await this.api.replaceCard(callback, async () => {
           await this.api.call('answerCallbackQuery', { callback_query_id: callback.id });
           const operation = /^dad:private:([A-Za-z0-9_-]{16})$/.exec(callback.data!);

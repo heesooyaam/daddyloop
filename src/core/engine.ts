@@ -595,24 +595,39 @@ export class Engine {
       return true;
     });
   }
-  async admitCIFix(job: Job, observed?: PullRequest): Promise<'admit' | 'cancel' | 'defer'> {
+  async admitCIFix(job: Job): Promise<PullRequest | undefined> {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
       if (task.generation !== job.generation || task.state !== 'fixing' || !task.ciRepairRevision)
-        return 'cancel';
-      const provider = this.provider(prRef(task));
-      const pr = observed ?? (await provider.getPR(prRef(task)));
-      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-      if (
-        group &&
-        (group.generation !== job.groupGeneration ||
+        return;
+      const sessionAllowsStart = () => {
+        const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+        if (!group) return true;
+        if (
+          group.generation !== job.groupGeneration ||
           group.deletion ||
           group.deletedAt ||
           group.daddyState === 'paused' ||
-          group.daddyState === 'archived')
-      )
-        return 'cancel';
-      if (group?.daddyState === 'needs_input') return 'defer';
+          group.daddyState === 'archived'
+        )
+          return false;
+        if (group.daddyState !== 'needs_input') return true;
+        // Record the decision under the task lock before returning to Worker.
+        job.status = 'queued';
+        delete job.startedAt;
+        this.store.saveJob(job);
+        return false;
+      };
+      if (!sessionAllowsStart()) return;
+      const provider = this.provider(prRef(task));
+      let pr: PullRequest;
+      try {
+        pr = await provider.getPR(prRef(task));
+      } catch (error) {
+        if (!sessionAllowsStart()) return;
+        throw error;
+      }
+      if (!sessionAllowsStart()) return;
       if (!sameRevision(task.ciRepairRevision, pr) || !sameOpenTarget(task.pr, pr)) {
         if (task.reviewLimitResume) await this.holdMovedReviewLimit(task, pr, provider);
         else
@@ -621,19 +636,19 @@ export class Engine {
             'needs_input',
             'The PR changed before fixing CI. Check the current revision.',
           );
-        return 'cancel';
+        return;
       }
       if (pr.checks === 'failing' && needsReviewChecks(task, pr)) {
         task.pr = pr;
         this.store.saveTask(task);
-        return 'admit';
+        return pr;
       }
       this.store.transaction(() => {
         delete task.ciRepairRevision;
         task.pr = pr;
         this.parkForCI(task, job);
       });
-      return 'cancel';
+      return;
     });
   }
   private parkForCI(task: Task, job: Job) {

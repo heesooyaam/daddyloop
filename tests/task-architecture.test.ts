@@ -284,7 +284,17 @@ it('uses the architect engine independently in a Telegram queue request', () => 
 });
 
 it.each(
-  ['indented', 'fenced', 'comment', 'inline'].flatMap((format) =>
+  [
+    'indented',
+    'fenced',
+    'comment',
+    'inline',
+    'title',
+    'definition',
+    'br',
+    'hr',
+    'br blank',
+  ].flatMap((format) =>
     [undefined, 'https://github.com/test/repo/issues/42'].map((source) => ({ format, source })),
   ),
 )(
@@ -298,11 +308,17 @@ it.each(
       fenced: '```\n' + other + '\n```',
       comment: '<!--\n' + other + '\n-->',
       inline: 'Example `example starts\n' + other + '\nexample ends`',
+      title: '[Fixture](https://example.org "lead\n' + other + '\ntail")',
+      definition: '[ticket]: https://example.org "lead\n' + other + '\ntail"',
+      br: '<br>',
+      hr: '<hr>',
+      'br blank': '<br>',
     }[format]!;
     const requirements =
       'Render this example verbatim:\n\n' +
       example +
-      '\n\nGitHub issue: https://github.com/test/repo/issues/42';
+      (format === 'br' || format === 'hr' ? '\n' : '\n\n') +
+      'GitHub issue: https://github.com/test/repo/issues/42';
     const http = new ProviderHttp('https://api.github.com', {}, async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === '/user') return Response.json({ id: 7 });
