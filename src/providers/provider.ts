@@ -23,6 +23,7 @@ export interface ReviewProvider {
     ref: PRRef,
     marker: string,
     owner: string,
+    observeMatch?: (handle: ReviewHandle) => void,
   ): Promise<{
     match?: ReviewHandle;
     occupied: boolean;

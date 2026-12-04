@@ -14,6 +14,7 @@ import { ArcadiaProvider } from '../src/providers/arcadia.js';
 import { ArcBridge } from '../src/integrations/arcadia.js';
 import { tag } from '../src/providers/provider.js';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
+import { pollAutoMerge } from '../src/core/auto-merge.js';
 import { AppError, prRef } from '../src/core/types.js';
 import { activityStatus } from '../src/core/task-activity.js';
 
@@ -55,6 +56,7 @@ async function reviewFixture() {
     pageTwo: false,
     readFailure: false,
     directReadFailure: false,
+    failNextReviewPage: false,
     directState: undefined as string | undefined,
     directBody: undefined as string | undefined,
     commentsStatus: 200,
@@ -107,6 +109,17 @@ async function reviewFixture() {
     if (init?.method === 'GET' && pathname.endsWith('/reviews')) {
       if (options.readFailure) return new Response(null, { status: 503 });
       if (options.hidden) return Response.json([]);
+      if (options.failNextReviewPage) {
+        if (endpoint.searchParams.get('page') === '2') return new Response(null, { status: 503 });
+        return Response.json([
+          reviews[0],
+          ...Array.from({ length: 99 }, (_, index) => ({
+            ...reviews[0],
+            id: 1000 + index,
+            body: 'Other review',
+          })),
+        ]);
+      }
       if (options.pageTwo && endpoint.searchParams.get('page') === '1')
         return Response.json(
           Array.from({ length: 100 }, (_, i) => ({
@@ -3077,6 +3090,10 @@ it.each([
   ['findings', 'ready'],
   ['findings', 'wait'],
   ['clean', 'legacy unchanged'],
+  ['clean', 'legacy unchanged after 503'],
+  ['findings', 'legacy unchanged after 503'],
+  ['clean', 'legacy changed after 503'],
+  ['clean', 'legacy contaminated before upgrade'],
   ['clean', 'legacy reverted'],
 ] as const)(
   'continues a published %s review with the same sources after mergeability (%s)',
@@ -3103,7 +3120,9 @@ it.each([
       try {
         await review.worker.tick();
         await vi.waitFor(() =>
-          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+          expect(f.store.getTask(f.task.id).state, f.store.getTask(f.task.id).reason).toBe(
+            'awaiting_publication',
+          ),
         );
       } finally {
         await review.worker.stop();
@@ -3118,22 +3137,74 @@ it.each([
         if (legacy) {
           const saved = f.store.getTask(f.task.id);
           delete saved.sourcePublishedFeedback;
+          delete saved.reviewedDraft;
           f.store.saveTask(saved);
+          if (timing !== 'legacy contaminated before upgrade')
+            f.store.db.prepare("DELETE FROM settings WHERE key GLOB 'review.comments:*'").run();
         }
         f.restart();
         if (timing === 'legacy reverted') f.secondComments[0].body = original;
         f.remote.mergeable = true;
+        if (
+          timing === 'legacy changed after 503' ||
+          timing === 'legacy contaminated before upgrade'
+        )
+          f.secondComments[0].body = 'Updated **condition**';
+        if (timing === 'legacy contaminated before upgrade') {
+          const saved = f.store.getTask(f.task.id);
+          // Simulate the old interrupted poll which overwrote its mutable observation.
+          await f.engine.broker.readReviewObservation(saved, saved.previousPublishedReview!);
+          f.restart();
+        }
+        if (timing.endsWith('503')) {
+          const read = f.github.getReview.bind(f.github);
+          const failure = vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
+            if (args[1].id === '123') throw new AppError('provider_503', 'Comments unavailable');
+            return read(...args);
+          });
+          await expect(f.engine.reconcile(f.task.id)).rejects.toMatchObject({
+            code: 'provider_503',
+          });
+          failure.mockRestore();
+          f.restart();
+        }
         await f.engine.reconcile(f.task.id);
       }
-      expect(f.store.getTask(f.task.id).state).toBe(
-        timing === 'legacy reverted'
+      expect(f.store.getTask(f.task.id).state, f.store.getTask(f.task.id).reason).toBe(
+        [
+          'legacy reverted',
+          'legacy changed after 503',
+          'legacy contaminated before upgrade',
+        ].includes(timing)
           ? 'needs_input'
           : result === 'clean'
             ? 'awaiting_merge'
             : 'fixing',
       );
-      if (result === 'findings')
+      if (result === 'findings') {
         expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'fix' }]);
+        const author = reviewer(f);
+        try {
+          await author.worker.tick();
+          await vi.waitFor(() => expect(author.run).toHaveBeenCalledTimes(1));
+          expect(author.run.mock.calls[0][0].prompt).toContain('Later fix');
+        } finally {
+          await author.worker.stop();
+        }
+      }
+      if (timing === 'legacy changed after 503' || timing === 'legacy reverted') {
+        await f.engine.review(f.task.id, true);
+        const next = reviewer(f);
+        try {
+          await next.worker.tick();
+          await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
+          expect(next.run.mock.calls[0][0].prompt).toContain(
+            timing === 'legacy reverted' ? original : 'Updated **condition**',
+          );
+        } finally {
+          await next.worker.stop();
+        }
+      }
     } finally {
       f.close();
     }
@@ -3157,13 +3228,23 @@ it.each([
   ['waive-checks', 'target'],
   ['approve-plan', 'account'],
   ['approve-plan', 'target'],
+  ['CI passing', 'legacy after poll'],
+  ['waive-checks', 'legacy after poll'],
+  ['approve-plan', 'legacy after poll'],
+  ['CI passing', 'retarget during read'],
+  ['waive-checks', 'retarget during read'],
+  ['approve-plan', 'retarget during read'],
+  ['approve-plan', 'merged with note'],
+  ['approve-plan', 'closed with note'],
+  ['approve-plan', 'merged account'],
+  ['approve-plan', 'merged unchanged'],
 ] as const)(
   'checks original publications after publishing and waiting for %s (%s)',
   async (gate, scope) => {
     const f = await reviewFixture();
     try {
       if (gate === 'approve-plan') await f.usePlanWorkspace();
-      const single = ['single', 'account', 'target'].includes(scope);
+      const single = scope !== 'unchanged' && scope !== 'changed' && scope !== 'current';
       if (single) {
         await f.engine.review(f.task.id);
         f.options.hidden = false;
@@ -3191,30 +3272,107 @@ it.each([
         gate === 'approve-plan' ? 'awaiting_plan_approval' : 'awaiting_checks',
       );
       f.restart();
-      if (['single', 'current', 'changed'].includes(scope))
+      if (
+        [
+          'single',
+          'current',
+          'changed',
+          'legacy after poll',
+          'merged with note',
+          'closed with note',
+        ].includes(scope)
+      )
         (scope === 'current' ? f.thirdComments : f.comments).push({
           id: 789,
           body: 'Late **source note**',
           html_url: f.task.ref.url,
         });
+      if (scope === 'legacy after poll') {
+        const saved = f.store.getTask(f.task.id);
+        delete saved.reviewedDraft;
+        saved.snapshot!.comments.push({
+          id: '789',
+          body: 'Late **source note**',
+          url: f.task.ref.url,
+        });
+        f.store.saveTask(saved);
+        f.restart();
+      }
+      if (scope.startsWith('merged'))
+        Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+      if (scope === 'closed with note') f.remote.state = 'closed';
+      if (scope === 'merged account') f.options.owner = 77;
+      if (scope === 'retarget during read') {
+        const read = f.github.getReview.bind(f.github);
+        vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...args) => {
+          const snapshot = await read(...args);
+          f.remote.targetBranch = 'release';
+          return snapshot;
+        });
+      }
+      const rejected = [
+        'account',
+        'target',
+        'retarget during read',
+        'merged account',
+        'closed with note',
+      ].includes(scope);
       if (scope === 'account') f.options.owner = 77;
       if (scope === 'target') f.remote.targetBranch = 'release';
       if (gate === 'CI passing') {
         f.remote.checks = 'passing';
-        await f.engine.reconcile(f.task.id);
-      } else if (scope === 'account' || scope === 'target')
+        if (rejected)
+          await expect(f.engine.reconcile(f.task.id)).rejects.toMatchObject({
+            code: 'draft_changed',
+          });
+        else await f.engine.reconcile(f.task.id);
+      } else if (rejected)
         await expect(f.engine.action(f.task.id, gate, 'Owner confirmed')).rejects.toMatchObject({
-          code: 'draft_changed',
+          code: scope === 'closed with note' ? 'stale_plan' : 'draft_changed',
         });
       else await f.engine.action(f.task.id, gate, 'Owner confirmed');
       const saved = f.store.getTask(f.task.id);
-      if (scope === 'account' || scope === 'target') {
+      if (rejected) {
         expect(saved.state).not.toBe('complete');
         return;
       }
-      expect(saved.state).toBe(scope === 'unchanged' ? 'complete' : 'needs_input');
+      expect(saved.state).toBe(
+        ['unchanged', 'merged unchanged'].includes(scope) ? 'complete' : 'needs_input',
+      );
       if (scope === 'current' || scope === 'single')
         expect(saved.snapshot?.comments).toMatchObject([{ id: '789' }]);
+      if (scope === 'current') {
+        f.remote.checks = 'passing';
+        await f.engine.review(f.task.id, true);
+        const next = reviewer(f);
+        next.run.mockImplementationOnce(async (input) => {
+          expect(input.prompt).toContain('Late **source note**');
+          const publications = input.task.earlierPublishedFeedback?.length ?? 0;
+          expect(
+            await input.onTool('read_source_review', {
+              publication: publications + 1,
+              commentId: '789',
+            }),
+          ).toMatchObject({ markdown: 'Late **source note**' });
+          return {
+            status: 'completed',
+            checkedHead: f.remote.head,
+            summary: 'Only checked the two earlier findings',
+            verifiedCommentIds: ['456', '700'],
+          };
+        });
+        try {
+          await vi.waitFor(async () => {
+            await next.worker.tick();
+            expect(f.store.getTask(f.task.id)).toMatchObject({
+              state: 'needs_input',
+              reason: expect.stringContaining('not verified all'),
+            });
+          });
+        } finally {
+          await next.worker.stop();
+        }
+      }
       if (scope === 'changed')
         expect(saved.earlierPublishedFeedback?.[0]?.comments).toMatchObject([
           { id: '456' },
@@ -3493,6 +3651,174 @@ it.each(['receipt', 'saved header'] as const)(
   },
 );
 
+it.each(['receipt', 'saved comment'] as const)(
+  'replays the confirmed A B A comment edit after restarting at the %s',
+  async (checkpoint) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const { worker, run } = reviewer(f);
+      const update = vi
+        .spyOn(f.github, 'updateComment')
+        .mockImplementation(async (_ref, _handle, id, body) => {
+          f.comments[0].body = body;
+          return { id, body, url: f.task.ref.url };
+        });
+      let file: string | undefined;
+      let job: Parameters<typeof f.engine.broker.call>[0] | undefined;
+      const event = f.store.event.bind(f.store);
+      vi.spyOn(f.store, 'event').mockImplementation((id, type, data, runId) => {
+        if (
+          checkpoint === 'receipt' &&
+          type === 'operation.completed' &&
+          String((data as { operationId: string }).operationId).includes(':edit_comment:third:')
+        )
+          file = f.capture();
+        return event(id, type, data, runId);
+      });
+      run.mockImplementationOnce(async (input) => {
+        job = input.job;
+        f.comments.push({ id: 456, body: 'Original', html_url: f.task.ref.url });
+        await input.onTool('read_review', {}, 'read');
+        for (const [call, body] of [
+          ['first', 'A'],
+          ['second', 'B'],
+          ['third', 'A'],
+        ])
+          await input.onTool('edit_comment', { id: '456', body }, call);
+        if (checkpoint === 'saved comment') file = f.capture();
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Checked journal' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(file).toBeDefined());
+      } finally {
+        await worker.stop();
+      }
+      f.restart(file);
+      const task = f.store.getTask(f.task.id);
+      await expect(
+        f.engine.broker.call(
+          { ...job!, generation: task.generation },
+          'edit_comment',
+          { id: '456', body: 'A' },
+          'third',
+        ),
+      ).resolves.toMatchObject({ id: '456', body: 'A' });
+      expect(update).toHaveBeenCalledTimes(3);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it('does not let an earlier summary receipt supersede a later owner observation', async () => {
+  const f = await reviewFixture();
+  try {
+    await f.engine.review(f.task.id);
+    f.options.hidden = false;
+    f.due();
+    await f.engine.review(f.task.id);
+    const { worker, run } = reviewer(f);
+    let file: string | undefined;
+    let job: Parameters<typeof f.engine.broker.call>[0] | undefined;
+    run.mockImplementationOnce(async (input) => {
+      job = input.job;
+      await input.onTool('read_review', {}, 'read');
+      await input.onTool('set_summary', { body: 'A' }, 'first');
+      f.reviews[0].body = 'Owner **B**\n\n' + tag(input.task.review!.marker);
+      await input.onTool('read_review', {}, 'owner');
+      file = f.capture();
+      return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Checked owner note' };
+    });
+    try {
+      await worker.tick();
+      await vi.waitFor(() => expect(file).toBeDefined());
+    } finally {
+      await worker.stop();
+    }
+    f.restart(file);
+    const task = f.store.getTask(f.task.id);
+    f.options.directBody = 'A\n\n' + tag(task.review!.marker);
+    for (const [body, key] of [
+      ['A', 'first'],
+      ['C', 'third'],
+    ])
+      await expect(
+        f.engine.broker.call(
+          { ...job!, generation: task.generation },
+          'set_summary',
+          { body },
+          key,
+        ),
+      ).rejects.toMatchObject({ code: 'github_read_unavailable' });
+    expect(f.writeAttempts).toEqual(['POST', 'PUT']);
+    expect(f.reviews[0].body).toContain('Owner **B**');
+  } finally {
+    f.close();
+  }
+});
+
+it.each(['edit_comment', 'remove_comment'] as const)(
+  'checks the seen comment position before %s',
+  async (tool) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const write =
+        tool === 'edit_comment'
+          ? vi
+              .spyOn(f.github, 'updateComment')
+              .mockImplementation(async (_ref, _handle, id, body) => ({
+                id,
+                body,
+                url: f.task.ref.url,
+              }))
+          : vi.spyOn(f.github, 'deleteComment').mockResolvedValue(undefined);
+      const { worker, run } = reviewer(f);
+      let checked = false;
+      run.mockImplementationOnce(async (input) => {
+        f.comments.push({
+          id: 456,
+          body: 'Same Markdown',
+          path: 'app.ts',
+          line: 15,
+          html_url: f.task.ref.url,
+        });
+        await input.onTool('read_review', {}, 'old');
+        Object.assign(f.comments[0], { line: null, original_line: 99 });
+        const args =
+          tool === 'edit_comment'
+            ? { id: '456', body: 'Edit' }
+            : { id: '456', outcome: 'withdrawn', reason: 'Old' };
+        await expect(input.onTool(tool, args, 'stale')).rejects.toMatchObject({
+          code: 'draft_changed',
+        });
+        expect(write).not.toHaveBeenCalled();
+        await input.onTool('read_review', {}, 'fresh');
+        await input.onTool(tool, args, 'new');
+        checked = true;
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Checked location' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(checked).toBe(true));
+        expect(write).toHaveBeenCalledTimes(1);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it.each(['edit_comment', 'remove_comment'] as const)(
   'preserves a comment edit witnessed in a partial response before %s',
   async (tool) => {
@@ -3618,9 +3944,18 @@ it.each(['open', 'merged'] as const)(
   },
 );
 
-it.each([200, 503])(
-  'keeps the edited published summary for the CI author after comments HTTP %s',
-  async (response) => {
+it.each([
+  [200, 'summary', 'CI'],
+  [503, 'summary', 'CI'],
+  [200, 'comment', 'CI'],
+  [200, 'comment', 'review'],
+  [200, 'comment', 'merge'],
+  [503, 'comment', 'CI'],
+  [503, 'comment', 'review'],
+  [503, 'comment', 'merge'],
+] as const)(
+  'keeps the edited published Markdown after comments HTTP %s (%s, %s)',
+  async (response, field, role) => {
     const f = await reviewFixture();
     try {
       await holdEarlyPublication(f);
@@ -3628,9 +3963,19 @@ it.each([200, 503])(
       await f.engine.chat(id, 'reviewer', 'Read the source');
       const first = reviewer(f);
       let checked = false;
+      const previous = { ...f.comments[0] };
+      const sibling = { id: 700, body: 'Other note', html_url: f.task.ref.url };
+      if (field === 'comment') f.comments.push(sibling);
       first.run.mockImplementationOnce(async (input) => {
-        f.reviews[0].body = 'Owner added **condition**\n\n' + tag(input.task.review!.marker);
-        f.options.commentsStatus = response;
+        if (field === 'summary') {
+          f.reviews[0].body = 'Owner added **condition**\n\n' + tag(input.task.review!.marker);
+          f.options.commentsStatus = response;
+        } else {
+          f.comments[0].body = previous.body;
+          await input.onTool('read_review', {}, 'complete');
+          f.comments[0].body = 'Owner added **condition**';
+          if (response === 503) f.comments.pop();
+        }
         const read = input.onTool('read_review', {}, 'observe');
         if (response === 200)
           await expect(read).resolves.toMatchObject({ body: f.reviews[0].body });
@@ -3646,19 +3991,34 @@ it.each([200, 503])(
       }
       f.restart();
       f.options.commentsStatus = 200;
-      f.options.directBody = f.posts[0];
-      f.remote.checks = 'failing';
+      if (field === 'summary') f.options.directBody = f.posts[0];
+      else f.comments.splice(0, f.comments.length, previous, sibling);
+      if (role === 'CI') f.remote.checks = 'failing';
+      if (role === 'merge')
+        Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
       await f.engine.review(id, true);
-      expect(f.store.activeJobs(id)).toHaveLength(0);
+      const pending = f.store.activeJobs(id);
+      if (pending.length)
+        expect(pending).toMatchObject([{ kind: 'verify_merge', notBefore: expect.any(String) }]);
       f.options.directBody = undefined;
-      f.due();
+      if (field === 'comment') f.comments[0].body = 'Owner added **condition**';
+      if (pending.length) f.store.saveJob({ ...pending[0], notBefore: undefined });
+      else f.due();
       const next = reviewer(f);
+      let readSource = false;
+      next.run.mockImplementationOnce(async (input) => {
+        if (field === 'comment')
+          expect(
+            await input.onTool('read_source_review', { publication: 1, commentId: '456' }),
+          ).toMatchObject({ markdown: 'Owner added **condition**' });
+        readSource = true;
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Read the source' };
+      });
       try {
         await next.worker.tick();
         await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
-        expect(next.run.mock.calls[0][0].task.feedback?.body).toContain(
-          'Owner added **condition**',
-        );
+        expect(next.run.mock.calls[0][0].prompt).toContain('Owner added **condition**');
+        await vi.waitFor(() => expect(readSource).toBe(true));
       } finally {
         await next.worker.stop();
       }
@@ -3668,12 +4028,28 @@ it.each([200, 503])(
   },
 );
 
-it.each(['published', 'comment', 'pending', 'failing', 'unchanged'] as const)(
+it.each([
+  'published',
+  'comment',
+  'pending',
+  'failing',
+  'unchanged',
+  'pending during read',
+  'failing during read',
+  'head during read',
+  'target during read',
+] as const)(
   'readmits the current draft and required checks on retry after preparation (%s)',
   async (change) => {
     const f = await reviewFixture();
     try {
-      await prepareTwoPublications(f);
+      if (!change.endsWith('during read')) await prepareTwoPublications(f);
+      else {
+        await f.engine.review(f.task.id);
+        f.options.hidden = false;
+        f.due();
+        await f.engine.review(f.task.id);
+      }
       const first = reviewer(f);
       try {
         await first.worker.tick();
@@ -3683,6 +4059,17 @@ it.each(['published', 'comment', 'pending', 'failing', 'unchanged'] as const)(
       }
       await f.engine.review(f.task.id, true);
       const next = reviewer(f);
+      if (change.endsWith('during read')) {
+        const read = f.github.getReview.bind(f.github);
+        vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...args) => {
+          const snapshot = await read(...args);
+          if (change === 'pending during read') f.remote.checks = 'pending';
+          if (change === 'failing during read') f.remote.checks = 'failing';
+          if (change === 'head during read') f.remote.head = 'e'.repeat(40);
+          if (change === 'target during read') f.remote.targetBranch = 'release';
+          return snapshot;
+        });
+      }
       next.prepare.mockImplementationOnce(async () => {
         if (change === 'published') f.reviews[2].state = 'COMMENTED';
         if (change === 'pending' || change === 'failing') f.remote.checks = change;
@@ -3697,7 +4084,7 @@ it.each(['published', 'comment', 'pending', 'failing', 'unchanged'] as const)(
         else {
           await vi.waitFor(() =>
             expect(f.store.getTask(f.task.id).state).toBe(
-              change === 'pending' || change === 'failing'
+              ['pending', 'failing', 'pending during read', 'failing during read'].includes(change)
                 ? 'awaiting_review_checks'
                 : 'needs_input',
             ),
@@ -3711,6 +4098,54 @@ it.each(['published', 'comment', 'pending', 'failing', 'unchanged'] as const)(
       } finally {
         await next.worker.stop();
       }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['unchanged', 'source note', 'account', 'external merge'] as const)(
+  'checks the approved publication sources on the final auto-merge poll (%s)',
+  async (change) => {
+    const f = await reviewFixture();
+    try {
+      f.enableAutoMerge();
+      f.remote.mergeable = true;
+      if (change === 'external merge') {
+        await f.engine.review(f.task.id);
+        f.options.hidden = false;
+        f.due();
+        await f.engine.review(f.task.id);
+      } else await prepareTwoPublications(f);
+      const review = reviewer(f);
+      review.run.mockResolvedValue({
+        status: 'completed',
+        checkedHead: f.remote.head,
+        summary: 'Verified sources',
+        verifiedCommentIds: ['456', '700'],
+      });
+      try {
+        await review.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      await f.engine.publish(f.task.id);
+      expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+      f.restart();
+      if (change === 'account') f.options.owner = 77;
+      if (change === 'source note' || change === 'external merge')
+        f.comments.push({ id: 789, body: 'Later note', html_url: f.task.ref.url });
+      if (change === 'external merge')
+        Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+      const send = vi.fn(async () => 'f'.repeat(40));
+      vi.spyOn(f.github, 'prepareMerge').mockResolvedValue(send);
+      await pollAutoMerge(f.engine, () => false);
+      expect(send).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
+      if (change === 'unchanged') expect(f.store.getTask(f.task.id).state).toBe('complete');
+      else expect(f.store.getTask(f.task.id).state).not.toBe('complete');
     } finally {
       f.close();
     }
@@ -4082,6 +4517,76 @@ it.each([
   },
 );
 
+it('waits for the published summary found in the review list before launching the CI author', async () => {
+  const f = await reviewFixture();
+  try {
+    await f.engine.review(f.task.id);
+    f.options.hidden = false;
+    f.reviews[0].state = 'COMMENTED';
+    const note = 'Owner **summary**';
+    f.reviews[0].body = note + '\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
+    f.comments.push({ id: 456, body: 'Original finding', html_url: f.task.ref.url });
+    f.options.directBody = f.posts[0];
+    f.due();
+    await f.engine.review(f.task.id);
+    f.restart();
+    f.remote.checks = 'failing';
+    f.due();
+    await f.engine.review(f.task.id, true);
+    expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+    f.options.directBody = undefined;
+    f.due();
+    await f.engine.review(f.task.id, true);
+    await f.engine.review(f.task.id, true);
+    const next = reviewer(f);
+    try {
+      await next.worker.tick();
+      await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
+      expect(next.run.mock.calls[0][0].prompt).toContain(note);
+    } finally {
+      await next.worker.stop();
+    }
+  } finally {
+    f.close();
+  }
+});
+
+it.each(['COMMENTED', 'DISMISSED', 'edited', 'unchanged'] as const)(
+  'preserves a matching review from the first search page across a later failure (%s)',
+  async (state) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.options.failNextReviewPage = true;
+      if (state === 'COMMENTED' || state === 'DISMISSED') f.reviews[0].state = state;
+      if (state === 'edited')
+        f.reviews[0].body =
+          'Owner **condition**\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
+      f.due();
+      await f.engine.review(f.task.id);
+      f.restart();
+      f.options.failNextReviewPage = false;
+      f.reviews[0].state = 'PENDING';
+      f.reviews[0].body = f.posts[0];
+      f.due();
+      await f.engine.review(f.task.id);
+      const next = reviewer(f);
+      try {
+        await next.worker.tick();
+        if (state === 'unchanged')
+          await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
+        else expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await next.worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it('recovers the original paginated draft after restart and starts exactly one reviewer', async () => {
   const f = await reviewFixture();
   try {
@@ -4385,6 +4890,7 @@ it.each([
       f.reviews[0].html_url = f.task.ref.url + '#pullrequestreview-123';
     f.comments.push({ id: 456, body: 'Old comment', html_url: f.task.ref.url });
     task.snapshot = task.feedback = await f.github.getReview(prRef(task), task.review!);
+    task.reviewedDraft = { ...task.snapshot, status: 'draft' };
     const originalId = task.review!.id;
     const originalRevision = task.revision!;
     if (kind === 'conflict') {

@@ -63,7 +63,7 @@ import {
   type Workspace,
   type WorkerRequest,
 } from './types.js';
-import type { ReviewProvider } from '../providers/provider.js';
+import { tag, type ReviewProvider } from '../providers/provider.js';
 import { redact } from './security.js';
 import { inheritedProfiles } from './agents.js';
 
@@ -516,8 +516,17 @@ export class Engine {
       }
       if (changed) this.invalidate(task, pr);
       if (retry && task.review) {
-        const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
-        if (snapshot.status === 'published') task.feedback = snapshot;
+        const handle = task.review;
+        const tracked = this.broker.hasReviewObservation(task, handle);
+        const snapshot = await this.broker.readCurrentReview(task, handle, task.snapshot, provider);
+        if (snapshot.status === 'published') {
+          task.feedback = snapshot;
+          if (tracked && !task.reviewFinished && sameRevision(handle.revision, pr)) {
+            this.store.setSetting('review.archive:' + task.id + ':' + handle.id, snapshot);
+            this.rememberPublishedSource(task, handle);
+            task.sourcePublishedFeedback = snapshot;
+          }
+        }
         if (snapshot.status === 'published' || snapshot.status === 'missing')
           this.invalidate(task, pr);
       }
@@ -567,6 +576,21 @@ export class Engine {
     return true;
   }
 
+  private rememberPublishedSource(task: Task, previousPublishedReview: ReviewHandle) {
+    const earlier = task.previousPublishedReview;
+    if (
+      earlier &&
+      earlier.id !== previousPublishedReview.id &&
+      earlier.revision.head === previousPublishedReview.revision.head
+    ) {
+      task.earlierPublishedReviews = [
+        ...(task.earlierPublishedReviews ?? []).filter((review) => review.id !== earlier.id),
+        earlier,
+      ];
+    }
+    task.previousPublishedReview = previousPublishedReview;
+  }
+
   private prepareGitHubDraft(
     task: Task,
     pr: PullRequest,
@@ -575,20 +599,7 @@ export class Engine {
     previousPublishedReview?: ReviewHandle,
   ) {
     const { branch, targetBranch, cloneUrl, targetCloneUrl } = pr;
-    if (previousPublishedReview) {
-      const earlier = task.previousPublishedReview;
-      if (
-        earlier &&
-        earlier.id !== previousPublishedReview.id &&
-        earlier.revision.head === previousPublishedReview.revision.head
-      ) {
-        task.earlierPublishedReviews = [
-          ...(task.earlierPublishedReviews ?? []).filter((review) => review.id !== earlier.id),
-          earlier,
-        ];
-      }
-      task.previousPublishedReview = previousPublishedReview;
-    }
+    if (previousPublishedReview) this.rememberPublishedSource(task, previousPublishedReview);
     task.draftStart = {
       marker: `daddyloop:${task.id}:${task.generation}:${task.round}`,
       ref: prRef(task),
@@ -2292,17 +2303,87 @@ export class Engine {
     return { pr: latest, snapshots };
   }
 
+  private reviewedPublication(task: Task) {
+    if (task.reviewedDraft) return task.reviewedDraft;
+    const saved = this.store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND type='review.published'
+        AND json_extract(data, '$.reviewId')=? ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, task.review?.id ?? '');
+    const snapshot =
+      saved && (JSON.parse(String(saved.data)) as { snapshot?: ReviewSnapshot }).snapshot;
+    if (snapshot && sameRevision(snapshot.revision, task.revision)) return snapshot;
+    if (task.review && this.broker.matchesPublishedDraft(task.review, task.snapshot))
+      return task.snapshot;
+    if (task.snapshot?.status === 'draft') return task.snapshot;
+  }
+
+  private async recheckReviewPR(task: Task, observed: PullRequest) {
+    const latest = await this.provider(prRef(task)).getPR(prRef(task));
+    if (
+      !sameReviewTarget(observed, latest) ||
+      !sameRevision(observed, latest) ||
+      observed.state !== latest.state ||
+      observed.mergeCommit !== latest.mergeCommit ||
+      latest.draft
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
+    return latest;
+  }
+
   private async confirmOpenReviewSources(task: Task, pr: PullRequest) {
     const handle = task.review;
     const tracked = handle && this.broker.hasReviewObservation(task, handle);
     const stale =
       tracked && (pr.draft || !sameReviewTarget(task.pr, pr) || !sameRevision(task.revision, pr));
     if (stale) throw new AppError('draft_changed', draftInspectionRequired);
+    const source = task.previousPublishedReview;
+    // Seal the legacy baseline before any network observation can replace it.
+    if (
+      !task.sourcePublishedFeedback &&
+      source &&
+      sameRevision(task.revision, pr) &&
+      handle &&
+      task.feedback?.status === 'published' &&
+      task.feedback.body.includes(tag(handle.marker))
+    ) {
+      const observed = this.broker.savedReviewObservation(task, source);
+      const decisions = this.store.decisions(task.id);
+      if (
+        observed?.status === 'published' &&
+        sameRevision(observed.revision, source.revision) &&
+        observed.authorId === source.authorId &&
+        (!this.broker.hasCommentEvidence(task, source) ||
+          (observed.comments.length &&
+            observed.comments.every((comment) =>
+              decisions.some(
+                (decision) =>
+                  decision.outcome === 'verified' &&
+                  decision.head === source.revision.head &&
+                  decision.commentId === comment.id &&
+                  decision.commentDigest === reviewFindingDigest(comment),
+              ),
+            )))
+      ) {
+        task.sourcePublishedFeedback = observed;
+        this.store.saveTask(task);
+      } else {
+        task.reviewFinished = false;
+        this.state(
+          task,
+          'needs_input',
+          'The reviewed source version could not be recovered. Retry with the current findings.',
+        );
+        return false;
+      }
+    }
+    const baseline = task.sourcePublishedFeedback ?? task.feedback;
     const current =
       tracked && task.reviewFinished
         ? await this.broker.readCurrentReview(task, handle, task.snapshot)
         : undefined;
-    const expected = task.reviewedDraft ?? task.snapshot;
+    const expected = this.reviewedPublication(task);
     const sameCurrent =
       !current ||
       (expected &&
@@ -2312,18 +2393,9 @@ export class Engine {
           current.comments.map(reviewFindingDigest).sort(),
           expected.comments.map(reviewFindingDigest).sort(),
         ));
-    const source = task.previousPublishedReview;
-    // Before the source field existed, an already released review occupied
-    // feedback. Capture its predecessor's durable observation before rereading it.
-    const baseline =
-      task.sourcePublishedFeedback ??
-      (source &&
-      task.snapshot?.status === 'published' &&
-      isDeepStrictEqual(task.feedback, task.snapshot)
-        ? this.broker.savedReviewObservation(task, source)
-        : task.feedback);
     const previous = await this.readPreviousPublication(task, pr);
     const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+    if (tracked) await this.recheckReviewPR(task, pr);
     if (
       sameCurrent &&
       (!previous || isDeepStrictEqual(baseline, JSON.parse(JSON.stringify(previous.snapshot)))) &&
@@ -2343,6 +2415,12 @@ export class Engine {
       'The published review changed during verification. Retry with the current findings.',
     );
     return false;
+  }
+
+  async recheckReviewedMerge(task: Task, pr: PullRequest) {
+    if (!task.review || !this.broker.hasReviewObservation(task, task.review)) return pr;
+    if (!(await this.confirmOpenReviewSources(task, pr))) return;
+    return this.recheckReviewPR(task, pr);
   }
 
   async refreshOpenReviewSources(job: Job) {
@@ -2391,8 +2469,9 @@ export class Engine {
         (task.groupId && this.store.getGroup(task.groupId).generation !== job.groupGeneration)
       )
         return false;
-      if (needsReviewChecks(task, earlier.pr)) {
-        this.parkReviewForCI(task, job, earlier.pr);
+      const latest = tracked ? await this.recheckReviewPR(task, earlier.pr) : earlier.pr;
+      if (needsReviewChecks(task, latest)) {
+        this.parkReviewForCI(task, job, latest);
         return false;
       }
       if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
@@ -3202,6 +3281,12 @@ export class Engine {
         task.revision?.head === pr.head &&
         task.pr?.targetBranch === pr.targetBranch
       ) {
+        if (
+          task.review &&
+          this.broker.hasReviewObservation(task, task.review) &&
+          !(await this.confirmOpenReviewSources(task, pr))
+        )
+          return task;
         task.pr = pr;
         this.finishReviewedTask(task, 'Merged on GitHub');
         return task;
@@ -3309,7 +3394,7 @@ export class Engine {
       task.reviewFinished &&
       this.broker.hasReviewObservation(task, task.review)
     )
-      task.reviewedDraft = task.snapshot;
+      task.reviewedDraft = this.reviewedPublication(task);
     task.snapshot = snapshot;
     if (!sameRevision(snapshot.revision, task.revision)) {
       this.state(task, 'needs_input', mismatchedDraftRevision);
@@ -4984,7 +5069,13 @@ export class Engine {
           task.approvedAt = now();
           await this.finish(task);
         } else {
-          if (current.state === 'open' && !(await this.confirmOpenReviewSources(task, current)))
+          const tracked = task.review && this.broker.hasReviewObservation(task, task.review);
+          if (tracked && current.state === 'closed')
+            throw new AppError('stale_plan', 'The reviewed pull request is closed');
+          if (
+            (tracked || current.state === 'open') &&
+            !(await this.confirmOpenReviewSources(task, current))
+          )
             return task;
           task.approvedAt = now();
           task.pr = current;

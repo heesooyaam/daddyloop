@@ -257,27 +257,35 @@ export class GitHubProvider implements ReviewProvider {
       throw new AppError('provider_shape', 'GitHub did not confirm the current account ID', 502);
     return String(user.id);
   }
-  async inspectReviewStart(ref: PRRef, marker: string, owner: string) {
-    const reviews = await this.http.pages<GHReview>(`${path(ref)}/reviews`);
-    const ours = reviews.filter((review) => String(review.user?.id) === owner);
-    const matches = ours.filter((review) => (review.body ?? '').trimEnd().endsWith(tag(marker)));
-    if (matches.length > 1)
-      throw new AppError('draft_changed', 'Multiple GitHub reviews carry the same draft marker.');
-    const review = matches[0];
-    const observedState =
-      !review || review.state === 'PENDING'
-        ? undefined
-        : review.state === 'DISMISSED'
-          ? ('dismissed' as const)
-          : ('published' as const);
-    return {
-      match: review && {
-        ...this.handle(review, marker),
-        ...(observedState && { observedState }),
-        ...(review.state === 'PENDING' && review.body && { observedBody: review.body }),
-      },
-      occupied: ours.some((review) => review.state === 'PENDING'),
-    };
+  async inspectReviewStart(
+    ref: PRRef,
+    marker: string,
+    owner: string,
+    observeMatch?: (handle: ReviewHandle) => void,
+  ) {
+    let match: ReviewHandle | undefined;
+    let occupied = false;
+    await this.http.pages<GHReview>(`${path(ref)}/reviews`, (page) => {
+      for (const review of page) {
+        if (String(review.user?.id) !== owner) continue;
+        occupied ||= review.state === 'PENDING';
+        if (!(review.body ?? '').trimEnd().endsWith(tag(marker))) continue;
+        if (match && match.id !== String(review.id))
+          throw new AppError(
+            'draft_changed',
+            'Multiple GitHub reviews carry the same draft marker.',
+          );
+        const observedState =
+          review.state === 'PENDING'
+            ? undefined
+            : review.state === 'DISMISSED'
+              ? 'dismissed'
+              : 'published';
+        match = { ...this.handle(review, marker), observedState, observedBody: review.body };
+        observeMatch?.(match);
+      }
+    });
+    return { match, occupied };
   }
   async createReview(ref: PRRef, revision: Revision, marker: string) {
     const owner = await this.reviewAccount();
