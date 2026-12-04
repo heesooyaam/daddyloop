@@ -1593,6 +1593,7 @@ export class Engine {
       snapshot?: ReviewSnapshot;
       checkpoint?: (task: Task) => Promise<string>;
       finishingRun?: boolean;
+      replace?: Job;
     } = {},
   ) {
     if (action.preparation === 'retire-draft') {
@@ -1630,6 +1631,10 @@ export class Engine {
             : task.conflictFeedback
           : undefined;
     this.store.transaction(() => {
+      if (options.replace) {
+        this.retireRecoveryJob(options.replace);
+        delete task.feedbackRecheck;
+      }
       if (action.preparation !== 'resume') {
         if (action.preparation === 'preserve-checkpoint') this.recordObsoleteConflict(task, pr);
         this.invalidate(task, pr, !options.finishingRun);
@@ -1640,7 +1645,7 @@ export class Engine {
         if (feedback?.status === 'published' && feedback.revision.head === pr.head)
           task.feedback = feedback;
       }
-      this.queueConflictRepair(task);
+      this.queueConflictRepair(task, options.replace?.input, options.replace);
       if (action.preparation === 'checkpoint')
         this.store.event(task.id, 'author.conflict_checkpoint', {
           head: checkpoint,
@@ -1653,10 +1658,12 @@ export class Engine {
   private queueConflictRepair(
     task: Task,
     instruction = 'Resolve the merge conflicts in the prepared working copy. Preserve the intended behavior of both branches and verify the result.',
+    replace?: Job,
   ) {
     task.fixingMergeConflict = true;
     this.state(task, 'fixing', 'Worker assigned to resolve the GitHub merge conflict');
-    this.store.enqueue(task, 'author', 'fix', instruction);
+    const queued = this.store.enqueue(task, 'author', 'fix', instruction);
+    if (replace) this.store.saveJob({ ...queued, instructions: replace.instructions });
   }
 
   private async handOffIncompleteFix(
@@ -1738,19 +1745,25 @@ export class Engine {
       });
     });
   }
+  private async targetAdvancedForFix(task: Task, pr: PullRequest) {
+    const pinned = task.revision;
+    return (
+      task.ref.provider === 'github' &&
+      !!pinned &&
+      !task.pendingFix &&
+      (!task.pendingAuthorHead || task.pendingAuthorHead === pinned.head) &&
+      pr.draft === false &&
+      pr.head === pinned.head &&
+      pr.base !== pinned.base &&
+      sameOpenTarget(task.pr, pr) &&
+      (await this.provider(prRef(task)).targetAdvanced?.(prRef(task), pinned.base, pr.base)) ===
+        true
+    );
+  }
+
   async fixCanContinueOnAdvancedBase(task: Task, pr: PullRequest, resumeConflict = false) {
     const pinned = task.revision;
-    if (
-      task.ref.provider !== 'github' ||
-      !pinned ||
-      task.pendingFix ||
-      (task.pendingAuthorHead && task.pendingAuthorHead !== pinned.head) ||
-      pr.draft !== false ||
-      pr.head !== pinned.head ||
-      pr.base === pinned.base ||
-      !sameOpenTarget(task.pr, pr)
-    )
-      return false;
+    if (!pinned) return false;
     if (task.fixingMergeConflict) {
       if (!resumeConflict || !autoMergeEnabled(this.store, task) || !task.authorWorktree)
         return false;
@@ -1762,10 +1775,7 @@ export class Engine {
         !sameRevision(task.review?.revision, pinned))
     )
       return false;
-    return (
-      (await this.provider(prRef(task)).targetAdvanced?.(prRef(task), pinned.base, pr.base)) ===
-      true
-    );
+    return this.targetAdvancedForFix(task, pr);
   }
 
   private recordedAgentResult(taskId: string, runId: string): AgentResult | undefined {
@@ -2519,18 +2529,38 @@ export class Engine {
       if (
         task.generation !== job.generation ||
         task.state !== 'fixing' ||
-        task.fixingMergeConflict ||
+        !sameOpenTarget(task.pr, pr) ||
+        task.revision?.head !== pr.head ||
+        pr.draft !== false ||
+        pr.mergeConflict !== true ||
+        !autoMergeEnabled(this.store, task)
+      )
+        return false;
+      const advanced = !sameRevision(task.revision, pr);
+      if (task.fixingMergeConflict) {
+        const feedback = task.conflictFeedback;
+        if (
+          !advanced ||
+          job.timeoutRetry ||
+          !feedback ||
+          this.boundConflictReview(task, feedback)?.complete !== false ||
+          !(await this.targetAdvancedForFix(task, pr))
+        )
+          return false;
+        return this.applyRepair(
+          task,
+          pr,
+          { kind: 'repair', preparation: 'preserve-checkpoint' },
+          { finishingRun: true, replace: job },
+        );
+      }
+      if (
         !task.feedbackRecheck ||
         !task.partialReview ||
         !review ||
         task.partialReview.reviewId !== review.id ||
         task.snapshot?.status !== 'published' ||
-        !sameRevision(task.snapshot.revision, review.revision) ||
-        !sameRevision(task.revision, pr) ||
-        !sameOpenTarget(task.pr, pr) ||
-        pr.draft !== false ||
-        pr.mergeConflict !== true ||
-        !autoMergeEnabled(this.store, task)
+        !sameRevision(task.snapshot.revision, review.revision)
       )
         return false;
       const published = this.store.db
@@ -2542,16 +2572,16 @@ export class Engine {
         .get(task.id, review.id);
       if (
         typeof published?.revision !== 'string' ||
-        !sameRevision(JSON.parse(published.revision), review.revision)
+        !sameRevision(JSON.parse(published.revision), review.revision) ||
+        (advanced && !(await this.fixCanContinueOnAdvancedBase(task, pr)))
       )
         return false;
-      this.store.transaction(() => {
-        delete task.feedbackRecheck;
-        this.retireRecoveryJob(job);
-        task.conflictFeedback = { reviewId: review.id, snapshot: task.snapshot! };
-        this.queueConflictRepair(task, job.input);
-      });
-      return true;
+      return this.applyRepair(
+        task,
+        pr,
+        { kind: 'repair', preparation: 'clean' },
+        { finishingRun: true, replace: job },
+      );
     });
   }
 
@@ -2629,6 +2659,17 @@ export class Engine {
       this.store.transaction(() => {
         task.conflictFeedback = feedback ?? null;
         this.store.saveTask(task);
+        if (!prepared)
+          this.store.event(
+            task.id,
+            'author.conflict_preparing',
+            {
+              revision: task.revision,
+              checkpoint: task.conflictCheckpoint,
+              target: reviewTarget(task),
+            },
+            job.id,
+          );
         if (prepared && feedback)
           this.store.event(task.id, 'author.conflict_feedback', feedback, job.id);
       });

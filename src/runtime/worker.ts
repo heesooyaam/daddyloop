@@ -1,3 +1,4 @@
+import { obsoleteConflictPins } from '../core/review-recovery.js';
 import { isDeepStrictEqual } from 'node:util';
 import { dynamicTools } from '../core/broker.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
@@ -615,6 +616,15 @@ export class Worker {
         return;
       }
       if (
+        job.kind === 'fix' &&
+        ((task.feedbackRecheck && task.partialReview) || task.fixingMergeConflict) &&
+        startingPR &&
+        (await this.engine.promotePublishedPartialFix(job, startingPR))
+      ) {
+        job.status = 'cancelled';
+        return;
+      }
+      if (
         startingPR &&
         !sameRevision(startingPR, task.revision) &&
         !(
@@ -648,16 +658,6 @@ export class Worker {
         (startingPR?.state !== 'merged' || startingPR.mergeCommit !== task.pr?.mergeCommit)
       )
         throw new AppError('merge_unconfirmed', 'The merged revision changed before verification');
-      if (
-        job.kind === 'fix' &&
-        task.feedbackRecheck &&
-        task.partialReview &&
-        startingPR &&
-        (await this.engine.promotePublishedPartialFix(job, startingPR))
-      ) {
-        job.status = 'cancelled';
-        return;
-      }
       const repairingConflict = job.kind === 'fix' && task.fixingMergeConflict === true;
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
       if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
@@ -666,11 +666,18 @@ export class Worker {
       }
       if (repairingConflict) this.engine.requireConflictRepair(task, startingPR);
       const demo = task.ref.provider === 'demo';
+      const oldConflictPins = job.kind === 'fix' ? obsoleteConflictPins(store, task) : [];
       const cwd = demo
         ? this.workspaces.dataDir
         : isTicket(task)
           ? await this.workspaces.prepareTicket(task, job.role, abort.signal)
-          : await this.workspaces.prepare(task, revisingPlan ? 'reviewer' : job.role, abort.signal);
+          : oldConflictPins.length
+            ? await this.workspaces.prepare(task, job.role, abort.signal, oldConflictPins)
+            : await this.workspaces.prepare(
+                task,
+                revisingPlan ? 'reviewer' : job.role,
+                abort.signal,
+              );
       if (task.kind === 'plan' && (job.kind === 'review' || job.kind === 'verify_merge')) {
         if (demo)
           task.planDocuments = [
@@ -719,6 +726,10 @@ export class Worker {
         throw new AppError('run_cancelled', 'Task changed while its workspace was being prepared');
       task.authorWorktree = prepared.authorWorktree;
       task.authorBaseHead = prepared.authorBaseHead;
+      if (job.kind === 'fix') {
+        task.obsoleteConflict = prepared.obsoleteConflict;
+        task.conflictCheckpoint = prepared.conflictCheckpoint;
+      }
       task.reviewerWorktree = prepared.reviewerWorktree;
       task.planDocuments = prepared.planDocuments;
       task.arcWorkspaces = prepared.arcWorkspaces;
@@ -735,6 +746,10 @@ export class Worker {
         return;
       }
 
+      const oldCopies =
+        job.kind === 'fix' && oldConflictPins.length
+          ? await this.workspaces.preservedConflictCopies(task, oldConflictPins, abort.signal)
+          : [];
       let preservedCopy: string | undefined;
       if (repairingConflict) {
         if (!(await this.engine.admitConflictWork(job, startingPR!))) {
@@ -793,25 +808,20 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
-      const obsoleteCopy =
-        job.kind === 'fix' ? this.workspaces.preservedObsoleteConflict?.(task) : undefined;
+      const preservedCopies = [
+        ...new Set([...oldCopies, ...(preservedCopy ? [preservedCopy] : [])]),
+      ];
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
         cwd: agentCwd,
         ...(readOnlyWork && { execution: 'sandbox' as const }),
-        readPaths: demo
-          ? []
-          : [
-              ...(this.workspaces.readPaths?.(task) ?? []),
-              ...(preservedCopy ? [preservedCopy] : []),
-              ...(obsoleteCopy ? [obsoleteCopy] : []),
-            ],
+        readPaths: demo ? [] : [...(this.workspaces.readPaths?.(task) ?? []), ...preservedCopies],
         prompt: buildContext(store, task, job, [
-          obsoleteCopy &&
-            `The previous merge and its uncommitted changes are preserved at ${obsoleteCopy}. Inspect the saved changes and carry forward what still applies to the current revision.`,
-          preservedCopy &&
-            `Earlier uncommitted work is preserved at ${preservedCopy}. Inspect its Git diff and untracked files. Reconcile relevant changes with the current merge in your active checkout, leave unrelated files in the preserved copy, and account for the earlier work in your report.`,
+          ...preservedCopies.map(
+            (path) =>
+              `Earlier work is preserved at ${path}. Inspect the saved changes and carry forward what still applies to the current revision.`,
+          ),
           job.kind === 'review' &&
             task.draftRecheck &&
             `The target branch advanced. Independently recheck each remaining draft finding (${task.draftRecheck.commentIds.join(', ')}). For every finding still valid, call edit_comment with its native ID and the verified text (omit the service marker). Remove obsolete findings with a reason. Call set_summary with your current assessment. Publication waits for these checks.`,

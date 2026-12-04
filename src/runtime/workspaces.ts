@@ -134,23 +134,40 @@ export class Workspaces {
       ? []
       : [join(this.dataDir, 'workspaces', task.id, 'objects.git')];
   }
-  preservedObsoleteConflict(task: Task) {
-    const path = this.obsoleteConflictPath(task);
-    if (!path || !existsSync(path)) return;
-    if (!task.scope) return path;
-    const scoped = join(path, task.scope);
-    if (existsSync(scoped) && realpathSync(scoped).startsWith(realpathSync(path) + '/'))
-      return scoped;
+  async preservedConflictCopies(
+    task: Task,
+    pins: NonNullable<Task['obsoleteConflict']>[],
+    signal?: AbortSignal,
+  ) {
+    const { root, bare } = await this.initialize(task, signal);
+    const paths = new Set<string>();
+    for (const pin of pins) {
+      const obsolete = this.obsoleteConflictPath(task, pin);
+      if (!obsolete) continue;
+      for (const path of [
+        obsolete,
+        join(root, 'author-before-conflict-' + (pin.checkpoint ?? pin.revision.head)),
+      ]) {
+        if (!existsSync(path)) continue;
+        await this.verifyCopy(path, bare, signal);
+        if (!task.scope) paths.add(path);
+        else {
+          const scoped = join(path, task.scope);
+          if (existsSync(scoped) && realpathSync(scoped).startsWith(realpathSync(path) + '/'))
+            paths.add(scoped);
+        }
+      }
+    }
+    return [...paths];
   }
 
-  private obsoleteConflictPath(task: Task) {
-    const obsolete = task.obsoleteConflict;
+  private obsoleteConflictPath(task: Task, obsolete: NonNullable<Task['obsoleteConflict']>) {
     if (
       task.ref.provider !== 'github' ||
-      !obsolete ||
       obsolete.revision.head !== task.revision?.head ||
       obsolete.revision.base === task.revision.base ||
-      !/^[a-f0-9]{40,64}$/.test(obsolete.revision.base)
+      !/^[a-f0-9]{40,64}$/.test(obsolete.revision.base) ||
+      !/^[a-f0-9]{40,64}$/.test(obsolete.checkpoint ?? obsolete.revision.head)
     )
       return;
     return join(
@@ -161,7 +178,33 @@ export class Workspaces {
     );
   }
 
-  async prepare(task: Task, role: Role, signal?: AbortSignal): Promise<string> {
+  private async conflictSignature(cwd: string, signal?: AbortSignal) {
+    const merging = await git(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], cwd, {}, signal).catch(
+      () => undefined,
+    );
+    signal?.throwIfAborted();
+    const signature = await git(
+      merging ? ['rev-parse', 'HEAD'] : ['show', '-s', '--format=%P', 'HEAD'],
+      cwd,
+      {},
+      signal,
+    );
+    return (pin: NonNullable<Task['obsoleteConflict']>) => {
+      const firstParent = pin.checkpoint ?? pin.revision.head;
+      return merging
+        ? merging === pin.revision.base && signature === firstParent
+        : signature === firstParent + ' ' + pin.revision.base;
+    };
+  }
+
+  async prepare(
+    task: Task,
+    role: Role,
+    signal?: AbortSignal,
+    pins: NonNullable<Task['obsoleteConflict']>[] = task.obsoleteConflict
+      ? [task.obsoleteConflict]
+      : [],
+  ): Promise<string> {
     if (task.ref.provider === 'arcadia') return this.arc.prepare(task, role, signal);
     const run = (args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) =>
       git(args, cwd, env, signal);
@@ -203,27 +246,50 @@ export class Workspaces {
             `reviewer-${task.revision.head.slice(0, 12)}-${task.revision.start.slice(0, 8)}`,
           );
     if (existsSync(target)) await this.verifyCopy(target, bare, signal);
-    const obsolete = role === 'author' ? this.obsoleteConflictPath(task) : undefined;
-    if (obsolete && existsSync(target)) {
-      const [merging, head] = await Promise.all([
-        run(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], target).catch(() => undefined),
-        run(['rev-parse', 'HEAD'], target),
-      ]);
-      const saved = task.obsoleteConflict!;
-      if (merging === saved.revision.base && head === (saved.checkpoint ?? saved.revision.head)) {
-        if (existsSync(obsolete))
+    const previous =
+      role === 'author'
+        ? pins.flatMap((pin) => {
+            const path = this.obsoleteConflictPath(task, pin);
+            return path ? [{ pin, path }] : [];
+          })
+        : [];
+    let archived: (typeof previous)[number] | undefined;
+    if (previous.length && existsSync(target)) {
+      const matches = await this.conflictSignature(target, signal);
+      const old = previous.find(({ pin }) => matches(pin));
+      if (old) {
+        await run(
+          [
+            'merge-base',
+            '--is-ancestor',
+            task.revision.head,
+            old.pin.checkpoint ?? old.pin.revision.head,
+          ],
+          bare,
+        );
+        if (existsSync(old.path))
           throw new AppError(
             'workspace_diverged',
             'The previous merge and its working copy need inspection.',
           );
-        await run(['--git-dir', bare, 'worktree', 'move', target, obsolete], root);
+        await run(['--git-dir', bare, 'worktree', 'move', target, old.path], root);
+        archived = old;
       }
     }
-    if (obsolete && existsSync(obsolete)) await this.verifyCopy(obsolete, bare, signal);
+    if (!archived && !existsSync(target)) {
+      const paths = [...new Set(previous.map(({ path }) => path))];
+      for (const path of paths) {
+        if (!existsSync(path)) continue;
+        await this.verifyCopy(path, bare, signal);
+        const matches = await this.conflictSignature(path, signal);
+        archived = previous.find((candidate) => candidate.path === path && matches(candidate.pin));
+        if (archived) break;
+      }
+    }
     if (!existsSync(target)) {
       const checkpoint = role === 'author' && task.fixingMergeConflict && task.conflictCheckpoint;
       const start =
-        (obsolete && existsSync(obsolete) && task.obsoleteConflict?.checkpoint) ||
+        archived?.pin.checkpoint ||
         (checkpoint &&
         /^[a-f0-9]{40,64}$/.test(checkpoint) &&
         existsSync(join(root, 'author-before-conflict-' + checkpoint))
@@ -232,8 +298,24 @@ export class Workspaces {
       if (start !== task.revision.head)
         await run(['merge-base', '--is-ancestor', task.revision.head, start], bare);
       await run(['--git-dir', bare, 'worktree', 'add', '--detach', target, start], root);
+      if (archived && task.fixingMergeConflict) task.conflictCheckpoint = archived.pin.checkpoint;
     } else if (role === 'author') {
       const current = await run(['rev-parse', 'HEAD'], target);
+      if (task.fixingMergeConflict && !task.conflictCheckpoint && current !== task.revision.head) {
+        // A restart between creating the replacement and saving the task can leave the
+        // checkpoint in Git only. Require the preserved merge to identify that checkpoint.
+        const previousCopy = previous.find(
+          ({ pin, path }) => pin.checkpoint === current && existsSync(path),
+        );
+        if (previousCopy) {
+          await this.verifyCopy(previousCopy.path, bare, signal);
+          const matches = await this.conflictSignature(previousCopy.path, signal);
+          if (matches(previousCopy.pin)) {
+            await run(['merge-base', '--is-ancestor', task.revision.head, current], bare);
+            task.conflictCheckpoint = current;
+          }
+        }
+      }
       if (current !== task.revision.head) {
         if (task.authorBaseHead === task.revision.head) {
           try {

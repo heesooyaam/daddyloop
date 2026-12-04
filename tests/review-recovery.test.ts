@@ -544,6 +544,19 @@ it.each([
   'edited partial finding before preparation clearing conflict',
   'edited partial finding before preparation retaining conflict',
   'legacy queued partial recheck after publication',
+  'legacy queued partial recheck with advanced base',
+  'legacy queued partial recheck with unrelated base',
+  'legacy queued partial recheck with externally moved head',
+  'modern queued partial recheck with advanced base',
+  'legacy queued partial recheck with frozen instructions',
+  'modern queued partial recheck with frozen instructions',
+  'edited partial finding with target advance clearing conflict without recorded obsolete merge',
+  'edited partial finding with target advance retaining conflict without recorded obsolete merge',
+  'edited partial finding with target advance clearing conflict after local merge commit',
+  'edited partial finding with target advance retaining conflict after local merge commit',
+  'edited partial finding with target advance retaining conflict before a second advance',
+  'edited partial finding with target advance clearing conflict with premerge edits',
+  'edited partial finding with target advance retaining conflict with premerge edits',
   'legacy third full review without summary marker',
   'third full publication without summary marker',
   'legacy timeout with unrelated reason',
@@ -811,7 +824,11 @@ it.each([
     );
     const targetAdvanceDuringEdit =
       advancesBeforePreparation || variant.startsWith('edited partial finding with target advance');
-    const targetClearsConflict = variant.endsWith('clearing conflict');
+    const secondAdvance = variant.endsWith('before a second advance');
+    const targetClearsConflict = variant.includes('clearing conflict') || secondAdvance;
+    const committedOldMerge = variant.endsWith('after local merge commit');
+    const oldMergeWithoutReceipt = variant.endsWith('without recorded obsolete merge');
+    const premergeEdits = variant.endsWith('with premerge edits');
     const fromCheckpoint = variant.endsWith('from checkpoint');
     let savedCheckpoint: string | undefined;
     const partialEdited =
@@ -829,9 +846,19 @@ it.each([
       variant === 'third review already queued as legacy conflict' ||
       variant === 'legacy third full review without summary marker';
     const editedDuringPreparation = variant === 'accepted conflict plan edited during preparation';
-    const legacyPartialQueued = variant === 'legacy queued partial recheck after publication';
+    const untrustedBase = variant.endsWith('with unrelated base');
+    const replacedHeadBeforeAdmission = variant.endsWith('with externally moved head');
+    const queuedBaseAdvance =
+      variant.endsWith('queued partial recheck with advanced base') ||
+      untrustedBase ||
+      replacedHeadBeforeAdmission;
+    const frozenInstructions = variant.endsWith('queued partial recheck with frozen instructions');
+    const legacyPartialQueued = variant.startsWith('legacy queued partial recheck');
     const partialAfterRecheck =
-      variant === 'feedback recheck publishes partial findings' || legacyPartialQueued;
+      variant === 'feedback recheck publishes partial findings' ||
+      legacyPartialQueued ||
+      queuedBaseAdvance ||
+      frozenInstructions;
     const legacyRecheck = variant === 'legacy recheck with failed CI on a replaced head';
     const failedNewHead =
       variant === 'new head with failed CI after feedback recheck' || legacyRecheck;
@@ -1002,25 +1029,31 @@ it.each([
       const editAndAdvance = async () => {
         edit({ finding: 'Edited partial finding' });
         if (!targetAdvanceDuringEdit) return;
+        const clears = targetClearsConflict && !secondAdvance;
         writeFileSync(
           join(source, 'feature'),
-          targetClearsConflict ? 'feature change\n' : 'different upstream change\n',
+          clears ? 'feature change\n' : 'different upstream change\n',
         );
         await command('commit', '-am', 'advance the target');
         reviewedBase = await command('rev-parse', 'HEAD');
         const mergeTree = command('merge-tree', '--write-tree', 'main', 'feature');
-        if (targetClearsConflict) await mergeTree;
+        if (clears) await mergeTree;
         else await expect(mergeTree).rejects.toThrow();
         update({
           base: reviewedBase,
           start: reviewedBase,
-          mergeConflict: !targetClearsConflict,
-          mergeable: targetClearsConflict,
+          mergeConflict: !clears,
+          mergeable: clears,
         });
       };
       if (partialEditEarly || advancesBeforePreparation) await editAndAdvance();
       else
         vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
+          if (premergeEdits)
+            writeFileSync(
+              join(args[0].authorWorktree!, 'saved-before-merge'),
+              'preserve earlier work\n',
+            );
           const preserved = await prepare(...args);
           if (targetAdvanceDuringEdit) {
             expect(await git(['ls-files', '-u'], args[0].authorWorktree!)).toContain('feature');
@@ -1028,6 +1061,11 @@ it.each([
               join(args[0].authorWorktree!, 'saved-during-merge'),
               'preserve this work\n',
             );
+          }
+          if (committedOldMerge) {
+            writeFileSync(join(args[0].authorWorktree!, 'feature'), 'resolved against old base\n');
+            await f.checkouts.commitFix(args[0], 'Resolved before SQLite receipt');
+            await expect(prepare(...args)).resolves.toBeUndefined();
           }
           await editAndAdvance();
           return preserved;
@@ -1070,6 +1108,43 @@ it.each([
         } finally {
           reopen.close();
         }
+        if (oldMergeWithoutReceipt) {
+          const old = current();
+          delete old.obsoleteConflict;
+          f.store.saveTask(old);
+          f.store.db
+            .prepare("DELETE FROM events WHERE task_id=? AND type='author.conflict_preparing'")
+            .run(task.id);
+        }
+        let authorCalls = 1;
+        if (secondAdvance) {
+          writeFileSync(join(source, 'feature'), 'feature change\n');
+          await command('commit', '-am', 'advance the target a second time');
+          reviewedBase = await command('rev-parse', 'HEAD');
+          await command('merge-tree', '--write-tree', 'main', 'feature');
+          update({
+            base: reviewedBase,
+            start: reviewedBase,
+            mergeConflict: false,
+            mergeable: true,
+          });
+          await runWorkerTurn();
+          await f.engine.reconcile(task.id);
+          f.agentRuntime.run.mockImplementationOnce(publishNextFinding);
+          await runWorkerTurn();
+          expect(current().state).toBe('awaiting_publication');
+          await f.engine.publish(task.id);
+          authorCalls++;
+        }
+        if (savedCheckpoint) {
+          const prepareWorker = f.checkouts.prepare.bind(f.checkouts);
+          vi.spyOn(f.checkouts, 'prepare').mockImplementationOnce(async (task, ...args) => {
+            // Recover after Git created the replacement but before its checkpoint was saved.
+            delete task.conflictCheckpoint;
+            await prepareWorker(structuredClone(task), ...args);
+            return prepareWorker(task, ...args);
+          });
+        }
         const originalHead = pr.head;
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.role).toBe('author');
@@ -1091,6 +1166,17 @@ it.each([
               'preserve this work\n',
             );
           }
+          if (premergeEdits) {
+            const archive = input.readPaths?.find((path) =>
+              existsSync(join(path, 'saved-before-merge')),
+            );
+            expect(archive).toBeTruthy();
+            expect(input.prompt).toContain(archive!);
+            writeFileSync(
+              join(input.cwd, 'saved-before-merge'),
+              readFileSync(join(archive!, 'saved-before-merge')),
+            );
+          }
           writeFileSync(join(input.cwd, 'feature'), 'fixed after independent review\n');
           return {
             status: 'completed',
@@ -1099,6 +1185,14 @@ it.each([
           };
         });
         await runWorkerTurn();
+        expect(f.agentRuntime.run.mock.calls[authorCalls][0].job.role).toBe('author');
+        if (premergeEdits)
+          expect(
+            await git(
+              ['show', current().pendingAuthorHead + ':saved-before-merge'],
+              current().authorWorktree!,
+            ),
+          ).toBe('preserve earlier work');
         expect(current().state, current().reason).toBe('awaiting_push');
         expect(
           await git(
@@ -1520,6 +1614,10 @@ it.each([
       expect(admissions()).toBe(previousAdmissions);
       if (partialAfterRecheck) {
         expect(current().state).toBe('awaiting_publication');
+        if (frozenInstructions)
+          await f.daddy.settings(group.id, {
+            instructions: { daddy: {}, worker: { prompt: 'Initial queued instruction' } },
+          });
         if (legacyPartialQueued) {
           const route = f.engine.prAction.bind(f.engine);
           vi.spyOn(f.engine, 'prAction').mockImplementationOnce((...args) => {
@@ -1549,8 +1647,50 @@ it.each([
           }
         }
 
+        let actualBase = lastBase;
+        if (queuedBaseAdvance) {
+          const previousBase = pr.base;
+          writeFileSync(join(source, 'feature'), 'advance while fix is queued\n');
+          await command('commit', '-am', 'advance after partial publication');
+          actualBase = untrustedBase
+            ? await command('commit-tree', 'HEAD^{tree}', '-m', 'unrelated target history')
+            : await command('rev-parse', 'HEAD');
+          vi.spyOn(f.engine, 'provider').mockImplementation(() =>
+            Object.assign(new DemoProvider(f.store), {
+              targetAdvanced: async (_ref: unknown, from: string, to: string) =>
+                command('merge-base', '--is-ancestor', from, to).then(
+                  () => true,
+                  () => false,
+                ),
+            }),
+          );
+          expect(previousBase).not.toBe(actualBase);
+          update({
+            base: actualBase,
+            start: actualBase,
+            ...(replacedHeadBeforeAdmission && { head: actualBase }),
+          });
+        }
+        if (frozenInstructions) {
+          expect(f.store.activeJobs(task.id)[0].instructions?.prompt).toBe(
+            'Initial queued instruction',
+          );
+          await f.daddy.settings(group.id, {
+            instructions: { daddy: {}, worker: { prompt: 'Instruction for later jobs' } },
+          });
+        }
+        if (untrustedBase || replacedHeadBeforeAdmission) {
+          await runWorkerTurn();
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+          expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
+          return;
+        }
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
-          expect(await git(['rev-parse', 'MERGE_HEAD'], input.cwd)).toBe(lastBase);
+          expect(await git(['rev-parse', 'MERGE_HEAD'], input.cwd)).toBe(actualBase);
+          if (queuedBaseAdvance) {
+            writeFileSync(join(input.cwd, 'feature'), 'fix after promotion\n');
+            return { status: 'completed', summary: 'Saved promoted correction', checkedHead: b };
+          }
           return {
             status: 'incomplete',
             summary: 'Observed the prepared conflict',
@@ -1558,14 +1698,47 @@ it.each([
           };
         });
         await runWorkerTurn();
-        if (legacyPartialQueued && f.agentRuntime.run.mock.calls.length === calls + 1)
+        if (
+          (legacyPartialQueued || queuedBaseAdvance) &&
+          f.agentRuntime.run.mock.calls.length === calls + 1
+        )
+          await runWorkerTurn();
+        if (queuedBaseAdvance && f.agentRuntime.run.mock.calls.length === calls + 1)
           await runWorkerTurn();
         expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2);
         const next = f.agentRuntime.run.mock.calls[calls + 1][0];
         expect(next.job).toMatchObject({ kind: 'fix', role: 'author' });
         expect(next.task.fixingMergeConflict).toBe(true);
         expect(next.prompt).toContain('New partial finding');
-        expect(current().reason).toBe('Observed the prepared conflict');
+        if (frozenInstructions) {
+          expect(taskSession(next).instructions).toContain('Initial queued instruction');
+          expect(taskSession(next).instructions).not.toContain('Instruction for later jobs');
+        }
+        if (queuedBaseAdvance) {
+          expect(current().state, current().reason).toBe('awaiting_push');
+          const saved = current().pendingAuthorHead!;
+          expect(await git(['show', '-s', '--format=%P', saved], current().authorWorktree!)).toBe(
+            b + ' ' + actualBase,
+          );
+          const reopened = new Store(join(f.dir, 'state.sqlite'));
+          try {
+            const engine = new Engine(reopened, () => new DemoProvider(reopened));
+            engine.recoverInterruptedJobs();
+            expect(reopened.activeJobs(task.id)).toHaveLength(0);
+            await engine.submitSavedFix(task.id, async (t, head) => {
+              await f.checkouts.pushSavedFix(t, head);
+              update({ head, mergeConflict: false, mergeable: true });
+            });
+          } finally {
+            reopened.close();
+          }
+          await runWorkerTurn();
+          const reviewer = f.agentRuntime.run.mock.calls[calls + 2][0];
+          expect(reviewer.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+          expect(reviewer.task.revision?.head).toBe(saved);
+        } else {
+          expect(current().reason).toBe('Observed the prepared conflict');
+        }
       }
       return;
     }

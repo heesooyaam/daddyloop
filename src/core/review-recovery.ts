@@ -328,6 +328,58 @@ function historyMoved(
     .get(taskId, after, before, head, target, target);
 }
 
+/** Older assignments recorded their pinned revision and any checkpoint in the task journal. */
+export function obsoleteConflictPins(store: Store, task: Task) {
+  const target = reviewTarget(task);
+  if (!target || task.ref.provider !== 'github' || !task.revision) return [];
+  const pins: NonNullable<Task['obsoleteConflict']>[] = [];
+  if (task.obsoleteConflict) pins.push(task.obsoleteConflict);
+  const rows = store.db
+    .prepare(
+      `SELECT r.id,r.data FROM events r WHERE r.task_id=?
+    AND r.type IN ('author.conflict_preparing','revision.changed')
+    AND json_extract(r.data,'$.revision.head')=?
+    AND json_extract(r.data,'$.revision.base')!=?
+    AND coalesce(json_extract(r.data,'$.target'),?)=?
+    AND (r.type='author.conflict_preparing' OR EXISTS (
+      SELECT 1 FROM events s WHERE s.task_id=r.task_id AND s.id>r.id
+      AND s.type='task.state' AND json_extract(s.data,'$.generation')=json_extract(r.data,'$.generation')
+      AND json_extract(s.data,'$.reason')='Worker assigned to resolve the GitHub merge conflict'))
+    ORDER BY r.id DESC`,
+    )
+    .all(task.id, task.revision.head, task.revision.base, target, target);
+  for (const row of rows) {
+    if (
+      historyMoved(
+        store,
+        task.id,
+        Number(row.id),
+        Number.MAX_SAFE_INTEGER,
+        task.revision.head,
+        target,
+      )
+    )
+      break;
+    const { revision, checkpoint: preparedFrom } = JSON.parse(String(row.data)) as NonNullable<
+      Task['obsoleteConflict']
+    >;
+    const checkpoint = store.db
+      .prepare(
+        `SELECT json_extract(data,'$.head') AS head FROM events
+      WHERE task_id=? AND type='author.conflict_checkpoint' AND id>?
+      AND id<coalesce((SELECT min(id) FROM events WHERE task_id=? AND type='revision.changed' AND id>?),?)
+      AND json_extract(data,'$.revision.head')=? AND json_extract(data,'$.revision.base')=?`,
+      )
+      .get(task.id, row.id, task.id, row.id, Number.MAX_SAFE_INTEGER, revision.head, revision.base);
+    pins.push({
+      revision,
+      checkpoint:
+        preparedFrom ?? (typeof checkpoint?.head === 'string' ? checkpoint.head : undefined),
+    });
+  }
+  return pins;
+}
+
 // A legacy boolean has no pin. Recover the one written with the recheck request.
 export function restoreFeedbackRecheck(store: Store, task: Task) {
   if (task.feedbackRecheck !== true) return;
