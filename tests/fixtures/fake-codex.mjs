@@ -324,7 +324,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       (!compacted || mode === 'compact-overflows-again')
     ) {
       send({ id: m.id, result: { turn: { id: turnId } } });
-      if (overflowOrder.startsWith('late-marker-')) {
+      if (overflowOrder.startsWith('fresh-marker-')) {
+        if (overflowOrder.endsWith('-early')) fullWindow(turnId);
+        windowUsage(turnId, 1);
+        windowUsage(turnId, 2);
+        if (overflowOrder.endsWith('-late')) fullWindow(turnId);
+      } else if (overflowOrder.startsWith('late-marker-')) {
         usage(turnId, 1);
         if (overflowOrder.endsWith('-early')) fullWindow(turnId);
         windowUsage(turnId, 2);
@@ -460,8 +465,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
         if (oldWindowTail) {
-          usage(id, 8);
-          if (mode.endsWith(':late')) fullWindow(id);
+          if (mode.includes(':gap:')) {
+            usage(id, 12);
+            if (mode.endsWith(':late')) fullWindow(id);
+            usage(id, 8);
+          } else {
+            usage(id, 8);
+            if (mode.endsWith(':late')) fullWindow(id);
+          }
           usage(id, 7);
           if (mode.endsWith(':early')) fullWindow(id);
           for (const n of [1, 2, 3]) windowUsage(id, n);
@@ -474,17 +485,28 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           if (mode.endsWith(':extra')) windowUsage(id, 3);
           if (mode.endsWith(':repeat')) windowUsage(id, 2);
         } else if (directAfterMarker) {
-          if (mode.endsWith(':prefix')) usage(id, 7);
+          if (!mode.endsWith(':pair')) usage(id, 7);
           fullWindow(id);
           usage(id, 10);
+          if (mode.endsWith(':interleaved')) windowUsage(id, 1);
           usage(id, 12);
+          if (mode.endsWith(':new-last')) windowUsage(id, 1);
+        } else if (knownZero && mode.includes(':positive:')) {
+          usage(id, 3);
+          fullWindow(id);
+          if (mode.endsWith(':replay')) {
+            usage(id, 1);
+            usage(id, 2, 0);
+          }
+          if (mode.endsWith(':growth')) usage(id, 4);
         } else if (knownZero) {
-          const order = mode.endsWith(':echo')
+          const order = mode.includes(':echo')
             ? [0, 0]
             : mode.endsWith(':reverse')
               ? [0, 1]
               : [1, 0];
           for (const last of order) usage(id, 2, last);
+          if (mode.endsWith(':marker')) fullWindow(id);
         } else if (lateWindow) {
           windowUsage(id, 2);
           if (mode.endsWith(':middle')) fullWindow(id);

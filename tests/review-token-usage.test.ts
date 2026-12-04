@@ -312,6 +312,8 @@ it.each([
 });
 
 it.each([
+  ['fresh-marker-early', 1],
+  ['fresh-marker-late', 1],
   ['late-marker-early', 1],
   ['late-marker-late', 1],
   ['evidence-gap-middle', 1],
@@ -323,7 +325,10 @@ it.each([
 ] as const)('keeps overflow evidence in the original work row (%s)', async (mode, calls) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-overflow-usage-'));
   const path = join(dir, 'daddyloop.sqlite');
-  const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
+  const f = await fixture(
+    mode.startsWith('fresh-') ? {} : { reviewerThreadId: 'codex:thread-fixture' },
+    new Store(path),
+  );
   const agent = registry(f.store, runtime('compact-usage-overflow:' + mode));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
@@ -381,7 +386,9 @@ it.each([
     `compact-usage-window-handoff:boundary-reclassify:${order}`,
     `compact-usage-window-handoff:window-gap:${order}`,
   ]),
-  ...['pair', 'prefix'].map((order) => `compact-usage-window-handoff:direct-after-marker:${order}`),
+  ...['pair', 'prefix', 'new-last', 'interleaved'].map(
+    (order) => `compact-usage-window-handoff:direct-after-marker:${order}`,
+  ),
   ...['pair', 'extra', 'repeat'].map(
     (order) => `compact-usage-window-handoff:split-window:${order}`,
   ),
@@ -491,8 +498,11 @@ function windowEvidenceMeasurement(mode: string) {
   if (mode.includes(':direct-after-marker:')) return measurement(2);
   if (mode.includes(':boundary-reclassify:')) return measurement(2);
   if (mode.includes(':window-gap:')) return measurement(mode.endsWith(':middle') ? 1 : 3);
-  if (mode.startsWith('known-zero:'))
-    return mode.endsWith(':echo') ? unknown : measurement(0, 'complete');
+  if (mode.includes(':positive:')) return measurement(mode.endsWith(':growth') ? 2 : 1);
+  if (mode.startsWith('known-zero:')) {
+    if (mode.includes(':echo')) return unknown;
+    return measurement(0, mode.endsWith(':marker') ? 'partial' : 'complete');
+  }
 }
 
 function zeroWindowMeasurement(mode: string) {
@@ -544,6 +554,10 @@ it.each([
     ['forward', 'reverse'].map((order) => `known-zero:${last}:${order}`),
   ),
   'known-zero:zero:echo',
+  'known-zero:zero:echo:marker',
+  'known-zero:zero:forward:marker',
+  ...['control', 'replay', 'growth'].map((order) => `known-zero:positive:${order}`),
+  ...['early', 'late'].map((order) => `crash-before:old-window-tail:gap:${order}`),
   ...['early', 'late'].map((order) => `crash-before:old-window-tail:${order}`),
   ...['pair', 'extra'].map((order) => `crash-before:split-window:${order}`),
   ...['pair', 'maximum'].map((order) => `crash-before:direct-shared:${order}`),

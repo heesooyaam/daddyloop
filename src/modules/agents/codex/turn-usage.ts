@@ -210,8 +210,12 @@ function pointsBeforeReset(
       connect(to, from);
     }
   }
-  const pending = [...evidence.points.keys()].filter((key) => !after.has(key));
-  const before = new Set(pending);
+  const before = new Set([...evidence.points.keys()].filter((key) => !after.has(key)));
+  // Totals in the new series start at the marker and cannot fall below it.
+  for (const [key, sample] of observed) {
+    if (sample.total.totalTokens < evidence.marker.totalTokens) before.add(key);
+  }
+  const pending = [...before];
   for (const key of pending) {
     for (const neighbor of neighbors.get(key) ?? []) {
       if (before.has(neighbor)) continue;
@@ -419,19 +423,17 @@ export function trackUsage(
     const laterPoints = new Map<string, Counts>();
     let end: UsageSnapshot | undefined;
     let unresolved = false;
+    const start = evidence.start;
+    const atOrAfterStart = (point: Counts) => !start || !countsRegressed(point, start);
     const beforeWindow = evidence.forward.filter(
       ({ start, end }) => !later.has(countsKey(start)) && !later.has(countsKey(end)),
     );
     let previous: Counts | undefined;
     for (const point of evidence.afterMarker.values()) {
-      // Below the reset origin, two increasing observations can still measure
-      // growth even if an intermediate notification is missing.
-      if (
-        previous &&
-        point.totalTokens < evidence.marker.totalTokens &&
-        previous.totalTokens < point.totalTokens &&
-        !countsRegressed(point, previous)
-      )
+      // Delayed old-series snapshots below the marker can measure growth
+      // even when new-series snapshots arrive between them.
+      if (point.totalTokens >= evidence.marker.totalTokens || !atOrAfterStart(point)) continue;
+      if (previous && !countsRegressed(point, previous))
         beforeWindow.push({ start: previous, end: point });
       previous = point;
     }
@@ -441,10 +443,13 @@ export function trackUsage(
         if (!end || !countsRegressed(sample.total, end.total)) end = sample;
         continue;
       }
-      earlierPoints.set(key, sample.total);
       unresolved ||= !before.has(key);
-      if (before.has(key) && evidence.start && !countsRegressed(sample.total, evidence.start))
-        beforeWindow.push({ start: evidence.start, end: sample.total });
+      if (!atOrAfterStart(sample.total)) continue;
+      earlierPoints.set(key, sample.total);
+      // A boundary reached by the predecessor alone says nothing about a
+      // zero-token call. Only actual work evidence can report a zero.
+      if (start && before.has(key) && !sameCounts(sample.total, start))
+        beforeWindow.push({ start, end: sample.total });
     }
     const terminal = end;
     evidence.end =
@@ -479,7 +484,12 @@ export function trackUsage(
       );
     }
     if (earlierGrowth) return record(earlierGrowth.counts);
-    if ([...zeroWorkPoints.keys()].some((key) => nonzeroWorkPoints.has(key))) return record(zero);
+    if (
+      [...zeroWorkPoints.keys()].some(
+        (key) => nonzeroWorkPoints.has(key) && (earlierPoints.has(key) || laterPoints.has(key)),
+      )
+    )
+      return record(zero);
     if (snapshot && !sameCounts(snapshot, zero)) {
       snapshot = undefined;
       return { threadId, turnId, coverage: 'unknown' };
@@ -504,13 +514,16 @@ export function trackUsage(
       if (inheritedReset && sameCounts(total, inheritedReset)) return;
       const linked = linkedUsage(increments, total);
       const after = reachableUsage(increments, [countsKey(total)]);
+      const start = coveredFromStart ? baseline : undefined;
+      // A late marker can confirm that the original starting total was in a
+      // different series, even if every observed work point is already linked.
       if (
+        (start && !sameCounts(start, total) && !after.has(countsKey(start))) ||
         !linked ||
         !latest ||
         !sameCounts(linked.total, latest.total) ||
         [...workSamples.keys()].some((key) => !after.has(key))
       ) {
-        const start = coveredFromStart ? baseline : undefined;
         const points = new Map(start ? coveredPoints : workPoints);
         if (start) points.set(countsKey(start), start);
         beforeReset = points.size
