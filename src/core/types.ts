@@ -243,6 +243,7 @@ export interface Task {
     role: Role;
     generation: number;
     reviewDispute?: 'daddy' | 'owner';
+    pausedQuestion?: string;
   };
   resourcePause?: { generation: number; at: string };
   id: string;

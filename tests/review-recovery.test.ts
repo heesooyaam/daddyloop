@@ -577,19 +577,44 @@ it.each([
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft with changed visible text',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft with changed visible text',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission foreign same SHA confirming earlier ID with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission ambiguous identity stale publication with send events with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission ambiguous identity stale publication without send events with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission refused before adding A confirming earlier ID with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission refused after adding A confirming earlier ID with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission with refused unrelated draft confirming earlier ID with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission foreign different SHA confirming earlier ID with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event foreign same SHA with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event foreign different SHA with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event missing publish row with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event missing publish row and events with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot missing B row and native B disappears with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing both removal events without snapshot missing B row and native B disappears with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot missing B row and native B disappears changed summary with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID unrelated review 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID after admission unrelated review 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID conflicting cached URL confirming earlier ID with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with proven current snapshot and unrelated original summary confirming earlier ID with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with proven current snapshot and unrelated changed summary confirming earlier ID with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct native URL unrelated review 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL after admission unrelated review 503',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing both removal events with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing both removal events deferred with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing both removal events rejected with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question coordinator retry without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question legacy restart without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question task pause without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question session pause without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice ordinary resume with intervening question legacy restart without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice ordinary resume with intervening question task pause without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice ordinary resume with intervening question session pause without verification',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft with two changed visible texts',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft with ambiguous edition with two changed visible texts',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft with two changed visible texts',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft with ambiguous edition with two changed visible texts',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker at size 18 lost publish event at first admission with one visible findings',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker at size 18 lost publish event at first admission missing one add with edit with one visible findings',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker at size 18 lost publish event at first admission missing two add with edits with one visible findings',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker at size 18 lost publish event at first admission with two visible findings',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503 repeated backwards time lost publish event retry event missing',
@@ -992,7 +1017,11 @@ it.each([
         withdrawnDrafts.set(current().review!.id, draft);
         await f.engine.broker.call(job, 'remove_comment', {
           id: draft.id,
-          outcome: 'withdrawn',
+          outcome: variant.includes('events deferred')
+            ? 'deferred'
+            : variant.includes('events rejected')
+              ? 'rejected'
+              : 'withdrawn',
           reason: 'Draft only',
         });
       }
@@ -1276,7 +1305,10 @@ it.each([
     const hasConfirmedDraftReplacement =
       variant.endsWith('and original summary') || variant.endsWith('with stored snapshot');
     const uniqueMarkerless = variant.includes('unique markerless');
-    const fullMarkerless = variant.endsWith('markerless full review') || directHandle;
+    const fullMarkerless =
+      variant.endsWith('markerless full review') ||
+      variant.includes('proven current snapshot') ||
+      directHandle;
     const ambiguousIdentity =
       (variant.includes('ambiguous identity') && !variant.endsWith('saved marker')) ||
       wrongHandleAfterCI ||
@@ -1286,6 +1318,7 @@ it.each([
     const staleDraftDuringCI = variant.endsWith('stale draft during CI');
     const freshTextAfterCI = variant.endsWith('fresh text after CI');
     const staleTextDuringCI = variant.endsWith('stale text during CI') || freshTextAfterCI;
+    const secondChangedVisible = variant.includes('ambiguous edition with two changed') ? 1 : 51;
     const publicationSize = Number(variant.match(/at size (\d+)/)?.[1] ?? 0);
     const mismatchedFingerprint = variant.endsWith('mismatched fingerprint');
     const discardedDraft = variant.includes('with removed draft');
@@ -2657,12 +2690,51 @@ it.each([
           await f.engine.broker.call(input.job, 'set_summary', {
             body: 'Independent check incomplete',
           });
+          const refuseSend = async () => {
+            const refusedProvider = vi
+              .spyOn(DemoProvider.prototype, 'publish')
+              .mockRejectedValueOnce(
+                new GitHubRetryError(
+                  'github_write_unavailable',
+                  'Definitive provider refusal',
+                  Date.now(),
+                  true,
+                  429,
+                ),
+              );
+            try {
+              await expect(f.engine.broker.publish(current())).rejects.toMatchObject({
+                refusedWrite: true,
+              });
+            } finally {
+              refusedProvider.mockRestore();
+            }
+          };
+          if (variant.includes('refused before adding A')) await refuseSend();
           const finding = await f.engine.broker.call(input.job, 'add_comment', {
             key: fullMarkerless ? 'markerless-full' : 'criterion',
             body: 'New partial finding',
             path: 'feature',
             line: 1,
           });
+          if (variant.includes('refused after adding A')) await refuseSend();
+          if (variant.includes('with refused unrelated draft')) {
+            const existing = current();
+            const marker = `daddyloop:${task.id}:${existing.generation}:9999`;
+            const alternate = await f.engine.broker.outbox.perform(
+              task.id,
+              marker,
+              existing.revision!,
+              () => provider.createReview(ref, existing.revision!, marker),
+              async () => ({ found: false }),
+            );
+            f.store.saveTask({ ...existing, review: alternate });
+            try {
+              await refuseSend();
+            } finally {
+              f.store.saveTask(existing);
+            }
+          }
           if (oldPublication) {
             const handle = current().review!;
             if (missingPublicationCompletion) {
@@ -2734,6 +2806,13 @@ it.each([
                   body: 'New partial finding ' + i,
                 })) as { id: string },
               );
+            if (variant.includes('add with edit')) {
+              for (const index of [2, 3])
+                await f.engine.broker.call(input.job, 'edit_comment', {
+                  id: findings[index].id,
+                  body: 'New partial finding ' + index + ' edited',
+                });
+            }
             if (publicationSize === 11) {
               for (const [i, comment] of findings.entries())
                 await f.engine.broker.call(input.job, 'edit_comment', {
@@ -2994,6 +3073,7 @@ it.each([
           if (!targetBranchChanged)
             expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
           let earlierFindingId: string | undefined;
+          let staleReviewId: string | undefined;
           const reviewId = current().conflictFeedback?.reviewId ?? current().review?.id;
           const originalPublication = f.store.setting<NonNullable<typeof input.task.feedback>>(
             'demo-review:' + reviewId,
@@ -3046,7 +3126,7 @@ it.each([
               )!.body = 'Updated visible text';
             if (variant.endsWith('with two changed visible texts'))
               snapshot.comments.find(
-                ({ id }) => id === originalPublication!.comments[51].id,
+                ({ id }) => id === originalPublication!.comments[secondChangedVisible].id,
               )!.body = 'Updated second visible text';
             if (variant.endsWith('visible findings'))
               snapshot.comments = snapshot.comments.slice(
@@ -3109,6 +3189,44 @@ it.each([
                 );
                 insert.run(-1, task.id, 'ticket.pr_connected', '{}', '1970-01-01');
               }
+              if (variant.endsWith('with two changed visible texts')) {
+                const native = reopen.setting<NonNullable<typeof old.feedback>>(
+                  'demo-review:' + reviewId,
+                )!;
+                old.feedback!.comments = [...native.comments];
+                // Some unchanged IDs are known only from the native review. This
+                // keeps the test on the path that must combine both sources.
+                const ids = originalPublication!.comments.slice(60, 63).map(({ id }) => id);
+                expect(
+                  reopen.db
+                    .prepare(
+                      "DELETE FROM operations WHERE task_id=? AND id GLOB '*:comment:*' AND json_extract(result,'$.id') IN (?, ?, ?)",
+                    )
+                    .run(task.id, ...ids).changes,
+                ).toBe(3);
+              }
+              if (variant.endsWith('visible findings')) {
+                const expected = variant.endsWith('one visible findings') ? 1 : 2;
+                const visible = reopen.setting<NonNullable<typeof old.feedback>>(
+                  'demo-review:' + reviewId,
+                )!.comments;
+                expect(visible).toHaveLength(expected);
+                old.feedback!.comments = [...visible];
+                expect(old.feedback!.comments).toHaveLength(expected);
+                if (variant.includes('add with edit')) {
+                  const indexes = variant.includes('missing two add') ? [2, 3] : [2];
+                  for (const index of indexes) {
+                    const id = originalPublication!.comments[index].id;
+                    expect(
+                      reopen.db
+                        .prepare(
+                          "DELETE FROM operations WHERE task_id=? AND id GLOB '*:comment:*' AND json_extract(result,'$.id')=?",
+                        )
+                        .run(task.id, id).changes,
+                    ).toBe(1);
+                  }
+                }
+              }
               if (directIdentity) {
                 if (legacyPartialQueued && directHandle) {
                   old.feedbackRecheck = true;
@@ -3124,6 +3242,11 @@ it.each([
                   const snapshot = (event.data as { snapshot?: typeof old.feedback }).snapshot;
                   return (
                     event.type === 'review.published' &&
+                    (!(
+                      variant.includes('conflicting cached URL') ||
+                      variant.includes('proven current snapshot')
+                    ) ||
+                      (event.data as { reviewId: string }).reviewId !== reviewId) &&
                     snapshot?.revision.base === old.feedback?.revision.base &&
                     snapshot?.revision.head === old.feedback?.revision.head &&
                     !!snapshot?.comments.length
@@ -3189,6 +3312,16 @@ it.each([
                     revision: originalPublication!.revision,
                     marker: originalMarker!,
                   };
+                if (variant.includes('conflicting cached URL')) {
+                  const wrongId = '10005';
+                  old.feedback!.body = originalPublication!.body;
+                  old.feedback!.comments = originalPublication!.comments.slice(-1);
+                  old.feedback!.url = ref.url + '#pullrequestreview-' + wrongId;
+                  reopen.db
+                    .prepare("UPDATE events SET data=json_set(data,'$.reviewId',?) WHERE id=?")
+                    .run(wrongId, earlier.id);
+                  reopen.setSetting('demo-review:' + wrongId, earlierSnapshot);
+                }
                 if (directUrl) {
                   old.feedback!.url = ref.url + '#pullrequestreview-10006';
                   if (variant.endsWith('and copied marker'))
@@ -3207,6 +3340,66 @@ it.each([
                     "DELETE FROM events WHERE task_id=? AND type='review.recheck_source' AND json_extract(data,'$.generation')=?",
                   )
                   .run(task.id, old.generation);
+              }
+              if (variant.includes('stale publication')) {
+                const earlier = reopen.events(task.id).findLast((event) => {
+                  const recorded = (event.data as { snapshot?: typeof old.feedback }).snapshot;
+                  return (
+                    event.type === 'review.published' &&
+                    recorded?.revision.base === originalPublication!.revision.base &&
+                    recorded?.revision.head === originalPublication!.revision.head &&
+                    !!recorded?.comments.length
+                  );
+                })!;
+                staleReviewId = (earlier.data as { reviewId: string }).reviewId;
+                const previous = (earlier.data as { snapshot: NonNullable<typeof old.feedback> })
+                  .snapshot;
+                const currentMarker = originalPublication!.body.match(
+                  /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
+                )![1];
+                const oldMarker = previous.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)![1];
+                const moved = reopen.db
+                  .prepare(
+                    "UPDATE events SET type='revision.changed',data=? WHERE task_id=? AND id>? AND type='operation.started' AND json_extract(data,'$.operationId')=?",
+                  )
+                  .run(
+                    JSON.stringify({
+                      revision: { ...originalPublication!.revision, head: 'intervening-head' },
+                    }),
+                    task.id,
+                    earlier.id,
+                    currentMarker,
+                  );
+                expect(moved.changes).toBe(1);
+                if (variant.includes('without send events'))
+                  expect(
+                    reopen.db
+                      .prepare(
+                        "DELETE FROM events WHERE task_id=? AND json_extract(data,'$.operationId')=?",
+                      )
+                      .run(task.id, oldMarker + ':publish').changes,
+                  ).toBeGreaterThan(0);
+                // Keep the old native publication fully reproducible except for its position.
+                expect(
+                  reopen.db
+                    .prepare('SELECT status FROM operations WHERE task_id=? AND id=?')
+                    .get(task.id, oldMarker + ':publish'),
+                ).toMatchObject({ status: 'done' });
+                reopen.setSetting(
+                  'demo-review:' + (earlier.data as { reviewId: string }).reviewId,
+                  previous,
+                );
+                reopen.setSetting(
+                  'review.publish-content:' +
+                    oldMarker +
+                    ':publish:' +
+                    previous.revision.head +
+                    ':' +
+                    previous.revision.base,
+                  draftFingerprint(previous),
+                );
+                old.feedback!.body = previous.body;
+                old.feedback!.comments = [];
               }
               if (variant.includes('missing B operation events')) {
                 const b = originalPublication!.comments.at(-1)!;
@@ -3480,7 +3673,10 @@ it.each([
               ...originalPublication!,
               comments: [],
             });
-          if (variant.endsWith('unrelated review 503')) {
+          if (
+            variant.endsWith('unrelated review 503') ||
+            variant.includes('proven current snapshot')
+          ) {
             const wrong = f.store
               .events(task.id)
               .findLast(
@@ -3514,22 +3710,55 @@ it.each([
                 data.snapshot.revision.base,
               draftFingerprint(data.snapshot),
             );
-            const native = DemoProvider.prototype.getReview;
-            const unavailable = vi
-              .spyOn(DemoProvider.prototype, 'getReview')
-              .mockImplementation(async function (this: DemoProvider, ...args) {
-                if (args[1].id === data.reviewId)
-                  throw new GitHubRetryError(
-                    'github_read_unavailable',
-                    'Unrelated review unavailable',
-                    Date.now() - 1,
-                    false,
-                    503,
-                  );
-                return native.call(this, ...args);
+            if (variant.includes('unrelated changed summary')) {
+              f.store.setSetting('demo-review:' + data.reviewId, {
+                ...data.snapshot,
+                body: 'Externally edited unrelated summary',
               });
-            restoreReviewRead = () => unavailable.mockRestore();
+            }
+            if (variant.endsWith('unrelated review 503')) {
+              const native = DemoProvider.prototype.getReview;
+              const unavailable = vi
+                .spyOn(DemoProvider.prototype, 'getReview')
+                .mockImplementation(async function (this: DemoProvider, ...args) {
+                  if (args[1].id === data.reviewId)
+                    throw new GitHubRetryError(
+                      'github_read_unavailable',
+                      'Unrelated review unavailable',
+                      Date.now() - 1,
+                      false,
+                      503,
+                    );
+                  return native.call(this, ...args);
+                });
+              restoreReviewRead = () => unavailable.mockRestore();
+              if (variant.includes('after admission unrelated review')) {
+                await f.engine.review(task.id);
+                const admitted = f.store.claim((job) => job.taskId === task.id)!;
+                await f.engine.refreshFeedbackForReview(
+                  admitted,
+                  await f.engine.provider(ref).getPR(ref),
+                );
+                expect(
+                  f.store
+                    .events(task.id)
+                    .findLast((event) => event.type === 'review.feedback_admitted')?.data,
+                ).toMatchObject({
+                  publicationEvidence: true,
+                });
+                const opened = new Store(join(f.dir, 'state.sqlite'));
+                try {
+                  new Engine(opened, () => new DemoProvider(opened)).recoverInterruptedJobs();
+                } finally {
+                  opened.close();
+                }
+                await f.engine.review(task.id, true);
+              }
+            }
           }
+          const readPastRevision = staleReviewId
+            ? vi.spyOn(DemoProvider.prototype, 'getReview')
+            : undefined;
           if (bDisappears)
             f.store.setSetting('demo-review:' + reviewId, {
               ...originalPublication!,
@@ -3728,6 +3957,18 @@ it.each([
                     )
                     .run(task.id, reviewId!).changes,
                 ).toBe(1);
+              }
+              if (variant.includes('missing publish row and events')) {
+                const marker = originalPublication!.body.match(
+                  /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
+                )![1];
+                expect(
+                  reopened.db
+                    .prepare(
+                      "DELETE FROM events WHERE task_id=? AND json_extract(data,'$.operationId')=?",
+                    )
+                    .run(task.id, marker + ':publish').changes,
+                ).toBeGreaterThan(0);
               }
               if (variant.includes('missing publish row')) {
                 const marker = originalPublication!.body.match(
@@ -3933,6 +4174,8 @@ it.each([
             }
             if (variant.includes('chat interrupted after proof')) {
               const interruptions = variant.includes('after proof twice') ? 2 : 1;
+              let requestKey: string | undefined;
+              let questionRun: string | undefined;
               for (let i = 0; i < interruptions; i++) {
                 await f.engine.chat(
                   task.id,
@@ -3944,6 +4187,35 @@ it.each([
                 ).toBeTruthy();
                 const opened = new Store(join(f.dir, 'state.sqlite'));
                 try {
+                  if (i === 1 && variant.includes('legacy restart')) {
+                    const previous = opened.getTask(task.id);
+                    const interrupted = opened.jobs(task.id).at(-1)!;
+                    const reason =
+                      'Server restarted during this run. Its external effects must be reconciled before retry.';
+                    opened.transaction(() => {
+                      opened.saveJob({
+                        ...interrupted,
+                        status: 'failed',
+                        error: reason,
+                        errorCode: 'server_restarted',
+                      });
+                      opened.saveTask({
+                        ...previous,
+                        inputRequest: undefined,
+                        reason,
+                        generation: previous.generation + 1,
+                        resumeState: 'awaiting_review_checks',
+                      });
+                      opened.event(task.id, 'task.state', {
+                        state: 'needs_input',
+                        previousState: 'needs_input',
+                        reason,
+                        head: previous.revision!.head,
+                        generation: previous.generation + 1,
+                      });
+                      opened.event(task.id, 'job.interrupted', {}, interrupted.id);
+                    });
+                  }
                   new Engine(opened, () => new DemoProvider(opened)).recoverInterruptedJobs();
                 } finally {
                   opened.close();
@@ -3953,14 +4225,28 @@ it.each([
                   const questionJob = f.store.claim(
                     (job) => job.taskId === task.id && job.kind === 'chat',
                   )!;
-                  await f.engine.completeJob(questionJob, {
-                    status: 'needs_input',
+                  const result = {
+                    status: 'needs_input' as const,
                     checkedHead: pr.head,
                     summary: 'Question pending',
                     question: 'Which correction should I verify?',
-                  });
+                  };
+                  f.store.event(
+                    task.id,
+                    'runtime.item',
+                    {
+                      type: 'agentMessage',
+                      phase: 'final_answer',
+                      text: JSON.stringify(result),
+                    },
+                    questionJob.id,
+                  );
+                  await f.engine.completeJob(questionJob, result);
                   f.store.saveJob({ ...questionJob, status: 'completed' });
                   expect(current().inputRequest?.runId).toBe(questionJob.id);
+                  questionRun = questionJob.id;
+                  requestKey = taskRequestKey(f.store, current());
+                  expect(requestKey).toBeTruthy();
                 }
                 if (i === 0 && variant.includes('pause explicit retry')) {
                   if (variant.includes('session pause')) {
@@ -3972,7 +4258,18 @@ it.each([
                   }
                 }
               }
-              await f.engine.action(task.id, 'resume');
+              if (questionRun && variant.includes('task pause'))
+                await f.engine.action(task.id, 'pause');
+              if (questionRun && variant.includes('session pause')) {
+                await f.daddy.pause(group.id);
+                await f.daddy.resume(group.id);
+              } else await f.engine.action(task.id, 'resume');
+              if (questionRun) {
+                expect(current().inputRequest?.runId).toBe(questionRun);
+                expect(taskRequestKey(f.store, current())).toBe(requestKey);
+                if (variant.includes('coordinator retry'))
+                  expect(current().reason).toBe('Which correction should I verify?');
+              }
             }
             vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
             update({ checks: 'passing' });
@@ -3986,6 +4283,41 @@ it.each([
                   reason: 'Which correction should I verify?',
                 });
                 expect(current().inputRequest).toBeTruthy();
+                if (variant.includes('coordinator retry')) {
+                  f.agentRuntime.run.mockReset();
+                  f.daddy.chat(group.id, 'Verify the review decision');
+                  f.runtime.runSession.mockImplementationOnce(async (input) => {
+                    expect(
+                      await input.onTool('read_task', { taskId: task.id }, 'read'),
+                    ).toMatchObject({
+                      task: { blocker: { question: 'Which correction should I verify?' } },
+                    });
+                    await expect(
+                      input.onTool('retry_review', { taskId: task.id }, 'retry'),
+                    ).rejects.toMatchObject({ code: 'review_clarification_required' });
+                    expect(f.store.activeJobs(task.id)).toHaveLength(0);
+                    await input.onTool(
+                      'retry_review',
+                      {
+                        taskId: task.id,
+                        clarification: 'Verify finding A',
+                      },
+                      'clarify',
+                    );
+                    return { status: 'completed', summary: 'Clarified', checkedHead: '' };
+                  });
+                  await f.daddy.tick();
+                  await vi.waitFor(() => expect(f.store.activeJobs(task.id)).toHaveLength(1));
+                  f.agentRuntime.run.mockImplementationOnce(async (input) => ({
+                    status: 'completed',
+                    summary: 'Verified A',
+                    checkedHead: pr.head,
+                    verifiedCommentIds: input.task.feedback?.comments.map(({ id }) => id),
+                  }));
+                  await runWorkerTurn();
+                  expect(current().state, current().reason).toBe('awaiting_publication');
+                  expect(current().latestClarification?.text).toBe('Verify finding A');
+                }
                 return;
               }
               expect(current().state, current().reason).toBe('awaiting_review_checks');
@@ -4011,6 +4343,11 @@ it.each([
               await f.engine.review(task.id);
             }
             await runWorkerTurn();
+          }
+          if (readPastRevision) {
+            expect(
+              readPastRevision.mock.calls.some(([, handle]) => handle.id === staleReviewId),
+            ).toBe(false);
           }
           if (
             ambiguousIdentity ||
@@ -4050,7 +4387,8 @@ it.each([
                     (variant.endsWith('with changed visible text') ||
                       variant.endsWith('with two changed visible texts')) &&
                     (index === 50 ||
-                      (index === 51 && variant.endsWith('with two changed visible texts')))
+                      (index === secondChangedVisible &&
+                        variant.endsWith('with two changed visible texts')))
                       ? {
                           ...comment,
                           body:
@@ -4187,6 +4525,7 @@ it.each([
     expect(current().state).toBe('awaiting_merge');
   } finally {
     restoreReviewRead?.();
+    vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
     await f.close();
   }
 });

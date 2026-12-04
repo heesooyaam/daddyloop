@@ -977,6 +977,8 @@ export class Engine {
     if (task.openReviewQuestion && task.state !== 'needs_input' && task.state !== 'complete')
       return { question: task.openReviewQuestion.text, head: task.openReviewQuestion.head };
     if (task.state !== 'needs_input') return;
+    if (task.inputRequest?.generation === task.generation)
+      return { question: redact(task.reason), head: task.revision?.head };
     const job = this.store.jobs(task.id).at(-1);
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
       return { reason: redact(task.reason) };
@@ -1842,6 +1844,71 @@ export class Engine {
     } catch {
       /* Earlier agents could leave plain text instead of a structured result. */
     }
+  }
+
+  private restoreInterruptedQuestion(task: Task) {
+    if (
+      task.inputRequest ||
+      task.state !== 'needs_input' ||
+      task.reason !== interruptedByRestart ||
+      !task.feedbackRecheck ||
+      !task.reviewAfterChecks
+    )
+      return;
+    const history = this.store.db
+      .prepare(
+        `SELECT id,type,run_id,data FROM events WHERE task_id=?
+        AND type IN ('task.state','job.interrupted','revision.changed','ticket.pr_connected')
+        ORDER BY id DESC LIMIT 3`,
+      )
+      .all(task.id);
+    const [interruption, restart, question] = history;
+    if (
+      interruption?.type !== 'job.interrupted' ||
+      restart?.type !== 'task.state' ||
+      question?.type !== 'task.state'
+    )
+      return;
+    const restarted = JSON.parse(String(restart.data));
+    const requested = JSON.parse(String(question.data));
+    const head = task.revision?.head;
+    if (
+      restarted.state !== 'needs_input' ||
+      restarted.previousState !== 'needs_input' ||
+      restarted.reason !== interruptedByRestart ||
+      restarted.generation !== task.generation ||
+      requested.state !== 'needs_input' ||
+      requested.generation !== task.generation - 1 ||
+      requested.head !== head ||
+      restarted.head !== head
+    )
+      return;
+    const jobs = this.store.jobs(task.id);
+    const interrupted = jobs.find((job) => job.id === interruption.run_id);
+    if (
+      interrupted?.kind !== 'chat' ||
+      interrupted.errorCode !== 'server_restarted' ||
+      interrupted.generation !== requested.generation
+    )
+      return;
+    // The question's final answer must predate the transition that displayed it.
+    const answer = this.store.db
+      .prepare(
+        `SELECT run_id FROM events WHERE task_id=? AND id<?
+        AND type='runtime.item' AND json_extract(data,'$.type')='agentMessage'
+        AND json_extract(data,'$.phase')='final_answer' ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, question.id);
+    const job = jobs.find((job) => job.id === answer?.run_id);
+    if (job?.status !== 'completed' || job.generation !== requested.generation) return;
+    const result = this.recordedAgentResult(task.id, job.id);
+    if (
+      result &&
+      requestsHumanInput(result) &&
+      result.checkedHead === head &&
+      (result.question || result.summary) === requested.reason
+    )
+      this.store.transaction(() => this.state(task, 'needs_input', requested.reason, job));
   }
 
   async recoverInterruptedFix(id: string, checkpoint: (task: Task) => Promise<string>) {
@@ -3934,15 +4001,34 @@ export class Engine {
           task.state === 'needs_input' && canResumeInterruptedReviewWait(this.store, task)
             ? 'awaiting_review_checks'
             : task.state;
+        const request =
+          task.state === 'needs_input' && task.inputRequest?.generation === task.generation
+            ? { ...task.inputRequest, pausedQuestion: task.reason }
+            : undefined;
         task.generation++;
         this.store.cancelJobs(id);
         this.onCancel(id);
-        this.state(task, 'paused', reason || 'Paused by the user');
+        this.store.transaction(() => {
+          this.state(task, 'paused', reason || 'Paused by the user');
+          if (request) {
+            task.inputRequest = { ...request, generation: task.generation };
+            this.store.saveTask(task);
+          }
+        });
       } else if (action === 'resume') {
         if (task.state !== 'paused' && task.state !== 'needs_input')
           throw new AppError('cannot_resume', 'This task is not paused or waiting for input');
         if (this.store.busy(id))
           throw new AppError('task_busy', 'Wait for the active session to finish');
+        if (task.state === 'paused' && task.inputRequest?.pausedQuestion !== undefined) {
+          const { pausedQuestion, ...request } = task.inputRequest;
+          this.store.transaction(() => {
+            this.state(task, 'needs_input', pausedQuestion);
+            task.inputRequest = request;
+            this.store.saveTask(task);
+          });
+          return task;
+        }
         if (
           task.state === 'needs_input' &&
           task.inputRequest &&
@@ -4189,6 +4275,7 @@ export class Engine {
           'Checking GitHub for the result of the previous PR creation',
         );
       }
+      this.restoreInterruptedQuestion(task);
       if (task.state !== 'needs_input' || task.inputRequest) continue;
       const job = this.store.jobs(task.id).at(-1);
       if (
@@ -4265,7 +4352,16 @@ export class Engine {
             task.inputRequest.generation = task.generation;
             this.store.cancelJobs(task.id);
             this.store.saveTask(task);
-            this.store.event(task.id, 'job.interrupted', {}, job.id);
+            this.store.event(
+              task.id,
+              'job.interrupted',
+              {
+                previousGeneration: job.generation,
+                generation: task.generation,
+                preservedRequest: task.inputRequest.runId,
+              },
+              job.id,
+            );
             return;
           }
 
