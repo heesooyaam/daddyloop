@@ -3,6 +3,7 @@ import {
   reminderOpen,
   nextReminderId,
   privateAgentReplyAllowed,
+  hasReplyAfterQuestion,
   type OwnerQuestion,
 } from './telegram-reminders.js';
 import { commandHelp } from './telegram-commands.js';
@@ -2585,11 +2586,7 @@ export class TelegramWorkspace {
           return;
         if (!task && (!message || !['user', 'agent'].includes(message.sender))) return;
         const prefs = notificationPreferences(this.store);
-        const answered =
-          message?.needsReply &&
-          this.store
-            .messages(group.id)
-            .some((entry) => entry.sender === 'user' && entry.at > message.at);
+        const answered = message?.needsReply && hasReplyAfterQuestion(this.store, message);
         const ping = prefs.enabled && (!!task || (!!message?.needsReply && !answered));
         if (task && !ping) return;
         const budgetStop = !!task && heldAtReviewLimit(task);
@@ -2621,9 +2618,16 @@ export class TelegramWorkspace {
           !privateAgentReplyAllowed(this.store, group, message)
         )
           return;
-        const originalId = task
+        const replyId = task
           ? `telegram:question:${pair.userId}:${task.id}:${request}`
           : `telegram:dialog:${destination.chatId}:${destination.threadId ?? 0}:${message!.id}${message!.phase ? ':' + message!.phase : ''}`;
+        // A public final and its later question share a Message.id, but an
+        // acknowledgement of the public text cannot acknowledge the mention.
+        const originalId =
+          !task && ping && message?.sender === 'agent'
+            ? (this.api.delivery?.dialogMentionNotification(destination, message.id, replyId) ??
+              (message.questionStartedEvent === undefined ? replyId : replyId + ':question'))
+            : replyId;
         const id = reminder ? nextReminderId(this.store, originalId, Date.now()) : originalId;
         if (!id) return;
         if (

@@ -2942,3 +2942,89 @@ it('delivers the review budget stop once without an owner tag, including on repl
     await f.close();
   }
 });
+
+it.each(
+  (['private', 'topic'] as const).flatMap((where) =>
+    (['none', 'before', 'after'] as const).map((answer) => ({ where, answer })),
+  ),
+)(
+  'mentions a new question on an acknowledged final ($where, answer=$answer)',
+  async ({ where, answer }) => {
+    const f = daddyFixture(true);
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    f.store.saveGroup({ ...group, daddyState: 'needs_input' });
+    f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7, ownerLabel: 'Owner' });
+    f.store.setSetting('notifications.telegram', { enabled: true, mode: 'all' });
+    if (where === 'topic') {
+      f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
+      f.store.db.prepare('INSERT INTO telegram_topics VALUES(?,?,?)').run(
+        '7:-10042:' + group.id,
+        group.id,
+        JSON.stringify({
+          chatId: -10042,
+          threadId: 17,
+          ownerId: 7,
+          groupId: group.id,
+          title: group.title,
+        }),
+      );
+    }
+    const calls: { method: string; body: Record<string, any>; id: number }[] = [];
+    let messageId = 100;
+    const api = new TelegramApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, init) => {
+      const method = String(url).split('/').at(-1)!;
+      const body = JSON.parse(String(init?.body));
+      const id = method === 'sendMessage' ? ++messageId : body.message_id;
+      calls.push({ method, body, id });
+      return Response.json({
+        ok: true,
+        result: method === 'sendMessage' ? { message_id: id } : true,
+      });
+    });
+    let bot = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
+    api.delivery = new TelegramDelivery(f.store, api, 'fixture_bot:local');
+    const notify = async () => {
+      bot.onEvent(f.store.events(group.id).at(-1)!);
+      await bot['pending'];
+      await api.delivery!.flush();
+    };
+    try {
+      const final = f.store.finishDaddyReply(group.id, 'Which branch?', 'turn');
+      await notify();
+      const original = calls.find(
+        ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Which branch?'),
+      );
+      expect(original).toBeDefined();
+      if (answer === 'before') f.store.daddyMessage(group.id, 'user', 'Earlier input');
+      const question = f.store.finishDaddyReply(group.id, 'Which branch?', 'turn', true);
+      expect(question.id).toBe(final.id);
+      if (answer === 'after') f.store.daddyMessage(group.id, 'user', 'Here is the answer');
+      else await notify();
+
+      await bot.stop();
+      await api.delivery.stop();
+      api.delivery = new TelegramDelivery(f.store, api, 'fixture_bot:local');
+      bot = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
+      bot.replay();
+      await bot['pending'];
+      await api.delivery.flush();
+      expect(
+        calls.filter(
+          ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Which branch?'),
+        ),
+      ).toEqual([original]);
+      const mentions = calls.filter(
+        ({ method, body }) =>
+          method === 'sendMessage' &&
+          body.entities?.some(({ url }: { url?: string }) => url === 'tg://user?id=7'),
+      );
+      expect(mentions).toHaveLength(answer === 'after' ? 0 : 1);
+      if (answer !== 'after')
+        expect(mentions[0].body.reply_parameters?.message_id).toBe(original!.id);
+    } finally {
+      await bot.stop();
+      await api.delivery.stop();
+      await f.close();
+    }
+  },
+);

@@ -179,7 +179,11 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
   try {
     const topic = { chatId: -10042, threadId: 17, ownerId: 7, groupId: group, title: 'Session' };
     store.saveGroup({ id: group, title: topic.title, orchestrated: true });
-    store.setSetting('telegram.pairing', { chatId: 7, userId: 7, ownerLabel: 'Owner' });
+    store.setSetting('telegram.pairing', {
+      chatId: 7,
+      userId: 7,
+      ownerLabel: options.ownerLabel ?? 'Owner',
+    });
     if (!privateChat)
       store.setSetting('telegram.group', { chatId: topic.chatId, ownerId: topic.ownerId });
     if (privateChat) store.setSetting('telegram.currentDaddy', group);
@@ -201,6 +205,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           secondGroup,
           JSON.stringify({ ...topic, threadId: 18, groupId: secondGroup }),
         );
+    let nextMessageId = 100;
     const api = new TelegramApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, init) => {
       const method = new URL(url).pathname.split('/').at(-1);
       const body = JSON.parse(init.body);
@@ -209,7 +214,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       assert.ok(['sendMessage', 'editMessageText'].includes(method));
       sent.push({ chat: body.chat_id, text: body.text });
       const limited =
-        body.text === 'Other chat triggers 429' ||
+        (body.text === 'Other chat triggers 429' &&
+          (!options.drain || sent.filter(({ text }) => text === body.text).length === 1)) ||
         (attempted && sent.length === 2) ||
         (scenario === 'third' && body.text.endsWith('Reply C')) ||
         (scenario.endsWith('delayed') && sent.length === 1);
@@ -220,7 +226,10 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           description: 'Flood wait',
           parameters: { retry_after: 10 },
         });
-      return Response.json({ ok: true, result: { message_id: 101 } });
+      return Response.json({
+        ok: true,
+        result: { message_id: options.drain ? ++nextMessageId : 101 },
+      });
     });
     const bot = new Telegram({ store }, api, 'offline_fixture');
     // The task path writes through the released Engine without starting workers
@@ -365,6 +374,10 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         workspaces: '/workspaces',
         new: '/new',
         groupHelp: '/group',
+        renameHelp: '/rename',
+        workerHelp: '/worker',
+        cleanupHelp: '/cleanup',
+        updatesHelp: '/updates',
         notifications: privateChat ? '/notifications' : 'notifications:show',
         worker: '/worker 1 example max',
         forcedWorker: '/worker 1 example max --force',
@@ -463,10 +476,17 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             store.daddyMessage(group, 'user', 'Web reply');
             await notify(store.events(group).at(-1));
           },
+          drain: () => api.delivery.flush(),
+          claimChat: () => assert.ok(store.claim((job) => job.kind === 'chat')),
+          tick: (delta) => {
+            clock += delta;
+          },
           taskChat: (role) => engine.chat(taskId, role, 'Continue'),
           taskQuestion: async (question = 'Which fixture?', enqueue = true) => {
             const job = store.jobs(taskId).at(-1);
             assert.ok(job);
+            if (job.status === 'running')
+              store.saveJob({ ...job, status: 'completed', finishedAt: new Date().toISOString() });
             await engine.completeJob(job, {
               status: 'needs_input',
               summary: question,
@@ -639,7 +659,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         }
       }
       if (attempted) assert.equal(sent.length, 2);
-      else
+      else if (!options.drain)
         assert.deepEqual(sent, [
           { chat: privateChat ? 7 : topic.chatId, text: '👨‍💻 [daddy]\n\nReply A' },
           { chat: 7, text: 'Other chat triggers 429' },
@@ -734,6 +754,7 @@ async function replay(
         engine: { store },
         group: (id) => store.getGroup(id),
         sessions: () => store.groups(),
+        board: (id) => ({ group: store.getGroup(id), tasks: [] }),
       },
       {
         delivery,
@@ -1734,7 +1755,224 @@ try {
       }
     }
   }
-  if (!selected || ['4792844946', '4792844946 drained', '4792851190'].includes(selected)) {
+  for (const privateChat of [false, true]) {
+    const runCase = async (id, name, history, expected, prepare, inspect, ownerLabel) => {
+      if (!matches(id, name)) return;
+      const path = join(directory, 'round-20-' + name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', {
+        privateChat,
+        history,
+        prepare,
+        splitRoute: true,
+        ownerLabel,
+      });
+      const deliveries = await replay(path, 'A', true, false, inspect);
+      if (expected)
+        assert.deepEqual(
+          deliveries,
+          expected.map((value) => (privateChat ? 'private ' + value : value)),
+          id + ' ' + name,
+        );
+    };
+    const prepare = (startImplementation) => (_daddy, _store, createTask) =>
+      createTask(group, {
+        requirements: 'Existing task',
+        requestId: 'earlier-task',
+        startImplementation,
+      });
+    const b = (reply) => reply('B', 'Reply B', 'final');
+    for (const menuFirst of [false, true]) {
+      for (const rollback of [true, false]) {
+        await runCase(
+          '4793365737',
+          'legacy-row-clock-' + rollback + '-' + menuFirst,
+          async ({ menu, reply, tick }) => {
+            if (menuFirst) await menu('status');
+            else await reply('B', 'Reply B', 'final', null);
+            if (rollback) tick(-1);
+            if (menuFirst) await reply('B', 'Reply B', 'final', null);
+            else await menu('status');
+            if (rollback) tick(1);
+          },
+          menuFirst ? ['/status', 'B'] : ['B', '/status'],
+        );
+        await runCase(
+          '4793366996',
+          'question-clock-' + rollback + '-' + menuFirst,
+          async ({ taskQuestion, taskChat, daddy, menu, reply, tick, advance }) => {
+            await taskQuestion('Which version?', false);
+            await daddy.settings(group, {
+              instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+            });
+            advance();
+            await taskChat('author');
+            if (rollback) tick(-1);
+            await taskQuestion();
+            await menu('instructionList');
+            tick(2);
+            if (!menuFirst) await b(reply);
+            await menu('instructions');
+            if (menuFirst) await b(reply);
+          },
+          [
+            'question',
+            'instructions:old',
+            ...(menuFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+          ],
+          prepare(true),
+        );
+      }
+      for (const prior of privateChat
+        ? ['renameHelp', 'workerHelp', 'workspaces']
+        : ['renameHelp', 'workerHelp', 'cleanupHelp', 'updatesHelp', 'groupHelp']) {
+        await runCase(
+          '4793366359',
+          'rename-after-' + prior + '-' + menuFirst,
+          async ({ daddy, menu, advance, reply }) => {
+            daddy.rename(group, 'Recovered title');
+            daddy.rename(group, 'Session');
+            advance();
+            await menu(prior);
+            advance();
+            if (!menuFirst) await b(reply);
+            await menu('rename');
+            if (menuFirst) await b(reply);
+          },
+          ['/status', ...(menuFirst ? ['/rename', 'B'] : ['B', '/rename'])],
+        );
+        for (const [from, to] of [
+          ['en', 'ru'],
+          ['ru', 'en'],
+        ])
+          await runCase(
+            '4793366359',
+            'locale-prompt-' + prior + '-' + from + '-' + menuFirst,
+            async ({ store, advance, menu, reply }) => {
+              setLocale(store, from);
+              advance();
+              if (!menuFirst) await b(reply);
+              setLocale(store, to);
+              await menu(prior);
+              if (menuFirst) await b(reply);
+            },
+            menuFirst ? ['/status', 'B'] : ['B', '/status'],
+          );
+      }
+      for (const phase of ['queued', 'running', 'question']) {
+        for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
+          const label =
+            view === 'board' ? 'resume' : view === 'taskDetails' ? 'task merge:old' : '/status';
+          await runCase(
+            '4793366677',
+            'task-' + phase + '-' + view + '-' + menuFirst,
+            async ({ taskChat, claimChat, taskQuestion, menu, reply }) => {
+              if (!menuFirst) await b(reply);
+              await taskChat('author');
+              if (phase !== 'queued') claimChat();
+              if (phase === 'question') await taskQuestion('Which input?', false);
+              await menu(view);
+              if (menuFirst) await b(reply);
+            },
+            menuFirst ? [label, 'B'] : ['B', label],
+            prepare(false),
+          );
+        }
+      }
+    }
+    for (const ownerLabel of ['👨‍💻 [daddy]', 'Owner']) {
+      for (const answered of [true, false]) {
+        const name =
+          'mention-label-' + (ownerLabel === 'Owner' ? 'normal' : 'matching') + '-' + answered;
+        if (!matches('4793367580', name)) continue;
+        const calls = [];
+        await runCase(
+          '4793367580',
+          name,
+          async ({ reply, store, promote, ownerReply, advance }) => {
+            await reply('C', 'Reply C', 'progress', 'next');
+            if (!answered) await promote(false, false);
+            await promote();
+            store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+            if (answered) {
+              advance();
+              await ownerReply();
+            }
+          },
+          undefined,
+          undefined,
+          {
+            afterDeadline: true,
+            replay: true,
+            onCall: (method, body) => calls.push({ method, body }),
+          },
+          ownerLabel,
+        );
+        assert.equal(
+          calls.filter(
+            ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+          ).length,
+          1,
+          name,
+        );
+        assert.equal(
+          calls.filter(
+            ({ method, body }) =>
+              method === 'sendMessage' &&
+              body.entities?.some(({ url }) => url === 'tg://user?id=7'),
+          ).length,
+          answered ? 0 : 1,
+          '4793367580 ' + name,
+        );
+      }
+    }
+  }
+  for (const privateChat of [false, true]) {
+    for (const inputBeforeQuestion of [false, true]) {
+      const label = 'acknowledged-final-' + inputBeforeQuestion;
+      if (!matches('4793375045', label)) continue;
+      const path = join(directory, 'round-20-' + label + '-' + privateChat);
+      const state = await run(path, false, 0, 'recorded history', {
+        privateChat,
+        drain: true,
+        history: async ({ store, reply, promote, ownerReply, tick, drain }) => {
+          await reply('C', 'Reply C', 'progress', 'next');
+          await promote(false, false);
+          tick(10_001);
+          await drain();
+          if (inputBeforeQuestion) await ownerReply();
+          tick(1);
+          await promote();
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+        },
+      });
+      const plain = state.settings.find(({ value }) => value?.options?.key === 'turn:next').value;
+      assert.equal(plain.status, 'sent', label);
+      const id = plain.messages[0].id;
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        afterDeadline: true,
+        replay: true,
+        onCall: (method, body) => calls.push({ method, body }),
+      });
+      assert.equal(
+        calls.filter(
+          ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+        ).length,
+        0,
+        label,
+      );
+      const mentions = calls.filter(
+        ({ method, body }) =>
+          method === 'sendMessage' && body.entities?.some(({ url }) => url === 'tg://user?id=7'),
+      );
+      assert.equal(mentions.length, 1, '4793375045 ' + label);
+      assert.equal(mentions[0].body.reply_parameters?.message_id, id, label);
+    }
+  }
+  if (
+    !selected ||
+    ['4792844946', '4792844946 drained', '4792851190', '4793366022'].includes(selected)
+  ) {
     const { TelegramDelivery: Reader } = await import(
       replayRevision
         ? pinned('src/integrations/telegram-delivery.ts', replayRevision)
@@ -1749,19 +1987,23 @@ try {
       );
       const { Store: WriterStore } = await import(pinned('src/core/store.ts', revision));
       for (const route of [{ chatId: 7 }, { chatId: -10042, threadId: 17 }]) {
-        for (const mode of ['after deadline', 'drained', 'clock rollback']) {
+        for (const mode of ['after deadline', 'drained', 'edit waited', 'clock rollback']) {
+          if (mode === 'edit waited' && revision !== recoveryWriters[0]) continue;
+          if (selected === '4793366022' && !['edit waited', 'drained'].includes(mode)) continue;
           if (revision === clockWriter && mode !== 'clock rollback') continue;
           if (selected === '4792844946 drained' && mode !== 'drained') continue;
           if (selected === '4792851190' && mode !== 'clock rollback') continue;
           if (selected?.startsWith('4792844946') && mode === 'clock rollback') continue;
-          for (const menuFirst of mode === 'drained' ? [false] : [false, true]) {
+          for (const menuFirst of ['drained', 'edit waited'].includes(mode)
+            ? [false]
+            : [false, true]) {
             clock = at;
             const name = [revision.slice(0, 8), route.chatId, mode, menuFirst].join('-');
             const old = new WriterStore(join(directory, 'old-' + name));
             const snapshotPath = join(directory, 'upgraded-' + name);
             old.setSetting('telegram.pairing', { userId: 7, chatId: 7 });
-            if (route.threadId)
-              old.setSetting('telegram.group', { chatId: route.chatId, ownerId: 7 });
+            if (route.threadId || mode === 'edit waited')
+              old.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
             let hang;
             let flood = true;
             const card = (text) => ({ text, entities: [] });
@@ -1778,7 +2020,7 @@ try {
                       telegramStatus: 429,
                     });
                   }
-                  if (hang)
+                  if (hang && (mode !== 'edit waited' || method === 'editMessageText'))
                     await new Promise((_, reject) =>
                       signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
                     );
@@ -1792,14 +2034,23 @@ try {
             let releaseEdit;
             let inFlight;
             try {
-              if (mode === 'drained')
+              const edit = ['drained', 'edit waited'].includes(mode);
+              if (edit)
                 await oldDelivery.send(route, card('old status'), { key: 'status', replace: true });
-              await menu(oldDelivery, '/help');
+              if (mode === 'edit waited')
+                await oldDelivery.send(
+                  route.threadId ? { chatId: 7 } : { chatId: -10042 },
+                  card('/help'),
+                  { key: 'other-rate-limit', requestedMenu: true },
+                );
+              else await menu(oldDelivery, '/help');
               await oldDelivery.flush();
               const deadline = at + 10_000;
-              if (mode === 'drained') {
-                clock = deadline + 1;
-                await oldDelivery.flush();
+              if (edit) {
+                if (mode === 'drained') {
+                  clock = deadline + 1;
+                  await oldDelivery.flush();
+                } else clock = deadline - 1;
                 hang = true;
                 oldDelivery.start();
                 inFlight = oldDelivery.send(route, card('new status'), {
@@ -1821,6 +2072,11 @@ try {
                 if (!menuFirst) await menu(oldDelivery, '/queue');
               }
               await new Promise(setImmediate);
+              if (mode === 'edit waited') {
+                clock = deadline + 1;
+                void oldDelivery.flush();
+                await new Promise(setImmediate);
+              }
               const stored = old.db
                 .prepare(
                   `SELECT value FROM settings WHERE key GLOB 'telegram.delivery:*'
@@ -1828,7 +2084,7 @@ try {
                 )
                 .all()
                 .map(({ value }) => JSON.parse(value));
-              if (mode === 'drained') {
+              if (edit) {
                 assert.equal(stored.length, 1, name);
                 assert.equal(stored[0].messages[0].id, 101, name);
               } else {
@@ -1868,14 +2124,19 @@ try {
                 () => clock,
               );
               clock = Math.max(clock, deadline);
-              if (mode === 'drained') {
+              if (edit) {
                 next.start();
                 await new Promise(setImmediate);
                 await menu(next, '/queue');
                 await new Promise(setImmediate);
-                assert.deepEqual(calls, [['/queue', 102]], '4792844946 ' + name);
+                assert.deepEqual(
+                  calls,
+                  mode === 'edit waited' ? [] : [['/queue', 102]],
+                  '4793366022 ' + name,
+                );
                 releaseEdit();
                 await next.flush();
+                assert.deepEqual(calls, [['/queue', 102]], name);
               } else {
                 await next.flush();
                 const order = menuFirst ? ['/help', '/queue', 'B'] : ['/help', 'B', '/queue'];

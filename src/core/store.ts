@@ -451,12 +451,23 @@ export class Store {
       .get(groupId, runId);
     const previous: Message | undefined = row ? JSON.parse(String(row.data)) : undefined;
     if (previous?.text.trim() === text.trim()) {
+      const startsQuestion = needsReply && !previous.needsReply;
       previous.phase = 'final';
       if (needsReply) previous.needsReply = true;
-      this.db
-        .prepare('UPDATE messages SET data=? WHERE id=?')
-        .run(JSON.stringify(previous), previous.id);
-      this.event(groupId, 'daddy.message', { messageId: previous.id, sender: 'agent' }, runId);
+      const finish = () => {
+        const event = this.event(
+          groupId,
+          'daddy.message',
+          { messageId: previous.id, sender: 'agent' },
+          runId,
+        );
+        if (startsQuestion) previous.questionStartedEvent = event.id;
+        this.db
+          .prepare('UPDATE messages SET data=? WHERE id=? AND task_id=?')
+          .run(JSON.stringify(previous), previous.id, groupId);
+      };
+      if (this.transactionEvents) finish();
+      else this.transaction(finish);
       return previous;
     }
     return this.daddyMessage(groupId, 'agent', text, runId, undefined, {

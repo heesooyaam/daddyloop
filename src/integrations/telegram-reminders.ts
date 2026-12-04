@@ -32,6 +32,25 @@ export function taskRequestKey(store: Store, task: Task) {
     return request.reviewDispute === 'owner' ? 'dispute:' + request.runId : request.runId;
 }
 
+export function hasReplyAfterQuestion(store: Store, message: Message) {
+  if (message.questionStartedEvent !== undefined)
+    return !!store.db
+      .prepare(
+        `SELECT 1 FROM events e JOIN messages m
+       ON m.id=json_extract(e.data,'$.messageId') AND m.task_id=e.task_id
+       WHERE e.task_id=? AND e.id>? AND e.type='daddy.message' AND m.id<>?
+       AND (json_extract(e.data,'$.sender')='user'
+         OR json_extract(m.data,'$.phase')='final') LIMIT 1`,
+      )
+      .get(message.taskId, message.questionStartedEvent, message.id);
+  return !!store.db
+    .prepare(
+      `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
+    (json_extract(data,'$.sender')='user' OR json_extract(data,'$.phase')='final') LIMIT 1`,
+    )
+    .get(message.taskId, message.id);
+}
+
 export function reminderOpen(store: Store, question: OwnerQuestion) {
   if (!notificationPreferences(store).enabled) return false;
   const group = store.groups().find((g) => g.id === question.groupId);
@@ -65,13 +84,7 @@ export function reminderOpen(store: Store, question: OwnerQuestion) {
   }
   const message = store.messageById(group.id, question.messageId);
   if (!message?.needsReply || message.phase !== 'final' || message.sender !== 'agent') return false;
-  const later = store.db
-    .prepare(
-      `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
-    (json_extract(data,'$.sender')='user' OR json_extract(data,'$.phase')='final') LIMIT 1`,
-    )
-    .get(group.id, message.id);
-  if (later) return false;
+  if (hasReplyAfterQuestion(store, message)) return false;
   if (group.daddyState === 'needs_input') return true;
   const job = store.daddyJobs(group.id).find((j) => j.id === message.runId);
   if (!job?.waitingTaskId) return false;
