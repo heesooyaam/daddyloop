@@ -3098,6 +3098,10 @@ it.each([
   ['findings', 'wait'],
   ['clean', 'legacy unchanged'],
   ['clean', 'legacy extra offset after 503'],
+  ['clean', 'legacy failed offset after 503'],
+  ['findings', 'legacy failed offset after 503'],
+  ['clean', 'legacy parallel same offset after 503'],
+  ['findings', 'legacy parallel same offset after 503'],
   ['clean', 'legacy parallel offsets after 503'],
   ['findings', 'legacy parallel offsets after 503'],
   ['clean', 'legacy overlapping paginated after 503'],
@@ -3144,14 +3148,26 @@ it.each([
                 commentId,
                 offset: timing.includes('overlapping') ? 15999 : 16000,
               });
+            if (publication === 2 && timing.includes('failed offset')) {
+              const args = { publication, commentId, offset: 999999 };
+              input.onEvent('tool.started', { tool: 'read_source_review', arguments: args });
+              await expect(input.onTool('read_source_review', args)).rejects.toMatchObject({
+                code: 'review_source_missing',
+              });
+              input.onEvent('tool.failed', {
+                tool: 'read_source_review',
+                error: 'Offset unavailable',
+              });
+            }
+            if (publication === 2 && timing.includes('parallel same offset')) requests.pop();
             for (const args of requests) {
               input.onEvent('tool.started', { tool: 'read_source_review', arguments: args });
               const result = await input.onTool('read_source_review', args);
               input.onEvent('tool.completed', { tool: 'read_source_review', result });
             }
-            if (publication === 2 && timing.includes('parallel offsets')) {
+            if (publication === 2 && timing.includes('parallel')) {
               await Promise.all(
-                [1, 2].map(async (offset) => {
+                (timing.includes('same offset') ? [0, 0] : [1, 2]).map(async (offset) => {
                   const args = { publication, commentId, offset };
                   input.onEvent('tool.started', { tool: 'read_source_review', arguments: args });
                   const result = await input.onTool('read_source_review', args);
@@ -3195,7 +3211,7 @@ it.each([
               'legacy unchanged after 503',
               'legacy contaminated before upgrade',
             ].includes(timing) ||
-            /extra offset|parallel offsets|paginated|incomplete pages|masked/.test(timing)
+            /extra offset|parallel|failed offset|paginated|incomplete pages|masked/.test(timing)
           )
             delete saved.sourcePublishedFeedback;
           delete saved.reviewedDraft;
@@ -3565,6 +3581,93 @@ it.each([
   },
 );
 
+it.each([
+  ['same base', 'continuous'],
+  ['same base', 'archive'],
+  ['same base', 'intent'],
+  ['advanced base', 'continuous'],
+  ['advanced base', 'archive'],
+  ['advanced base', 'intent'],
+] as const)(
+  'preserves the published question and its answer for the successor (%s, %s)',
+  async (base, checkpoint) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const question = 'Should I validate the cold archive or only the warm cache?';
+      const answer = 'The first one.';
+      const first = reviewer(f);
+      first.run.mockImplementationOnce(async (input) => {
+        await input.onTool('read_review', {}, 'review');
+        await input.onTool(
+          'set_summary',
+          { body: 'Need to confirm which archive to check' },
+          'summary',
+        );
+        return {
+          status: 'needs_input',
+          checkedHead: f.remote.head,
+          summary: 'Need clarification',
+          question,
+        };
+      });
+      try {
+        await first.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id)).toMatchObject({ state: 'awaiting_publication' }),
+        );
+      } finally {
+        await first.worker.stop();
+      }
+      await f.engine.publish(f.task.id);
+      expect(f.store.getTask(f.task.id).openReviewQuestion?.text).toBe(question);
+      if (base === 'advanced base') f.remote.base = f.remote.start = 'e'.repeat(40);
+      if (checkpoint === 'continuous') await f.engine.review(f.task.id, true, answer);
+      else {
+        const interrupted = new Error('Stopped at successor handoff');
+        if (checkpoint === 'archive') {
+          const transaction = f.store.transaction.bind(f.store);
+          vi.spyOn(f.store, 'transaction').mockImplementation((fn) => {
+            const result = transaction(fn);
+            const saved = f.store.getTask(f.task.id);
+            if (!saved.review && !saved.draftStart && saved.previousPublishedReview?.id === '123')
+              throw interrupted;
+            return result;
+          });
+        } else {
+          const save = f.store.saveTask.bind(f.store);
+          vi.spyOn(f.store, 'saveTask').mockImplementation((task) => {
+            save(task);
+            if (task.draftStart && task.previousPublishedReview?.id === '123') throw interrupted;
+          });
+        }
+        await expect(f.engine.review(f.task.id, true, answer)).rejects.toBe(interrupted);
+        expect(f.posts).toHaveLength(1);
+        f.restart();
+        await f.engine.review(f.task.id);
+      }
+      const next = reviewer(f);
+      try {
+        await next.worker.tick();
+        await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
+        const input = next.run.mock.calls[0][0];
+        expect(input.task.review?.id).toBe('124');
+        expect(input.prompt).toContain(question);
+        expect(input.prompt).toContain(answer);
+        expect(f.store.getTask(f.task.id).latestClarification).toEqual({ text: answer, question });
+        expect(f.posts).toHaveLength(2);
+      } finally {
+        await next.worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it.each(['initial', 'retry'] as const)(
   'refreshes source Markdown after workspace preparation for the %s open reviewer',
   async (timing) => {
@@ -3781,12 +3884,16 @@ it.each([
   'legacy receipt',
   'legacy owner edit',
   'legacy masked owner edit',
+  'legacy failed owner edit',
+  'legacy failed masked owner edit',
 ] as const)(
   'replays the confirmed A B A summary after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
-    const textB =
-      checkpoint === 'legacy masked owner edit' ? 'Example api_key: DEMO_ONLY' : 'Summary B';
+    const textB = checkpoint.includes('masked owner edit')
+      ? 'Example api_key: DEMO_ONLY'
+      : 'Summary B';
+    const textA = 'Summary A';
     try {
       await f.engine.review(f.task.id);
       f.options.hidden = false;
@@ -3810,9 +3917,9 @@ it.each([
         job = input.job;
         await input.onTool('read_review', {}, 'read');
         for (const [call, text] of [
-          ['first', 'Summary A'],
+          ['first', textA],
           ['second', textB],
-          ['third', 'Summary A'],
+          ['third', textA],
         ])
           await input.onTool('set_summary', { body: text }, call);
         if (checkpoint === 'saved header') file = f.capture();
@@ -3829,13 +3936,27 @@ it.each([
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
         f.reviews[0].body = textB + '\n\n' + tag(saved.review!.marker);
-        const result = await f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read');
-        f.store.event(
-          saved.id,
-          'tool.completed',
-          redactEvent({ tool: 'read_review', result }),
-          replayJob.id,
-        );
+        if (checkpoint.includes('failed')) {
+          f.options.commentsStatus = 503;
+          await expect(
+            f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read'),
+          ).rejects.toMatchObject({ code: 'provider_503' });
+          f.store.event(
+            saved.id,
+            'tool.failed',
+            { tool: 'read_review', error: 'Page unavailable' },
+            replayJob.id,
+          );
+          f.options.commentsStatus = 200;
+        } else {
+          const result = await f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read');
+          f.store.event(
+            saved.id,
+            'tool.completed',
+            redactEvent({ tool: 'read_review', result }),
+            replayJob.id,
+          );
+        }
       }
       if (checkpoint.startsWith('legacy'))
         f.store.db.exec(
@@ -3844,9 +3965,9 @@ it.each([
       const task = f.store.getTask(f.task.id);
       if (checkpoint.endsWith('owner edit')) {
         const replayJob = { ...job!, generation: task.generation };
-        f.options.directBody = 'Summary A' + '\n\n' + tag(task.review!.marker);
+        f.options.directBody = textA + '\n\n' + tag(task.review!.marker);
         await expect(
-          f.engine.broker.call(replayJob, 'set_summary', { body: 'Summary A' }, 'third'),
+          f.engine.broker.call(replayJob, 'set_summary', { body: textA }, 'third'),
         ).rejects.toMatchObject({ code: 'github_read_unavailable' });
         await expect(
           f.engine.broker.call(replayJob, 'set_summary', { body: 'Summary C' }, 'fourth'),
@@ -3859,7 +3980,7 @@ it.each([
         f.engine.broker.call(
           { ...job!, generation: task.generation },
           'set_summary',
-          { body: 'Summary A' },
+          { body: textA },
           'third',
         ),
       ).resolves.toEqual({ summaryUpdated: true });
@@ -3867,7 +3988,7 @@ it.each([
       const replayJob = { ...job!, generation: task.generation };
       await expect(
         f.engine.broker.call(replayJob, 'read_review', {}, 'after'),
-      ).resolves.toMatchObject({ body: expect.stringContaining('Summary A') });
+      ).resolves.toMatchObject({ body: expect.stringContaining(textA) });
       await expect(
         f.engine.broker.call(replayJob, 'set_summary', { body: 'Summary C' }, 'fourth'),
       ).resolves.toEqual({ summaryUpdated: true });
@@ -3884,11 +4005,15 @@ it.each([
   'legacy receipt',
   'legacy owner edit',
   'legacy masked owner edit',
+  'legacy failed owner edit',
+  'legacy failed masked owner edit',
+  'legacy masked replay',
 ] as const)(
   'replays the confirmed A B A comment edit after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
-    const textB = checkpoint === 'legacy masked owner edit' ? 'Example api_key: DEMO_ONLY' : 'B';
+    const textB = checkpoint.includes('masked owner edit') ? 'Example api_key: DEMO_ONLY' : 'B';
+    const textA = checkpoint === 'legacy masked replay' ? 'Archive api_key: DEMO_ONLY' : 'A';
     try {
       await f.engine.review(f.task.id);
       f.options.hidden = false;
@@ -3919,9 +4044,9 @@ it.each([
         f.comments.push({ id: 456, body: 'Original', html_url: f.task.ref.url });
         await input.onTool('read_review', {}, 'read');
         for (const [call, body] of [
-          ['first', 'A'],
+          ['first', textA],
           ['second', textB],
-          ['third', 'A'],
+          ['third', textA],
         ])
           await input.onTool('edit_comment', { id: '456', body }, call);
         if (checkpoint === 'saved comment') file = f.capture();
@@ -3934,17 +4059,38 @@ it.each([
         await worker.stop();
       }
       f.restart(file);
-      if (checkpoint.endsWith('owner edit')) {
+      if (checkpoint.endsWith('owner edit') || checkpoint === 'legacy masked replay') {
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
-        f.comments[0].body = textB;
-        const result = await f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read');
-        f.store.event(
-          saved.id,
-          'tool.completed',
-          redactEvent({ tool: 'read_review', result }),
-          replayJob.id,
-        );
+        f.comments[0].body = checkpoint.endsWith('owner edit') ? textB : textA;
+        if (checkpoint.includes('failed')) {
+          f.comments.push(
+            ...Array.from({ length: 99 }, (_, index) => ({
+              id: 1000 + index,
+              body: 'Other finding',
+              html_url: f.task.ref.url,
+            })),
+          );
+          f.options.laterCommentsStatus = 503;
+          await expect(
+            f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read'),
+          ).rejects.toMatchObject({ code: 'provider_503' });
+          f.store.event(
+            saved.id,
+            'tool.failed',
+            { tool: 'read_review', error: 'Page unavailable' },
+            replayJob.id,
+          );
+          f.options.laterCommentsStatus = 200;
+        } else {
+          const result = await f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read');
+          f.store.event(
+            saved.id,
+            'tool.completed',
+            redactEvent({ tool: 'read_review', result }),
+            replayJob.id,
+          );
+        }
       }
       if (checkpoint.startsWith('legacy'))
         f.store.db.exec(
@@ -3955,7 +4101,7 @@ it.each([
         const replayJob = { ...job!, generation: task.generation };
         const read = f.github.getReview.bind(f.github);
         vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
-          f.comments[0].body = 'A';
+          f.comments[0].body = textA;
           try {
             return await read(...args);
           } finally {
@@ -3963,7 +4109,7 @@ it.each([
           }
         });
         await expect(
-          f.engine.broker.call(replayJob, 'edit_comment', { id: '456', body: 'A' }, 'third'),
+          f.engine.broker.call(replayJob, 'edit_comment', { id: '456', body: textA }, 'third'),
         ).rejects.toMatchObject({ code: 'draft_changed' });
         await f.engine.broker.call(replayJob, 'read_review', {}, 'after');
         await expect(
@@ -3977,15 +4123,15 @@ it.each([
         f.engine.broker.call(
           { ...job!, generation: task.generation },
           'edit_comment',
-          { id: '456', body: 'A' },
+          { id: '456', body: textA },
           'third',
         ),
-      ).resolves.toMatchObject({ id: '456', body: 'A' });
+      ).resolves.toMatchObject({ id: '456', body: textA });
       expect(update).toHaveBeenCalledTimes(3);
       const replayJob = { ...job!, generation: task.generation };
       await expect(
         f.engine.broker.call(replayJob, 'read_review', {}, 'after'),
-      ).resolves.toMatchObject({ comments: [{ id: '456', body: 'A' }] });
+      ).resolves.toMatchObject({ comments: [{ id: '456', body: textA }] });
       await expect(
         f.engine.broker.call(replayJob, 'edit_comment', { id: '456', body: 'C' }, 'fourth'),
       ).resolves.toMatchObject({ id: '456', body: 'C' });
@@ -4098,6 +4244,10 @@ it.each([
   ['legacy', 1],
   ['legacy', 2],
   ['legacy', 3],
+  ['legacy started event only', 'draft'],
+  ['legacy started event only', 1],
+  ['legacy started event only', 2],
+  ['legacy started event only', 3],
   ['legacy before recovered event', 'draft'],
   ['legacy before recovered event', 1],
   ['legacy before recovered event', 2],
@@ -4137,6 +4287,20 @@ it.each([
               "DELETE FROM events WHERE task_id=? AND type='operation.recovered' AND json_extract(data,'$.operationId')=?",
             )
             .run(saved.id, handle.marker);
+        if (storage === 'legacy started event only') {
+          f.store.db
+            .prepare(
+              "DELETE FROM events WHERE task_id=? AND type IN ('operation.recovered','operation.uncertain') AND json_extract(data,'$.operationId')=?",
+            )
+            .run(saved.id, handle.marker);
+          expect(
+            f.store.db
+              .prepare(
+                "SELECT type FROM events WHERE task_id=? AND json_extract(data,'$.operationId')=?",
+              )
+              .all(saved.id, handle.marker),
+          ).toEqual([{ type: 'operation.started' }]);
+        }
         if (storage === 'legacy advanced base') {
           f.remote.base = f.remote.start = 'e'.repeat(40);
           const revision = { ...handle.revision, base: f.remote.base, start: f.remote.start };
@@ -4582,6 +4746,10 @@ it.each([
   'external CI',
   'external CI unknown SHA',
   'external CI advance retry',
+  'external CI advance unknown SHA retry',
+  'external CI advance unknown SHA verify',
+  'external CI advance unknown SHA poll',
+  'external CI advance unknown SHA reconcile',
   'external CI advance verify',
   'external CI advance poll',
   'external CI advance reconcile',
@@ -4639,7 +4807,7 @@ it.each([
       if (change === 'advanced' || change === 'rewritten')
         f.remote.base = f.remote.start = 'e'.repeat(40);
       if (change === 'rewritten') vi.mocked(f.github.targetAdvanced).mockResolvedValue(false);
-      if (change === 'external CI unknown SHA') f.remote.mergeCommit = undefined;
+      if (change.includes('unknown SHA')) f.remote.mergeCommit = undefined;
       if (change.startsWith('external CI')) {
         const read = f.github.getReview.bind(f.github);
         vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...args) => {
@@ -4681,10 +4849,17 @@ it.each([
         expect(f.store.getTask(f.task.id).pr).toMatchObject({
           state: 'merged',
           checks: 'pending',
+          ...(change.includes('unknown SHA') ? {} : { mergeCommit: 'f'.repeat(40) }),
+        });
+        if (change.includes('unknown SHA'))
+          expect(f.store.getTask(f.task.id).pr?.mergeCommit).toBeUndefined();
+        f.restart();
+        Object.assign(f.remote, {
+          checks: 'passing',
+          base: 'e'.repeat(40),
+          start: 'e'.repeat(40),
           mergeCommit: 'f'.repeat(40),
         });
-        f.restart();
-        Object.assign(f.remote, { checks: 'passing', base: 'e'.repeat(40), start: 'e'.repeat(40) });
         if (change.endsWith('retry')) await f.engine.review(f.task.id, true);
         else if (change.endsWith('verify')) await f.engine.action(f.task.id, 'verify-merge');
         else if (change.endsWith('poll')) await pollAutoMerge(f.engine, () => false);
@@ -5121,6 +5296,8 @@ it.each([
   'stale list',
   'multiple draft summaries',
   'restored draft summary',
+  'published without marker',
+  'dismissed without marker',
 ] as const)(
   'waits for the published summary found in the review list before launching the CI author (%s)',
   async (stale) => {
@@ -5142,7 +5319,9 @@ it.each([
       }
       const second =
         'Second **owner summary**\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
-      const restored = stale === 'restored draft summary';
+      const unmarked = stale.endsWith('without marker');
+      const dismissed = stale === 'dismissed without marker';
+      const restored = stale === 'restored draft summary' || unmarked;
       if (stale === 'multiple draft summaries' || restored) {
         f.reviews[0].body = second;
         f.options.failNextReviewPage = true;
@@ -5150,12 +5329,14 @@ it.each([
         await f.engine.review(f.task.id);
         f.restart();
       }
-      f.reviews[0].state = 'COMMENTED';
+      f.reviews[0].state = dismissed ? 'DISMISSED' : 'COMMENTED';
       const note = restored ? 'Previous **owner summary**' : 'Owner **summary**';
       f.reviews[0].body = note + '\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
+      if (unmarked) f.reviews[0].body = note;
       f.comments.push({ id: 456, body: 'Original finding', html_url: f.task.ref.url });
       const latest = f.reviews[0].body;
       f.options.directBody = restored ? second : old;
+      if (dismissed) f.options.directState = 'COMMENTED';
       if (stale === 'stale list' || stale === 'multiple draft summaries' || restored)
         f.options.failNextReviewPage = true;
       f.due();
@@ -5163,7 +5344,7 @@ it.each([
       f.restart();
       if (stale === 'stale list' || stale === 'multiple draft summaries' || restored) {
         f.options.failNextReviewPage = false;
-        f.reviews[0].body = restored ? second : old;
+        if (!unmarked) f.reviews[0].body = restored ? second : old;
       }
       f.remote.checks = 'failing';
       f.due();
@@ -5171,9 +5352,16 @@ it.each([
       expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
       f.reviews[0].body = latest;
       f.options.directBody = undefined;
+      f.options.directState = undefined;
       f.due();
       await f.engine.review(f.task.id, true);
       await f.engine.review(f.task.id, true);
+      if (dismissed) {
+        expect(f.store.getTask(f.task.id).state).toBe('needs_input');
+        expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+        expect(f.posts).toHaveLength(1);
+        return;
+      }
       const next = reviewer(f);
       try {
         await next.worker.tick();

@@ -263,6 +263,7 @@ export class GitHubProvider implements ReviewProvider {
     marker: string,
     owner: string,
     observeMatch?: (handle: ReviewHandle) => void,
+    knownId?: string,
   ) {
     let match: ReviewHandle | undefined;
     let occupied = false;
@@ -270,7 +271,8 @@ export class GitHubProvider implements ReviewProvider {
       for (const review of page) {
         if (String(review.user?.id) !== owner) continue;
         occupied ||= review.state === 'PENDING';
-        if (!(review.body ?? '').trimEnd().endsWith(tag(marker))) continue;
+        if (String(review.id) !== knownId && !(review.body ?? '').trimEnd().endsWith(tag(marker)))
+          continue;
         if (match && match.id !== String(review.id))
           throw new AppError(
             'draft_changed',

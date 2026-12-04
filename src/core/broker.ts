@@ -101,6 +101,21 @@ type CommentEvidence = {
   latestKnownUpdate?: number;
 };
 
+function couldMaskReviewBody(recorded: string, actual: string) {
+  if (recorded === actual) return true;
+  const [prefix, ...rest] = recorded.split('[REDACTED]');
+  const suffix = rest.pop();
+  if (suffix === undefined || !actual.startsWith(prefix) || !actual.endsWith(suffix)) return false;
+  const end = actual.length - suffix.length;
+  let offset = prefix.length;
+  for (const fragment of rest) {
+    const found = actual.indexOf(fragment, offset);
+    if (found < 0 || found + fragment.length > end) return false;
+    offset = found + fragment.length;
+  }
+  return offset <= end;
+}
+
 const draftFingerprint = (s: ReviewSnapshot) =>
   createHash('sha256')
     .update(
@@ -176,8 +191,13 @@ export class Broker {
     const receipt = this.store.db
       .prepare(
         `SELECT op.result FROM operations op WHERE op.task_id=? AND op.id=? AND op.status='done'
-       AND EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id AND type IN ('operation.recovered','operation.uncertain')
-         AND json_extract(data, '$.operationId')=op.id)`,
+       AND (
+         EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id
+           AND type IN ('operation.recovered','operation.uncertain')
+           AND json_extract(data, '$.operationId')=op.id)
+         OR NOT EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id AND type='operation.completed'
+           AND json_extract(data, '$.operationId')=op.id)
+       )`,
       )
       .get(task.id, handle.marker);
     if (!receipt) return false;
@@ -661,7 +681,7 @@ export class Broker {
     };
     const observed = confirmed
       ? undefined
-      : await provider.inspectReviewStart(ref, marker, owner, observeMatch);
+      : await provider.inspectReviewStart(ref, marker, owner, observeMatch, discovered?.id);
     if (observed?.match) observeMatch(observed.match);
     const match = confirmed ?? discovered;
     if (!match) {
@@ -895,14 +915,17 @@ export class Broker {
       if (relevant[0]?.id !== key || !relevant[1]) return false;
       const laterReads = this.store.db
         .prepare(
-          `SELECT json_extract(data,'$.result') AS snapshot FROM events
-         WHERE task_id=? AND id>? AND type='tool.completed'
+          `SELECT type,json_extract(data,'$.result') AS snapshot FROM events
+         WHERE task_id=? AND id>? AND type IN ('tool.completed','tool.failed')
          AND json_extract(data,'$.tool')='read_review'`,
         )
         .all(task.id, relevant[0].sequence);
       if (
         laterReads.some((row) => {
-          const mayBePrevious = (body: string) => body === previous || body.includes('[REDACTED]');
+          // Older failures may have persisted the header or a page before the
+          // rest of the response failed, with no sequence attached to that evidence.
+          if (row.type === 'tool.failed') return true;
+          const mayBePrevious = (body: string) => couldMaskReviewBody(body, previous);
           const snapshot = JSON.parse(String(row.snapshot ?? 'null')) as ReviewSnapshot | null;
           return (
             snapshot?.status === 'draft' &&

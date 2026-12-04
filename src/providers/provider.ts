@@ -24,6 +24,7 @@ export interface ReviewProvider {
     marker: string,
     owner: string,
     observeMatch?: (handle: ReviewHandle) => void,
+    knownId?: string,
   ): Promise<{
     match?: ReviewHandle;
     occupied: boolean;

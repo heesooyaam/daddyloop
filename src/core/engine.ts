@@ -2400,7 +2400,7 @@ export class Engine {
     const rows = this.store.db
       .prepare(
         `SELECT type,data FROM events WHERE task_id=? AND run_id=? AND at>=?
-         AND type IN ('tool.started','tool.completed')
+         AND type IN ('tool.started','tool.completed','tool.failed')
          AND json_extract(data, '$.tool')='read_source_review' ORDER BY id`,
       )
       .all(task.id, accepted.id, accepted.startedAt);
@@ -2413,26 +2413,36 @@ export class Engine {
       markdown?: string;
       nextOffset?: number | null;
     };
-    const sourceKey = (read: SourceRead) => JSON.stringify([read.publication, read.commentId]);
+    const sourceKey = (read: SourceRead) =>
+      JSON.stringify([read.publication, read.commentId, !!read.list]);
     const pending = new Map<string, { offset: number; count: number; ambiguous: boolean }>();
     const pages = new Map<string, Map<number, SourceRead>>();
     for (const row of rows) {
       const event = JSON.parse(String(row.data)) as { arguments?: SourceRead; result?: SourceRead };
-      if (row.type === 'tool.started' && event.arguments && !event.arguments.list) {
+      if (row.type === 'tool.started' && event.arguments) {
         const key = sourceKey(event.arguments);
         // Old tool results omit the offset and call ID. Pair only unambiguous calls.
+        const offset = event.arguments.offset ?? 0;
         const call = pending.get(key);
         if (call) {
           call.count++;
-          call.ambiguous = true;
-        } else
-          pending.set(key, { offset: event.arguments.offset ?? 0, count: 1, ambiguous: false });
-      } else if (row.type === 'tool.completed' && typeof event.result?.markdown === 'string') {
-        const key = sourceKey(event.result);
+          call.ambiguous ||= call.offset !== offset;
+        } else pending.set(key, { offset, count: 1, ambiguous: false });
+      } else if (row.type === 'tool.failed') {
+        // Old failure events omit the source and offset. A lone pending call
+        // has ended. Concurrent failures cannot safely be assigned to a source.
+        if (pending.size === 1) {
+          for (const [key, call] of pending) if (--call.count === 0) pending.delete(key);
+        } else {
+          for (const call of pending.values()) call.ambiguous = true;
+        }
+      } else if (row.type === 'tool.completed' && event.result) {
+        const markdown = typeof event.result.markdown === 'string';
+        const key = sourceKey({ ...event.result, list: !markdown });
         const call = pending.get(key);
         if (!call) continue;
         if (--call.count === 0) pending.delete(key);
-        if (call.ambiguous) continue;
+        if (!markdown || call.ambiguous) continue;
         const chunks = pages.get(key) ?? new Map<number, SourceRead>();
         chunks.set(call.offset, event.result);
         pages.set(key, chunks);
@@ -2550,7 +2560,7 @@ export class Engine {
     )
       return true;
     if (sameRevision(saved, pr)) return false;
-    return !saved.mergeCommit || !(await this.publicationRevisionApplies(task, saved, pr));
+    return !pr.mergeCommit || !(await this.publicationRevisionApplies(task, saved, pr));
   }
 
   async acceptObservedMerge(task: Task, pr: PullRequest) {
@@ -4551,11 +4561,14 @@ export class Engine {
     });
   }
   private rememberClarification(task: Task, text: string) {
+    const answer = text.trim();
+    const previous = task.latestClarification;
     task.latestClarification = {
-      text: text.trim(),
+      text: answer,
       question:
         task.openReviewQuestion?.text ??
-        (task.inputRequest?.role === 'author' ? task.reason : undefined),
+        (task.inputRequest?.role === 'author' ? task.reason : undefined) ??
+        (previous?.text === answer ? previous.question : undefined),
     };
     delete task.openReviewQuestion;
     if (task.partialReview) delete task.partialReview.question;
