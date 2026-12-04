@@ -932,6 +932,8 @@ Object.assign(ru, {
   'Review round limit reached; inspect the remaining published findings':
     'Достигнут лимит раундов; проверь оставшиеся замечания',
   'Author is addressing the published review': 'Автор исправляет опубликованные замечания',
+  'The merged comparison base changed. Verify the merged result.':
+    'Изменилась база сравнения после слияния. Проверьте слитый результат.',
   'Merged result needs verification': 'Нужна проверка слитого результата',
   'Published findings need verification on the merged revision.':
     'Опубликованные замечания нужно проверить на слитой ревизии.',

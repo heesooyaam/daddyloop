@@ -218,17 +218,17 @@ export class ArcadiaProvider implements ReviewProvider {
       unresolvedIdentity(general, 'pr') ||
       unresolvedIdentity(inline, 'diff') ||
       unknown ||
-      (!!summary && notes.some((n) => !!n.is_draft !== !!summary.is_draft));
+      (summary
+        ? notes.some((n) => !!n.is_draft !== !!summary.is_draft)
+        : notes.some((n) => !n.is_draft));
     return {
       status: partial ? 'partial' : !summary ? 'missing' : summary.is_draft ? 'draft' : 'published',
-      ...(partial &&
-        summary &&
-        !summary.is_draft && {
-          publishedCommentIds: [
-            ...generalFindings.filter((note) => !note.is_draft).map((note) => `pr:${note.id}`),
-            ...diffFindings.filter((note) => !note.is_draft).map((note) => `diff:${note.id}`),
-          ],
-        }),
+      ...(partial && {
+        publishedCommentIds: [
+          ...generalFindings.filter((note) => !note.is_draft).map((note) => `pr:${note.id}`),
+          ...diffFindings.filter((note) => !note.is_draft).map((note) => `diff:${note.id}`),
+        ],
+      }),
       body: summary?.content ?? '',
       comments: [
         ...generalFindings.map((n) => this.map(ref, n, 'pr')),

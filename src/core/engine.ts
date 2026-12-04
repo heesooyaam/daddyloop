@@ -372,7 +372,7 @@ export class Engine {
       ) {
         if (retry && (await this.resumeReviewAfterResourcePause(task, pr, clarification)))
           return task;
-        const previous = await provider.getReview(prRef(task), task.review);
+        const previous = await this.broker.observeReview(task, task.review, provider);
         if (previous.status === 'draft' || previous.status === 'partial')
           throw new AppError(
             'stale_draft',
@@ -590,7 +590,11 @@ export class Engine {
     if (pr.checks === 'failing' && !sameRevision(task.ciRepairRevision, pr)) {
       // Release recorded findings through the normal publication path before changing their head.
       if (task.review && task.ref.provider === 'github') {
-        const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
+        const snapshot = await this.broker.observeReview(
+          task,
+          task.review,
+          this.provider(prRef(task)),
+        );
         const reviewer = this.store
           .jobs(task.id)
           .filter((j) => j.kind === 'review')
@@ -665,7 +669,7 @@ export class Engine {
         async () => handle,
         async () => ({ found: true, value: handle }),
       );
-      task.snapshot = await provider.getReview(prRef(task), task.review);
+      task.snapshot = await this.broker.observeReview(task, task.review, provider);
       if (!this.currentReviewStart(task)) return this.store.getTask(task.id);
       if (
         task.snapshot.status !== 'draft' ||
@@ -908,7 +912,7 @@ export class Engine {
     if (job.kind !== 'review' || !task.review) return false;
     const evidence: PrEvidence = { report: { kind: 'review', result } };
     if (this.prAction(task, pr, evidence).kind !== 'publish-findings') return false;
-    const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
+    const snapshot = await this.broker.observeReview(task, task.review, this.provider(prRef(task)));
     if (snapshot.status !== 'draft') return false;
     const action = this.prAction(task, pr, { ...evidence, nativeReview: snapshot });
     if (action.kind === 'repair')
@@ -1007,7 +1011,7 @@ export class Engine {
   private async retireSupersededDraft(task: Task, provider: ReviewProvider) {
     const handle = task.review!,
       ref = prRef(task);
-    const snapshot = await provider.getReview(ref, handle);
+    const snapshot = await this.broker.observeReview(task, handle, provider);
     if (snapshot.status === 'published') return true;
     const archiveKey = 'review.archive:' + task.id + ':' + handle.id;
     const archived = this.store.setting<typeof snapshot>(archiveKey);
@@ -1047,7 +1051,7 @@ export class Engine {
         return null;
       },
       async () => ({
-        found: (await provider.getReview(ref, handle)).status === 'missing',
+        found: (await this.broker.observeReview(task, handle, provider)).status === 'missing',
         value: null,
       }),
       (error) => error instanceof AppError && error.code === 'draft_changed',
@@ -1323,7 +1327,7 @@ export class Engine {
     if (bases.at(-1) !== pr.base) bases.push(pr.base);
     for (let i = 1; i < bases.length; i++)
       if (!(await provider.targetAdvanced?.(ref, bases[i - 1], bases[i]))) return false;
-    const draft = await provider.getReview(ref, handle);
+    const draft = await this.broker.observeReview(task, handle, provider);
     if (draft.status !== 'draft' || draft.revision.head !== pr.head) return false;
     this.broker.reconcileDraftEdits(task, draft);
     if (
@@ -1503,7 +1507,7 @@ export class Engine {
         provider = this.provider(ref);
       const [pr, draft] = await Promise.all([
         provider.getPR(ref),
-        provider.getReview(ref, task.review),
+        this.broker.observeReview(task, task.review, provider),
       ]);
       if (
         !sameOpenTarget(task.pr, pr) ||
@@ -1914,7 +1918,7 @@ export class Engine {
           sameRevision(pr, task.revision) && sameOpenTarget(task.pr, pr) && pr.draft === false;
         if (!(restarted && same) && !(await this.fixCanContinueOnAdvancedBase(task, pr))) return;
         if (restarted) {
-          const native = await provider.getReview(ref, task.review);
+          const native = await this.broker.observeReview(task, task.review, provider);
           const pending = this.store.db
             .prepare("SELECT 1 FROM operations WHERE task_id=? AND status='pending'")
             .get(task.id);
@@ -1980,7 +1984,7 @@ export class Engine {
       handle.revision.base !== pr.base
     ) {
       const groupGeneration = task.groupId && this.store.getGroup(task.groupId).generation;
-      const draft = await this.provider(prRef(task)).getReview(prRef(task), handle);
+      const draft = await this.broker.observeReview(task, handle, this.provider(prRef(task)));
       const reusable =
         draft.status === 'draft' &&
         draft.revision.head === pr.head &&
@@ -2031,12 +2035,14 @@ export class Engine {
     if (
       observed.state !== 'merged' ||
       !observed.mergeCommit ||
-      !sameRevision(task.revision, observed) ||
+      task.revision?.head !== observed.head ||
       !samePullRequestTarget(task.pr, observed) ||
       (task.pr?.state === 'merged' && task.pr.mergeCommit !== observed.mergeCommit)
     )
       return { reason: 'GitHub has not confirmed a merge of the reviewed revision and target' };
-    const reason = await this.reviewedMergeBlocker(task, observed);
+    const reason = sameRevision(task.revision, observed)
+      ? await this.reviewedMergeBlocker(task, observed)
+      : 'The merged comparison base changed. Verify the merged result.';
     const pr = await this.provider(prRef(task)).getPR(prRef(task));
     if (!sameMergedRevision(observed, pr))
       return { reason: 'The merged revision or target changed during verification' };
@@ -2306,7 +2312,7 @@ export class Engine {
       const old = task.review;
       const snapshot =
         old && !task.reviewFinished
-          ? await this.provider(prRef(task)).getReview(prRef(task), old)
+          ? await this.broker.observeReview(task, old, this.provider(prRef(task)))
           : undefined;
       this.store.transaction(() => {
         this.invalidate(task, pr, false);
@@ -3857,7 +3863,11 @@ export class Engine {
           this.state(task, 'needs_input', 'The PR target changed during review.');
           return;
         }
-        const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review!);
+        const snapshot = await this.broker.observeReview(
+          task,
+          task.review!,
+          this.provider(prRef(task)),
+        );
         const verified = new Set(result.verifiedCommentIds ?? []);
         const evidence = await this.currentFindingEvidence(task, job, true);
         if (

@@ -141,16 +141,20 @@ export class Workspaces {
       '-c',
       'core.fileMode=true',
       '-c',
+      'core.symlinks=true',
+      '-c',
       'core.fsmonitor=false',
       'status',
       '--porcelain',
       '--untracked-files=all',
+      '--ignore-submodules=none',
     ];
     if (
       !head ||
       (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== head ||
       (await git(status, cwd, {}, signal)) ||
-      (await this.changesHiddenByIndex(cwd, head, status, signal))
+      (await this.changesHiddenByIndex(cwd, head, status, signal)) ||
+      (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== head
     )
       throw new AppError(
         'review_workspace_changed',

@@ -218,13 +218,14 @@ export class GitLabProvider implements ReviewProvider {
     const partial =
       unresolvedIdentity ||
       unknown ||
-      (!!draft && published.length > 0) ||
+      ((!summary || !!draft) && published.length > 0) ||
       (!draft && draftComments.length > 0);
     return {
       status: partial ? 'partial' : !summary ? 'missing' : draft ? 'draft' : 'published',
       ...(partial &&
-        summary &&
-        !draft && { publishedCommentIds: published.map((note) => String(note.id)) }),
+        published.length && {
+          publishedCommentIds: published.map((note) => String(note.id)),
+        }),
       body: summary ? body(summary) : '',
       comments: [
         ...draftComments.map((n) => mapComment(ref, n, true)),

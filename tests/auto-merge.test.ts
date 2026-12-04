@@ -2136,7 +2136,7 @@ it.each(
   },
 );
 
-it.each(['open poll', 'merged poll', 'merged reconcile'] as const)(
+it.each(['open poll', 'merged poll', 'merged reconcile', 'coordinator read'] as const)(
   'retains findings from the current published review across restart (%s)',
   async (entry) => {
     const f = await setup(daddyFixture(true));
@@ -2162,7 +2162,18 @@ it.each(['open poll', 'merged poll', 'merged reconcile'] as const)(
         else await pollAutoMerge(engine, () => false);
       };
       // Use the fixture's provider instance for both the Engine and the Broker.
-      await observe(new Engine(f.store, () => f.provider));
+      if (entry === 'coordinator read') {
+        let readReview = false;
+        f.runtime.runSession.mockImplementationOnce(async (input) => {
+          const outcome = await input.onTool('read_task', { taskId: task.id }, 'inspect');
+          expect(JSON.stringify(outcome)).toContain('New finding in current review');
+          readReview = true;
+          return { status: 'completed', summary: 'Saw the published finding', checkedHead: '' };
+        });
+        f.daddy.chat(f.group.id, 'Inspect the task');
+        f.daddy.tick();
+        await vi.waitFor(() => expect(readReview).toBe(true));
+      } else await observe(new Engine(f.store, () => f.provider));
       expect(f.send).not.toHaveBeenCalled();
       expect(f.store.getTask(task.id).state).not.toBe('complete');
       f.store.setSetting('demo-review:' + handle.id, original);
@@ -2174,7 +2185,7 @@ it.each(['open poll', 'merged poll', 'merged reconcile'] as const)(
       expect(f.send).not.toHaveBeenCalled();
       expect(reopened.getTask(task.id).state).not.toBe('complete');
       if (entry === 'open poll') return;
-      if (entry === 'merged poll') await recovered.reconcile(task.id);
+      if (entry !== 'merged reconcile') await recovered.reconcile(task.id);
       expect(reopened.getTask(task.id).state).toBe('needs_input');
       await recovered.action(task.id, 'verify-merge');
       const missing = reopened.claim()!;
@@ -2207,11 +2218,17 @@ it.each(['open poll', 'merged poll', 'merged reconcile'] as const)(
 
 it.each(
   [false, true].flatMap((pollFirst) =>
-    ['web', 'telegram', 'retry'].map((entry) => ({ pollFirst, entry })),
+    ['web', 'telegram', 'retry'].flatMap((entry) =>
+      (pollFirst ? ['unchanged', 'advanced', 'retargeted'] : ['unchanged']).map((base) => ({
+        pollFirst,
+        entry,
+        base,
+      })),
+    ),
   ),
 )(
-  'keeps merged verification available with missing CI ($entry, poll=$pollFirst)',
-  async ({ pollFirst, entry }) => {
+  'keeps merged verification available with missing CI ($entry, poll=$pollFirst, target=$base)',
+  async ({ pollFirst, entry, base }) => {
     const f = await setup();
     const app = Fastify();
     registerDaddy(app, f.daddy);
@@ -2227,20 +2244,41 @@ it.each(
       const before = f.store.getTask(f.task.id);
       before.state = 'awaiting_merge';
       f.store.saveTask(before);
-      f.setRemote({ state: 'merged', mergeCommit: 'external', checks: 'missing' });
+      const compareBase = base === 'advanced' ? 'd'.repeat(40) : before.revision!.base;
+      f.setRemote({
+        state: 'merged',
+        mergeCommit: 'external',
+        checks: 'missing',
+        ...(base === 'advanced' && { base: compareBase, start: compareBase }),
+        ...(base === 'retargeted' && { targetBranch: 'release' }),
+      });
       if (pollFirst) await f.poll();
-      await f.engine.reconcile(f.task.id);
+      else await f.engine.reconcile(f.task.id);
       const current = f.store.getTask(f.task.id);
       expect(current.state).toBe('awaiting_merge');
-      expect(current.pr).toMatchObject({ mergeCommit: 'external', checks: 'missing' });
+      if (base === 'retargeted') {
+        expect(current.pr?.state).toBe('open');
+        expect(f.daddy.board(f.group.id).tasks[0].canVerifyMerge).toBe(false);
+        expect(f.store.activeJobs(current.id)).toHaveLength(0);
+        return;
+      }
+      expect(current.pr).toMatchObject({
+        mergeCommit: 'external',
+        checks: 'missing',
+        base: compareBase,
+      });
       const [item] = taskActivity([current], []);
       const board = f.daddy.board(f.group.id);
-      expect(board.tasks[0].reason).toContain('CI results are missing');
-      expect(board.tasks[0].statusLabel).toBe('Waiting for CI on the merged revision');
-      expect(board.tasks[0].canVerifyMerge).toBe(true);
-      expect(queueCard('en', f.group.id, [item]).text).toContain(
-        'Waiting for CI on the merged revision',
+      const label =
+        base === 'advanced'
+          ? 'Merged result needs verification'
+          : 'Waiting for CI on the merged revision';
+      expect(board.tasks[0].reason).toContain(
+        base === 'advanced' ? 'comparison base changed' : 'CI results are missing',
       );
+      expect(board.tasks[0].statusLabel).toBe(label);
+      expect(board.tasks[0].canVerifyMerge).toBe(true);
+      expect(queueCard('en', f.group.id, [item]).text).toContain(label);
       const action = (action: string, generation: number, reason?: string) =>
         app.inject({
           method: 'POST',
@@ -2274,6 +2312,7 @@ it.each(
       } else await f.engine.review(f.task.id, true);
       const job = f.store.claim()!;
       expect(job.kind).toBe('verify_merge');
+      expect(f.store.getTask(current.id).revision?.base).toBe(compareBase);
       await f.engine.completeJob(job, {
         status: 'completed',
         summary: 'Verified external merge',

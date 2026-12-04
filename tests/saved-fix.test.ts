@@ -1,9 +1,12 @@
+import * as gitDriver from '../src/runtime/git.js';
 import { Worker } from '../src/runtime/worker.js';
 import { DemoRuntime } from '../src/runtime/demo.js';
 import {
   chmodSync,
   mkdtempSync,
   mkdirSync,
+  lstatSync,
+  unlinkSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -263,6 +266,16 @@ it.each([
   'restart with reviewer clean and skip-worktree',
   'restart with reviewer untracked file and default status',
   'restart with reviewer untracked file and hidden status',
+  ...['review', 'retry', 'verify-merge'].flatMap((entry) => [
+    `restart with reviewer symlink replaced and core.symlinks=false (${entry})`,
+    `restart with reviewer submodule edited and ignore=all (${entry})`,
+    `restart with reviewer HEAD moved during status (${entry})`,
+  ]),
+  'restart with reviewer symlink replaced and core.symlinks=true',
+  'restart with reviewer symlink clean and core.symlinks=false',
+  'restart with reviewer submodule edited and ignore=none',
+  'restart with reviewer submodule clean and ignore=all',
+  'restart with reviewer HEAD moved before status checks',
 ])(
   'recovers the exact Git save after %s and independently reviews the pushed object',
   async (scenario) => {
@@ -322,6 +335,23 @@ it.each([
         );
       writeFileSync(join(source, 'tracked'), 'original\n');
       if (scenario.includes('fileMode=')) chmodSync(join(source, 'tracked'), 0o755);
+      const symlink = scenario.includes('reviewer symlink');
+      const submodule = scenario.includes('reviewer submodule');
+      const headRace = scenario.includes('reviewer HEAD');
+      const changesDuringStatus = scenario.includes('moved during status');
+      if (symlink) symlinkSync('tracked', join(source, 'alias'));
+      if (submodule) {
+        const library = join(root, 'library');
+        mkdirSync(library);
+        await git(['init'], library);
+        writeFileSync(join(library, 'file'), 'original library');
+        await git(['add', '.'], library);
+        await commit(library, 'Library revision');
+        await git(
+          ['-c', 'protocol.file.allow=always', 'submodule', 'add', library, 'library'],
+          source,
+        );
+      }
       const pathCount = Number(/(\d+) long tracked paths/.exec(scenario)?.[1]);
       if (pathCount) {
         const path = join(source, ...Array.from({ length: 10 }, (_, i) => i + 'a'.repeat(124)));
@@ -438,9 +468,16 @@ it.each([
         expect(runtime.run).not.toHaveBeenCalled();
         getPR.mockRestore();
       }
+      if (scenario.endsWith('(retry)')) await restarted.engine.review(task.id, true);
+      if (scenario.endsWith('(verify-merge)')) {
+        const current = store.getTask(task.id);
+        store.setSetting('demo-pr:159', { ...current.pr, state: 'merged', mergeCommit: h2 });
+        await restarted.engine.reconcile(task.id);
+        await restarted.engine.action(task.id, 'verify-merge');
+      }
       if (scenario.includes('reviewer')) {
         const getPR = restarted.provider.getPR.bind(restarted.provider);
-        const tracked = scenario.includes('edited');
+        const tracked = scenario.includes('reviewer edited');
         const untracked = scenario.includes('untracked file');
         const executeMode = scenario.includes('fileMode=');
         const changedMode = scenario.includes('executable bit changed');
@@ -451,13 +488,74 @@ it.each([
             : undefined;
         const clean = scenario.includes('clean');
         let changedCopy: string | undefined;
+        let h3: string | undefined;
+        let moved = false;
+        const actualGit = gitDriver.git;
+        const moveHead = async (path: string) => {
+          moved = true;
+          await actualGit(['update-ref', '--no-deref', 'HEAD', h3!], path);
+        };
+        const status = changesDuringStatus
+          ? vi.spyOn(gitDriver, 'git').mockImplementation(async (args, cwd, env, signal) => {
+              if (
+                h3 &&
+                !moved &&
+                cwd === changedCopy &&
+                args.includes('status') &&
+                !env?.GIT_INDEX_FILE
+              )
+                await moveHead(cwd);
+              return actualGit(args, cwd, env, signal);
+            })
+          : undefined;
         vi.spyOn(restarted.provider, 'getPR').mockImplementation(async (ref) => {
           const pr = await getPR(ref);
           const path = store.getTask(task.id).reviewerWorktree;
           if (!changedCopy && path && store.getTask(task.id).state === 'reviewing') {
             changedCopy = path;
             if (indexFlag) await git(['update-index', indexFlag, 'tracked'], path);
-            if (executeMode) {
+            if (headRace) {
+              const tree = await git(['rev-parse', h2 + '^{tree}'], path);
+              h3 = await git(
+                [
+                  '-c',
+                  'user.name=Fixture',
+                  '-c',
+                  'user.email=test@localhost',
+                  'commit-tree',
+                  tree,
+                  '-p',
+                  h2,
+                  '-m',
+                  'Same tree, different commit',
+                ],
+                path,
+              );
+              if (!changesDuringStatus) await moveHead(path);
+            } else if (symlink) {
+              await git(
+                ['config', 'core.symlinks', scenario.includes('symlinks=true') ? 'true' : 'false'],
+                path,
+              );
+              if (!clean) {
+                unlinkSync(join(path, 'alias'));
+                writeFileSync(join(path, 'alias'), 'tracked');
+              }
+            } else if (submodule) {
+              await git(
+                ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init'],
+                path,
+              );
+              await git(
+                [
+                  'config',
+                  'submodule.library.ignore',
+                  scenario.includes('ignore=none') ? 'none' : 'all',
+                ],
+                path,
+              );
+              if (!clean) writeFileSync(join(path, 'library', 'file'), 'changed library');
+            } else if (executeMode) {
               await git(
                 ['config', 'core.fileMode', scenario.endsWith('false') ? 'false' : 'true'],
                 path,
@@ -473,9 +571,14 @@ it.each([
           }
           return pr;
         });
-        await worker.tick();
-        await vi.waitFor(() =>
-          expect(store.getTask(task.id).state).toBe(clean ? 'awaiting_publication' : 'needs_input'),
+        try {
+          await worker.tick();
+          await vi.waitFor(() => expect(store.busy(task.id)).toBe(false), { timeout: 5000 });
+        } finally {
+          status?.mockRestore();
+        }
+        expect(store.getTask(task.id).state, store.getTask(task.id).reason).toBe(
+          clean ? 'awaiting_publication' : 'needs_input',
         );
         if (clean) {
           expect(runtime.run).toHaveBeenCalledOnce();
@@ -485,8 +588,16 @@ it.each([
         expect(runtime.run).not.toHaveBeenCalled();
         expect(send).toHaveBeenCalledOnce();
         expect(await git(['rev-parse', 'HEAD'], changedCopy!)).toBe(
-          tracked || untracked || changedMode ? h2 : h1,
+          headRace ? h3 : tracked || untracked || changedMode || symlink || submodule ? h2 : h1,
         );
+        if (symlink) {
+          expect(lstatSync(join(changedCopy!, 'alias')).isSymbolicLink()).toBe(false);
+          expect(readFileSync(join(changedCopy!, 'alias'), 'utf8')).toBe('tracked');
+        }
+        if (submodule)
+          expect(readFileSync(join(changedCopy!, 'library', 'file'), 'utf8')).toBe(
+            'changed library',
+          );
         if (tracked)
           expect(readFileSync(join(changedCopy!, 'tracked'), 'utf8')).toBe('unverified contents');
         if (indexFlag)

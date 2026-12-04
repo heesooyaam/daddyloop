@@ -829,6 +829,7 @@ async function publicationFixture(provider: string) {
     omitted: -1,
     discovered: false,
     unrelatedDraft: false,
+    summary: undefined as 'draft' | 'missing' | undefined,
     omitOnce: false,
     remapArc: false,
     sends: 0,
@@ -936,9 +937,13 @@ async function publicationFixture(provider: string) {
     }
     expect(method).toBe('GET');
     if (path.includes('draft_notes') && nativeState.published)
-      return [...draftNotes(), ...otherDrafts()];
+      return [
+        ...draftNotes(),
+        ...otherDrafts(),
+        ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
+      ];
     if (!path.includes('draft_notes') && !nativeState.published) return [];
-    return readNotes([0, 1, 2, 3]);
+    return readNotes(nativeState.summary ? [1, 2, 3] : [0, 1, 2, 3]);
   });
   const bridge = new ArcBridge();
   vi.spyOn(bridge, 'api').mockImplementation(async <T>(args: string[]) => {
@@ -952,7 +957,12 @@ async function publicationFixture(provider: string) {
     expect(args[1]).toBe('comments');
     return (
       args[0] === 'pr'
-        ? [...readNotes([0, 1, 3]), ...draftNotes(), ...otherDrafts()]
+        ? [
+            ...readNotes(nativeState.summary ? [1, 3] : [0, 1, 3]),
+            ...draftNotes(),
+            ...otherDrafts(),
+            ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
+          ]
         : args.includes('8')
           ? []
           : readNotes([2])
@@ -2483,9 +2493,19 @@ it.each(
 it.each(
   ['github', 'gitlab', 'arcadia'].flatMap((provider) =>
     [
-      'reviewer tool',
+      'read_review',
+      'set_summary',
+      'record_decision',
       'publication',
-      ...(provider === 'github' ? [] : ['partial publication with another draft']),
+      ...(provider === 'github'
+        ? []
+        : [
+            'partial publication with another draft',
+            'missing summary via reconcile',
+            'draft summary via reconcile',
+            'missing summary via read_review',
+            'draft summary via read_review',
+          ]),
     ].map((source) => ({ provider, source })),
   ),
 )('retains a $provider finding from $source across SQLite reopen', async ({ provider, source }) => {
@@ -2497,6 +2517,12 @@ it.each(
   let worker: Worker | undefined;
   const priorIds = f.expected.map(({ id }) => id);
   const discoveredId = provider === 'arcadia' ? 'pr:13' : '13';
+  const partial = source.includes('summary') && source !== 'set_summary';
+  const reviewerTool =
+    source === 'read_review' ||
+    source === 'set_summary' ||
+    source === 'record_decision' ||
+    source.endsWith('via read_review');
   let verifyDiscovered = false;
   const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => ({
     status: 'completed' as const,
@@ -2505,7 +2531,12 @@ it.each(
     verifiedCommentIds: verifyDiscovered ? [...priorIds, discoveredId] : priorIds,
   }));
   try {
-    if (source === 'reviewer tool') {
+    if (partial) {
+      nativeState.summary = source.startsWith('missing') ? 'missing' : 'draft';
+      nativeState.unrelatedDraft = true;
+      nativeState.omitted = 2;
+    }
+    if (reviewerTool) {
       const reviewing = store.getTask(task.id);
       reviewing.state = 'reviewing';
       reviewing.reviewFinished = false;
@@ -2514,17 +2545,30 @@ it.each(
       const job = store.claim()!;
       f.markPublished();
       nativeState.discovered = true;
-      await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
-        status: 'published',
-        comments: expect.arrayContaining(
-          [...priorIds, discoveredId].map((id) => expect.objectContaining({ id })),
-        ),
-      });
+      if (source === 'set_summary')
+        await expect(
+          engine.broker.call(job, 'set_summary', { body: 'New summary' }),
+        ).rejects.toThrow();
+      else if (source === 'record_decision')
+        await engine.broker.call(job, 'record_decision', {
+          outcome: 'verified',
+          commentId: priorIds[0],
+          reason: 'One finding verified',
+        });
+      else
+        await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
+          status: partial ? 'partial' : 'published',
+          comments: expect.arrayContaining(
+            [...(partial ? priorIds.slice(0, 1) : priorIds), discoveredId].map((id) =>
+              expect.objectContaining({ id }),
+            ),
+          ),
+        });
     } else {
       f.markPublished();
       nativeState.discovered = true;
       nativeState.omitted = 2;
-      nativeState.unrelatedDraft = source === 'partial publication with another draft';
+      nativeState.unrelatedDraft = partial || source === 'partial publication with another draft';
       if (nativeState.unrelatedDraft)
         await expect(f.native.getReview(prRef(task), task.review!)).resolves.toMatchObject({
           status: 'partial',
@@ -2537,10 +2581,11 @@ it.each(
     await backup(store.db, path);
     reopened = new Store(path);
     const recovered = new Engine(reopened, () => f.provider);
-    if (source === 'reviewer tool') recovered.recoverInterruptedJobs();
+    if (reviewerTool) recovered.recoverInterruptedJobs();
     worker = f.worker(run, recovered);
     store.setSetting('demo-pr:1', { ...held.pr, state: 'merged', mergeCommit: 'merge' });
     nativeState.omitted = -1;
+    delete nativeState.summary;
     nativeState.unrelatedDraft = false;
     nativeState.discovered = false;
     const attempt = async () => {
@@ -2568,3 +2613,80 @@ it.each(
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it.each(
+  ['github', 'gitlab', 'arcadia'].flatMap((provider) =>
+    ['read_review', 'reconcile'].map((first) => ({ provider, first })),
+  ),
+)(
+  'keeps the edited $provider finding after a first read by $first',
+  async ({ provider, first }) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine, nativeState } = f;
+    const directory = mkdtempSync(join(tmpdir(), 'daddyloop-edited-publication-'));
+    const path = join(directory, 'state.sqlite');
+    let reopened: Store | undefined;
+    let worker: Worker | undefined;
+    const expected = f.expected[0];
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      expect(input.task.snapshot?.comments).toEqual(
+        expect.arrayContaining([expect.objectContaining(expected)]),
+      );
+      return {
+        status: 'completed' as const,
+        summary: 'Verified edited finding',
+        checkedHead: input.task.revision!.head,
+        verifiedCommentIds: f.expected.map(({ id }) => id),
+      };
+    });
+    try {
+      f.markPublished();
+      if (first === 'reconcile') {
+        await engine.reconcile(task.id);
+        store.cancelJobs(task.id);
+      }
+      const reviewing = store.getTask(task.id);
+      reviewing.state = 'reviewing';
+      reviewing.reviewFinished = false;
+      store.saveTask(reviewing);
+      store.enqueue(reviewing, 'reviewer', 'review', 'Check the review');
+      const job = store.claim()!;
+      if (first === 'read_review') {
+        await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
+          status: 'published',
+          comments: f.expected.map(({ id }) => expect.objectContaining({ id })),
+        });
+      }
+      nativeState.edited = true;
+      nativeState.editOnly = 1;
+      await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
+        status: 'published',
+        comments: expect.arrayContaining([expect.objectContaining(expected)]),
+      });
+      await backup(store.db, path);
+      reopened = new Store(path);
+      const recovered = new Engine(reopened, () => f.provider);
+      recovered.recoverInterruptedJobs();
+      worker = f.worker(run, recovered);
+      store.setSetting('demo-pr:1', { ...reviewing.pr, state: 'merged', mergeCommit: 'merge' });
+      nativeState.omitted = 1;
+      const attempt = async () => {
+        await recovered.action(task.id, 'verify-merge');
+        await worker!.tick();
+        await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+      };
+      await attempt();
+      expect(run).not.toHaveBeenCalled();
+      expect(reopened.getTask(task.id).state).toBe('needs_input');
+      nativeState.omitted = -1;
+      await attempt();
+      expect(run).toHaveBeenCalledOnce();
+      expect(reopened.getTask(task.id).state).toBe('complete');
+    } finally {
+      await worker?.stop();
+      reopened?.close();
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);

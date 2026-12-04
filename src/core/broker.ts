@@ -18,7 +18,12 @@ import type { Store } from './store.js';
 import { readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
 import { sameOpenTarget } from './pr-routing.js';
-import { assertDraft, tag, type ReviewProvider } from '../providers/provider.js';
+import {
+  assertDraft,
+  tag,
+  type ReviewProvider,
+  type ReviewReadOptions,
+} from '../providers/provider.js';
 
 const body = z.string().min(1).max(60000);
 const schemas = {
@@ -290,10 +295,9 @@ export class Broker {
     const provider = this.provider(prRef(task));
     if (!task.review)
       throw new AppError('review_missing', 'No native review is attached to this task');
-    const snapshot = await provider.getReview(prRef(task), task.review);
+    const snapshot = await this.observeReview(task, task.review, provider);
     if (tool === 'read_review') {
       schemas.read_review.parse(input);
-      this.rememberPublishedFindings(task, task.review, snapshot);
       return snapshot;
     }
     const current = await provider.getPR(prRef(task));
@@ -319,7 +323,7 @@ export class Broker {
     assertDraft(snapshot);
     const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
     const key = `${task.review.marker}:${job.id}:${tool}:${callId}:${hash}`;
-    const refresh = () => provider.getReview(prRef(task), task.review!);
+    const refresh = () => this.observeReview(task, task.review!, provider);
     if (tool === 'add_comment') {
       const data = schemas.add_comment.parse(input),
         marker = `${task.review.marker}:comment:${data.key}`;
@@ -645,6 +649,24 @@ export class Broker {
     return !!handle.marker && !!marker?.startsWith(`<!-- ${handle.marker}:comment:`);
   }
 
+  async observeReview(
+    task: Task,
+    handle: ReviewHandle,
+    provider = this.provider(prRef(task)),
+    options: ReviewReadOptions = {},
+  ) {
+    const knownCommentIds = options.knownCommentIds ?? this.recordedFindings(task, handle).known;
+    const snapshot = await provider.getReview(prRef(task), handle, { ...options, knownCommentIds });
+    this.rememberPublishedFindings(task, handle, snapshot);
+    return snapshot;
+  }
+
+  private draftFindingMarker(handle: ReviewHandle, finding: ReviewComment) {
+    return finding.body
+      ?.match(/<!-- ([^\s]+:comment:[a-zA-Z0-9_-]+) -->/g)
+      ?.find((tag) => tag.startsWith(`<!-- ${handle.marker}:comment:`));
+  }
+
   private rememberPublishedFindings(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
     if (
       !sameRevision(snapshot.revision, handle.revision) ||
@@ -658,9 +680,22 @@ export class Broker {
           ? snapshot.publishedCommentIds
           : undefined;
     if (!published?.length) return;
-    const known = new Set(this.recordedFindings(task, handle).known);
+    const recorded = this.recordedFindings(task, handle);
+    const known = new Set(recorded.known);
     const ids = published.filter((id) => !known.has(id));
-    if (ids.length) this.store.event(task.id, 'review.findings_observed', { handle, ids });
+    const positive = new Set(published);
+    const candidates = new Map<string, string[]>();
+    for (const comment of snapshot.comments) {
+      if (!positive.has(comment.id)) continue;
+      const marker = this.draftFindingMarker(handle, comment);
+      if (marker && !recorded.publishedMarkers.has(marker))
+        candidates.set(marker, [...(candidates.get(marker) ?? []), comment.id]);
+    }
+    const publishedMarkers = [...candidates]
+      .filter(([, matches]) => matches.length === 1)
+      .map(([marker, matches]) => [marker, matches[0]]);
+    if (ids.length || publishedMarkers.length)
+      this.store.event(task.id, 'review.findings_observed', { handle, ids, publishedMarkers });
   }
 
   private *observedPublications(task: Task) {
@@ -668,7 +703,11 @@ export class Broker {
       .prepare("SELECT data FROM events WHERE task_id=? AND type='review.findings_observed'")
       .all(task.id);
     for (const event of events)
-      yield JSON.parse(String(event.data)) as { handle: ReviewHandle; ids: string[] };
+      yield JSON.parse(String(event.data)) as {
+        handle: ReviewHandle;
+        ids: string[];
+        publishedMarkers?: [string, string][];
+      };
     for (const job of this.store.jobs(task.id)) {
       if (job.kind !== 'review' && job.kind !== 'verify_merge') continue;
       const handles = [
@@ -765,24 +804,27 @@ export class Broker {
           known.add(finding.id);
       }
     }
-    for (const { handle: observed, ids } of this.observedPublications(task)) {
-      if (observed.id === handle.id && sameRevision(observed.revision, handle.revision))
-        for (const id of ids) known.add(id);
+    const publishedMarkers = new Map<string, string>();
+    for (const { handle: observed, ids, publishedMarkers: markers } of this.observedPublications(
+      task,
+    )) {
+      if (observed.id !== handle.id || !sameRevision(observed.revision, handle.revision)) continue;
+      for (const id of ids) known.add(id);
+      for (const [marker, id] of markers ?? [])
+        if (!publishedMarkers.has(marker)) publishedMarkers.set(marker, id);
     }
-    return { known: [...known], minimumCount };
+    return { known: [...known], minimumCount, publishedMarkers };
   }
 
   async readPublishedFindings(
     task: Task,
     handle: ReviewHandle,
-    { known, minimumCount }: ReturnType<Broker['recordedFindings']>,
+    { known, minimumCount }: Pick<ReturnType<Broker['recordedFindings']>, 'known' | 'minimumCount'>,
   ) {
-    const native = await this.provider(prRef(task)).getReview(prRef(task), handle, {
+    const native = await this.observeReview(task, handle, undefined, {
       publishedEvidence: true,
       knownCommentIds: known,
     });
-    // Keep positively attributed IDs even if other known findings are missing.
-    this.rememberPublishedFindings(task, handle, native);
     const ids = new Set(native.comments.map((comment) => comment.id));
     if (
       native.status !== 'published' ||
@@ -832,11 +874,8 @@ export class Broker {
     const handle = task.review;
     if (!handle) throw new AppError('review_missing', 'No native review to read');
     const ref = prRef(task);
-    if (!['gitlab', 'arcadia', 'github'].includes(ref.provider)) {
-      const native = await provider.getReview(ref, handle);
-      this.rememberPublishedFindings(task, handle, native);
-      return native;
-    }
+    if (!['gitlab', 'arcadia', 'github'].includes(ref.provider))
+      return this.observeReview(task, handle, provider);
 
     // A snapshot is evidence only for its own review and revision.
     const snapshots = [
@@ -857,10 +896,8 @@ export class Broker {
           (publication.snapshot?.status === 'published' ||
             (!publication.snapshot && publication.comments)),
       );
-    const nativeIds = new Set([
-      ...confirmedPublishedIds,
-      ...this.recordedFindings(task, handle).known,
-    ]);
+    const recorded = this.recordedFindings(task, handle);
+    const nativeIds = new Set([...confirmedPublishedIds, ...recorded.known]);
     const draftNotes = new Map<string, ReviewComment>();
     for (const snapshot of snapshots) {
       for (const comment of snapshot.comments) {
@@ -871,9 +908,10 @@ export class Broker {
     }
     const requestedIds =
       ref.provider === 'arcadia' ? [...nativeIds, ...draftNotes.keys()] : [...nativeIds];
-    const native = await provider.getReview(ref, handle, { knownCommentIds: requestedIds });
     // A known published ID does not prove that the entire draft was published.
-    this.rememberPublishedFindings(task, handle, native);
+    const native = await this.observeReview(task, handle, provider, {
+      knownCommentIds: requestedIds,
+    });
     const hold = () => {
       throw new AppError(
         'feedback_unconfirmed',
@@ -915,17 +953,17 @@ export class Broker {
 
     // GitLab allocates a new ID on publication. Arcanum can also return a
     // different ID for a draft; an intact marker proves that correspondence.
-    const marker = (comment: ReviewComment) =>
-      comment.body
-        .match(/<!-- ([^\s]+:comment:[a-zA-Z0-9_-]+) -->/g)
-        ?.find((tag) => tag.startsWith(`<!-- ${handle.marker}:comment:`));
     const matched = new Set<string>();
     for (const draft of draftNotes.values()) {
-      const key = marker(draft);
+      const key = this.draftFindingMarker(handle, draft);
+      const publishedId = key && recorded.publishedMarkers.get(key);
       const candidates = native.comments.filter(
         (note) =>
           (ref.provider !== 'gitlab' && note.id === draft.id) ||
-          (ref.provider !== 'github' && key !== undefined && marker(note) === key),
+          publishedId === note.id ||
+          (ref.provider !== 'github' &&
+            key !== undefined &&
+            this.draftFindingMarker(handle, note) === key),
       );
       if (candidates.length !== 1 || matched.has(candidates[0].id)) hold();
       matched.add(candidates[0].id);
