@@ -555,6 +555,22 @@ it.each([
   'legacy queued partial recheck with unrelated base',
   'legacy queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and edited finding',
+  'legacy checkpoint carried with profile change during author chat after repeated provider read from checkpoint',
+  'legacy checkpoint carried with profile change during reviewer chat after repeated provider read from checkpoint',
+  'legacy checkpoint carried with profile change during author chat after repeated provider read with generation receipt from checkpoint',
+  'legacy checkpoint carried with profile change during author chat after repeated provider read without replaces from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer from checkpoint',
+  'edited partial finding with unchanged base after local merge and child before second transfer from checkpoint',
+  'modern queued partial recheck with unrelated base and legacy publication with ambiguous identity',
+  'modern queued partial recheck with unrelated base and legacy publication with ambiguous identity with stored snapshot',
+  'modern queued partial recheck with unrelated base and legacy publication with ambiguous identity with saved marker',
+  'modern queued partial recheck with unrelated base and legacy publication with stale draft during CI',
+  'modern queued partial recheck with unrelated base and legacy publication with stale text during CI',
+  'modern queued partial recheck with unrelated base and legacy publication with fresh text after CI',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11',
+  'modern queued partial recheck with unrelated base and legacy publication at size 100',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with mismatched fingerprint',
   'legacy checkpoint carried with profile change before fix from checkpoint',
   'legacy checkpoint carried with profile change during fix from checkpoint',
   'legacy checkpoint carried with profile change during author chat from checkpoint',
@@ -965,6 +981,8 @@ it.each([
     const preservePreparationRecord = variant.includes('with preparation record');
     const missingTimeoutLink = variant.includes('timeout missing link');
     const localMergeChild = variant.includes('local merge and child');
+    const interruptedTwice = variant.includes('second transfer');
+    const secondChild = variant.includes('with second transfer');
     const wrongMergeParent = variant.includes('with wrong parent');
     const profileChange = variant.includes('with profile change');
     const profileWithoutReplaces = variant.includes('without replaces');
@@ -1005,6 +1023,13 @@ it.each([
     const editAfterReconcile = legacyReconcile || variant.endsWith('after reconcile');
     const deletedFinding = variant.includes('and deleted finding');
     const oldPublication = variant.includes('legacy publication');
+    const ambiguousIdentity =
+      variant.includes('ambiguous identity') && !variant.endsWith('saved marker');
+    const staleDraftDuringCI = variant.endsWith('stale draft during CI');
+    const freshTextAfterCI = variant.endsWith('fresh text after CI');
+    const staleTextDuringCI = variant.endsWith('stale text during CI') || freshTextAfterCI;
+    const publicationSize = Number(variant.match(/at size (\d+)/)?.[1] ?? 0);
+    const mismatchedFingerprint = variant.endsWith('mismatched fingerprint');
     const discardedDraft = variant.includes('with removed draft');
     const restoredPublishedText = variant.includes('with restored text');
     const oldRemoval = variant.includes('null removal');
@@ -1015,7 +1040,11 @@ it.each([
       (oldPublication && !discardedDraft);
     const checkAccountability =
       variant.endsWith('available review') || deletedFinding || oldPublication;
-    const verifyLegacyFinding = variant.endsWith('with verification') || discardedDraft;
+    const verifyLegacyFinding =
+      variant.endsWith('with verification') ||
+      discardedDraft ||
+      staleDraftDuringCI ||
+      staleTextDuringCI;
 
     const anotherFinding = variant.endsWith('with another finding');
     const advanceBeforeRead = variant.endsWith('advancing before final read');
@@ -1024,7 +1053,8 @@ it.each([
     const changeTargetDuringRead = variant.endsWith('changed target during final read');
 
     const reviewUnavailable = variant.endsWith('unavailable review');
-    const pendingDuringAdmission = variant.includes('pending CI during');
+    const pendingDuringAdmission =
+      variant.includes('pending CI during') || staleDraftDuringCI || staleTextDuringCI;
     const pendingBeforeAdmission = variant.includes('pending CI before');
     const replacedHeadBeforeAdmission = variant.endsWith('with externally moved head');
     const queuedBaseAdvance =
@@ -1232,6 +1262,40 @@ it.each([
       let originalRepairId: string | undefined;
       if (carriedCheckpoint) {
         originalRepairId = f.store.activeJobs(task.id)[0]?.id;
+        if (repeatedProviderRead) {
+          const nativeRead = DemoProvider.prototype.getReview;
+          let refused = false;
+          const read = vi
+            .spyOn(DemoProvider.prototype, 'getReview')
+            .mockImplementation(async function (this: DemoProvider, ...args) {
+              if (args[1].id === bound.reviewId && !refused) {
+                refused = true;
+                throw new GitHubRetryError(
+                  'github_read_unavailable',
+                  'GitHub read failed (HTTP 503).',
+                  Date.now() - 1,
+                  false,
+                  503,
+                );
+              }
+              return nativeRead.call(this, ...args);
+            });
+          try {
+            await runWorkerTurn();
+            expect(refused).toBe(true);
+            expect(f.store.activeJobs(task.id)).toMatchObject([
+              { id: originalRepairId, status: 'queued' },
+            ]);
+            expect(
+              f.store
+                .events(task.id)
+                .filter((event) => event.type === 'job.queued' && event.runId === originalRepairId),
+            ).toHaveLength(2);
+            expect(f.agentRuntime.run).not.toHaveBeenCalled();
+          } finally {
+            read.mockRestore();
+          }
+        }
         if (profileChange) {
           const chatRole = variant.includes('reviewer chat') ? 'reviewer' : 'author';
           const chat = variant.includes(' chat');
@@ -1280,40 +1344,6 @@ it.each([
           }
         }
 
-        if (repeatedProviderRead) {
-          const nativeRead = DemoProvider.prototype.getReview;
-          let refused = false;
-          const read = vi
-            .spyOn(DemoProvider.prototype, 'getReview')
-            .mockImplementation(async function (this: DemoProvider, ...args) {
-              if (args[1].id === bound.reviewId && !refused) {
-                refused = true;
-                throw new GitHubRetryError(
-                  'github_read_unavailable',
-                  'GitHub read failed (HTTP 503).',
-                  Date.now() - 1,
-                  false,
-                  503,
-                );
-              }
-              return nativeRead.call(this, ...args);
-            });
-          try {
-            await runWorkerTurn();
-            expect(refused).toBe(true);
-            expect(f.store.activeJobs(task.id)).toMatchObject([
-              { id: originalRepairId, status: 'queued' },
-            ]);
-            expect(
-              f.store
-                .events(task.id)
-                .filter((event) => event.type === 'job.queued' && event.runId === originalRepairId),
-            ).toHaveLength(2);
-            expect(f.agentRuntime.run).not.toHaveBeenCalled();
-          } finally {
-            read.mockRestore();
-          }
-        }
         if (timeoutBeforePause) {
           if (variant.includes('timeout between pauses')) {
             await f.daddy.pause(group.id);
@@ -1600,6 +1630,39 @@ it.each([
           }
         }
         const originalHead = pr.head;
+        if (interruptedTwice) {
+          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            const archive = input.readPaths?.find((path) =>
+              existsSync(join(path, 'later-local-file')),
+            );
+            expect(archive).toBeTruthy();
+            writeFileSync(join(input.cwd, 'feature'), 'Second merge resolution\n');
+            if (!secondChild) writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
+            await f.checkouts.commitFix(input.task, 'Second local resolution');
+            if (secondChild) {
+              writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
+              await f.checkouts.commitFix(
+                { ...input.task, fixingMergeConflict: false },
+                'Second local edit',
+              );
+            }
+            const reopen = new Store(join(f.dir, 'state.sqlite'));
+            try {
+              new Engine(reopen, () => new DemoProvider(reopen)).recoverInterruptedJobs();
+            } finally {
+              reopen.close();
+            }
+            return {
+              status: 'incomplete',
+              summary: 'Interrupted again',
+              checkedHead: originalHead,
+            };
+          });
+          await runWorkerTurn();
+          expect(current().state).toBe('needs_input');
+          await f.engine.action(task.id, 'resume');
+          authorCalls++;
+        }
         if (interruptedRecheck) {
           f.agentRuntime.run.mockImplementationOnce(async (input) => {
             expect(input.prompt).toContain('New independent finding');
@@ -1640,7 +1703,9 @@ it.each([
             () => undefined,
           );
           expect(mergeHead).toBe(
-            targetClearsConflict || (sameBasePolicyCase && committedOldMerge && !localMergeChild)
+            targetClearsConflict ||
+              (interruptedTwice && !secondChild) ||
+              (sameBasePolicyCase && committedOldMerge && !localMergeChild)
               ? undefined
               : reviewedBase,
           );
@@ -1662,6 +1727,14 @@ it.each([
               join(input.cwd, 'later-local-file'),
               readFileSync(join(archive!, 'later-local-file')),
             );
+          }
+          if (interruptedTwice) {
+            const saved = [input.cwd, ...(input.readPaths ?? [])].find((path) =>
+              existsSync(join(path, 'second-local-file')),
+            );
+            expect(saved).toBeTruthy();
+            expect(readFileSync(join(saved!, 'second-local-file'), 'utf8')).toBe('saved again\n');
+            writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
           }
           if (premergeEdits) {
             const archive = input.readPaths?.find((path) =>
@@ -1709,6 +1782,13 @@ it.each([
               current().authorWorktree!,
             ),
           ).toBe('local work');
+        if (interruptedTwice)
+          expect(
+            await git(
+              ['show', current().pendingAuthorHead + ':second-local-file'],
+              current().authorWorktree!,
+            ),
+          ).toBe('saved again');
         if (premergeEdits)
           expect(
             await git(
@@ -2149,6 +2229,8 @@ it.each([
         recheckBase = await command('rev-parse', 'HEAD');
         update({ base: recheckBase, start: recheckBase });
       }
+      let staleDraft:
+        NonNullable<ReturnType<typeof current>['feedback']>['comments'][number] | undefined;
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
         if (partialAfterRecheck) {
           await setReviewOwner();
@@ -2178,7 +2260,7 @@ it.each([
               });
               expect(repeated).toEqual(finding);
             }
-            if (restoredPublishedText) {
+            if (restoredPublishedText || staleTextDuringCI) {
               const before = f.store.setting<NonNullable<typeof input.task.feedback>>(
                 'demo-review:' + handle.id,
               )!;
@@ -2194,13 +2276,14 @@ it.each([
                 });
               else f.store.setSetting('demo-review:' + handle.id, before);
             }
-            if (!restoredPublishedText) {
+            if (!restoredPublishedText && !staleTextDuringCI && !publicationSize) {
               const scratch = (await f.engine.broker.call(input.job, 'add_comment', {
                 key: 'draft-only',
                 body: 'Disproved draft finding',
                 path: 'feature',
                 line: 1,
-              })) as { id: string };
+              })) as NonNullable<ReturnType<typeof current>['feedback']>['comments'][number];
+              staleDraft = scratch;
               if (discardedDraft) await provider.deleteComment(ref, handle, scratch.id);
               else {
                 await f.engine.broker.call(input.job, 'remove_comment', {
@@ -2213,6 +2296,23 @@ it.each([
                     .prepare("UPDATE operations SET result='null' WHERE task_id=? AND id GLOB ?")
                     .run(task.id, handle.marker + ':*:remove_comment:*');
               }
+            }
+          }
+          if (publicationSize) {
+            const findings = [finding as { id: string }];
+            for (let i = 1; i < publicationSize; i++)
+              findings.push(
+                (await f.engine.broker.call(input.job, 'add_comment', {
+                  key: 'size-' + i,
+                  body: 'New partial finding ' + i,
+                })) as { id: string },
+              );
+            if (publicationSize === 11) {
+              for (const [i, comment] of findings.entries())
+                await f.engine.broker.call(input.job, 'edit_comment', {
+                  id: comment.id,
+                  body: 'New partial finding published version ' + i,
+                });
             }
           }
           if (anotherFinding)
@@ -2350,7 +2450,7 @@ it.each([
                   ?.comments[0].id
               : undefined;
           if (legacyEmptyFeedback) expect(deletedId).toBeTruthy();
-          if (oldPublication) {
+          if (oldPublication && !variant.endsWith('with stored snapshot')) {
             expect(reviewId).toBeTruthy();
             f.store.db
               .prepare(
@@ -2361,11 +2461,17 @@ it.each([
           const editDivergedFinding = () => {
             const key = 'demo-review:' + reviewId;
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
-            if (deletedFinding || legacyEmptyFeedback) snapshot.comments.shift();
+            if (ambiguousIdentity) snapshot.body = 'Externally edited summary';
+            if (deletedFinding || (legacyEmptyFeedback && !freshTextAfterCI))
+              snapshot.comments.shift();
             else snapshot.comments[0].body = 'Edited after base divergence';
             f.store.setSetting(key, snapshot);
           };
-          if ((editedDivergence || deletedFinding || legacyEmptyFeedback) && !editAfterReconcile)
+          if (
+            (editedDivergence || deletedFinding || legacyEmptyFeedback) &&
+            !editAfterReconcile &&
+            !freshTextAfterCI
+          )
             editDivergedFinding();
           const reopen = new Store(join(f.dir, 'state.sqlite'));
           try {
@@ -2374,7 +2480,7 @@ it.each([
             await engine.reconcile(task.id);
             if (legacyReconcile || legacyEmptyFeedback) {
               const old = reopen.getTask(task.id);
-              if (legacyReconcile || variant.endsWith('without handle'))
+              if (legacyReconcile || ambiguousIdentity || variant.endsWith('without handle'))
                 delete old.feedbackRecheckReview;
               if (legacyEmptyFeedback) {
                 old.feedback!.comments = old.feedback!.comments.filter(
@@ -2386,6 +2492,18 @@ it.each([
           } finally {
             reopen.close();
           }
+          if (mismatchedFingerprint) {
+            const old = current().feedbackRecheckReview!;
+            f.store.setSetting(
+              'review.publish-content:' +
+                old.marker +
+                ':publish:' +
+                old.revision.head +
+                ':' +
+                old.revision.base,
+              'unmatched',
+            );
+          }
           if (editAfterReconcile) editDivergedFinding();
           if (reviewUnavailable) {
             const key = 'demo-review:' + reviewId;
@@ -2393,11 +2511,14 @@ it.each([
             f.store.setSetting(key, { ...snapshot, status: 'missing', comments: [] });
           }
           if (checkAccountability)
-            f.agentRuntime.run.mockImplementationOnce(async () => ({
+            f.agentRuntime.run.mockImplementationOnce(async (input) => ({
               status: 'completed',
               summary: 'No new findings',
               checkedHead: pr.head,
               ...(verifyLegacyFinding && { verifiedCommentIds: [deletedId!] }),
+              ...(ambiguousIdentity && {
+                verifiedCommentIds: input.task.feedback?.comments.map(({ id }) => id),
+              }),
             }));
           if (pendingDuringAdmission || pendingBeforeAdmission) {
             f.store.saveTask({
@@ -2471,10 +2592,28 @@ it.each([
           if (pendingDuringAdmission || pendingBeforeAdmission) {
             expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
             expect(current().state).toBe('awaiting_review_checks');
+            if (staleDraftDuringCI || staleTextDuringCI) {
+              const db = new Store(join(f.dir, 'state.sqlite'));
+              try {
+                const old = db.getTask(task.id);
+                expect(old.state).toBe('awaiting_review_checks');
+                if (staleDraftDuringCI) old.feedback!.comments.push(staleDraft!);
+                else old.feedback!.comments[0].body = 'Working draft only';
+                db.saveTask(old);
+              } finally {
+                db.close();
+              }
+              if (freshTextAfterCI) editDivergedFinding();
+            }
             vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
             update({ checks: 'passing' });
             await f.engine.review(task.id);
             await runWorkerTurn();
+          }
+          if (ambiguousIdentity || mismatchedFingerprint) {
+            expect(current().state).toBe('needs_input');
+            expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+            return;
           }
           if (checkAccountability) {
             if (verifyLegacyFinding) expect(current().state).toBe('awaiting_publication');
@@ -2486,8 +2625,15 @@ it.each([
           const next = f.agentRuntime.run.mock.calls[calls + 1]?.[0];
           if (legacyEmptyFeedback || discardedDraft) {
             const restored = next?.task.feedback?.comments ?? [];
-            expect(restored).toHaveLength(anotherFinding ? 2 : 1);
+            expect(restored).toHaveLength(publicationSize || (anotherFinding ? 2 : 1));
             expect(restored.map(({ id }) => id)).toContain(deletedId);
+            if (publicationSize === 11)
+              expect(restored.map(({ body }) => body.split('\n')[0]).sort()).toEqual(
+                Array.from(
+                  { length: 11 },
+                  (_, i) => 'New partial finding published version ' + i,
+                ).sort(),
+              );
             expect(next?.prompt).not.toContain('Removed before publication');
             expect(next?.prompt).not.toContain('Working draft only');
             expect(next?.prompt).not.toContain('Disproved draft finding');
@@ -2498,7 +2644,9 @@ it.each([
             expect(next?.task.revision?.base).toBe(pr.base);
             if (untrustedBase)
               expect(next?.prompt).toContain(
-                editedDivergence ? 'Edited after base divergence' : 'New partial finding',
+                editedDivergence || freshTextAfterCI
+                  ? 'Edited after base divergence'
+                  : 'New partial finding',
               );
           } else expect(next).toBeUndefined();
           return;

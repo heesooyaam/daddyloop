@@ -2797,7 +2797,8 @@ export class Engine {
       if (task.generation !== job.generation || !sameOpenTarget(task.pr, pr))
         throw new AppError('stale_revision', 'The PR changed before the reviewer started.');
       if (!needsFeedbackRecheck(task, pr)) return task;
-      const recorded = recordedRecheckPublication(this.store, task);
+      const publication = recordedRecheckPublication(this.store, task);
+      const recorded = publication && 'review' in publication ? publication : undefined;
       const review = task.feedbackRecheckReview ?? recorded?.review;
       const provider = this.provider(prRef(task));
       const snapshot =
@@ -2816,10 +2817,7 @@ export class Engine {
           'The PR changed while its published findings were read.',
         );
       if (recorded?.comments && task.feedback)
-        this.updateRecheckFeedback(task, task.feedback, {
-          ...task.feedback,
-          comments: recorded.comments,
-        });
+        task.feedback = { ...task.feedback, comments: recorded.comments };
       if (!sameRevision(pr, current)) {
         const advanced =
           task.ref.provider === 'github' &&
@@ -2841,7 +2839,10 @@ export class Engine {
         task.feedbackRecheckReview = review;
       }
       if (this.deferReviewForChecks(task, job, current)) return;
-      if (recorded?.count !== undefined && (task.feedback?.comments.length ?? 0) < recorded.count) {
+      if (
+        (publication && 'ambiguous' in publication) ||
+        (recorded?.count !== undefined && (task.feedback?.comments.length ?? 0) < recorded.count)
+      ) {
         this.store.transaction(() => {
           task.resumeState = 'reviewing';
           job.status = 'cancelled';

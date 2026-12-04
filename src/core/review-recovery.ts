@@ -362,7 +362,14 @@ function confirmedPartialComments(
   }
 
   const candidates = [...versions.values()];
-  if (candidates.length > 100 || candidates.length < expectedCount) return;
+  if (candidates.length < expectedCount) return;
+  const latest = candidates.map((choices) => choices.at(-1)!);
+  if (
+    latest.length === expectedCount &&
+    draftFingerprint({ ...snapshot, comments: latest }) === fingerprint
+  )
+    return latest;
+  if (candidates.length > 100) return;
   let budget = 2048;
   const selected: ReviewComment[] = [];
   function find(index: number): ReviewComment[] | undefined {
@@ -423,10 +430,13 @@ export function recordedRecheckPublication(store: Store, task: Task) {
     AND json_extract(result,'$.id')=?`,
   );
   const savedMarker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
+  const savedReviewId = snapshot.url.match(/#pullrequestreview-(\d+)$/)?.[1];
+  let unidentifiedPartial = false;
   const matches = new Map<
     string,
     { review: ReviewHandle; comments?: ReviewComment[]; count?: number }
   >();
+  const identifiedReviews = new Set<string>();
   for (const publication of publications) {
     const publicationId = Number(publication.id);
     if (
@@ -453,13 +463,16 @@ export function recordedRecheckPublication(store: Store, task: Task) {
     if (!sameRevision(recorded?.revision ?? evidence.revision, snapshot.revision)) continue;
     const marker = reviewOperation.get(task.id, reviewId, snapshot.revision.head)?.id;
     const ownMarker = typeof marker === 'string' && marker.startsWith('daddyloop:' + task.id + ':');
-    if (
-      !task.feedbackRecheckReview &&
-      !snapshot.comments.length &&
-      savedMarker?.startsWith('daddyloop:' + task.id + ':') &&
-      marker !== savedMarker
-    )
+    if (!task.feedbackRecheckReview && savedReviewId && savedReviewId !== reviewId) continue;
+    const identified =
+      task.feedbackRecheckReview?.id === reviewId ||
+      savedReviewId === reviewId ||
+      (ownMarker && marker === savedMarker);
+    if (!identified && !snapshot.comments.length) {
+      if (publication.type === 'review.findings_published' && Number(evidence.comments) > 0)
+        unidentifiedPartial = true;
       continue;
+    }
     const comments =
       recorded?.status === 'published'
         ? recorded.comments
@@ -473,25 +486,25 @@ export function recordedRecheckPublication(store: Store, task: Task) {
               snapshot,
             )
           : undefined;
-    const sameFindings = snapshot.comments.length
-      ? recorded
+    const sameFindings =
+      identified ||
+      (recorded
         ? snapshot.comments.every(({ id }) =>
             recorded.comments.some((comment) => comment.id === id),
           )
         : ownMarker &&
           snapshot.comments.every(({ id }) =>
             commentOperation.get(task.id, marker + ':comment:*', id),
-          )
-      : !!comments?.length ||
-        task.feedbackRecheckReview?.id === reviewId ||
-        (ownMarker && marker === savedMarker);
+          ));
+
     if (!sameFindings) continue;
     const binding = conflictReviewHandle(store, task, {
       reviewId,
       snapshot,
       marker: ownMarker ? marker : undefined,
     });
-    if (binding)
+    if (binding) {
+      if (identified) identifiedReviews.add(reviewId);
       matches.set(reviewId, {
         review: binding.review,
         comments,
@@ -500,8 +513,11 @@ export function recordedRecheckPublication(store: Store, task: Task) {
             ? evidence.comments
             : undefined,
       });
+    }
   }
-  if (matches.size === 1) return matches.values().next().value;
+  if (identifiedReviews.size === 1) return matches.get([...identifiedReviews][0]);
+  if (matches.size === 1 && !unidentifiedPartial) return matches.values().next().value;
+  if (matches.size > 1 || unidentifiedPartial) return { ambiguous: true } as const;
 }
 
 // The live PR check has already succeeded. Recover the save that produced the pending head.
@@ -739,6 +755,23 @@ function documentedConflictAttempt(
   );
   if (!original || original.first.timeoutRetry) return false;
 
+  const lastQueueState = store.db.prepare(
+    `SELECT type,at,json_extract(data,'$.error') AS error FROM events
+    WHERE task_id=? AND run_id=? AND id<?
+    AND type IN ('job.queued','job.completed','job.cancelled','job.failed')
+    ORDER BY id DESC LIMIT 1`,
+  );
+  const queuedAtProfileChange = (job: Job, eventId: number, at: string) => {
+    if (!job.firstStartedAt || job.firstStartedAt >= at) return true;
+    const state = lastQueueState.get(task.id, job.id, eventId);
+    return (
+      state?.type === 'job.queued' &&
+      typeof state.error === 'string' &&
+      typeof state.at === 'string' &&
+      state.at >= job.firstStartedAt
+    );
+  };
+
   let current = original.current;
   let generation = assignment.generation;
   for (let index = 0; index < transitions.length; index++) {
@@ -766,7 +799,7 @@ function documentedConflictAttempt(
         current.generation >= next &&
         (Array.isArray(evidence.carried)
           ? evidence.carried.includes(current.id)
-          : !current.firstStartedAt || current.firstStartedAt >= at)
+          : queuedAtProfileChange(current, paused.id, at))
       ) {
         // Older profile changes updated the queued fix row in place.
         continuation = latestContinuation(paused.id, end, next, current);

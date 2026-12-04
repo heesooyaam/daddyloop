@@ -5,8 +5,9 @@ import {
   writeFileSync,
   readFileSync,
   lstatSync,
+  readdirSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { AppError, sameRevision, type Task, type Role, type TicketRef } from '../core/types.js';
 import { git } from './git.js';
 export { git } from './git.js';
@@ -145,7 +146,7 @@ export class Workspaces {
       const obsolete = this.obsoleteConflictPath(task, pin);
       if (!obsolete) continue;
       for (const path of [
-        obsolete,
+        ...this.conflictArchives(obsolete),
         join(root, 'author-before-conflict-' + (pin.checkpoint ?? pin.revision.head)),
       ]) {
         if (!existsSync(path)) continue;
@@ -175,6 +176,22 @@ export class Workspaces {
       task.id,
       'author-before-base-' + obsolete.revision.base,
     );
+  }
+
+  private conflictArchives(path: string) {
+    const directory = dirname(path);
+    const name = basename(path);
+    return readdirSync(directory).flatMap((entry) =>
+      entry === name || (entry.startsWith(name + '-') && /^\d+$/.test(entry.slice(name.length + 1)))
+        ? [join(directory, entry)]
+        : [],
+    );
+  }
+
+  private unusedConflictArchive(path: string) {
+    let candidate = path;
+    for (let suffix = 1; existsSync(candidate); suffix++) candidate = path + '-' + suffix;
+    return candidate;
   }
 
   private async conflictSignature(cwd: string, signal?: AbortSignal, commit?: string) {
@@ -346,12 +363,10 @@ export class Workspaces {
           ],
           bare,
         );
-        if (existsSync(old.path))
-          throw new AppError(
-            'workspace_diverged',
-            'The previous merge and its working copy need inspection.',
-          );
-        await run(['--git-dir', bare, 'worktree', 'move', target, old.path], root);
+        await run(
+          ['--git-dir', bare, 'worktree', 'move', target, this.unusedConflictArchive(old.path)],
+          root,
+        );
         archived = old;
       } else if (ordinaryFix && localMerge) {
         throw new AppError(
@@ -361,9 +376,10 @@ export class Workspaces {
       }
     }
     if (!archived && !existsSync(target)) {
-      const paths = [...new Set(previous.map(({ path }) => path))];
-      for (const path of paths) {
-        if (!existsSync(path)) continue;
+      const candidates = previous.flatMap(({ pin, path }) =>
+        this.conflictArchives(path).map((archive) => ({ pin, path: archive })),
+      );
+      for (const path of new Set(candidates.map((candidate) => candidate.path))) {
         await this.verifyCopy(path, bare, signal);
         const signature = await this.conflictSignature(path, signal);
         const localMerge = await this.localFixMerge(
@@ -375,7 +391,7 @@ export class Workspaces {
         );
         archived =
           localMerge &&
-          previous.find(
+          candidates.find(
             (candidate) => candidate.path === path && localMerge.matches(candidate.pin),
           );
         if (archived) break;
@@ -399,23 +415,24 @@ export class Workspaces {
       if (task.fixingMergeConflict && !task.conflictCheckpoint && current !== task.revision.head) {
         // A restart between creating the replacement and saving the task can leave the
         // checkpoint in Git only. Require the preserved merge to identify that checkpoint.
-        const previousCopy = previous.find(
-          ({ pin, path }) => pin.checkpoint === current && existsSync(path),
-        );
-        if (previousCopy) {
-          await this.verifyCopy(previousCopy.path, bare, signal);
-          const signature = await this.conflictSignature(previousCopy.path, signal);
-          const localMerge = await this.localFixMerge(
-            previousCopy.path,
-            task.revision.head,
-            pins,
-            signature,
-            signal,
-          );
-          if (localMerge?.matches(previousCopy.pin)) {
+        for (const { pin, path } of previous) {
+          if (pin.checkpoint !== current) continue;
+          for (const archive of this.conflictArchives(path)) {
+            await this.verifyCopy(archive, bare, signal);
+            const signature = await this.conflictSignature(archive, signal);
+            const localMerge = await this.localFixMerge(
+              archive,
+              task.revision.head,
+              pins,
+              signature,
+              signal,
+            );
+            if (!localMerge?.matches(pin)) continue;
             await run(['merge-base', '--is-ancestor', task.revision.head, current], bare);
             task.conflictCheckpoint = current;
+            break;
           }
+          if (task.conflictCheckpoint) break;
         }
       }
       if (current !== task.revision.head) {
