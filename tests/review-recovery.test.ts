@@ -603,6 +603,10 @@ it.each([
     });
     await f.daddy.settings(group.id, { autoMerge: true });
     const current = () => f.store.getTask(task.id);
+    const runWorkerTurn = async () => {
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+    };
     const setReviewOwner = async () => {
       const t = current();
       const handle = { ...t.review!, authorId: 'owner' };
@@ -680,8 +684,8 @@ it.each([
         );
         return { status: 'completed', summary: value, checkedHead: pr.head };
       });
-      await f.worker.tick();
-      await vi.waitFor(() => expect(current().state, current().reason).toBe('awaiting_push'));
+      await runWorkerTurn();
+      expect(current().state, current().reason).toBe('awaiting_push');
       const saved = current().pendingAuthorHead!;
       if (savedLegacy && value === 'merge resolution') {
         // Persist the pre-upgrade save format before submission or confirmation.
@@ -830,8 +834,8 @@ it.each([
           checkedHead: pr.head,
         };
       });
-      await f.worker.tick();
-      await vi.waitFor(() => expect(current().fixingMergeConflict).toBe(true));
+      await runWorkerTurn();
+      expect(current().fixingMergeConflict).toBe(true);
       a = current().conflictCheckpoint!;
       expect(a).toBeTruthy();
     } else if (partialMixed) {
@@ -847,8 +851,8 @@ it.each([
     } else {
       if (pureAfterNoOp) {
         await review('already addressed separately');
-        await f.worker.tick();
-        await vi.waitFor(() => expect(current().state, current().reason).toBe('queued'));
+        await runWorkerTurn();
+        expect(current().state, current().reason).toBe('queued');
         expect(pr.head).toBe(base);
       }
       advance();
@@ -881,8 +885,8 @@ it.each([
       await command('commit', '-am', 'advance the target again');
       mergeBase = await command('rev-parse', 'HEAD');
       update({ base: mergeBase, start: mergeBase });
-      await f.worker.tick();
-      await vi.waitFor(() => expect(current().state, current().reason).toBe('needs_input'));
+      await runWorkerTurn();
+      expect(current().state, current().reason).toBe('needs_input');
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
       if (pauseBeforeReprepare) {
         await f.daddy.pause(group.id);
@@ -918,10 +922,10 @@ it.each([
           edit({ finding: 'Edited partial finding' });
           return preserved;
         });
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalled());
+      await runWorkerTurn();
+      expect(f.store.busy(task.id)).toBe(false);
+      await runWorkerTurn();
+      expect(f.agentRuntime.run).toHaveBeenCalled();
       const input = f.agentRuntime.run.mock.calls[0][0];
       expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
       expect(input.prompt).toContain('Edited partial finding');
@@ -1071,8 +1075,8 @@ it.each([
         restarted.close();
       }
       const calls = f.agentRuntime.run.mock.calls.length;
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'plan' }]));
+      await runWorkerTurn();
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'plan' }]);
       expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
     }
     if (
@@ -1094,8 +1098,8 @@ it.each([
       const target = await command('rev-parse', 'HEAD');
       update({ base: target, start: target });
       const calls = f.agentRuntime.run.mock.calls.length;
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+      await runWorkerTurn();
+      expect(f.store.busy(task.id)).toBe(false);
       expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
       expect(current()).toMatchObject({ state: 'queued', revision: { head: b, base: target } });
       return;
@@ -1133,12 +1137,10 @@ it.each([
         expect(input.prompt).toContain(b);
         return { status: 'completed', checkedHead: b, summary: 'Revised plan for the same worker' };
       });
-      await f.worker.tick();
-      await vi.waitFor(() =>
-        expect(restarted.jobs(task.id).find((job) => job.id === planner.id)).toMatchObject({
-          status: 'completed',
-        }),
-      );
+      await runWorkerTurn();
+      expect(restarted.jobs(task.id).find((job) => job.id === planner.id)).toMatchObject({
+        status: 'completed',
+      });
       restarted.cancelJobs(task.id);
       const replay = restarted.getTask(task.id);
       if (preHandoff) {
@@ -1187,8 +1189,8 @@ it.each([
           });
         try {
           const calls = f.agentRuntime.run.mock.calls.length;
-          await f.worker.tick();
-          await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+          await runWorkerTurn();
+          expect(f.store.busy(task.id)).toBe(false);
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
           expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe(
             variant.startsWith('draft') ? 'conflict_repair_unavailable' : 'stale_revision',
@@ -1213,8 +1215,8 @@ it.each([
         await block();
       }
       const calls = f.agentRuntime.run.mock.calls.length;
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+      await runWorkerTurn();
+      expect(f.store.busy(task.id)).toBe(false);
       expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
       expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('conflict_repair_unavailable');
       return;
@@ -1240,8 +1242,8 @@ it.each([
       const admissions = () =>
         f.store.events(task.id).filter((e) => e.type === 'author.conflict_feedback').length;
       const previousAdmissions = admissions();
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+      await runWorkerTurn();
+      expect(f.store.busy(task.id)).toBe(false);
       const reopened = new Store(join(f.dir, 'state.sqlite'));
       try {
         new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
@@ -1282,8 +1284,8 @@ it.each([
         }
         update({ head: next, mergeConflict: false, mergeable: true, checks: 'failing' });
         await f.engine.review(task.id);
-        await f.worker.tick();
-        await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1));
+        await runWorkerTurn();
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
         const input = f.agentRuntime.run.mock.calls[calls][0];
         expect(input.job).toMatchObject({ kind: 'fix', role: 'author' });
         expect(input.task.ciRepairRevision?.head).toBe(next);
@@ -1315,8 +1317,8 @@ it.each([
           checkedHead: input.task.revision!.head,
         };
       });
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1));
+      await runWorkerTurn();
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
       const input = f.agentRuntime.run.mock.calls[calls][0];
       expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
       expect(input.task.revision?.base).toBe(recheckBase);
@@ -1324,7 +1326,7 @@ it.each([
       expect(input.prompt).not.toContain('Revised plan for the same worker');
       expect(admissions()).toBe(previousAdmissions);
       if (partialAfterRecheck) {
-        await vi.waitFor(() => expect(current().state).toBe('awaiting_publication'));
+        expect(current().state).toBe('awaiting_publication');
         await f.engine.publish(task.id);
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(await git(['rev-parse', 'MERGE_HEAD'], input.cwd)).toBe(lastBase);
@@ -1334,13 +1336,13 @@ it.each([
             checkedHead: b,
           };
         });
-        await f.worker.tick();
-        await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2));
+        await runWorkerTurn();
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2);
         const next = f.agentRuntime.run.mock.calls[calls + 1][0];
         expect(next.job).toMatchObject({ kind: 'fix', role: 'author' });
         expect(next.task.fixingMergeConflict).toBe(true);
         expect(next.prompt).toContain('New partial finding');
-        await vi.waitFor(() => expect(current().reason).toBe('Observed the prepared conflict'));
+        expect(current().reason).toBe('Observed the prepared conflict');
       }
       return;
     }
