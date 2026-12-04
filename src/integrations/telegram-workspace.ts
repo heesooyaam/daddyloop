@@ -1451,10 +1451,6 @@ export class TelegramWorkspace {
   ) {
     const groups = this.daddy.sessions();
     const pendingKey = this.creationKey(destination) + ':command';
-    if (!groups.length) {
-      await this.api.send(destination, this.t('Start a daddy session first.'));
-      return;
-    }
     const available = groups.slice(0, 15);
     if (
       existing &&
@@ -1463,7 +1459,7 @@ export class TelegramWorkspace {
       existing = undefined;
     const invitation = existing?.invitation ?? randomBytes(12).toString('base64url');
     const deliveryKey = 'session-choice:' + invitation;
-    if (this.api.delivery?.hasDelivery(destination, deliveryKey)) return;
+    if (this.api.delivery?.resumeMenu(destination, deliveryKey)) return;
     const generations =
       existing?.generations ??
       Object.fromEntries(groups.map((group) => [group.id, group.generation]));
@@ -1478,6 +1474,10 @@ export class TelegramWorkspace {
         });
         this.store.setSetting(this.sessionChoiceKey(update), true);
       });
+    }
+    if (!groups.length) {
+      await this.api.send(destination, this.t('Start a daddy session first.'));
+      return;
     }
     await this.api.send(
       destination,
@@ -2771,6 +2771,7 @@ export class TelegramWorkspace {
     instructionTarget?: InstructionTarget;
     expectedAgent?: { role: 'daddy' | 'worker'; profile: AgentProfile };
     checkRoute?: () => void;
+    commandKey?: string;
   }>();
 
   private receipt = () => {
@@ -2778,6 +2779,7 @@ export class TelegramWorkspace {
     if (!context) return;
     context.checkRoute?.();
     commitTelegramOperation(this.store, context.id, context.destination);
+    if (context.commandKey) this.store.setSetting(context.commandKey + ':done', true);
     if (context.action) this.finishAction(context.action);
     if (context.pendingKey) this.store.setSetting(context.pendingKey, null);
   };
@@ -3210,10 +3212,35 @@ export class TelegramWorkspace {
       }
       const session = /^\/session(?: ([a-f0-9-]{8,36}))?$/.exec(text);
       if (session) {
-        const pending = this.pendingSessionCommand(destination);
-        if (session[1] && pending && pending.expiresAt > Date.now()) {
-          await this.runSelected(pending.update, this.findSession(session[1]).id, destination);
-          return true;
+        if (session[1]) {
+          const pending = this.pendingSessionCommand(destination);
+          const activeChoice = pending && pending.expiresAt > Date.now() ? pending : undefined;
+          const key = 'telegram.sessionReply:' + this.taskQueueKey(update);
+          const reply = this.store.setting<{
+            requestId?: number;
+            invitation?: string;
+            groupId: string;
+          }>(key);
+          const groupId = reply?.groupId ?? this.findSession(session[1]).id;
+          if (
+            reply &&
+            (!activeChoice ||
+              reply.requestId !== activeChoice.update.update_id ||
+              reply.invitation !== activeChoice.invitation)
+          ) {
+            await this.api.send(destination, this.t('This action has already completed'));
+            return true;
+          }
+          if (!reply)
+            this.store.setSetting(key, {
+              requestId: activeChoice?.update.update_id,
+              invitation: activeChoice?.invitation,
+              groupId,
+            });
+          if (activeChoice) {
+            await this.runSelected(activeChoice.update, groupId, destination);
+            return true;
+          }
         }
         if (!session[1]) await this.home(destination);
         else if (privateChat) await this.show(this.findSession(session[1]).id, destination);
@@ -3407,6 +3434,27 @@ export class TelegramWorkspace {
       ) {
         await this.showSessionChoices(update, destination);
         return true;
+      }
+      if (
+        needsSession &&
+        groupId &&
+        !queueKey &&
+        !this.update.getStore()?.queueKey &&
+        !['/queue', '/workers', '/status'].includes(text)
+      ) {
+        const key = 'telegram.sessionCommand:' + this.taskQueueKey(update);
+        const context = this.update.getStore()!;
+        const route = this.store.setting<{ groupId: string; generation: number }>(key);
+        if (this.store.setting(key + ':done')) {
+          await this.api.send(destination, this.t('This action has already completed'));
+          return true;
+        }
+        const generation = this.authorize(destination, groupId).generation;
+        if (route && (route.groupId !== groupId || route.generation !== generation))
+          throw new Error(this.t('This action expired. Open a fresh card.'));
+        if (!route) this.store.setSetting(key, { groupId, generation });
+        context.commandKey = key;
+        context.expectedGeneration = generation;
       }
       if (task) {
         if (!groupId) throw new Error(this.t('Start a daddy session first.'));

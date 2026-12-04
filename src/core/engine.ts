@@ -595,19 +595,33 @@ export class Engine {
       return true;
     });
   }
-  async skipObsoleteCIFix(job: Job, pr: PullRequest) {
+  async skipObsoleteCIFix(job: Job, observed?: PullRequest) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
-      if (task.generation !== job.generation || task.state === 'paused') return true;
+      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
       if (
-        !sameRevision(task.ciRepairRevision, pr) ||
-        !sameOpenTarget(task.pr, pr) ||
-        pr.checks === 'failing' ||
-        job.firstAttemptId
+        task.generation !== job.generation ||
+        task.state !== 'fixing' ||
+        (group && (group.generation !== job.groupGeneration || group.daddyState !== 'active')) ||
+        !task.ciRepairRevision
       )
-        return false;
+        return true;
+      const provider = this.provider(prRef(task));
+      const pr = observed ?? (await provider.getPR(prRef(task)));
+      if (!sameRevision(task.ciRepairRevision, pr) || !sameOpenTarget(task.pr, pr)) {
+        if (task.reviewLimitResume) await this.holdMovedReviewLimit(task, pr, provider);
+        else
+          this.state(
+            task,
+            'needs_input',
+            'The PR changed before fixing CI. Check the current revision.',
+          );
+        return true;
+      }
+      if (pr.checks === 'failing' && needsReviewChecks(task, pr)) return false;
       this.store.transaction(() => {
         delete task.ciRepairRevision;
+        task.pr = pr;
         this.parkForCI(task, job);
       });
       return true;
@@ -3230,6 +3244,23 @@ export class Engine {
           task.resumeState = 'awaiting_push';
           this.state(task, 'awaiting_push', 'Author saved the fixes; sending them to the PR');
         }
+        return;
+      }
+      if (
+        job.kind === 'fix' &&
+        task.ref.provider !== 'demo' &&
+        task.ciRepairRevision &&
+        (!sameRevision(task.ciRepairRevision, pr) || !sameOpenTarget(task.pr, pr))
+      ) {
+        this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
+        if (task.reviewLimitResume)
+          await this.holdMovedReviewLimit(task, pr, this.provider(prRef(task)));
+        else
+          this.state(
+            task,
+            'needs_input',
+            'The PR changed during the CI fix. Check the current revision.',
+          );
         return;
       }
       if (job.kind === 'verify_merge') {

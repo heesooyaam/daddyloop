@@ -618,6 +618,11 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
+      const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
+      if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
+        job.status = 'cancelled';
+        return;
+      }
       if (
         startingPR &&
         !sameRevision(startingPR, task.revision) &&
@@ -653,11 +658,6 @@ export class Worker {
       )
         throw new AppError('merge_unconfirmed', 'The merged revision changed before verification');
       const repairingConflict = job.kind === 'fix' && task.fixingMergeConflict === true;
-      const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
-      if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
-        job.status = 'cancelled';
-        return;
-      }
       if (
         repairingConflict &&
         (!autoMergeEnabled(store, task) ||
@@ -780,6 +780,13 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      if (repairingCI) {
+        if ((await this.engine.skipObsoleteCIFix(job)) || abort.signal.aborted) {
+          job.status = 'cancelled';
+          return;
+        }
+        task = store.getTask(job.taskId);
+      }
       if (job.kind === 'review' && task.reviewLimitResume) {
         if (!(await this.engine.admitConfirmedReview(job)) || abort.signal.aborted) {
           job.status = 'cancelled';

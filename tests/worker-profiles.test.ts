@@ -1593,7 +1593,10 @@ it.each(['http', 'private', 'topic'] as const)(
         discussedBrief,
       });
     try {
-      const example = '    step_one()\n    step_two()\nPreserve the relative indentation.';
+      const example =
+        'Render this example verbatim:\n\n' +
+        '    GitHub issue: https://github.com/test/repo/issues/73\n' +
+        '    step_one()\n    step_two()\n\nPreserve the relative indentation.';
       const task = await local('GitHub issue: ' + issue.source.url + '\n' + example);
       const start = async (description: string) => {
         if (route === 'http') {
@@ -1656,6 +1659,8 @@ it.each(['http', 'private', 'topic'] as const)(
           expect(f.store.activeJobs(task.id).some((job) => job.status === 'running')).toBe(false),
         );
         const original = f.agentRuntime.run.mock.calls.at(-1)![0];
+        expect(f.store.tasks(group.id).map((current) => current.id)).toEqual([task.id]);
+        expect(original.task.id).toBe(task.id);
         expect(original.job.kind).toBe('implement');
         expect(original.prompt).toContain('"latestTaskClarification"');
         expect(original.prompt).toContain(oldAnswer);
@@ -1745,6 +1750,20 @@ it.each(
           { when: 'late CI', field: 'failing-gitlab' },
           { when: 'early CI', field: 'failing' },
           { when: 'early CI', field: 'failing-gitlab' },
+          ...[
+            'passing',
+            'pending',
+            'head',
+            'base/start',
+            'target',
+            'before target',
+            'after start',
+          ].flatMap((change) =>
+            ['github', 'gitlab'].map((provider) => ({
+              when: 'during CI fix',
+              field: change + '-' + provider,
+            })),
+          ),
           { when: 'late revision', field: 'github-empty' },
           { when: 'late revision', field: 'github-comment' },
           { when: 'late revision', field: 'gitlab' },
@@ -1892,7 +1911,7 @@ it.each(
         );
       }
       const movedBefore = ['before confirmation', 'moved draft'].includes(when);
-      const ciPark = when === 'early CI' || when === 'late CI';
+      const ciPark = ['early CI', 'late CI', 'during CI fix'].includes(when);
       const late = ciPark || when === 'late revision';
       const unchanged = when === 'unchanged' || when === 'draft';
       if (movedBefore) f.store.setSetting('demo-pr:42', advanced);
@@ -2003,13 +2022,60 @@ it.each(
           await f.engine.review(task.id);
           if (field !== 'pending') {
             expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', role: 'author' }]);
-            const fix = f.store.claim()!;
-            await f.engine.completeJob(fix, {
-              status: 'completed',
-              checkedHead: original.head,
-              summary: 'Investigated CI',
+            const change = when === 'during CI fix' ? field.slice(0, field.lastIndexOf('-')) : '';
+            const remote = { ...original, checks: 'failing' };
+            if (change === 'passing' || change === 'pending') remote.checks = change;
+            if (['head', 'after start'].includes(change)) remote.head = 'e'.repeat(40);
+            if (change === 'base/start') {
+              remote.base = 'e'.repeat(40);
+              remote.start = remote.base;
+            }
+            if (change.endsWith('target')) remote.targetBranch = 'release';
+            const move = () => f.store.setSetting('demo-pr:42', remote);
+            vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue(original.head);
+            f.agentRuntime.run.mockImplementationOnce(async (input) => {
+              if (change === 'after start') move();
+              return {
+                status: 'completed',
+                checkedHead: input.task.revision!.head,
+                summary: 'Investigated CI',
+              };
             });
-            f.store.saveJob({ ...fix, status: 'completed' });
+            if (change === 'before target') move();
+            else if (change && change !== 'after start')
+              prepareWorkspace.mockImplementationOnce(async () => {
+                move();
+                return f.dir;
+              });
+            await f.worker.tick();
+            await vi.waitFor(() => {
+              const fix = f.store.jobs(task.id).find((job) => job.kind === 'fix');
+              expect(fix?.status).toBe(
+                change && change !== 'after start' ? 'cancelled' : 'completed',
+              );
+            });
+            const calls = f.agentRuntime.run.mock.calls.map(([input]) => [
+              input.job.role,
+              input.task.revision?.head,
+            ]);
+            expect(calls).toEqual(
+              !change || change === 'after start' ? [['author', original.head]] : [],
+            );
+            if (change && change !== 'pending' && change !== 'passing') {
+              expect(f.store.getTask(task.id)).toMatchObject({
+                state: 'needs_input',
+                round: 15,
+                review: { id: handle.id },
+                snapshot: { comments: [ownerComment] },
+              });
+              expect(
+                f.store.events(task.id).filter((event) => event.type === 'author.submitted'),
+              ).toHaveLength(0);
+              return;
+            }
+            if (change === 'passing')
+              f.store.setSetting('demo-pr:42', { ...original, checks: 'pending' });
+            f.agentRuntime.run.mockClear();
           }
           await f.engine.review(task.id);
           await f.engine.review(task.id);

@@ -2019,8 +2019,14 @@ for (const [locale, state, label] of [
     const group = await sessionFixture(page, 'Imported issue conflict');
     await page.goto('/#session/' + group.id);
     const taskId = randomUUID();
-    await page.route('**/api/daddy/sessions/' + group.id + '/tasks', (route) =>
-      route.fulfill({
+    const requirements =
+      locale === 'en'
+        ? 'https://github.com/fixture/planning/issues/42'
+        : 'Render this example verbatim:\n\n    GitHub issue: https://github.com/fixture/planning/issues/73' +
+          '\n\n  GitHub issue: https://github.com/fixture/planning/issues/42';
+    await page.route('**/api/daddy/sessions/' + group.id + '/tasks', (route) => {
+      expect(route.request().postDataJSON().requirements).toBe(requirements);
+      return route.fulfill({
         status: 409,
         json: {
           error: {
@@ -2029,15 +2035,13 @@ for (const [locale, state, label] of [
             taskConflict: { id: taskId, state },
           },
         },
-      }),
-    );
+      });
+    });
     await page.getByLabel('Language', { exact: true }).selectOption(locale);
     const t = translator(locale);
     await page.getByRole('button', { name: t('Queue a task'), exact: true }).click();
     const form = page.getByRole('dialog', { name: t('Queue task') });
-    await form
-      .getByLabel(t('Task description'))
-      .fill('https://github.com/fixture/planning/issues/42');
+    await form.getByLabel(t('Task description')).fill(requirements);
     await form.getByRole('button', { name: t('Queue task'), exact: true }).click();
     await expect(form.getByRole('alert')).toContainText(label);
     await expect(form.getByRole('alert')).toContainText('DADDY-' + taskId.slice(0, 8));

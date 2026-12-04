@@ -310,3 +310,56 @@ it('keeps the longest global flood wait and aborts both in-flight dispatches on 
     await f.close();
   }
 });
+
+it.each([false, true])(
+  'restores a queued legacy invitation alongside a blocked agent send, topic=%s',
+  async (topic) => {
+    const f = daddyFixture(true);
+    const started = gate(),
+      release = gate(),
+      sent: string[] = [];
+    const destination = topic ? { chatId: -10042, threadId: 20 } : { chatId: 7 };
+    let block = false;
+    const api = {
+      call: async (_method: string, body: { text: string }) => {
+        if (body.text === 'Agent A') {
+          started.open();
+          if (block) await release.promise;
+        }
+        sent.push(body.text);
+        return { message_id: sent.length };
+      },
+    } as unknown as TelegramApi;
+    const seed = new TelegramDelivery(f.store, api, 'fixture');
+    let restored: TelegramDelivery | undefined, opened: Store | undefined;
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      if (topic) f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
+      await seed.stop();
+      await seed.send(destination, text('Agent A'), { key: 'agent-a' });
+      await seed.send(
+        destination,
+        {
+          ...text('Choose a session'),
+          buttons: [[{ text: 'A', callback_data: 'dad:choose:fixture' }]],
+        },
+        { key: 'session-choice:fixture' },
+      );
+      block = true;
+      opened = new Store(join(f.dir, 'state.sqlite'));
+      restored = new TelegramDelivery(opened, api, 'fixture');
+      const pending = restored.flush();
+      await started.promise;
+      await vi.waitFor(() => expect(sent).toEqual(['Choose a session']));
+      release.open();
+      await pending;
+      await restored.flush();
+      expect(sent).toEqual(['Choose a session', 'Agent A']);
+    } finally {
+      release.open();
+      await restored?.stop();
+      opened?.close();
+      await f.close();
+    }
+  },
+);

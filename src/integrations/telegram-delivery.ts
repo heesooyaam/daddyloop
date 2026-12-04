@@ -77,7 +77,8 @@ export class TelegramDelivery {
       const value = JSON.parse(String(row.value)) as Delivery;
       if (!value || value.bot !== bot || !['queued', 'sending'].includes(value.status)) continue;
       value.status = 'queued';
-      this.pending.set(String(row.key), value);
+      if (this.promoteSessionChoice(value)) this.save(String(row.key), value);
+      else this.pending.set(String(row.key), value);
     }
     this.rateLimitUntil = store.setting<number>(`telegram.deliveryLimit:${bot}`) ?? 0;
   }
@@ -290,8 +291,21 @@ export class TelegramDelivery {
     };
   }
 
-  hasDelivery(destination: TelegramDestination, key: string) {
-    const stored = this.store.setting<Delivery>(this.deliveryKey(destination, key));
+  private promoteSessionChoice(value: Delivery) {
+    if (!value.options.key?.startsWith('session-choice:') || value.options.requestedMenu)
+      return false;
+    value.options.requestedMenu = true;
+    return true;
+  }
+  resumeMenu(destination: TelegramDestination, key: string) {
+    const id = this.deliveryKey(destination, key);
+    const pending = this.pending.get(id);
+    if (pending?.status === 'queued') {
+      if (this.promoteSessionChoice(pending)) this.save(id, pending);
+      if (this.running.has('menu')) this.wake.add('menu');
+      else void this.flushLane('menu', 10);
+    }
+    const stored = this.store.setting<Delivery>(id);
     return !!stored && stored.status !== 'cancelled';
   }
 

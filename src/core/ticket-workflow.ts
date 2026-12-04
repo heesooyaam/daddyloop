@@ -1,3 +1,5 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
+import type { Nodes } from 'mdast';
 import { GitHubRetryError } from '../providers/github-quota.js';
 import type { Engine } from './engine.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -28,8 +30,19 @@ import { taskReference } from './task-activity.js';
 // Links in acceptance criteria can refer to parent issues or unrelated examples.
 function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'provider' | 'repo'>) {
   if (workspace.provider !== 'github') return;
-  const declared = text.match(
-    /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)\s*$/im,
+  const candidates = text.matchAll(
+    /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)[ \t]*$/gim,
+  );
+  const code: { start: number; end: number }[] = [];
+  const visit = (node: Nodes) => {
+    if (node.type === 'code' && node.position)
+      code.push({ start: node.position.start.offset!, end: node.position.end.offset! });
+    else if ('children' in node) node.children.forEach(visit);
+  };
+  visit(fromMarkdown(text));
+  const declared = [...candidates].find(
+    (match) =>
+      !code.some(({ start, end }) => match.index! < end && match.index! + match[0].length > start),
   );
   const url = declared?.[1] ?? text.trim().match(/^['"]?(https:\/\/[^\s'"]+)['"]?$/)?.[1];
   if (!url) return;

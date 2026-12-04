@@ -862,3 +862,97 @@ it.each([
     }
   },
 );
+
+it.each([
+  'task empty',
+  'rename empty',
+  'pause empty',
+  'rename selected',
+  'pause selected',
+  'session reply',
+  'topic task empty',
+  'topic rename empty',
+  'topic pause empty',
+  'topic session reply',
+])('replays the original Telegram message after a later selection: %s', async (scenario) => {
+  const f = daddyFixture(true);
+  const open = () => {
+    const { api, sent } = transport();
+    const bot = new Telegram(f.engine, api, 'fixture_bot');
+    bot.configure({
+      daddy: f.daddy,
+      catalogue,
+      updates: new UpdateMonitor(f.store, { agents: [] }),
+    });
+    return { bot, sent };
+  };
+  let { bot, sent } = open();
+  const topic = scenario.startsWith('topic ');
+  const message = (id: number, text: string) => {
+    const value = update(id, text);
+    value.message!.message_id = id;
+    if (topic)
+      Object.assign(value.message!, {
+        chat: { id: -10042, type: 'supergroup' },
+        message_thread_id: 20,
+      });
+    return value;
+  };
+  try {
+    f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+    const empty = scenario.endsWith('empty');
+    if (topic) f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
+    const selector = scenario.endsWith('session reply');
+    const first = empty ? undefined : f.daddy.create({ workspaceId: f.workspace.id, title: 'A' });
+    if (topic && first)
+      f.store.db
+        .prepare('INSERT INTO telegram_topics VALUES(?,?,?)')
+        .run(
+          '7:-10042:' + first.id,
+          first.id,
+          JSON.stringify({ chatId: -10042, threadId: 17, groupId: first.id, ownerId: 7 }),
+        );
+    if (!empty && !selector) await bot.handle(message(10, '/session ' + first!.id));
+    const command = scenario.includes('rename')
+      ? '/rename New name'
+      : scenario.includes('pause')
+        ? '/pause'
+        : '/task --no-plan -- First';
+    let original = message(11, command);
+    await bot.handle(original);
+    if (empty) expect(sent.at(-1)?.body.text).toBe('Сначала создай сессию daddy.');
+    if (selector) {
+      original = message(12, '/session ' + first!.id);
+      await bot.handle(original);
+      expect(f.store.tasks()).toHaveLength(1);
+      f.store.setSetting('telegram.currentDaddy', null);
+      await bot.handle(message(14, '/task --no-plan -- Second'));
+    }
+    const target = selector ? first! : f.daddy.create({ workspaceId: f.workspace.id, title: 'B' });
+    if (!selector) {
+      if (topic) await bot.handle(message(15, '/attach ' + target.id));
+      else f.store.setSetting('telegram.currentDaddy', target.id);
+    }
+    const before = f.store.tasks().length;
+    await bot.stop();
+    ({ bot, sent } = open());
+    await bot.handle({ ...original, update_id: 16 });
+    expect(f.store.tasks()).toHaveLength(before);
+    if (!selector) {
+      expect(f.daddy.group(target.id).title).toBe('B');
+      expect(f.daddy.group(target.id).daddyState).toBe('active');
+      await bot.handle(message(17, command));
+      if (scenario.includes('rename')) expect(f.daddy.group(target.id).title).toBe('New name');
+      else if (scenario.includes('pause'))
+        expect(f.daddy.group(target.id).daddyState).toBe('paused');
+      else expect(f.store.tasks(target.id)).toHaveLength(1);
+    }
+    if (selector) {
+      await bot.handle(message(17, '/session ' + target.id));
+      expect(f.store.tasks()).toHaveLength(before + 1);
+    }
+  } finally {
+    await bot.stop();
+    await f.close();
+  }
+});

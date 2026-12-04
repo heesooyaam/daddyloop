@@ -282,3 +282,53 @@ it('uses the architect engine independently in a Telegram queue request', () => 
     parseTaskInput('--no-plan --architect-model design -- Fix search', 'codex'),
   ).toBeUndefined();
 });
+
+it.each([undefined, 'https://github.com/test/repo/issues/42'])(
+  'records the architecture plan on the declared issue outside the example, explicit source=%s',
+  async (source) => {
+    const f = daddyFixture();
+    const writes: string[] = [];
+    const requirements =
+      'Render this example verbatim:\n\n' +
+      '    GitHub issue: https://github.com/test/repo/issues/73\n\n' +
+      'GitHub issue: https://github.com/test/repo/issues/42';
+    const http = new ProviderHttp('https://api.github.com', {}, async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/user') return Response.json({ id: 7 });
+      const issue = Number(path.match(/\/issues\/(\d+)/)?.[1]);
+      if (init?.method === 'POST') {
+        writes.push(path);
+        return Response.json({ id: 11, user: { id: 7 }, body: JSON.parse(String(init.body)).body });
+      }
+      if (path.endsWith('/comments')) return Response.json([]);
+      return Response.json({
+        id: issue,
+        number: issue,
+        body: 'Existing ticket',
+        title: 'Fixture',
+        state: 'open',
+        updated_at: '2026-01-01T00:00:00Z',
+      });
+    });
+    vi.spyOn(f.tickets.reader, 'github').mockReturnValue(http);
+    try {
+      const group = f.daddy.create({ workspaceId: f.workspace.id, message: 'Save the plan.' });
+      const job = f.store.daddyJobs(group.id)[0];
+      await f.daddy.call(
+        job,
+        'create_task',
+        {
+          title: 'Fixture',
+          source,
+          requirements,
+          architecturePlan: 'Keep the example.',
+        },
+        'save',
+        new AbortController().signal,
+      );
+      expect(writes).toEqual(['/repos/test/repo/issues/42/comments']);
+    } finally {
+      await f.close();
+    }
+  },
+);
