@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import { registerDaddy } from '../src/server/daddy.js';
 import { registerPlanning } from '../src/server/planning.js';
 import { daddyFixture } from './daddy-fixture.js';
 import { catalogue } from './planning-fixture.js';
@@ -1040,6 +1041,10 @@ it.each([
   'legacy interrupted then navigation from earlier menu',
   'legacy interrupted then rename button pruned before upgrade',
   'legacy interrupted then rename button delayed response',
+  'legacy interrupted then rename button delayed event',
+  'legacy interrupted then navigation after web pause from earlier menu',
+  'legacy interrupted then navigation after web resume from earlier menu',
+  'legacy interrupted then refresh pause button from unused earlier menu same millisecond',
   'legacy interrupted then refresh resume button from unused earlier menu',
   'legacy interrupted then refresh pause button from unused earlier menu',
   'legacy interrupted then navigation after rename from earlier menu',
@@ -1069,10 +1074,7 @@ it.each([
       catalogue,
       updates: new UpdateMonitor(f.store, { agents: [] }),
     });
-    if (
-      scenario.endsWith('delayed response') ||
-      scenario.includes('button from unused earlier menu')
-    )
+    if (scenario.includes('delayed ') || scenario.includes('button from unused earlier menu'))
       vi.spyOn(api.delivery! as unknown as { clock(): number }, 'clock').mockImplementation(() =>
         Date.now(),
       );
@@ -1095,16 +1097,19 @@ it.each([
   });
   try {
     f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+    if (scenario.endsWith('same millisecond')) vi.setSystemTime(new Date());
     const [a, b, c] = ['Session A', 'Session B', 'Session C'].map((title) =>
       f.daddy.create({ workspaceId: f.workspace.id, title }),
     );
     await bot.handle(message(10, '/session ' + a.id));
-    const earlyMenu = scenario.endsWith('earlier menu');
+    const earlyMenu = scenario.includes('earlier menu');
     const unusedInvitation = scenario.endsWith('unused invitation');
     const resumeButton = scenario.includes('resume button');
     const refreshButton = scenario.includes('button from unused earlier menu');
     const navigationAfterRename = scenario.includes('navigation after rename');
-    const delayedRename = scenario.endsWith('delayed response');
+    const delayedRename = scenario.includes('delayed ');
+    const webChange = scenario.includes('after web');
+    const sameMillisecond = scenario.endsWith('same millisecond');
     const ordinaryAfterEarlierMenu = scenario.includes('unused earlier') || unusedInvitation;
     if (unusedInvitation) {
       f.store.setSetting('telegram.currentDaddy', null);
@@ -1122,6 +1127,7 @@ it.each([
     if (ordinaryAfterEarlierMenu || navigationAfterRename)
       await bot.handle(message(46, '/session ' + c.id));
     if (resumeButton) await bot.handle(message(47, '/pause'));
+    if (scenario.includes('after web resume')) await f.daddy.pause(c.id);
     let first = message(12, '/session ' + b.id);
     if (scenario === 'sessions button' || scenario === 'models back') {
       await bot.handle(message(11, scenario === 'models back' ? '/models' : '/sessions'));
@@ -1177,6 +1183,20 @@ it.each([
         groupId: b.id,
       });
       if (explicit) {
+        if (webChange) {
+          const app = Fastify();
+          registerDaddy(app, f.daddy);
+          try {
+            const action = scenario.includes('web resume') ? 'resume' : 'pause';
+            const response = await app.inject({
+              method: 'POST',
+              url: '/api/daddy/sessions/' + c.id + '/' + action,
+            });
+            expect(response.statusCode).toBe(200);
+          } finally {
+            await app.close();
+          }
+        }
         if (navigationAfterRename) await bot.handle(message(13, '/rename New C'));
         else f.store.setSetting('telegram.currentDaddy', null);
         const invitedAt = Date.now();
@@ -1207,6 +1227,12 @@ it.each([
             .flat()
             .find(({ text }) => text === menuTitle)!.callback_data;
           if (delayedRename) {
+            const event = f.store.event.bind(f.store);
+            if (scenario.endsWith('delayed event'))
+              vi.spyOn(f.store, 'event').mockImplementation((...args) => {
+                if (args[1] === 'daddy.renamed') vi.setSystemTime(invitedAt + 600_002);
+                return event(...args);
+              });
             const rename = f.daddy.rename.bind(f.daddy);
             vi.spyOn(f.daddy, 'rename').mockImplementationOnce((...args) => {
               const result = rename(...args);
@@ -1236,7 +1262,7 @@ it.each([
           .flat()
           .find(({ text }) => text.includes(label))!.callback_data;
         // Keep the event in a later millisecond than the previous board.
-        vi.setSystemTime(Date.now() + 10);
+        if (!sameMillisecond) vi.setSystemTime(Date.now() + 10);
         try {
           await bot.handle(resume);
         } finally {
@@ -1303,6 +1329,9 @@ it.each([
       }
     }
     await bot.handle({ ...first, update_id: 50 });
+    if (webChange) expect(f.store.setting('telegram.currentDaddy')).toBe(c.id);
+    // A paused session rejects task input. Resume it without changing the Telegram route.
+    if (scenario.includes('after web pause')) await f.daddy.resume(c.id);
     await bot.handle(message(51, '/task --no-plan -- Following'));
     expect(
       f.store

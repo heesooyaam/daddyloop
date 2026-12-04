@@ -2276,7 +2276,9 @@ export class TelegramWorkspace {
         return false;
       if (pending?.existingGroups) {
         if (!pending.existingGroups.includes(group.id)) return false;
-      } else if (this.api.delivery?.hasCreationResetAfter(key, choice.destination, created)) {
+      } else if (
+        this.api.delivery?.hasCreationResetAfter(key, choice.destination, created, group.id)
+      ) {
         return false;
       }
       const competingWizard = this.store.db
@@ -2287,6 +2289,8 @@ export class TelegramWorkspace {
           WHERE key GLOB 'telegram.repo:*' AND key<>?
             AND json_extract(value,'$.creationExpiresAt') IS NOT NULL
             AND json_extract(value,'$.workspace.id')=?
+            AND coalesce(json_extract(value,'$.input.scope'),
+              CASE WHEN json_extract(value,'$.input.path') IS NULL THEN json_extract(value,'$.workspace.scope') END,'')=?
             AND (json_extract(value,'$.destination.chatId')<>? OR
                 coalesce(json_extract(value,'$.destination.threadId'),0)<>? OR
                 json_extract(value,'$.creationExpiresAt')<>?)
@@ -2297,6 +2301,7 @@ export class TelegramWorkspace {
         .all(
           key,
           choice.workspace.id,
+          selected.scope,
           choice.destination.chatId,
           choice.destination.threadId ?? 0,
           creationExpiresAt,
@@ -2312,6 +2317,7 @@ export class TelegramWorkspace {
                 threadId: typeof other.threadId === 'number' ? other.threadId : undefined,
               },
               created,
+              group.id,
             ),
         );
       if (competingWizard && !pending)
@@ -2323,10 +2329,15 @@ export class TelegramWorkspace {
           ambiguousEmptySession = true;
           return false;
         }
-        const path = selected.repoPath + (selected.scope ? '/' + selected.scope : '');
         return (
           !competingWizard &&
-          !this.api.delivery?.hasLegacyCompetingCreation(choice.destination, path, created)
+          !this.api.delivery?.hasLegacyCompetingCreation(
+            choice.destination,
+            selected.repoPath,
+            selected.scope,
+            group.id,
+            created,
+          )
         );
       }
       return (
