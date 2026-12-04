@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { InstructionPresets } from '../src/core/instruction-presets.js';
-import type { PullRequest } from '../src/core/types.js';
+import type { PullRequest, Task } from '../src/core/types.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { taskSession } from '../src/runtime/agent.js';
 import { buildContext } from '../src/runtime/context.js';
@@ -57,6 +57,7 @@ function queueVersions(directory: string) {
   const fixed = commit('Preserve queue position', good, faulty);
   const upstream = commit('Advance main', good, base);
   const merged = commit('Merge main and keep the fix', good, fixed, upstream);
+  const ciFixed = commit('Repair the checks and keep the fix', good, fixed);
   const command = 'node --import <tsx-loader> <repo>/tests/fixtures/check-retry-fifo.ts';
   const script = resolve('tests/fixtures/check-retry-fifo.ts');
   function run(head: string, continuous = false) {
@@ -75,16 +76,18 @@ function queueVersions(directory: string) {
     if (result.error) throw result.error;
     return { status: result.status, observed: result.stdout.trim(), stderr: result.stderr };
   }
-  return { base, faulty, fixed, upstream, merged, command, run };
+  return { base, faulty, fixed, upstream, merged, ciFixed, command, run };
 }
 
 it.each([
-  { pilot: false, merge: false, alreadyPassing: false },
-  { pilot: true, merge: true, alreadyPassing: false },
-  { pilot: true, merge: false, alreadyPassing: true },
-])(
-  'checks the selected finding at worker admission with pilot=$pilot, merge=$merge, alreadyPassing=$alreadyPassing',
-  async ({ pilot, merge, alreadyPassing }) => {
+  { pilot: false, repair: undefined, alreadyPassing: false },
+  { pilot: true, repair: 'merge', alreadyPassing: false },
+  { pilot: true, repair: 'ci', alreadyPassing: false },
+  { pilot: true, repair: 'external', alreadyPassing: false },
+  { pilot: true, repair: undefined, alreadyPassing: true },
+] as const)(
+  'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, alreadyPassing=$alreadyPassing',
+  async ({ pilot, repair, alreadyPassing }) => {
     const f = daddyFixture(true);
     try {
       const versions = queueVersions(f.dir);
@@ -126,9 +129,12 @@ it.each([
       );
       vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
       vi.spyOn(f.checkouts, 'prepareConflict').mockResolvedValue(undefined);
-      vi.spyOn(f.checkouts, 'commitFix').mockImplementation(async (task) =>
-        task.fixingMergeConflict ? versions.merged : fixedHead,
-      );
+      const fixedVersion = (task: Task) => {
+        if (task.fixingMergeConflict) return versions.merged;
+        if (task.ciRepairRevision) return versions.ciFixed;
+        return fixedHead;
+      };
+      vi.spyOn(f.checkouts, 'commitFix').mockImplementation(async (task) => fixedVersion(task));
 
       const task = await f.engine.create({
         ref,
@@ -193,7 +199,10 @@ it.each([
       f.agentRuntime.run.mockImplementation(async (input) => {
         const session = taskSession(input);
         if (input.job.role === 'reviewer') {
-          return result('Independently checked the full change', input.task.revision!.head);
+          return {
+            ...result('Independently checked the full change', input.task.revision!.head),
+            verifiedCommentIds: input.task.feedback?.comments.map(({ id }) => id),
+          };
         }
         expect(input.job.kind).toBe('fix');
         const feedback = input.task.feedback!;
@@ -215,7 +224,7 @@ it.each([
           );
 
         const beforeHead = feedback.revision.head;
-        const afterHead = input.task.fixingMergeConflict ? versions.merged : fixedHead;
+        const afterHead = fixedVersion(input.task);
         const before = versions.run(beforeHead);
         const after = versions.run(afterHead);
         expect(after, after.stderr).toMatchObject({ status: 0, observed: 'A, B, C' });
@@ -261,7 +270,7 @@ it.each([
         expect(directReport).toContain(`Before ${reviewedHead}: A, C, B`);
         expect(directReport).toContain(`After ${fixedHead}: A, B, C`);
       }
-      if (merge) {
+      if (repair === 'merge') {
         expect(versions.run(reviewedHead, true)).toMatchObject({ status: 0, observed: 'A, B, C' });
         expect(versions.run(fixedHead, true)).toMatchObject({ status: 0, observed: 'A, B, C' });
         await f.daddy.settings(group.id, { autoMerge: true });
@@ -280,7 +289,27 @@ it.each([
         expect(evidence.get(versions.merged)).toContain(`Before ${reviewedHead}: A, C, B`);
         expect(evidence.get(versions.merged)).toContain(`After ${versions.merged}: A, B, C`);
       }
-      const head = merge ? versions.merged : fixedHead;
+      if (repair === 'ci' || repair === 'external') {
+        setRemote({
+          checks: 'failing',
+          checkDetails: [{ name: 'Queue checks', status: 'failure' }],
+        });
+        await f.engine.review(task.id);
+        expect(f.store.getTask(task.id).ciRepairRevision?.head).toBe(fixedHead);
+        if (repair === 'ci') {
+          await runFix(versions.ciFixed);
+          setRemote({ checks: 'pending' });
+          await f.engine.review(task.id);
+          expect(f.store.getTask(task.id).state).toBe('awaiting_review_checks');
+          setRemote({ checks: 'passing' });
+          expect(evidence.get(versions.ciFixed)).toContain(`Before ${reviewedHead}: A, C, B`);
+          expect(evidence.get(versions.ciFixed)).toContain(`After ${versions.ciFixed}: A, B, C`);
+        } else {
+          setRemote({ head: versions.ciFixed, checks: 'passing' });
+          await f.engine.reconcile(task.id);
+        }
+      }
+      const head = remote.head;
       await f.engine.review(task.id);
       await f.worker.tick();
       await f.worker.waitForGroup(group.id);
@@ -293,7 +322,12 @@ it.each([
       expect(input.prompt).not.toContain(selection);
       expect(input.prompt).not.toContain(preset.name);
       expect(input.prompt).toContain(other.id);
-      expect(input.prompt).toContain(`"correctionReport": ${JSON.stringify(evidence.get(head))}`);
+      if (repair === 'external') {
+        expect(input.task.feedback?.revision.head).toBe(reviewedHead);
+        expect(input.prompt).not.toContain('"correctionReport"');
+      } else {
+        expect(input.prompt).toContain(`"correctionReport": ${JSON.stringify(evidence.get(head))}`);
+      }
       expect(
         buildContext(
           f.store,
@@ -301,7 +335,7 @@ it.each([
           input.job,
         ),
       ).not.toContain('"correctionReport"');
-      if (merge) {
+      if (repair) {
         expect(input.prompt).not.toContain(`After ${fixedHead}: A, B, C`);
         const feedback = input.task.feedback!;
         expect(
@@ -311,10 +345,34 @@ it.each([
             input.job,
           ),
         ).not.toContain('"correctionReport"');
-        const changedFeedback = { ...input.task.feedback!, body: 'A different published review' };
-        expect(
-          buildContext(f.store, { ...input.task, feedback: changedFeedback }, input.job),
-        ).not.toContain('"correctionReport"');
+      }
+      if (!pilot) {
+        // A later review at H1 publishes a different finding before the branch returns to H2.
+        await f.engine.publish(task.id);
+        setRemote({ head: reviewedHead });
+        await f.engine.reconcile(task.id);
+        await f.engine.review(task.id);
+        const nextReview = f.store.claim()!;
+        const newFinding = (await f.engine.broker.call(nextReview, 'add_comment', {
+          key: 'another-finding',
+          body: 'Check the return value when the queue is empty.',
+        })) as { id: string };
+        expect(newFinding.id).not.toBe(selected.id);
+        await f.engine.completeJob(nextReview, result('Checked a different finding'));
+        f.store.saveJob({ ...nextReview, status: 'completed' });
+        await f.engine.publish(task.id);
+        expect(f.store.activeJobs(task.id)[0]).toMatchObject({ kind: 'fix', status: 'queued' });
+        setRemote({ head: fixedHead });
+        await f.engine.reconcile(task.id);
+        await f.engine.review(task.id);
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        const newInput = f.agentRuntime.run.mock.calls.at(-1)![0];
+        expect(newInput.job.role).toBe('reviewer');
+        expect(newInput.task.review?.revision.head).toBe(fixedHead);
+        expect(newInput.task.feedback?.revision.head).toBe(reviewedHead);
+        expect(newInput.task.feedback?.comments.map(({ id }) => id)).toEqual([newFinding.id]);
+        expect(newInput.prompt).not.toContain('"correctionReport"');
       }
     } finally {
       await f.close();

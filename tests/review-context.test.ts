@@ -122,6 +122,14 @@ it.each([
 
       store.close();
       store = new Store(path);
+      if (!pilot) {
+        // A pre-upgrade save can recover the publication from its native review ID.
+        store.db
+          .prepare(
+            "UPDATE events SET data=json_remove(data,'$.feedbackHead','$.feedbackFingerprint') WHERE task_id=? AND run_id=? AND type='author.fixes_saved'",
+          )
+          .run(f.task.id, fix.id);
+      }
       const provider = new DemoProvider(store);
       const engine = new Engine(store, () => provider);
       if (interrupted) {

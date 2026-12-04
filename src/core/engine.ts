@@ -3013,10 +3013,9 @@ export class Engine {
       ) {
         const head = await saveFix(task);
         const feedback = task.feedback;
-        // A conflict run can recheck the published finding on a new merge commit.
-        // Carry the publication only from its own head or a recorded correction.
-        const carriedFeedback =
-          task.fixingMergeConflict &&
+        // Bind each report to the publication the fix started from. A follow-up
+        // repair can carry that publication through a previously recorded correction.
+        const reportFeedback =
           feedback?.status === 'published' &&
           (feedback.revision.head === task.revision.head || savedCorrectionRun(this.store, task))
             ? {
@@ -3040,7 +3039,7 @@ export class Engine {
               branch: task.pr?.branch,
               targetBranch: task.pr?.targetBranch,
               conflict: task.fixingMergeConflict,
-              ...carriedFeedback,
+              ...reportFeedback,
             },
             job.id,
           );

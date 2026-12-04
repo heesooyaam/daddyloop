@@ -32,43 +32,72 @@ export function feedbackFingerprint(snapshot: ReviewSnapshot) {
 export function savedCorrectionRun(store: Store, task: Task) {
   const { feedback, revision, pr } = task;
   if (feedback?.status !== 'published' || !revision || !pr) return;
-  const receipt = store.db
+  const fingerprint = feedbackFingerprint(feedback);
+  const receipts = store.db
     .prepare(
-      `SELECT run_id FROM events WHERE task_id=? AND type='author.fixes_saved'
+      `SELECT id,run_id,data FROM events WHERE task_id=? AND type='author.fixes_saved'
        AND json_extract(data,'$.head')=?
        AND (json_extract(data,'$.branch') IS NULL OR json_extract(data,'$.branch')=?)
        AND (json_extract(data,'$.targetBranch') IS NULL OR json_extract(data,'$.targetBranch')=?)
-       AND (json_extract(data,'$.revision.head')=? OR (
-         json_extract(data,'$.conflict')=1 AND json_extract(data,'$.feedbackHead')=?
+       AND ((
+         json_extract(data,'$.feedbackHead')=?
          AND json_extract(data,'$.feedbackFingerprint')=?
+       ) OR (
+         json_extract(data,'$.feedbackHead') IS NULL AND json_extract(data,'$.revision.head')=?
        ))
-       ORDER BY id DESC LIMIT 1`,
+       ORDER BY id DESC`,
     )
-    .get(
+    .iterate(
       task.id,
       revision.head,
       pr.branch,
       pr.targetBranch,
       feedback.revision.head,
+      fingerprint,
       feedback.revision.head,
-      feedbackFingerprint(feedback),
     );
-  return typeof receipt?.run_id === 'string' ? receipt.run_id : undefined;
+  for (const receipt of receipts) {
+    if (typeof receipt.run_id !== 'string') continue;
+    const saved = JSON.parse(String(receipt.data)) as {
+      revision: ReviewFixAttempt['before'];
+      reviewId?: string;
+      feedbackHead?: string;
+    };
+    if (saved.feedbackHead) return receipt.run_id;
+    // Older direct saves can prove their publication from the preceding journal.
+    const published = releasedFeedback(
+      store,
+      task.id,
+      { runId: receipt.run_id, before: saved.revision, reviewId: saved.reviewId },
+      Number(receipt.id),
+    );
+    if (
+      published &&
+      sameRevision(published.revision, feedback.revision) &&
+      feedbackFingerprint(published) === fingerprint
+    )
+      return receipt.run_id;
+  }
 }
 
-function releasedFeedback(store: Store, taskId: string, attempt: ReviewFixAttempt) {
+function releasedFeedback(
+  store: Store,
+  taskId: string,
+  attempt: Pick<ReviewFixAttempt, 'runId' | 'before' | 'reviewId'>,
+  beforeEvent = Number.MAX_SAFE_INTEGER,
+) {
   // The author reads the published native snapshot at admission, including in pre-upgrade stores.
   let row = store.db
     .prepare(
-      "SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' ORDER BY id DESC LIMIT 1",
+      "SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' AND id<? ORDER BY id DESC LIMIT 1",
     )
-    .get(taskId, attempt.runId);
+    .get(taskId, attempt.runId, beforeEvent);
   if (!row && attempt.reviewId)
     row = store.db
       .prepare(
-        "SELECT json_extract(data,'$.snapshot') AS data FROM events WHERE task_id=? AND type='review.published' AND json_extract(data,'$.reviewId')=? ORDER BY id DESC LIMIT 1",
+        "SELECT json_extract(data,'$.snapshot') AS data FROM events WHERE task_id=? AND type='review.published' AND json_extract(data,'$.reviewId')=? AND id<? ORDER BY id DESC LIMIT 1",
       )
-      .get(taskId, attempt.reviewId);
+      .get(taskId, attempt.reviewId, beforeEvent);
   if (typeof row?.data !== 'string') return;
   const snapshot: ReviewSnapshot = JSON.parse(row.data);
   if (snapshot.status === 'published' && sameRevision(snapshot.revision, attempt.before))
