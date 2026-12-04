@@ -18,7 +18,22 @@ import {
   type AgentProfiles,
   type Workspace,
   type DaddyJob,
+  type RunTurnUsage,
 } from './types.js';
+
+const createRunTurnUsage = `
+  CREATE TABLE IF NOT EXISTS run_turn_usage (
+    run_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    input_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    coverage TEXT NOT NULL CHECK(coverage IN ('unknown','partial','complete')),
+    PRIMARY KEY(run_id,thread_id,turn_id)
+  );
+`;
 
 // A replacement run keeps the queue position of the original, including across restarts.
 const jobOrder = (table: 'jobs' | 'daddy_jobs') => `ORDER BY coalesce(
@@ -62,6 +77,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS job_status ON jobs(status);
       CREATE INDEX IF NOT EXISTS jobs_by_task ON jobs(task_id);
       CREATE UNIQUE INDEX IF NOT EXISTS one_running_per_task ON jobs(task_id) WHERE status = 'running';
+      ${createRunTurnUsage}
       CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS decisions_by_task ON decisions(task_id);
@@ -105,6 +121,20 @@ export class Store {
       UPDATE review_groups SET data=json_remove(data,'$.defaultPolicy')
         WHERE json_type(data,'$.defaultPolicy') IS NOT NULL;
     `);
+    // Schema 7 also exists with a usage table restricted to measured turns.
+    const measuredOnlyUsage = this.db.prepare(
+      `SELECT 1 FROM pragma_table_info('run_turn_usage') WHERE name = 'total_tokens' AND "notnull" = 1`,
+    );
+    if (measuredOnlyUsage.get())
+      this.transaction(() => {
+        if (!measuredOnlyUsage.get()) return;
+        this.db.exec(`
+          ALTER TABLE run_turn_usage RENAME TO measured_run_turn_usage;
+          ${createRunTurnUsage}
+          INSERT INTO run_turn_usage SELECT * FROM measured_run_turn_usage;
+          DROP TABLE measured_run_turn_usage;
+        `);
+      });
     this.changes.setMaxListeners(100);
   }
   transaction<T>(fn: () => T): T {
@@ -258,6 +288,29 @@ export class Store {
         'INSERT INTO jobs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data',
       )
       .run(job.id, job.taskId, job.status, JSON.stringify(job));
+  }
+  saveTurnUsage(runId: string, usage: RunTurnUsage) {
+    const counts = usage.coverage === 'unknown' ? undefined : usage;
+    this.db
+      .prepare(
+        `
+      INSERT INTO run_turn_usage VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(run_id,thread_id,turn_id) DO UPDATE SET
+        input_tokens=excluded.input_tokens, cached_input_tokens=excluded.cached_input_tokens,
+        output_tokens=excluded.output_tokens, total_tokens=excluded.total_tokens,
+        coverage=excluded.coverage
+    `,
+      )
+      .run(
+        runId,
+        usage.threadId,
+        usage.turnId,
+        counts?.inputTokens ?? null,
+        counts?.cachedInputTokens ?? null,
+        counts?.outputTokens ?? null,
+        counts?.totalTokens ?? null,
+        usage.coverage,
+      );
   }
   jobs(taskId?: string): Job[] {
     return (

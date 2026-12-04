@@ -110,7 +110,8 @@ export class AgentRegistry implements AgentRuntime, SessionRuntime, AgentCatalog
         processScope,
         execution: input.execution ?? this.execution,
         task,
-        onSession: (id, turn) => input.onSession(sessionHandle(engine, id), turn),
+        onSession: (id, turn, ...usage) =>
+          input.onSession(sessionHandle(engine, id), turn, ...usage),
       });
     return this.processes
       ? this.processes.run(
@@ -138,7 +139,8 @@ export class AgentRegistry implements AgentRuntime, SessionRuntime, AgentCatalog
         processScope,
         execution: input.execution ?? this.execution,
         threadId: nativeSession(engine, input.threadId),
-        onSession: (id, turn) => input.onSession(sessionHandle(engine, id), turn),
+        onSession: (id, turn, ...usage) =>
+          input.onSession(sessionHandle(engine, id), turn, ...usage),
       });
     return this.processes && input.owner
       ? this.processes.run(input.owner, run)
