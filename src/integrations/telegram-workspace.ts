@@ -2257,6 +2257,7 @@ export class TelegramWorkspace {
     const alreadyRecorded = this.store.db.prepare(`SELECT 1 FROM settings
       WHERE (key GLOB 'daddy.create:*' AND json_extract(value,'$.groupId')=?)
          OR (key GLOB 'telegram.sessionCreate:*' AND value=?) LIMIT 1`);
+    let ambiguousEmptySession = false;
     const groups = this.daddy.sessions().filter((group) => {
       const created = Date.parse(group.createdAt);
       if (
@@ -2309,8 +2310,10 @@ export class TelegramWorkspace {
       const first = this.store.messages(group.id).find((message) => message.sender === 'user');
       if (!first) {
         if (choice.expiresAt <= now()) return false;
-        if (!group.requirements)
-          throw new Error(this.t('This selection expired. Start a new session again.'));
+        if (!group.requirements) {
+          ambiguousEmptySession = true;
+          return false;
+        }
         return !competingWizard;
       }
       return (
@@ -2320,9 +2323,17 @@ export class TelegramWorkspace {
         first.origin.threadId === choice.destination.threadId
       );
     });
-    if (groups.length > 1)
+    const [recovered] = groups;
+    // The old private-chat receipt and selection identify a recoverable session
+    // even when an empty session falls inside the same timestamp window.
+    const selectedByLegacyConfirmation =
+      recovered &&
+      choice.destination.chatId === this.pair()?.chatId &&
+      this.update.getStore()?.legacyCreationSelection &&
+      recovered.id === this.store.setting<string>('telegram.currentDaddy');
+    if (groups.length > 1 || (ambiguousEmptySession && !selectedByLegacyConfirmation))
       throw new Error(this.t('This selection expired. Start a new session again.'));
-    return groups[0];
+    return recovered;
   }
 
   private async startSessionFromRepository(

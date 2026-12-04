@@ -1386,6 +1386,9 @@ it.each(
     ['group', 'message', 'card'].flatMap((cut) =>
       [false, true].flatMap((legacy) => [
         { topic, cut, legacy, later: '', expired: false },
+        ...(legacy && !topic && cut === 'message'
+          ? [{ topic, cut, legacy, later: 'same creation time', expired: false }]
+          : []),
         ...(legacy && cut === 'card'
           ? [
               { topic, cut, legacy, later: 'after deadline', expired: false },
@@ -1464,6 +1467,8 @@ it.each(
       };
     };
     const { workspace, sent, api } = open(f);
+    const sameCreationTime = later === 'same creation time';
+    if (sameCreationTime) vi.setSystemTime(new Date());
     try {
       f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
       if (topic)
@@ -1521,12 +1526,13 @@ it.each(
         else vi.spyOn(api, 'send').mockImplementationOnce(stopAtCut);
         await expect(workspace.handle(start)).rejects.toThrow('Interrupted creation');
       }
+      if (sameCreationTime) vi.useRealTimers();
       const restored = daddyFixture(true, 1, restoredDir);
       const reopened = open(restored);
       try {
         const previous = restored.daddy.sessions().find(({ id }) => id !== old?.id);
         let laterGroup: ReviewGroup | undefined;
-        if (later && later !== 'after deadline') {
+        if (later && later !== 'after deadline' && !sameCreationTime) {
           laterGroup = restored.daddy.create({
             workspaceId: f.workspace.id,
             title: 'Later session',
@@ -1579,6 +1585,11 @@ it.each(
         const [created] = sessions;
         expect(created.requirements).toBe('Separate feature');
         if (previous) expect(created.id).toBe(previous.id);
+        if (sameCreationTime) {
+          expect(created.createdAt).toBe(old!.createdAt);
+          expect(restored.store.messages(old!.id)).toHaveLength(0);
+          expect(restored.store.daddyJobs(old!.id)).toHaveLength(0);
+        }
         expect(
           restored.store.messages(created.id).map(({ text, origin }) => [text, origin]),
         ).toEqual([
@@ -1604,6 +1615,7 @@ it.each(
         await restored.close();
       }
     } finally {
+      if (sameCreationTime) vi.useRealTimers();
       await workspace.stop();
       await f.close();
     }
