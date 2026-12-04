@@ -402,8 +402,23 @@ export class Workspaces {
         if (!candidate) continue;
         matching.set(candidate.pin.checkpoint ?? candidate.pin.revision.head, candidate);
       }
+      const checkpointCopy =
+        checkpoint && /^[a-f0-9]{40,64}$/.test(checkpoint)
+          ? join(root, 'author-before-conflict-' + checkpoint)
+          : undefined;
+      let checkpointPreserved = false;
+      if (!matching.size && checkpointCopy && existsSync(checkpointCopy)) {
+        await this.verifyCopy(checkpointCopy, bare, signal);
+        const signature = await this.conflictSignature(checkpointCopy, signal);
+        checkpointPreserved = signature.head === checkpoint && !signature.merging;
+        if (!checkpointPreserved)
+          throw new AppError(
+            'workspace_diverged',
+            'The saved worker copy does not match the assigned checkpoint. Its files were preserved.',
+          );
+      }
       if (matching.size === 1) archived = matching.values().next().value;
-      else if (matching.size > 1 || (checkpoint && candidates.length))
+      else if (matching.size > 1 || (checkpoint && candidates.length && !checkpointPreserved))
         throw new AppError(
           'workspace_diverged',
           'The saved conflict copies do not identify the assigned checkpoint. They were preserved for inspection.',

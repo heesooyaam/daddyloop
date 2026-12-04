@@ -3,6 +3,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { git } from '../src/runtime/git.js';
 import { join } from 'node:path';
 import { daddyFixture } from './daddy-fixture.js';
+import { draftFingerprint } from '../src/core/broker.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { GitHubRetryError } from '../src/providers/github-quota.js';
 import { taskSession } from '../src/runtime/agent.js';
@@ -555,6 +556,19 @@ it.each([
   'legacy queued partial recheck with unrelated base',
   'legacy queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and edited finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL and copied marker',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker before early CI',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker before early CI',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL before early CI',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker before early CI queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with exact fresh fingerprint',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition',
+  'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files before creation from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files after creation from checkpoint',
   'legacy checkpoint carried with profile change during author chat after repeated provider read with pause after 503 from checkpoint',
   'legacy checkpoint carried with profile change during reviewer chat after repeated provider read with pause after 503 from checkpoint',
   'legacy checkpoint carried with profile change during author chat after repeated provider read with pause before 503 from checkpoint',
@@ -1042,12 +1056,20 @@ it.each([
     const editAfterReconcile = legacyReconcile || variant.endsWith('after reconcile');
     const deletedFinding = variant.includes('and deleted finding');
     const oldPublication = variant.includes('legacy publication');
+    const directIdentity = variant.includes('with direct ');
+    const directHandle = variant.endsWith('direct remembered ID');
+    const directUrl = variant.includes('direct native URL');
+    const earlyCI = variant.includes('before early CI');
+    const exactFresh = variant.endsWith('exact fresh fingerprint');
+    const exactCached = variant.endsWith('exact cached fingerprint');
+    const overlappingEdition = variant.endsWith('overlapping edition');
+    const checkpointFiles = variant.includes('checkpoint preserved files');
     const wrongHandleAfterCI = variant.endsWith('wrong handle after CI');
     const draftOnlyAfterCI = variant.includes('only draft after CI');
     const hasConfirmedDraftReplacement =
       variant.endsWith('and original summary') || variant.endsWith('with stored snapshot');
     const uniqueMarkerless = variant.includes('unique markerless');
-    const fullMarkerless = variant.endsWith('markerless full review');
+    const fullMarkerless = variant.endsWith('markerless full review') || directHandle;
     const ambiguousIdentity =
       (variant.includes('ambiguous identity') && !variant.endsWith('saved marker')) ||
       wrongHandleAfterCI;
@@ -1071,6 +1093,9 @@ it.each([
       discardedDraft ||
       staleDraftDuringCI ||
       staleTextDuringCI ||
+      directIdentity ||
+      exactFresh ||
+      exactCached ||
       (draftOnlyAfterCI && hasConfirmedDraftReplacement);
 
     const anotherFinding = variant.endsWith('with another finding');
@@ -1085,7 +1110,8 @@ it.each([
       staleDraftDuringCI ||
       staleTextDuringCI ||
       draftOnlyAfterCI;
-    const pendingBeforeAdmission = variant.includes('pending CI before') || wrongHandleAfterCI;
+    const pendingBeforeAdmission =
+      variant.includes('pending CI before') || wrongHandleAfterCI || earlyCI;
     const replacedHeadBeforeAdmission = variant.endsWith('with externally moved head');
     const queuedBaseAdvance =
       variant.endsWith('queued partial recheck with advanced base') ||
@@ -1700,21 +1726,29 @@ it.each([
                 input.job.id,
               );
               input.task.conflictCheckpoint = finalCheckpoint;
-              await f.checkouts.prepareConflict(input.task);
+              if (!checkpointFiles) await f.checkouts.prepareConflict(input.task);
             }
-            writeFileSync(join(input.cwd, 'feature'), 'Second merge resolution\n');
-            if (!secondChild) writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
-            await f.checkouts.commitFix(input.task, 'Second local resolution');
-            if (secondChild) {
+            if (checkpointFiles) {
               writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
-              await f.checkouts.commitFix(
-                { ...input.task, fixingMergeConflict: false },
-                'Second local edit',
-              );
+              writeFileSync(join(input.cwd, 'keep-local'), 'uncommitted on Q\n');
+            } else {
+              writeFileSync(join(input.cwd, 'feature'), 'Second merge resolution\n');
+              if (!secondChild)
+                writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
+              await f.checkouts.commitFix(input.task, 'Second local resolution');
+              if (secondChild) {
+                writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
+                await f.checkouts.commitFix(
+                  { ...input.task, fixingMergeConflict: false },
+                  'Second local edit',
+                );
+              }
             }
             if (newerCheckpoint && !variant.includes('before move')) {
               const common = await git(['rev-parse', '--git-common-dir'], input.cwd);
-              const archive = input.cwd + '-before-base-' + reviewedBase + '-1';
+              const archive = checkpointFiles
+                ? input.cwd + '-before-conflict-' + finalCheckpoint
+                : input.cwd + '-before-base-' + reviewedBase + '-1';
               await git(['--git-dir', common, 'worktree', 'move', input.cwd, archive], input.cwd);
               if (variant.includes('after creation'))
                 await git(
@@ -1817,6 +1851,8 @@ it.each([
             expect(saved).toBeTruthy();
             expect(readFileSync(join(saved!, 'second-local-file'), 'utf8')).toBe('saved again\n');
             writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
+            if (checkpointFiles)
+              expect(readFileSync(join(saved!, 'keep-local'), 'utf8')).toBe('uncommitted on Q\n');
           }
           if (premergeEdits) {
             const archive = input.readPaths?.find((path) =>
@@ -2405,6 +2441,59 @@ it.each([
                   body: 'New partial finding published version ' + i,
                 });
             }
+            if (overlappingEdition) {
+              const id = findings[1].id;
+              const finalText =
+                publicationSize === 11
+                  ? 'New partial finding published version 1'
+                  : 'New partial finding 1';
+              // Make the first call write last at the provider.
+              await f.engine.broker.call(input.job, 'edit_comment', {
+                id,
+                body: 'Initial temporary text',
+              });
+              let release!: () => void;
+              let started!: () => void;
+              const wait = new Promise<void>((resolve) => {
+                release = resolve;
+              });
+              const entered = new Promise<void>((resolve) => {
+                started = resolve;
+              });
+              const updateNative = DemoProvider.prototype.updateComment;
+              const delayed = vi
+                .spyOn(DemoProvider.prototype, 'updateComment')
+                .mockImplementation(async function (this: DemoProvider, ...args) {
+                  if (args[2] === id && args[3].startsWith(finalText)) {
+                    started();
+                    await wait;
+                  }
+                  return updateNative.call(this, ...args);
+                });
+              const final = f.engine.broker.call(
+                input.job,
+                'edit_comment',
+                { id, body: finalText },
+                'delayed-final',
+              );
+              try {
+                await entered;
+                await f.engine.broker.call(
+                  input.job,
+                  'edit_comment',
+                  { id, body: 'Intermediate text' },
+                  'temporary',
+                );
+              } finally {
+                release();
+                await final;
+                delayed.mockRestore();
+              }
+              const native = await provider.getReview(ref, current().review!);
+              expect(native.comments.find((comment) => comment.id === id)?.body).toContain(
+                finalText,
+              );
+            }
             if (variant.endsWith('with restored edition')) {
               await f.engine.broker.call(input.job, 'edit_comment', {
                 id: findings[1].id,
@@ -2548,13 +2637,21 @@ it.each([
           if (!targetBranchChanged)
             expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
           const reviewId = current().conflictFeedback?.reviewId ?? current().review?.id;
+          const originalPublication = f.store.setting<NonNullable<typeof input.task.feedback>>(
+            'demo-review:' + reviewId,
+          );
           const deletedId =
             legacyEmptyFeedback || discardedDraft
               ? f.store.setting<NonNullable<typeof input.task.feedback>>('demo-review:' + reviewId)
                   ?.comments[0].id
               : undefined;
           if (legacyEmptyFeedback) expect(deletedId).toBeTruthy();
-          if (oldPublication && !uniqueMarkerless && !variant.endsWith('with stored snapshot')) {
+          if (
+            oldPublication &&
+            !uniqueMarkerless &&
+            !directIdentity &&
+            !variant.endsWith('with stored snapshot')
+          ) {
             expect(reviewId).toBeTruthy();
             f.store.db
               .prepare(
@@ -2568,6 +2665,9 @@ it.each([
             if (
               ambiguousIdentity ||
               uniqueMarkerless ||
+              directHandle ||
+              directUrl ||
+              exactFresh ||
               (draftOnlyAfterCI && !variant.endsWith('and original summary'))
             )
               snapshot.body = 'Externally edited summary';
@@ -2607,10 +2707,70 @@ it.each([
                   ({ id }) => id !== deletedId,
                 );
               }
+              if (directIdentity) {
+                const earlier = reopen.events(task.id).findLast((event) => {
+                  const snapshot = (event.data as { snapshot?: typeof old.feedback }).snapshot;
+                  return (
+                    event.type === 'review.published' &&
+                    snapshot?.revision.base === old.feedback?.revision.base &&
+                    snapshot?.revision.head === old.feedback?.revision.head &&
+                    !!snapshot?.comments.length
+                  );
+                })!;
+                expect(earlier).toBeTruthy();
+                const originalMarker = originalPublication!.body.match(
+                  /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
+                )?.[1];
+                expect(originalMarker).toBeTruthy();
+                old.feedback!.body = directHandle
+                  ? 'Externally edited summary'
+                  : originalPublication!.body;
+                delete old.feedbackRecheckReview;
+                if (directHandle)
+                  old.feedbackRecheckReview = {
+                    id: reviewId!,
+                    revision: originalPublication!.revision,
+                    marker: originalMarker!,
+                  };
+                if (directUrl) {
+                  old.feedback!.url = ref.url + '#pullrequestreview-10006';
+                  if (variant.endsWith('and copied marker'))
+                    old.feedback!.body = (
+                      earlier.data as { snapshot: NonNullable<typeof old.feedback> }
+                    ).snapshot.body;
+                  reopen.db
+                    .prepare(
+                      "UPDATE events SET data=json_set(data,'$.reviewId','10006') WHERE task_id=? AND type='review.findings_published' AND json_extract(data,'$.reviewId')=?",
+                    )
+                    .run(task.id, reviewId!);
+                  reopen.setSetting('demo-review:10006', { ...originalPublication!, comments: [] });
+                }
+                reopen.db
+                  .prepare(
+                    "DELETE FROM events WHERE task_id=? AND type='review.recheck_source' AND json_extract(data,'$.generation')=?",
+                  )
+                  .run(task.id, old.generation);
+              }
+              if (exactCached) {
+                old.feedback = originalPublication;
+                reopen.db
+                  .prepare('DELETE FROM operations WHERE task_id=? AND id=?')
+                  .run(task.id, old.feedbackRecheckReview!.marker + ':comment:criterion');
+              }
               reopen.saveTask(old);
             }
           } finally {
             reopen.close();
+          }
+          if (exactFresh) f.store.setSetting('demo-review:' + reviewId, originalPublication);
+          if (exactFresh || exactCached) {
+            const review = current().feedbackRecheckReview!;
+            const { head, base } = review.revision;
+            expect(draftFingerprint(originalPublication!)).toBe(
+              f.store.setting(
+                'review.publish-content:' + review.marker + ':publish:' + head + ':' + base,
+              ),
+            );
           }
           if (mismatchedFingerprint) {
             const old = current().feedbackRecheckReview!;
@@ -2636,6 +2796,11 @@ it.each([
               summary: 'No new findings',
               checkedHead: pr.head,
               ...(verifyLegacyFinding && { verifiedCommentIds: [deletedId!] }),
+              ...(publicationSize && {
+                verifiedCommentIds: originalPublication!.comments
+                  .filter(({ id }) => id !== deletedId)
+                  .map(({ id }) => id),
+              }),
               ...(ambiguousIdentity && {
                 verifiedCommentIds: input.task.feedback?.comments.map(({ id }) => id),
               }),
@@ -2645,6 +2810,10 @@ it.each([
               ...current(),
               policy: { ...current().policy, requireChecks: true },
             });
+            if (wrongHandleAfterCI || variant.endsWith('queued reviewer')) {
+              update({ checks: 'passing' });
+              await f.engine.review(task.id);
+            }
             update({ checks: pendingBeforeAdmission ? 'pending' : 'passing' });
             if (pendingDuringAdmission) {
               const read = DemoProvider.prototype.getReview;
@@ -2717,6 +2886,11 @@ it.each([
               try {
                 const old = db.getTask(task.id);
                 if (wrongHandleAfterCI) {
+                  db.db
+                    .prepare(
+                      "DELETE FROM events WHERE task_id=? AND type='review.checks_before_feedback'",
+                    )
+                    .run(task.id);
                   const earlier = db.events(task.id).findLast((event) => {
                     const snapshot = (event.data as { snapshot?: typeof old.feedback }).snapshot;
                     return (
@@ -2778,6 +2952,11 @@ it.each([
             const restored = next?.task.feedback?.comments ?? [];
             expect(restored).toHaveLength(publicationSize || (anotherFinding ? 2 : 1));
             expect(restored.map(({ id }) => id)).toContain(deletedId);
+            if (publicationSize) {
+              const contents = (comments: typeof restored) =>
+                comments.map(({ id, body }) => [id, body]).sort(([a], [b]) => a.localeCompare(b));
+              expect(contents(restored)).toEqual(contents(originalPublication!.comments));
+            }
             if (publicationSize === 11)
               expect(restored.map(({ body }) => body.split('\n')[0]).sort()).toEqual(
                 Array.from(

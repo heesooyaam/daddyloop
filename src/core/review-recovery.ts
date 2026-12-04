@@ -307,14 +307,13 @@ function confirmedPartialComments(
   publicationId: number,
   count: unknown,
   snapshot: ReviewSnapshot,
+  fingerprint: string | undefined,
 ) {
   if (typeof count !== 'number' || count <= 0) return;
   const expectedCount = count;
-  const revision = snapshot.revision;
-  const fingerprint = store.setting<string>(
-    'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base,
-  );
   if (!fingerprint) return;
+  if (snapshot.comments.length === count && draftFingerprint(snapshot) === fingerprint)
+    return snapshot.comments;
 
   // A finished write can survive a restart before its completion event. The
   // publication fingerprint decides which of the recorded versions was sent.
@@ -325,7 +324,9 @@ function confirmedPartialComments(
       WHERE o.task_id=? AND o.status='done' AND e.id<?
       AND e.type IN ('operation.started','operation.completed','operation.recovered')
       AND (o.id GLOB ? OR o.id GLOB ? OR o.id GLOB ?)
-      GROUP BY o.id ORDER BY min(e.id)`,
+      GROUP BY o.id
+      ORDER BY coalesce(max(CASE WHEN e.type IN ('operation.completed','operation.recovered')
+        THEN e.id END), min(e.id))`,
     )
     .all(
       taskId,
@@ -390,7 +391,7 @@ function confirmedPartialComments(
 
 // The queued transition pins which publication preceded the recheck. An old
 // reconcile may have dropped its handle or overwritten all of its comments.
-export function recordedRecheckPublication(store: Store, task: Task) {
+export function recordedRecheckPublication(store: Store, task: Task, jobId: string) {
   const snapshot = task.feedback;
   const target = reviewTarget(task);
   if (!target || snapshot?.status !== 'published') return;
@@ -437,20 +438,39 @@ export function recordedRecheckPublication(store: Store, task: Task) {
     .get(task.id, revision.id, queued.id, queued.generation, target);
   const sourceReview =
     source && (JSON.parse(String(source.data)).review as ReviewHandle | undefined);
+  // Legacy admission could have rewritten the cached handle and feedback before
+  // parking a queued reviewer. A wait before enqueueing any reviewer cannot.
   const legacyWait =
     !sourceReview &&
     store.db
       .prepare(
-        `SELECT 1 FROM events WHERE task_id=? AND type='task.state' AND id>?
-    AND json_extract(data,'$.state')='awaiting_review_checks' AND json_extract(data,'$.head')=?
-    LIMIT 1`,
+        `SELECT 1 FROM events waiting JOIN events job ON job.task_id=waiting.task_id
+      WHERE waiting.task_id=? AND waiting.type='task.state' AND waiting.id>?
+      AND json_extract(waiting.data,'$.state')='awaiting_review_checks'
+      AND json_extract(waiting.data,'$.head')=?
+      AND job.id>? AND job.id<waiting.id AND job.type='job.queued'
+      AND json_extract(job.data,'$.kind')='review'
+      AND json_extract(job.data,'$.role')='reviewer'
+      AND NOT EXISTS (
+        SELECT 1 FROM events held WHERE held.task_id=waiting.task_id
+        AND held.id=waiting.id-1 AND held.type='review.checks_before_feedback'
+        AND held.run_id=job.run_id
+        AND json_extract(held.data,'$.generation')=json_extract(waiting.data,'$.generation')
+        AND json_extract(held.data,'$.target')=?
+      ) LIMIT 1`,
       )
-      .get(task.id, queued.id, snapshot.revision.head);
+      .get(task.id, queued.id, snapshot.revision.head, queued.id, target);
+  const priorReviewer = store.db
+    .prepare(
+      `SELECT 1 FROM events WHERE task_id=? AND type='job.queued' AND id>? AND run_id<>?
+    AND json_extract(data,'$.kind')='review' AND json_extract(data,'$.role')='reviewer' LIMIT 1`,
+    )
+    .get(task.id, queued.id, jobId);
   const savedMarker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const savedReviewId = snapshot.url.match(/#pullrequestreview-(\d+)$/)?.[1];
   const matches = new Map<
     string,
-    { review: ReviewHandle; comments?: ReviewComment[]; count?: number }
+    { review: ReviewHandle; comments?: ReviewComment[]; count?: number; fingerprint?: string }
   >();
   const identifiedReviews = new Set<string>();
   for (const publication of publications) {
@@ -483,6 +503,17 @@ export function recordedRecheckPublication(store: Store, task: Task) {
             ? recorded.comments.some((comment) => comment.id === id)
             : ownMarker && commentOperation.get(task.id, marker + ':comment:*', id),
         ));
+    const fingerprint =
+      ownMarker && publication.type === 'review.findings_published'
+        ? store.setting<string>(
+            'review.publish-content:' +
+              marker +
+              ':publish:' +
+              snapshot.revision.head +
+              ':' +
+              snapshot.revision.base,
+          )
+        : undefined;
     const comments =
       recorded?.status === 'published'
         ? recorded.comments
@@ -494,6 +525,7 @@ export function recordedRecheckPublication(store: Store, task: Task) {
               publicationId,
               evidence.comments,
               snapshot,
+              fingerprint,
             )
           : undefined;
     const binding = conflictReviewHandle(store, task, {
@@ -506,6 +538,7 @@ export function recordedRecheckPublication(store: Store, task: Task) {
       matches.set(reviewId, {
         review: binding.review,
         comments,
+        fingerprint,
         count:
           publication.type === 'review.findings_published' && typeof evidence.comments === 'number'
             ? evidence.comments
@@ -520,6 +553,17 @@ export function recordedRecheckPublication(store: Store, task: Task) {
     return confirmed ? { ...confirmed, review: sourceReview } : ({ ambiguous: true } as const);
   }
   if (matches.size === 1) return matches.values().next().value;
+  if (!legacyWait && savedReviewId && matches.has(savedReviewId)) return matches.get(savedReviewId);
+  const remembered = task.feedbackRecheckReview;
+  if (
+    !legacyWait &&
+    !priorReviewer &&
+    remembered &&
+    sameRevision(remembered.revision, snapshot.revision)
+  ) {
+    const confirmed = matches.get(remembered.id);
+    if (confirmed) return confirmed;
+  }
   if (!legacyWait && identifiedReviews.size === 1) return matches.get([...identifiedReviews][0]);
   if (matches.size > 1) return { ambiguous: true } as const;
 }

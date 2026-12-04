@@ -37,7 +37,7 @@ import {
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
-import { Broker } from './broker.js';
+import { Broker, draftFingerprint } from './broker.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -518,10 +518,10 @@ export class Engine {
         job.errorCode = 'review_admission_changed';
         return true;
       }
-      return this.deferReviewForChecks(task, job, pr);
+      return this.deferReviewForChecks(task, job, pr, true);
     });
   }
-  private deferReviewForChecks(task: Task, job: Job, pr: PullRequest) {
+  private deferReviewForChecks(task: Task, job: Job, pr: PullRequest, beforeFeedback = false) {
     if (!needsReviewChecks(task, pr)) return false;
     this.store.transaction(() => {
       if (sameRevision(task.revision, pr)) task.pr = pr;
@@ -530,6 +530,16 @@ export class Engine {
         freshContextRetry: job.freshContextRetry,
         timeoutRetry: job.timeoutRetry,
       };
+      if (beforeFeedback && needsFeedbackRecheck(task, pr))
+        this.store.event(
+          task.id,
+          'review.checks_before_feedback',
+          {
+            generation: task.generation,
+            target: reviewTarget(task),
+          },
+          job.id,
+        );
       this.parkForCI(task, job);
     });
     return true;
@@ -2803,7 +2813,7 @@ export class Engine {
       if (task.generation !== job.generation || !sameOpenTarget(task.pr, pr))
         throw new AppError('stale_revision', 'The PR changed before the reviewer started.');
       if (!needsFeedbackRecheck(task, pr)) return task;
-      const publication = recordedRecheckPublication(this.store, task);
+      const publication = recordedRecheckPublication(this.store, task, job.id);
       const recorded = publication && 'review' in publication ? publication : undefined;
       const review = recorded?.review ?? (publication ? undefined : task.feedbackRecheckReview);
       const provider = this.provider(prRef(task));
@@ -2822,8 +2832,17 @@ export class Engine {
           'stale_revision',
           'The PR changed while its published findings were read.',
         );
-      if (recorded?.comments && task.feedback)
-        task.feedback = { ...task.feedback, comments: recorded.comments };
+      const confirmedComments =
+        recorded?.comments ??
+        (recorded?.fingerprint &&
+        snapshot?.status === 'published' &&
+        sameRevision(snapshot.revision, review?.revision) &&
+        snapshot.comments.length === recorded.count &&
+        draftFingerprint(snapshot) === recorded.fingerprint
+          ? snapshot.comments
+          : undefined);
+      if (confirmedComments && task.feedback)
+        task.feedback = { ...task.feedback, comments: confirmedComments };
       if (!sameRevision(pr, current)) {
         const advanced =
           task.ref.provider === 'github' &&
@@ -2847,7 +2866,7 @@ export class Engine {
       if (this.deferReviewForChecks(task, job, current)) return;
       if (
         (publication && 'ambiguous' in publication) ||
-        (recorded?.count !== undefined && recorded.count > 0 && !recorded.comments)
+        (recorded?.count !== undefined && recorded.count > 0 && !confirmedComments)
       ) {
         this.store.transaction(() => {
           task.resumeState = 'reviewing';
