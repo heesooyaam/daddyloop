@@ -494,7 +494,7 @@ export class Store {
   recordedAgentReply(taskId: string, runId: string, before: number) {
     const result = this.db
       .prepare(
-        `SELECT type, CASE WHEN type='runtime.result' THEN data ELSE json_extract(data,'$.text') END AS text
+        `SELECT id,type, CASE WHEN type='runtime.result' THEN data ELSE json_extract(data,'$.text') END AS text
          FROM events WHERE task_id=? AND run_id=? AND id<?
          AND (type='runtime.result' OR (type='runtime.item' AND json_extract(data,'$.type')='agentMessage'
            AND json_extract(data,'$.phase') IS NOT 'commentary'))
@@ -510,7 +510,11 @@ export class Store {
         typeof value.checkedHead === 'string' &&
         (value.question == null || typeof value.question === 'string')
       )
-        return { result: value as AgentResult, structured: result.type === 'runtime.result' };
+        return {
+          result: value as AgentResult,
+          structured: result.type === 'runtime.result',
+          eventId: Number(result.id),
+        };
     } catch {
       /* Earlier agents could leave plain text instead of a structured result. */
     }

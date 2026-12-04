@@ -60,7 +60,7 @@ import {
   type WorkerRequest,
 } from './types.js';
 import type { ReviewProvider } from '../providers/provider.js';
-import { redact, redactEvent } from './security.js';
+import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
 import { inheritedProfiles } from './agents.js';
 
 const interruptedSubmission =
@@ -3672,12 +3672,14 @@ export class Engine {
       )
         continue;
       if (!job || job.status !== 'completed' || job.generation !== task.generation) continue;
-      const result = this.store.recordedAgentResult(task.id, job.id);
+      const reply = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
+      const result = reply?.result;
       if (
+        reply &&
         result &&
         requestsHumanInput(result) &&
         result.checkedHead === task.revision?.head &&
-        (result.question || result.summary) === task.reason
+        matchesRecordedReplyText(task.reason, result.question || result.summary, reply.structured)
       ) {
         this.state(task, 'needs_input', task.reason, job);
       }

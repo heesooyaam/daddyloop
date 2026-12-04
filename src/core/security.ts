@@ -80,6 +80,11 @@ export function matchesRedactedJsonText(text: string | undefined, recorded: stri
   }
   return offsets.has(text.length);
 }
+export function matchesRecordedReplyText(text: string, recorded: string, structured: boolean) {
+  return structured
+    ? text === recorded || redact(text) === recorded
+    : matchesRedactedJsonText(text, recorded);
+}
 export function safeEqual(a: string, b: string) {
   const x = Buffer.from(a),
     y = Buffer.from(b);

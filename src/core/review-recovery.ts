@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { draftFingerprint, publishContentKey } from './broker.js';
-import { matchesRedactedJsonText, redact } from './security.js';
+import { matchesRecordedReplyText as matchesReplyText } from './security.js';
 import type { Store } from './store.js';
 import {
   requestsHumanInput,
@@ -194,9 +194,10 @@ function legacyConflictFeedback(
      AND json_extract(data,'$.generation')=? ORDER BY id DESC LIMIT 1`,
   );
   const chatActivity = store.db.prepare(
-    `SELECT id FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
+    `SELECT id,type FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
      AND type IN ('session.attached','runtime.item','runtime.text','runtime.diagnostic',
-       'runtime.error','runtime.usage','runtime.result','tool.started','tool.completed','tool.failed')
+       'runtime.error','runtime.usage','runtime.result','runtime.permission_requested',
+       'tool.started','tool.completed','tool.failed')
      ORDER BY id DESC LIMIT 1`,
   );
   const chatMessage = store.db.prepare(
@@ -243,7 +244,7 @@ function legacyConflictFeedback(
   const cancelledFixes = new Set<string>();
   const carriedReplies = new Map<
     string,
-    { result: AgentResult; structured: boolean; saved: AgentResult }
+    NonNullable<ReturnType<Store['recordedAgentReply']>> & { saved: AgentResult }
   >();
   const fixGenerationMatches = () =>
     !latestFix || queuedFixes.get(latestFix) === readJob(latestFix)?.generation;
@@ -267,33 +268,49 @@ function legacyConflictFeedback(
         ? { terminalId: terminal.id, observedStart: true }
         : undefined;
     // A replay of deferredResult never starts a model turn during this attempt.
-    if (job.deferredResult) return { terminalId: terminal.id, observedStart: false };
+    if (job.deferredResult)
+      return {
+        terminalId: terminal.id,
+        observedStart: false,
+        deferredRead: !!lastQueue.get(taskId, job.id, publishedAt, Number(attempt.id)),
+      };
     // Older rows can retain a turn ID from before a lost requeue event.
     // Activity after the transition (even beyond its alleged terminal event)
     // rules out that candidate instead of lending it an earlier turn's start.
     const activity = chatActivity.get(taskId, job.id, Number(attempt.id), saveEventId);
     if (activity && Number(activity.id) >= stateEvent) return;
-    return { terminalId: terminal.id, observedStart: !!activity };
+    return {
+      terminalId: terminal.id,
+      observedStart: !!activity && activity.type !== 'session.attached',
+      attachmentOnly: activity?.type === 'session.attached',
+    };
   };
   const failedChatAt = (at: string, reason: string, stateEvent: number) => {
     const observed: string[] = [];
-    const possible: string[] = [];
+    const possible: { id: string; attachmentOnly?: boolean; deferredRead?: boolean }[] = [];
     for (const id of queuedChats.keys()) {
       const job = readJob(id);
       if (job?.status !== 'failed' || job.error !== reason || !chatRanAt(job, at)) continue;
       const attempt = failureInAttempt(job, stateEvent);
       if (!attempt) continue;
-      (attempt.observedStart ? observed : possible).push(id);
+      if (attempt.observedStart) observed.push(id);
+      else possible.push({ id, ...attempt });
     }
     // At equal timestamps, a deferred PR read can have no model activity in
     // this attempt. Prefer the run that actually recorded work before the state.
-    const candidates = observed.length ? observed : possible;
+    if (!observed.length) {
+      // An attachment alone can predate an unrecorded requeue. It only
+      // distinguishes this failure from retries known to be PR reads.
+      const attached = possible.filter((candidate) => candidate.attachmentOnly);
+      if (
+        attached.length === 1 &&
+        possible.every((candidate) => candidate.attachmentOnly || candidate.deferredRead)
+      )
+        return attached[0].id;
+    }
+    const candidates = observed.length ? observed : possible.map(({ id }) => id);
     return candidates.length === 1 ? candidates[0] : undefined;
   };
-  const matchesReplyText = (text: string, recorded: string, structured: boolean) =>
-    structured
-      ? text === recorded || redact(text) === recorded
-      : matchesRedactedJsonText(text, recorded);
   const sameReply = (saved: AgentResult, reply: { result: AgentResult; structured: boolean }) =>
     saved.checkedHead === reply.result.checkedHead &&
     saved.status === reply.result.status &&
@@ -306,25 +323,52 @@ function legacyConflictFeedback(
     const source = saved && acceptedReply(previous.id, before);
     if (source && sameReply(saved, source)) carriedReplies.set(next, { ...source, saved });
   };
-  const replyFor = (id: string, before: number) => {
+  const replyFor = (id: string, before: number, reason?: string) => {
     const source = acceptedReply(id, before);
     if (!source) return;
     const carried = carriedReplies.get(id);
     const row = deferredDelivery.get(taskId, id, publishedAt, before, queuedChats.get(id) ?? -1);
-    if (!row) return carried ? undefined : source;
+    if (!row) {
+      const retried =
+        lastQueue.get(taskId, id, source.eventId, before) ||
+        lastClaim.get(taskId, id, source.eventId, before, queuedChats.get(id) ?? -1);
+      return carried || retried ? undefined : source;
+    }
     const delivered = {
       result: (JSON.parse(String(row.data)) as { result: AgentResult }).result,
       structured: true,
     };
     if (!delivered.result) return;
-    if (sameReply(carried?.saved ?? source.result, delivered)) return delivered;
+    if (carried || source.structured)
+      return sameReply(carried?.saved ?? source.result, delivered) ? delivered : undefined;
+    if (
+      source.result.status !== delivered.result.status ||
+      source.result.checkedHead !== delivered.result.checkedHead
+    )
+      return;
+    const message = store.messageById(taskId, id);
+    if (
+      !message ||
+      !matchesReplyText(message.text, source.result.summary, source.structured) ||
+      !matchesReplyText(message.text, delivered.result.summary, delivered.structured)
+    )
+      return;
+    const acceptedQuestion = source.result.question ?? '';
+    const deliveredQuestion = delivered.result.question ?? '';
+    if (
+      acceptedQuestion === deliveredQuestion ||
+      (reason !== undefined &&
+        matchesReplyText(reason, acceptedQuestion, source.structured) &&
+        matchesReplyText(reason, deliveredQuestion, delivered.structured))
+    )
+      return delivered;
   };
   const recordedChatReply = (input: NonNullable<typeof chatInput>, job: Job) => {
     if (!chatRanAt(job, input.at)) return;
     const message = store.messageById(taskId, job.id);
     if (message?.sender !== 'agent' || message.runId !== job.id || message.role !== job.role)
       return;
-    const reply = replyFor(job.id, input.stateEvent);
+    const reply = replyFor(job.id, input.stateEvent, input.reason);
     const result = reply?.result;
     if (
       result &&

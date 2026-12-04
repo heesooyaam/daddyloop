@@ -122,7 +122,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         return;
       }
     }
-    if (mode === 'tool' || mode === 'tool-grants') {
+    if (mode === 'permission-error') {
+      send({ id: m.id, result: { turn: { id: turnId } } });
+      send({
+        id: 'input-1',
+        method: 'item/tool/requestUserInput',
+        params: { threadId, turnId, questions: [] },
+      });
+    } else if (mode === 'tool' || mode === 'tool-grants') {
       expectToolSuccess = mode !== 'tool-grants' || m.params.sandboxPolicy.type !== 'readOnly';
       send({ id: m.id, result: { turn: { id: turnId } } });
       send({
@@ -147,6 +154,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     if (m.result.success !== expectToolSuccess || m.result.contentItems[0].type !== 'inputText')
       process.exit(3);
     complete();
+  }
+  if (m.id === 'input-1') {
+    if (JSON.stringify(m.result) !== '{"answers":{}}') process.exit(3);
+    send({
+      method: 'turn/completed',
+      params: { threadId, turn: { id: turnId, status: 'failed' } },
+    });
   }
 });
 function complete() {
