@@ -725,6 +725,31 @@ it.each([
       ),
     ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
   ),
+  ...(['legacy-direct-merge', 'legacy-partial-merge'] as const).flatMap((repair) =>
+    [
+      'session-profile-chat-completion-adjacent-markers-literal',
+      'session-profile-chat-completion-adjacent-markers-escaped',
+      'session-profile-chat-completion-adjacent-markers-receipt',
+      'session-profile-chat-completion-adjacent-markers-separated',
+      'session-profile-chat-completion-adjacent-markers-wrong-text',
+      'session-profile-chat-question-adjacent-markers-literal-recovered',
+      'session-profile-chat-question-adjacent-markers-escaped-recovered',
+      'session-profile-chat-question-adjacent-markers-escaped-saved',
+      'session-chat-pause-lineage-reviewer-receipt-round17-claude-accepted-other',
+      'session-chat-pause-lineage-reviewer-receipt-round17-claude-assistant-other',
+      'session-chat-pause-lineage-reviewer-receipt-round17-claude-no-result',
+      'session-chat-pause-lineage-reviewer-receipt-round17-claude-setup-error',
+      ...(['reviewer', 'worker'] as const).flatMap(
+        (role) =>
+          [
+            `session-profile-${role}-chat-error-tied-deferred-once-original`,
+            `session-profile-${role}-chat-error-tied-deferred-once-exchanged`,
+            `session-profile-${role}-chat-error-tied-usage`,
+            `session-profile-${role}-chat-error-tied-usage-exchanged`,
+          ] as const,
+      ),
+    ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
+  ),
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -802,6 +827,9 @@ it.each([
         pause.endsWith('-receipt-twice-detached') ||
         pause.endsWith('-unicode-wrong-text') ||
         pause.endsWith('-marker-wrong-text') ||
+        pause.endsWith('-markers-wrong-text') ||
+        pause.endsWith('-claude-accepted-other') ||
+        pause.endsWith('-claude-no-result') ||
         /-round17-.*-missing$/.test(pause) ||
         pause.includes('-neighbor-late-') ||
         pause.endsWith('-completion-unfinished') ||
@@ -1074,6 +1102,10 @@ it.each([
       let firstChatId: string | undefined;
       const tiedRetry = /-chat-error-tied-(retry|deferred)-/.test(pause);
       const deferredRetry = pause.includes('-tied-deferred-');
+      const singleDeferral = pause.includes('-deferred-once-');
+      const usageOnly = pause.includes('-tied-usage');
+      const adjacentMarkers = pause.includes('-adjacent-markers-');
+      const fakeToken = 'ghp_' + 'a'.repeat(20);
       const round17 = pause.includes('-round17-');
       let resumedOutcomeId: string | undefined;
       let lateChat: { restored: string; neighbor: string } | undefined;
@@ -1089,8 +1121,9 @@ it.each([
           expect(input.job.id).toBe(id);
           const error = new AppError('agent_failed', 'The chat agent stopped');
           if (pause.includes('-chat-error-tied-') && !pause.endsWith('-unattached')) {
-            if (!(pause.endsWith('-diagnostic') && firstChatId))
+            if (!((pause.endsWith('-diagnostic') || usageOnly) && firstChatId))
               input.onSession('pilot-thread', 'turn-' + id);
+            if (usageOnly) input.onEvent('runtime.usage', { engine: 'claude', costUSD: 0 });
             if (pause.endsWith('-diagnostic'))
               input.onEvent('runtime.diagnostic', { text: 'Started' });
           }
@@ -1121,18 +1154,22 @@ it.each([
               });
             }
           }
-          const summary = pause.includes('-marker-')
-            ? 'Already [REDACTED]. Check authorization: pending\u00a0before retrying'
-            : (pause.includes('-neighbor-pause-') || pause.includes('-failed-pause-')) &&
-                input.job.input === 'Explain a separate question'
-              ? 'Reply about the separate question'
-              : pause.includes('-unicode-')
-                ? 'Check authorization: pending\u00a0before retrying'
-                : pause.includes('-multiline-')
-                  ? 'Check authorization: pending\nbefore retrying'
-                  : pause.includes('-redacted-')
-                    ? 'Check authorization: pending before retrying'
-                    : 'Explained the published findings after the restart';
+          const summary = adjacentMarkers
+            ? fakeToken +
+              (pause.endsWith('-separated') ? ' ' : '') +
+              '[REDACTED]. Check authorization: pending\u00a0before retrying'
+            : pause.includes('-marker-')
+              ? 'Already [REDACTED]. Check authorization: pending\u00a0before retrying'
+              : (pause.includes('-neighbor-pause-') || pause.includes('-failed-pause-')) &&
+                  input.job.input === 'Explain a separate question'
+                ? 'Reply about the separate question'
+                : pause.includes('-unicode-')
+                  ? 'Check authorization: pending\u00a0before retrying'
+                  : pause.includes('-multiline-')
+                    ? 'Check authorization: pending\nbefore retrying'
+                    : pause.includes('-redacted-')
+                      ? 'Check authorization: pending before retrying'
+                      : 'Explained the published findings after the restart';
           const reply = {
             ...result(summary),
             status: outcome === 'failed-after-reply' ? ('incomplete' as const) : outcome,
@@ -1140,48 +1177,74 @@ it.each([
           const answer = pause.includes('-chat-question-')
             ? { ...reply, status: 'needs_input' as const, question: 'Which queue?' }
             : reply;
-          if (round17 && id === resumedOutcomeId && pause.endsWith('-claude')) {
+          if (round17 && id === resumedOutcomeId && pause.includes('-claude')) {
             const final = {
               question: null,
               ...answer,
               verifiedCommentIds: [],
               disputedCommentIds: [],
             };
-            const runtime = new ClaudeRuntime({
-              connect: vi.fn(() =>
-                Object.assign(
-                  (async function* () {
-                    yield {
-                      type: 'assistant',
-                      uuid: 'structured-result',
-                      message: { content: [{ type: 'text', text: JSON.stringify(final) }] },
-                    };
-                    yield {
-                      type: 'result',
-                      subtype: 'success',
-                      is_error: false,
-                      structured_output: final,
-                      session_id: 'native-session',
-                      total_cost_usd: 0,
-                      modelUsage: {},
-                    };
-                  })(),
-                  { close() {} },
-                ),
-              ) as never,
-            });
-            return runtime.run({
-              ...input,
-              tools: [],
-              job: {
-                ...input.job,
-                profile: { engine: 'claude', model: 'sonnet', effort: 'high' },
-              },
-            });
+            const assistant = pause.endsWith('-assistant-other')
+              ? { ...final, checkedHead: versions.base }
+              : final;
+            const accepted = pause.endsWith('-accepted-other')
+              ? { ...final, checkedHead: versions.base }
+              : final;
+            const connect = vi.fn(() =>
+              Object.assign(
+                (async function* () {
+                  yield {
+                    type: 'assistant',
+                    uuid: 'structured-result',
+                    message: { content: [{ type: 'text', text: JSON.stringify(assistant) }] },
+                  };
+                  yield {
+                    type: 'result',
+                    subtype: 'success',
+                    is_error: false,
+                    structured_output: accepted,
+                    session_id: 'native-session',
+                    total_cost_usd: 0,
+                    modelUsage: {},
+                  };
+                })(),
+                { close() {} },
+              ),
+            );
+            const runtime = new ClaudeRuntime({ connect: connect as never });
+            const setupError = pause.endsWith('-setup-error');
+            try {
+              const actual = await runtime.run({
+                ...input,
+                tools: [],
+                readPaths: [],
+                task: {
+                  ...input.task,
+                  reviewerWorktree: setupError ? join(f.dir, 'missing') : f.dir,
+                },
+                job: {
+                  ...input.job,
+                  profile: { engine: 'claude', model: 'sonnet', effort: 'high' },
+                },
+              });
+              expect(connect).toHaveBeenCalledOnce();
+              expect(actual).toMatchObject({
+                status: 'completed',
+                checkedHead: accepted.checkedHead,
+              });
+              return actual;
+            } catch (error) {
+              if (setupError) {
+                expect(connect).not.toHaveBeenCalled();
+                expect(error).toMatchObject({ code: 'ENOENT' });
+              }
+              throw error;
+            }
           }
           if (
             pause.includes('-unicode-') ||
             pause.includes('-marker-') ||
+            adjacentMarkers ||
             (round17 && id === resumedOutcomeId && pause.endsWith('-codex'))
           ) {
             const raw = JSON.stringify({
@@ -1315,23 +1378,25 @@ it.each([
           if (tiedRetry) f.store.saveJob({ ...second, notBefore: undefined });
           if (deferredRetry) {
             expect(second.deferredResult?.summary).toBe('The deferred answer');
-            vi.spyOn(provider, 'getPR').mockRejectedValueOnce(
-              new GitHubRetryError(
-                'github_read_unavailable',
-                'GitHub read failed (HTTP 503)',
-                Date.now() + 30_000,
-                false,
-                503,
-              ),
-            );
-            await f.worker.tick();
-            await f.worker.waitForGroup(group.id);
-            const next = f.store.jobs(task.id).find(({ id }) => id === second.id)!;
-            expect(next).toMatchObject({
-              status: 'queued',
-              deferredResult: { summary: 'The deferred answer' },
-            });
-            f.store.saveJob({ ...next, notBefore: undefined });
+            if (!singleDeferral) {
+              vi.spyOn(provider, 'getPR').mockRejectedValueOnce(
+                new GitHubRetryError(
+                  'github_read_unavailable',
+                  'GitHub read failed (HTTP 503)',
+                  Date.now() + 30_000,
+                  false,
+                  503,
+                ),
+              );
+              await f.worker.tick();
+              await f.worker.waitForGroup(group.id);
+              const next = f.store.jobs(task.id).find(({ id }) => id === second.id)!;
+              expect(next).toMatchObject({
+                status: 'queued',
+                deferredResult: { summary: 'The deferred answer' },
+              });
+              f.store.saveJob({ ...next, notBefore: undefined });
+            }
             vi.spyOn(provider, 'getPR').mockRejectedValueOnce(
               new AppError('agent_failed', 'The chat agent stopped'),
             );
@@ -1359,28 +1424,35 @@ it.each([
           const queued = events.filter(
             ({ type, runId }) => type === 'job.queued' && runId === second.id,
           );
-          expect(queued.length).toBe(deferredRetry ? 3 : 2);
+          expect(queued.length).toBe(deferredRetry && !singleDeferral ? 3 : 2);
           expect(initial.id).toBeLessThan(queued[1].id);
-          const retryStart = deferredRetry
-            ? queued[2]
-            : events.find(
-                ({ type, runId, id }) =>
-                  type === 'session.attached' && runId === second.id && id > initial.id,
-              )!;
+          const retryStart = singleDeferral
+            ? secondFailure
+            : deferredRetry
+              ? queued[2]
+              : events.find(
+                  ({ type, runId, id }) =>
+                    type === 'session.attached' && runId === second.id && id > initial.id,
+                )!;
           expect(retryStart.id).toBeGreaterThan(failure[1].id);
-          expect(retryStart.id).toBeLessThan(secondFailure.id);
+          if (!singleDeferral) expect(retryStart.id).toBeLessThan(secondFailure.id);
         } else if (tied && !pause.endsWith('-unattached')) {
           const attached = f.store
             .events(task.id)
             .filter(({ type }) => type === 'session.attached');
-          expect(attached).toHaveLength(pause.endsWith('-diagnostic') ? 1 : 2);
+          expect(attached).toHaveLength(pause.endsWith('-diagnostic') || usageOnly ? 1 : 2);
           expect(attached[0].runId).toBe(firstJob.id);
           expect(attached[0].id).toBeLessThan(failure[0].id);
-          const secondStart = pause.endsWith('-diagnostic')
-            ? f.store
-                .events(task.id)
-                .find(({ type, runId }) => type === 'runtime.diagnostic' && runId === second.id)!
-            : attached[1];
+          const secondStart =
+            pause.endsWith('-diagnostic') || usageOnly
+              ? f.store
+                  .events(task.id)
+                  .find(
+                    ({ type, runId }) =>
+                      type === (usageOnly ? 'runtime.usage' : 'runtime.diagnostic') &&
+                      runId === second.id,
+                  )!
+              : attached[1];
           expect(secondStart.runId).toBe(secondJob.id);
           expect(secondStart.id).toBeGreaterThan(failure[1].id);
           expect(secondStart.id).toBeLessThan(secondFailure.id);
@@ -1400,6 +1472,19 @@ it.each([
             f.store.db.prepare('DELETE FROM events WHERE id=?').run(id);
         }
       }
+      if (adjacentMarkers) {
+        const chat = f.store.jobs(task.id).find(({ id }) => id === replacementChatId)!;
+        expect(chat).toMatchObject({ status: 'completed', finishedAt: expect.any(String) });
+        expect(f.store.messageById(task.id, chat.id)?.text).toContain(fakeToken);
+        const item = f.store
+          .events(task.id)
+          .find(({ type, runId }) => type === 'runtime.item' && runId === chat.id)!;
+        const journal = JSON.stringify(item.data);
+        expect(journal).not.toContain(fakeToken);
+        expect(journal).toContain(
+          pause.endsWith('-separated') ? '[REDACTED] [REDACTED]' : '[REDACTED][REDACTED]',
+        );
+      }
       if (pause.includes('-chat-completion-')) {
         const chat = f.store.jobs(task.id).find(({ id }) => id === replacementChatId)!;
         expect(chat).toMatchObject({ status: 'completed', finishedAt: expect.any(String) });
@@ -1415,7 +1500,7 @@ it.each([
           f.store.db
             .prepare("DELETE FROM events WHERE run_id=? AND type='job.completed'")
             .run(chat.id);
-        if (/-(unicode|marker)-wrong-text$/.test(pause))
+        if (/-(unicode|marker|markers)-wrong-text$/.test(pause))
           f.store.db
             .prepare(
               "UPDATE events SET data=replace(data,'retrying','waiting') WHERE run_id=? AND type='runtime.item'",
@@ -1661,6 +1746,28 @@ it.each([
           } else if (round17) {
             resumedOutcomeId = chat.id;
             await finishChat(chat.id, 'completed');
+            if (pause.includes('-claude')) {
+              const stored = f.store.jobs(task.id).find(({ id }) => id === chat.id)!;
+              const events = f.store.events(task.id).filter(({ runId }) => runId === chat.id);
+              if (pause.endsWith('-setup-error')) {
+                expect(stored.status).toBe('failed');
+                expect(stored.error).toContain('ENOENT');
+                expect(events.some(({ type }) => type === 'runtime.text')).toBe(false);
+              } else {
+                expect(stored).toMatchObject({
+                  status: 'completed',
+                  finishedAt: expect.any(String),
+                });
+                expect(events.some(({ type }) => type === 'runtime.text')).toBe(true);
+                expect(f.store.messageById(task.id, chat.id)?.text).toBe(
+                  'Explained the published findings after the restart',
+                );
+                if (pause.endsWith('-claude-no-result'))
+                  f.store.db
+                    .prepare("DELETE FROM events WHERE run_id=? AND type='runtime.result'")
+                    .run(chat.id);
+              }
+            }
             if (pause.includes('-early-'))
               f.store.db
                 .prepare("DELETE FROM events WHERE run_id=? AND type='job.completed'")

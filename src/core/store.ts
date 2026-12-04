@@ -488,7 +488,11 @@ export class Store {
   ): AgentResult | undefined {
     const result = this.db
       .prepare(
-        "SELECT json_extract(data,'$.text') AS text FROM events WHERE task_id=? AND run_id=? AND id<? AND type='runtime.item' AND json_extract(data,'$.type')='agentMessage' AND json_extract(data,'$.phase') IS NOT 'commentary' ORDER BY id DESC LIMIT 1",
+        `SELECT CASE WHEN type='runtime.result' THEN data ELSE json_extract(data,'$.text') END AS text
+         FROM events WHERE task_id=? AND run_id=? AND id<?
+         AND (type='runtime.result' OR (type='runtime.item' AND json_extract(data,'$.type')='agentMessage'
+           AND json_extract(data,'$.phase') IS NOT 'commentary'))
+         ORDER BY id DESC LIMIT 1`,
       )
       .get(taskId, runId, before);
     if (typeof result?.text !== 'string') return;

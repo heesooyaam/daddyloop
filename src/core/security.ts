@@ -44,22 +44,24 @@ export function redactEvent(value: unknown): unknown {
 export function matchesRedactedJsonText(text: string | undefined, recorded: string): boolean {
   if (text === undefined) return false;
   const encode = (value: string) => JSON.stringify(value).slice(1, -1);
-  if (text === recorded || redact(encode(text)) === encode(recorded)) return true;
+  if (text === recorded || redact(text) === recorded || redact(encode(text)) === encode(recorded))
+    return true;
   const fragments = recorded.split('[REDACTED]');
   if (fragments.length === 1 || !text.startsWith(fragments[0])) return false;
   let offsets = new Set([fragments[0].length]);
   for (let index = 1; index < fragments.length; index++) {
     const visible = fragments[index];
-    const prefix = encode(fragments[index - 1]);
     const next = new Set<number>();
     for (const start of offsets) {
       if (text.startsWith('[REDACTED]' + visible, start))
         next.add(start + '[REDACTED]'.length + visible.length);
-      for (let end = visible ? start + 1 : text.length; end <= text.length; end++) {
+      // Include surrounding text so each masking rule can apply its own boundaries.
+      const prefix = encode(fragments[index - 1] || text.slice(Math.max(start - 1, 0), start));
+      const firstEnd = !visible && index === fragments.length - 1 ? text.length : start + 1;
+      for (let end = firstEnd; end <= text.length; end++) {
         if (end <= start) continue;
         if (!text.startsWith(visible, end)) continue;
         const boundary = encode(text.slice(end, end + 1));
-        if (boundary && !/^[\s",}]/u.test(boundary)) continue;
         const hidden = text.slice(start, end);
         const escaped = Array.from(hidden, (char) =>
           /[\s",}]/u.test(char)

@@ -290,6 +290,7 @@ export class ClaudeRuntime implements AgentRuntime, SessionRuntime {
               'invalid_agent_result',
               'Claude did not return a complete structured result; the workflow was not advanced',
             );
+          input.onEvent('runtime.result', parsed.data);
           return { ...parsed.data, question: parsed.data.question ?? undefined };
         }
       }

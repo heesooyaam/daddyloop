@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { resultSchema } from '../runtime/agent.js';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import { matchesRedactedJsonText } from './security.js';
 import type { Store } from './store.js';
@@ -191,17 +190,13 @@ function legacyConflictFeedback(
   );
   const chatActivity = store.db.prepare(
     `SELECT id FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
-     AND type IN ('session.attached','runtime.item','runtime.text','runtime.diagnostic','runtime.error')
+     AND type IN ('session.attached','runtime.item','runtime.text','runtime.diagnostic',
+       'runtime.error','runtime.usage','runtime.result')
      ORDER BY id LIMIT 1`,
   );
   const chatMessage = store.db.prepare(
     `SELECT id,at FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
      AND type='message.created' AND json_extract(data,'$.messageId')=run_id ORDER BY id DESC LIMIT 1`,
-  );
-  const claudeText = store.db.prepare(
-    `SELECT json_extract(data,'$.delta') AS text, json_extract(data,'$.itemId') AS item
-     FROM events WHERE task_id=? AND run_id=? AND type='runtime.text' AND id>? AND id<?
-     ORDER BY id`,
   );
   const readJob = (id: string) => {
     const row = jobRecord.get(taskId, id);
@@ -253,45 +248,29 @@ function legacyConflictFeedback(
     if (!attempt || Number(attempt.id) >= stateEvent) return;
     const activity = chatActivity.get(taskId, job.id, Number(attempt.id), Number(terminal.id));
     if (activity && Number(activity.id) >= stateEvent) return;
-    return terminal.id;
+    return { terminalId: terminal.id, observedStart: !!activity };
   };
   const failedChatAt = (at: string, reason: string, stateEvent: number) => {
-    let candidate: string | undefined;
+    const observed: string[] = [];
+    const possible: string[] = [];
     for (const id of queuedChats.keys()) {
       const job = readJob(id);
       if (job?.status !== 'failed' || job.error !== reason || !chatRanAt(job, at)) continue;
-      if (failureInAttempt(job, stateEvent) === undefined) continue;
-      if (candidate) return;
-      candidate = id;
+      const attempt = failureInAttempt(job, stateEvent);
+      if (!attempt) continue;
+      (attempt.observedStart ? observed : possible).push(id);
     }
-    return candidate;
-  };
-  const readChatResult = (job: Job, before: number) => {
-    const result = store.recordedAgentResult(taskId, job.id, before);
-    if (result || job.profile?.engine !== 'claude') return result;
-    // Claude logs the blocks of each assistant message separately.
-    const messages = new Map<string, string[]>();
-    for (const { text, item } of claudeText.iterate(taskId, job.id, publishedAt, before)) {
-      if (typeof text !== 'string' || typeof item !== 'string') continue;
-      const blocks = messages.get(item) ?? [];
-      blocks.push(text);
-      messages.set(item, blocks);
-    }
-    for (const blocks of [...messages.values()].reverse()) {
-      try {
-        const parsed = resultSchema.safeParse(JSON.parse(blocks.join('\n\n')));
-        if (parsed.success) return { ...parsed.data, question: parsed.data.question ?? undefined };
-      } catch {
-        // Plain assistant text cannot prove a structured result.
-      }
-    }
+    // At equal timestamps, a deferred PR read can have no model activity in
+    // this attempt. Prefer the run that actually recorded work before the state.
+    const candidates = observed.length ? observed : possible;
+    return candidates.length === 1 ? candidates[0] : undefined;
   };
   const recordedChatReply = (input: NonNullable<typeof chatInput>, job: Job) => {
     if (!chatRanAt(job, input.at)) return;
     const message = store.messageById(taskId, job.id);
     if (message?.sender !== 'agent' || message.runId !== job.id || message.role !== job.role)
       return;
-    const result = readChatResult(job, input.stateEvent);
+    const result = store.recordedAgentResult(taskId, job.id, input.stateEvent);
     if (
       result &&
       (result.status === 'incomplete' || result.status === 'needs_input') &&
@@ -339,7 +318,7 @@ function legacyConflictFeedback(
     if (!receipt || job.startedAt > String(receipt.at) || job.finishedAt < String(receipt.at))
       return;
     const message = store.messageById(taskId, job.id);
-    const result = readChatResult(job, Number(receipt.id));
+    const result = store.recordedAgentResult(taskId, job.id, Number(receipt.id));
     if (
       message?.sender === 'agent' &&
       message.role === job.role &&
@@ -716,7 +695,7 @@ function legacyConflictFeedback(
               job.error === data.error &&
               // Engine and Worker can both journal a failure. The terminal
               // receipt identifies its ordered transition even at equal times.
-              failureInAttempt(job, chatInput.stateEvent) === event.id;
+              failureInAttempt(job, chatInput.stateEvent)?.terminalId === event.id;
         if (completed) chatInput.confirmed = true;
         break;
       }
