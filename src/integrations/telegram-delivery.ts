@@ -291,6 +291,34 @@ export class TelegramDelivery {
     };
   }
 
+  hasSessionBoardAfter(key: string, destination: TelegramDestination, groupId: string) {
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM settings AS delivery
+      WHERE delivery.key GLOB 'telegram.delivery:*'
+        AND delivery.rowid > (SELECT rowid FROM settings WHERE key=?)
+        AND json_extract(delivery.value,'$.bot')=?
+        AND json_extract(delivery.value,'$.ownerId')=?
+        AND json_extract(delivery.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(delivery.value,'$.destination.threadId'),0)=?
+        AND json_extract(delivery.value,'$.status') IN ('queued','sending','sent')
+        AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row,
+          json_each(row.value) button WHERE json_extract(button.value,'$.callback_data')=?)
+        AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row,
+          json_each(row.value) button WHERE json_extract(button.value,'$.callback_data')=?)
+      LIMIT 1`,
+      )
+      .get(
+        key,
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+        'dad:settings:' + groupId,
+        'dad:home',
+      );
+  }
+
   private promoteSessionChoice(value: Delivery) {
     if (!value.options.key?.startsWith('session-choice:') || value.options.requestedMenu)
       return false;

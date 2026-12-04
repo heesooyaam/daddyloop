@@ -1030,6 +1030,8 @@ it.each([false, true])(
 it.each([
   'legacy text',
   'legacy button before upgrade',
+  'legacy interrupted b833',
+  'legacy interrupted 12157',
   'legacy button after upgrade',
   'legacy invitation after upgrade',
   'interrupted then refresh resume',
@@ -1092,7 +1094,7 @@ it.each([
       expect(shown?.callback_data).toBeTruthy();
       first.callback_query!.data = shown!.callback_data;
       await bot.handle(first);
-    } else if (scenario.startsWith('interrupted')) {
+    } else if (scenario.includes('interrupted')) {
       const save = f.store.setSetting.bind(f.store);
       const interrupt = vi.spyOn(f.store, 'setSetting').mockImplementation((key, value) => {
         if (key === 'telegram.currentDaddy' && value === b.id)
@@ -1114,10 +1116,17 @@ it.each([
       });
       stripVersion();
     }
+    const legacyInterruption = scenario.startsWith('legacy interrupted');
     const refresh = scenario.includes('refresh');
     const same = scenario.endsWith('explicit same');
     const later = same ? a : c;
-    if (refresh) await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
+    if (legacyInterruption) {
+      f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:12', {
+        groupId: b.id,
+      });
+      stripVersion();
+    } else if (refresh)
+      await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
     else if (scenario.includes('button') && scenario !== 'sessions button')
       await bot.handle(button(14, c.id));
     else if (scenario.includes('invitation')) {
@@ -1125,25 +1134,29 @@ it.each([
       await bot.handle(message(13, '/task --no-plan -- Select the target'));
       await bot.handle(message(14, '/session ' + c.id));
     } else await bot.handle(message(14, '/session ' + later.id));
-    if (legacy && !scenario.endsWith('after upgrade')) {
-      for (const [id, groupId] of [
-        [12, b.id],
-        [14, c.id],
-      ] as const)
-        f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:' + id, {
-          groupId,
+    if (legacy && !legacyInterruption && !scenario.endsWith('after upgrade')) {
+      f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:12', {
+        groupId: b.id,
+      });
+      if (scenario === 'legacy text')
+        f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:14', {
+          groupId: c.id,
         });
       stripVersion();
     }
-    expect(f.store.setting('telegram.currentDaddy')).toBe(refresh ? a.id : later.id);
+    expect(f.store.setting('telegram.currentDaddy')).toBe(
+      refresh || legacyInterruption ? a.id : later.id,
+    );
     await bot.stop();
     ({ bot, sent } = open());
     await bot.handle({ ...first, update_id: 50 });
     await bot.handle(message(51, '/task --no-plan -- Following'));
     expect(
-      f.store.tasks((refresh ? b : later).id).map(({ requirements }) => requirements),
+      f.store
+        .tasks((refresh || legacyInterruption ? b : later).id)
+        .map(({ requirements }) => requirements),
     ).toContain('Following');
-    if (!refresh) expect(f.store.tasks(b.id)).toHaveLength(0);
+    if (!refresh && !legacyInterruption) expect(f.store.tasks(b.id)).toHaveLength(0);
     if (first.callback_query) {
       await bot.handle({
         ...first,
@@ -1159,12 +1172,24 @@ it.each([
   }
 });
 
-it.each(['before delivery', 'after delivery', 'before delivery then another choice'])(
-  'recovers the callback result without selecting again, %s',
-  async (cut) => {
+it.each(
+  ['before delivery', 'after delivery', 'before delivery then another choice'].flatMap((cut) =>
+    [false, true].flatMap((models) => [false, true].map((expired) => ({ cut, models, expired }))),
+  ),
+)(
+  'recovers the callback result without selecting again, $cut models=$models expired=$expired',
+  async ({ cut, models, expired }) => {
     const f = daddyFixture(true);
-    const open = () => {
+    const open = (simulateExpiry = false) => {
       const { api, sent } = transport();
+      if (simulateExpiry) {
+        const call = api.call.bind(api);
+        vi.spyOn(api, 'call').mockImplementation(async (method, body, signal) => {
+          if (method === 'answerCallbackQuery')
+            throw Object.assign(new Error('query is too old'), { telegramStatus: 400 });
+          return call(method, body, signal);
+        });
+      }
       const bot = new Telegram(f.engine, api, 'fixture_bot');
       bot.configure({
         daddy: f.daddy,
@@ -1178,13 +1203,24 @@ it.each(['before delivery', 'after delivery', 'before delivery then another choi
       f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
       const a = f.daddy.create({ workspaceId: f.workspace.id, title: 'Session A' });
       const b = f.daddy.create({ workspaceId: f.workspace.id, title: 'Session B' });
+      if (models) await bot.handle(update(8, '/session ' + b.id));
+      await bot.handle(update(9, models ? '/models' : '/sessions'));
+      const originalCard = sent.filter(({ method }) => method === 'sendMessage').at(-1)!;
+      const keyboard = originalCard.body.reply_markup as {
+        inline_keyboard: { text: string; callback_data?: string }[][];
+      };
+      const token = keyboard.inline_keyboard
+        .flat()
+        .find(({ text }) => text === (models ? 'Назад' : b.title));
+      expect(token?.callback_data).toBeTruthy();
+      const originalMessageId = sent.indexOf(originalCard) + 1;
       const click: Update = {
         update_id: 11,
         callback_query: {
           id: 'selection-b',
-          data: 'dad:open:' + b.id,
+          data: token!.callback_data,
           from: { id: 7 },
-          message: { message_id: 10, chat: { id: 7, type: 'private' } },
+          message: { message_id: originalMessageId, chat: { id: 7, type: 'private' } },
         },
       };
       if (cut.startsWith('before')) {
@@ -1199,15 +1235,20 @@ it.each(['before delivery', 'after delivery', 'before delivery then another choi
       expect(f.store.setting('telegram.currentDaddy')).toBe(b.id);
       if (cut.includes('another')) await bot.handle(update(12, '/session ' + a.id));
       await bot.stop();
-      ({ bot, api, sent } = open());
+      ({ bot, api, sent } = open(expired));
       await bot.handle(click);
       await bot.handle({ ...click, update_id: 13 });
       const cards = sent
         .filter(({ method }) => method === 'sendMessage')
         .map(({ body }) => body.text);
-      if (cut === 'before delivery')
+      if (cut === 'before delivery') {
         expect(cards.filter((card) => String(card).includes(b.title))).toHaveLength(1);
-      else if (cut === 'after delivery') expect(cards).toHaveLength(0);
+        const sentCard = sent.findIndex(({ method }) => method === 'sendMessage');
+        const removed = sent.findIndex(
+          ({ method, body }) => method === 'deleteMessage' && body.message_id === originalMessageId,
+        );
+        expect(removed).toBeGreaterThan(sentCard);
+      } else if (cut === 'after delivery') expect(cards).toHaveLength(0);
       else expect(cards.join(' ')).toContain('Действие уже выполнено');
       expect(f.store.setting('telegram.currentDaddy')).toBe(cut.includes('another') ? a.id : b.id);
     } finally {

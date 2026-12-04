@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/core/store.js';
@@ -1354,10 +1355,14 @@ it('delivers the review budget stop once without an owner tag, including on repl
 });
 
 it.each(
-  [false, true].flatMap((topic) => ['group', 'message', 'card'].map((cut) => ({ topic, cut }))),
+  [false, true].flatMap((topic) =>
+    ['group', 'message', 'card'].flatMap((cut) =>
+      [false, true].map((legacy) => ({ topic, cut, legacy })),
+    ),
+  ),
 )(
-  'recovers one created session and its first coordinator turn, cut=$cut topic=$topic',
-  async ({ topic, cut }) => {
+  'recovers one created session and its first coordinator turn, cut=$cut topic=$topic legacy=$legacy',
+  async ({ topic, cut, legacy }) => {
     const f = daddyFixture(true);
     const restoredDir = join(f.dir, 'restored');
     const capture = () => {
@@ -1417,16 +1422,40 @@ it.each(
         capture();
         throw Object.assign(new Error('Interrupted creation'), { code: 'ERR_SQLITE_ERROR' });
       };
-      if (cut === 'group') {
-        const create = f.daddy.create.bind(f.daddy);
-        vi.spyOn(f.daddy, 'create').mockImplementationOnce((...args) => {
-          create(...args);
-          return stopAtCut();
+      if (legacy) {
+        const pending = 'telegram.newSession:7:' + chat.id + ':' + (topic ? 19 : 0);
+        const choice =
+          'telegram.repo:' + /^dad:repo:([^:]+):use$/.exec(start.callback_query!.data!)![1];
+        f.store.setSetting(pending, { ...f.store.setting<object>(pending), id: undefined });
+        f.store.setSetting(choice, { ...f.store.setting<object>(choice), creationId: undefined });
+        // The old writer committed the group, cleared the wizard, and wrote the first message separately.
+        const group = f.daddy.create({
+          workspaceId: f.workspace.id,
+          requirements: 'Separate feature',
         });
-      } else if (cut === 'message')
-        vi.spyOn(f.store, 'daddyMessage').mockImplementationOnce(stopAtCut);
-      else vi.spyOn(api, 'send').mockImplementationOnce(stopAtCut);
-      await expect(workspace.handle(start)).rejects.toThrow('Interrupted creation');
+        if (cut !== 'group') {
+          f.store.setSetting(pending, null);
+          if (!topic) f.store.setSetting('telegram.currentDaddy', group.id);
+        }
+        if (cut === 'card')
+          f.daddy.chat(group.id, 'Separate feature', undefined, undefined, {
+            channel: 'telegram',
+            chatId: chat.id,
+            threadId: topic ? 19 : undefined,
+          });
+        capture();
+      } else {
+        if (cut === 'group') {
+          const create = f.daddy.create.bind(f.daddy);
+          vi.spyOn(f.daddy, 'create').mockImplementationOnce((...args) => {
+            create(...args);
+            return stopAtCut();
+          });
+        } else if (cut === 'message')
+          vi.spyOn(f.store, 'daddyMessage').mockImplementationOnce(stopAtCut);
+        else vi.spyOn(api, 'send').mockImplementationOnce(stopAtCut);
+        await expect(workspace.handle(start)).rejects.toThrow('Interrupted creation');
+      }
       const restored = daddyFixture(true, 1, restoredDir);
       const reopened = open(restored);
       try {
@@ -1455,6 +1484,76 @@ it.each(
         await restored.close();
       }
     } finally {
+      await workspace.stop();
+      await f.close();
+    }
+  },
+);
+
+it.each(
+  [false, true].flatMap((topic) =>
+    ['same time', 'newer time', 'older message replay'].map((scenario) => ({ topic, scenario })),
+  ),
+)(
+  'keeps the repository button bound to its own new session request, $scenario topic=$topic',
+  async ({ topic, scenario }) => {
+    const f = daddyFixture(true);
+    const sent: { buttons?: { callback_data?: string }[][] }[] = [];
+    const api = {
+      send: vi.fn(async (_destination, card) => {
+        sent.push(card);
+        return { message_id: sent.length };
+      }),
+      call: vi.fn(async () => ({ message_thread_id: 44 })),
+      replaceCard: async (_callback: unknown, action: () => Promise<unknown>) => action(),
+    } as unknown as TelegramApi;
+    const workspace = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
+    const chat = topic ? { id: -10042, type: 'supergroup' } : { id: 7, type: 'private' };
+    const meta = { chat, message_thread_id: topic ? 19 : undefined };
+    const msg = (id: number, text: string): Update => ({
+      update_id: id,
+      message: { ...meta, from: { id: 7 }, message_id: id, text },
+    });
+    const cb = (id: number, data: string): Update => ({
+      update_id: id,
+      callback_query: { message: meta, from: { id: 7 }, id: String(id), data },
+    });
+    const buttonFor = (prefix: string) =>
+      sent
+        .at(-1)
+        ?.buttons?.flat()
+        .find(({ callback_data }) => callback_data?.startsWith(prefix))?.callback_data;
+    const started = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(started);
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      if (topic)
+        f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7, title: 'Topic' });
+      const second = {
+        ...f.workspace,
+        id: randomUUID(),
+        name: 'Another workspace',
+        repo: 'test/another',
+      };
+      f.store.saveWorkspace(second);
+      const old = msg(10, '/new Separate feature');
+      await workspace.handle(old);
+      await workspace.handle(cb(11, buttonFor('dad:new:' + f.workspace.id)!));
+      const firstConfirm = buttonFor('dad:repo:')!;
+      if (scenario !== 'same time') clock.mockReturnValue(started + 1);
+      await workspace.handle(msg(12, '/new New goal'));
+      await workspace.handle(cb(13, buttonFor('dad:new:' + second.id)!));
+      const secondConfirm = buttonFor('dad:repo:')!;
+      if (scenario === 'older message replay') await workspace.handle({ ...old, update_id: 14 });
+      else await workspace.handle(cb(14, firstConfirm));
+      expect(f.daddy.sessions()).toHaveLength(0);
+      await workspace.handle(cb(15, secondConfirm));
+      const sessions = f.daddy.sessions();
+      expect(sessions).toMatchObject([{ title: 'New goal', workspaceId: second.id }]);
+      expect(f.store.messages(sessions[0].id).map(({ text }) => text)).toEqual(['New goal']);
+      expect(f.store.daddyJobs(sessions[0].id)).toMatchObject([{ input: 'New goal' }]);
+    } finally {
+      clock.mockRestore();
       await workspace.stop();
       await f.close();
     }

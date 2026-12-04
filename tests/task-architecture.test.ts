@@ -292,6 +292,8 @@ it.each(
     'title',
     'definition',
     'reference',
+    'quote',
+    'hr multiline',
     'br attributed',
     'hr attributed',
     'br',
@@ -315,6 +317,8 @@ it.each(
       definition: '[ticket]: https://example.org "lead\n' + other + '\ntail"',
       reference:
         '[Fixture][lead\n' + other + '\ntail]\n\n[lead\n' + other + '\ntail]: https://example.org',
+      quote: '> Example ticket:\n' + other,
+      'hr multiline': '<hr title="first\nsecond">',
       'br attributed': '<br class="rule">',
       'hr attributed': '<hr class="rule">',
       br: '<br>',

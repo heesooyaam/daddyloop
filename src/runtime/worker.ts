@@ -593,7 +593,7 @@ export class Worker {
           ? undefined
           : await this.engine.provider(prRef(task)).getPR(prRef(task));
       if (repairingCI && (!startingPR || abort.signal.aborted)) {
-        if (abort.signal.aborted || job.status !== 'queued') job.status = 'cancelled';
+        if (job.status !== 'queued') job.status = 'cancelled';
         return;
       }
       if (
@@ -795,7 +795,7 @@ export class Worker {
       };
       if (repairingCI) {
         if (!(await this.engine.admitCIFix(job)) || abort.signal.aborted) {
-          if (abort.signal.aborted || job.status !== 'queued') job.status = 'cancelled';
+          if (job.status !== 'queued') job.status = 'cancelled';
           return;
         }
         task = store.getTask(job.taskId);
@@ -808,6 +808,10 @@ export class Worker {
         task = store.getTask(job.taskId);
       }
       if (job.preparingCIFix) {
+        if (this.stopped) {
+          if (!(await this.engine.preserveUnstartedCIFix(job))) job.status = 'cancelled';
+          return;
+        }
         delete job.preparingCIFix;
         store.saveJob(job);
       }
@@ -960,6 +964,7 @@ export class Worker {
       }
       job.status = abort.signal.aborted ? 'cancelled' : 'completed';
     } catch (error) {
+      if (abort.signal.aborted && job.preparingCIFix && job.status === 'queued') return;
       const capacity =
         error instanceof AppError && error.code === 'workspace_capacity' && !abort.signal.aborted;
       const quota = error instanceof GitHubRetryError && !abort.signal.aborted;
@@ -1003,12 +1008,18 @@ export class Worker {
   async stop() {
     this.stopped = true;
     clearInterval(this.timer);
-    for (const id of this.active.keys())
+    for (const id of this.active.keys()) {
+      const job = this.runningJobs.get(id);
+      if (job?.preparingCIFix && (await this.engine.preserveUnstartedCIFix(job))) {
+        this.active.get(id)?.abort();
+        continue;
+      }
       await this.engine.interruptTask(
         id,
         'The service stopped during this run. Inspect the saved work and resume or retry.',
         'service.interrupted',
       );
+    }
     for (const abort of this.active.values()) abort.abort();
     await this.tickDone;
     await Promise.allSettled([...this.pendingRuns]);

@@ -578,6 +578,7 @@ export class Daddy {
     receipt?: string,
     workspace?: Workspace,
     origin?: import('./types.js').Message['origin'],
+    onCommit?: () => void,
   ) {
     const group = this.group(id);
     if (['paused', 'archived'].includes(group.daddyState ?? ''))
@@ -613,6 +614,7 @@ export class Daddy {
       this.store.daddyMessage(id, 'user', trimmed, undefined, workspace, { origin });
       this.enqueue(group, 'user', trimmed, workspace, undefined, origin?.replyTo);
       if (receipt) this.store.setSetting(`daddy.receipt:${receipt}`, fingerprint);
+      onCommit?.();
     });
     if (!this.resources().ok) this.noteResourceWait(this.group(id), this.resources(), true);
     return this.board(id);

@@ -3914,6 +3914,25 @@ export class Engine {
         this.store.event(task.id, 'job.interrupted', {}, job.id);
       }
   }
+  async preserveUnstartedCIFix(job: Job) {
+    return this.lock(job.taskId, async () => {
+      const current = this.store.jobs(job.taskId).find((candidate) => candidate.id === job.id);
+      const task = this.store.getTask(job.taskId);
+      if (
+        !current?.preparingCIFix ||
+        !['running', 'queued'].includes(current.status) ||
+        task.state !== 'fixing' ||
+        task.generation !== job.generation ||
+        !sameRevision(task.ciRepairRevision, task.revision)
+      )
+        return false;
+      job.status = 'queued';
+      delete job.startedAt;
+      delete job.finishedAt;
+      this.store.saveJob(job);
+      return true;
+    });
+  }
   async interruptTask(id: string, reason: string, source: string) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);

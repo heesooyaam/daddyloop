@@ -1583,6 +1583,8 @@ it.each(
       'title',
       'definition',
       'reference',
+      'quote',
+      'hr multiline',
       'br attributed',
       'hr attributed',
       'br',
@@ -1623,6 +1625,8 @@ it.each(
           '\ntail]\n\n[lead\n' +
           other +
           '\ntail]: https://example.org',
+        quote: '> Example ticket:\n' + other,
+        'hr multiline': '<hr title="first\nsecond">',
         'br attributed': '<br class="rule">',
         'hr attributed': '<hr class="rule">',
         br: '<br>',
@@ -1822,6 +1826,8 @@ it.each(
             'question during restart after return',
             'question during restart before save',
             'question during restart after save',
+            'question during restart graceful preparation',
+            'question during restart graceful queued',
             'checks changed',
           ].flatMap((change) =>
             ['github', 'gitlab'].map((provider) => ({
@@ -2196,17 +2202,29 @@ it.each(
                 return getPR(ref);
               });
             }
+            let waitingForStop = false;
             if (change.startsWith('question before')) await ask();
             if (change === 'before target') move();
             else if (change && change !== 'after start' && !change.startsWith('question before'))
-              prepareWorkspace.mockImplementationOnce(async () => {
+              prepareWorkspace.mockImplementationOnce(async (_task, _role, signal) => {
                 if (duringQuestion) await ask();
                 else move();
+                if (change.endsWith('graceful preparation')) {
+                  waitingForStop = true;
+                  await new Promise<void>((resolve) => {
+                    if (signal?.aborted) resolve();
+                    else signal?.addEventListener('abort', () => resolve(), { once: true });
+                  });
+                }
                 return f.dir;
               });
             await f.worker.tick();
             if (restart) {
-              if (change.endsWith('before return') || change.endsWith('save')) {
+              if (change.endsWith('graceful preparation')) {
+                await vi.waitFor(() => expect(waitingForStop).toBe(true));
+                await f.worker.stop();
+                await copyState();
+              } else if (change.endsWith('before return') || change.endsWith('save')) {
                 await vi.waitFor(() => expect(captured).toBeDefined());
                 await captured;
               } else {
@@ -2218,6 +2236,7 @@ it.each(
                 await vi.waitFor(() =>
                   expect(f.store.activeJobs(task.id)[0]?.finishedAt).toBeDefined(),
                 );
+                if (change.endsWith('graceful queued')) await f.worker.stop();
                 await copyState();
               }
               const restored = daddyFixture(true, 1, restoredDirectory);

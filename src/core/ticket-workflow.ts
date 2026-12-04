@@ -39,6 +39,7 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
       [
         'code',
         'inlineCode',
+        'blockquote',
         'html',
         'link',
         'definition',
@@ -54,7 +55,7 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
       // A standalone line break or horizontal rule ends at its own line.
       const transparent =
         node.type === 'html' &&
-        /^(?: {0,3}<(?:br|hr)(?=[ \t/>])(?:[^<>"'\r\n]|"[^"\r\n]*"|'[^'\r\n]*')*>[ \t]*(?:\r\n|\r|\n))+/i.exec(
+        /^(?: {0,3}<(?:br|hr)(?=[ \t/>])(?:[^<>"'\r\n]|"[^"]*"|'[^']*')*>[ \t]*(?:\r\n|\r|\n))+/i.exec(
           text.slice(start, end),
         );
       if (transparent) {
