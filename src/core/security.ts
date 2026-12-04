@@ -44,8 +44,7 @@ export function redactEvent(value: unknown): unknown {
 export function matchesRedactedJsonText(text: string | undefined, recorded: string): boolean {
   if (text === undefined) return false;
   const encode = (value: string) => JSON.stringify(value).slice(1, -1);
-  if (text === recorded || redact(text) === recorded || redact(encode(text)) === encode(recorded))
-    return true;
+  if (text === recorded || redact(encode(text)) === encode(recorded)) return true;
   const fragments = recorded.split('[REDACTED]');
   if (fragments.length === 1 || !text.startsWith(fragments[0])) return false;
   let offsets = new Set([fragments[0].length]);

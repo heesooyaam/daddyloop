@@ -750,11 +750,52 @@ it.each([
       ),
     ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
   ),
+  ...(['legacy-direct-merge', 'legacy-partial-merge'] as const).flatMap((repair) =>
+    [
+      'session-profile-chat-completion-format-codex-original',
+      'session-profile-chat-completion-format-codex-altered',
+      'session-profile-chat-question-format-codex-original-recovered',
+      'session-profile-chat-question-format-codex-altered-recovered',
+      ...(['reviewer', 'worker'] as const).flatMap((role) => [
+        ...(['original', 'exchanged'] as const).flatMap(
+          (variant) =>
+            [
+              `session-profile-${role}-chat-error-tied-retry-cut-before-${variant}`,
+              `session-profile-${role}-chat-error-tied-retry-cut-after-${variant}`,
+              `session-profile-${role}-chat-error-tied-retry-cut-before-legacy-${variant}`,
+              `session-profile-${role}-chat-error-tied-deferred-once-tool-${variant}`,
+              `session-profile-${role}-chat-error-tied-deferred-once-diagnostic-${variant}`,
+            ] as const,
+        ),
+      ]),
+      ...(['claude', 'codex'] as const).flatMap(
+        (engine) =>
+          [
+            ...(['early', 'late'] as const).flatMap(
+              (cut) =>
+                [
+                  `session-chat-pause-lineage-reviewer-receipt-round19-${engine}-incomplete-${cut}-valid`,
+                  `session-chat-pause-lineage-reviewer-receipt-round19-${engine}-incomplete-${cut}-wrong-head`,
+                  `session-chat-pause-lineage-reviewer-receipt-round19-${engine}-incomplete-${cut}-missing`,
+                  `session-chat-pause-lineage-reviewer-receipt-round19-${engine}-completed-${cut}-wrong-head`,
+                ] as const,
+            ),
+            `session-chat-pause-lineage-reviewer-receipt-round19-${engine}-carry-before`,
+            `session-chat-pause-lineage-reviewer-receipt-round19-${engine}-carry-after`,
+            `session-chat-pause-lineage-reviewer-receipt-round19-${engine}-carry-detached`,
+          ] as const,
+      ),
+      'session-chat-pause-lineage-reviewer-receipt-round19-claude-format-valid',
+      'session-chat-pause-lineage-reviewer-receipt-round19-claude-format-altered',
+    ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
+  ),
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
     const f = daddyFixture(true);
     let reopened: Store | undefined;
+    let retryStore: Store | undefined;
+    let retryWorker: Worker | undefined;
     let restarted: Worker | undefined;
     try {
       const versions = queueVersions(f.dir);
@@ -830,6 +871,8 @@ it.each([
         pause.endsWith('-markers-wrong-text') ||
         pause.endsWith('-claude-accepted-other') ||
         pause.endsWith('-claude-no-result') ||
+        (pause.includes('-format-') && pause.includes('-altered')) ||
+        (pause.includes('-round19-') && /-(wrong-head|missing|carry-detached)$/.test(pause)) ||
         /-round17-.*-missing$/.test(pause) ||
         pause.includes('-neighbor-late-') ||
         pause.endsWith('-completion-unfinished') ||
@@ -1106,7 +1149,11 @@ it.each([
       const usageOnly = pause.includes('-tied-usage');
       const adjacentMarkers = pause.includes('-adjacent-markers-');
       const fakeToken = 'ghp_' + 'a'.repeat(20);
-      const round17 = pause.includes('-round17-');
+      const round17 = pause.includes('-round17-') || pause.includes('-round19-');
+      const round19 = pause.includes('-round19-');
+      const cutRetry = pause.includes('-retry-cut-');
+      const toolOrDiagnostic = /-deferred-once-(tool|diagnostic)-/.test(pause);
+      let deferReply = false;
       let resumedOutcomeId: string | undefined;
       let lateChat: { restored: string; neighbor: string } | undefined;
       const earlyPause =
@@ -1120,7 +1167,15 @@ it.each([
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
           const error = new AppError('agent_failed', 'The chat agent stopped');
-          if (pause.includes('-chat-error-tied-') && !pause.endsWith('-unattached')) {
+          if (toolOrDiagnostic && outcome === 'failed') {
+            if (pause.includes('-once-tool-')) {
+              input.onEvent('tool.started', { tool: 'read_review' });
+            } else input.onEvent('runtime.diagnostic', { text: 'Started' });
+          } else if (
+            pause.includes('-chat-error-tied-') &&
+            !pause.endsWith('-unattached') &&
+            !(cutRetry && !firstChatId)
+          ) {
             if (!((pause.endsWith('-diagnostic') || usageOnly) && firstChatId))
               input.onSession('pilot-thread', 'turn-' + id);
             if (usageOnly) input.onEvent('runtime.usage', { engine: 'claude', costUSD: 0 });
@@ -1154,29 +1209,51 @@ it.each([
               });
             }
           }
-          const summary = adjacentMarkers
-            ? fakeToken +
-              (pause.endsWith('-separated') ? ' ' : '') +
-              '[REDACTED]. Check authorization: pending\u00a0before retrying'
-            : pause.includes('-marker-')
-              ? 'Already [REDACTED]. Check authorization: pending\u00a0before retrying'
-              : (pause.includes('-neighbor-pause-') || pause.includes('-failed-pause-')) &&
-                  input.job.input === 'Explain a separate question'
-                ? 'Reply about the separate question'
-                : pause.includes('-unicode-')
+          const summary =
+            pause.includes('-claude-format-') && id === resumedOutcomeId
+              ? 'Check authorization: pending\u00a0before retrying'
+              : pause.includes('-format-codex-')
+                ? 'Check authorization: pending\nbefore retrying'
+                : pause.includes('-claude-format-')
                   ? 'Check authorization: pending\u00a0before retrying'
-                  : pause.includes('-multiline-')
-                    ? 'Check authorization: pending\nbefore retrying'
-                    : pause.includes('-redacted-')
-                      ? 'Check authorization: pending before retrying'
-                      : 'Explained the published findings after the restart';
+                  : adjacentMarkers
+                    ? fakeToken +
+                      (pause.endsWith('-separated') ? ' ' : '') +
+                      '[REDACTED]. Check authorization: pending\u00a0before retrying'
+                    : pause.includes('-marker-')
+                      ? 'Already [REDACTED]. Check authorization: pending\u00a0before retrying'
+                      : (pause.includes('-neighbor-pause-') || pause.includes('-failed-pause-')) &&
+                          input.job.input === 'Explain a separate question'
+                        ? 'Reply about the separate question'
+                        : pause.includes('-unicode-')
+                          ? 'Check authorization: pending\u00a0before retrying'
+                          : pause.includes('-multiline-')
+                            ? 'Check authorization: pending\nbefore retrying'
+                            : pause.includes('-redacted-')
+                              ? 'Check authorization: pending before retrying'
+                              : 'Explained the published findings after the restart';
           const reply = {
-            ...result(summary),
+            ...result(
+              summary,
+              id === resumedOutcomeId && pause.endsWith('-wrong-head')
+                ? versions.base
+                : reviewedHead,
+            ),
             status: outcome === 'failed-after-reply' ? ('incomplete' as const) : outcome,
           };
           const answer = pause.includes('-chat-question-')
             ? { ...reply, status: 'needs_input' as const, question: 'Which queue?' }
             : reply;
+          if (deferReply && id === resumedOutcomeId)
+            vi.spyOn(provider, 'getPR').mockRejectedValueOnce(
+              new GitHubRetryError(
+                'github_read_unavailable',
+                'GitHub read failed (HTTP 503)',
+                Date.now() + 30_000,
+                false,
+                503,
+              ),
+            );
           if (round17 && id === resumedOutcomeId && pause.includes('-claude')) {
             const final = {
               question: null,
@@ -1229,7 +1306,7 @@ it.each([
               });
               expect(connect).toHaveBeenCalledOnce();
               expect(actual).toMatchObject({
-                status: 'completed',
+                status: accepted.status,
                 checkedHead: accepted.checkedHead,
               });
               return actual;
@@ -1245,7 +1322,8 @@ it.each([
             pause.includes('-unicode-') ||
             pause.includes('-marker-') ||
             adjacentMarkers ||
-            (round17 && id === resumedOutcomeId && pause.endsWith('-codex'))
+            pause.includes('-format-codex-') ||
+            (round17 && id === resumedOutcomeId && pause.includes('-codex'))
           ) {
             const raw = JSON.stringify({
               question: null,
@@ -1277,8 +1355,9 @@ it.each([
           }
           return answer;
         });
-        await f.worker.tick();
-        await f.worker.waitForGroup(group.id);
+        const worker = retryWorker ?? f.worker;
+        await worker.tick();
+        await worker.waitForGroup(group.id);
       }
 
       let replacementChatId: string | undefined;
@@ -1353,6 +1432,25 @@ it.each([
               status: 'queued',
               errorCode: 'github_read_unavailable',
             });
+            if (cutRetry) {
+              const retry = f.store
+                .events(task.id)
+                .findLast(({ type, runId }) => type === 'job.queued' && runId === second.id)!;
+              expect(retry.data).toMatchObject({ error: expect.stringContaining('503') });
+              if (pause.includes('-cut-before-'))
+                f.store.db.prepare('DELETE FROM events WHERE id=?').run(retry.id);
+              retryStore = new Store(join(f.dir, 'state.sqlite'));
+              retryWorker = new Worker(
+                new Engine(retryStore, () => provider),
+                f.checkouts,
+                f.agentRuntime,
+                f.agentRuntime,
+                healthy,
+              );
+              expect(
+                retryStore.activeJobs(task.id).find(({ id }) => id === second.id)?.status,
+              ).toBe('queued');
+            }
             f.store.saveJob({ ...first, notBefore: undefined });
           }
           await finishChat(replacementChatId, outcome);
@@ -1424,8 +1522,10 @@ it.each([
           const queued = events.filter(
             ({ type, runId }) => type === 'job.queued' && runId === second.id,
           );
-          expect(queued.length).toBe(deferredRetry && !singleDeferral ? 3 : 2);
-          expect(initial.id).toBeLessThan(queued[1].id);
+          expect(queued.length).toBe(
+            pause.includes('-cut-before-') ? 1 : deferredRetry && !singleDeferral ? 3 : 2,
+          );
+          if (queued[1]) expect(initial.id).toBeLessThan(queued[1].id);
           const retryStart = singleDeferral
             ? secondFailure
             : deferredRetry
@@ -1511,6 +1611,22 @@ it.each([
           f.store.db
             .prepare("UPDATE events SET run_id=? WHERE run_id=? AND type='runtime.item'")
             .run('other-conversation', chat.id);
+      }
+      if (pause.includes('-format-codex-altered')) {
+        const item = f.store
+          .events(task.id)
+          .find(({ type, runId }) => type === 'runtime.item' && runId === replacementChatId)!;
+        const data = item.data as { text: string };
+        f.store.db.prepare('UPDATE events SET data=? WHERE id=?').run(
+          JSON.stringify({
+            ...data,
+            text: JSON.stringify({
+              ...JSON.parse(data.text),
+              summary: 'Check authorization: [REDACTED]\nbefore retrying',
+            }),
+          }),
+          item.id,
+        );
       }
       if (pause.includes('-chat-question-')) {
         if (pause.includes('-requeue-')) {
@@ -1622,7 +1738,7 @@ it.each([
               generation: finalFix.generation,
             });
           }
-          if (pause.endsWith('-detached'))
+          if (/-receipt-(twice-)?detached$/.test(pause))
             f.store.saveJob({ ...chat, firstAttemptId: 'unrelated-chat' });
 
           if (pause.includes('-profile-')) {
@@ -1745,8 +1861,54 @@ it.each([
             }
           } else if (round17) {
             resumedOutcomeId = chat.id;
-            await finishChat(chat.id, 'completed');
-            if (pause.includes('-claude')) {
+            deferReply = pause.includes('-carry-');
+            await finishChat(chat.id, pause.includes('-incomplete-') ? 'incomplete' : 'completed');
+            if (deferReply) {
+              let deferred = f.store.activeJobs(task.id).find(({ id }) => id === chat.id)!;
+              expect(deferred).toMatchObject({
+                status: 'queued',
+                deferredResult: { checkedHead: reviewedHead },
+              });
+              if (!pause.endsWith('-after')) {
+                await pauseAgain();
+                deferred = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+                expect(deferred.id).not.toBe(chat.id);
+                expect(deferred).toMatchObject({
+                  firstAttemptId: chat.firstAttemptId,
+                  deferredResult: { checkedHead: reviewedHead },
+                });
+              }
+              f.store.saveJob({
+                ...deferred,
+                ...(pause.endsWith('-detached') ? { firstAttemptId: 'unrelated' } : {}),
+                notBefore: undefined,
+              });
+              const calls = f.agentRuntime.run.mock.calls.length;
+              await f.worker.tick();
+              await f.worker.waitForGroup(group.id);
+              expect(f.agentRuntime.run.mock.calls).toHaveLength(calls);
+              chat = f.store.jobs(task.id).find(({ id }) => id === deferred.id)!;
+              expect(chat.status).toBe('completed');
+              if (pause.endsWith('-after')) await pauseAgain();
+            }
+            if (round19 && !deferReply) {
+              expect(f.store.jobs(task.id).find(({ id }) => id === chat.id)?.status).toBe(
+                'completed',
+              );
+              const proof = pause.includes('-claude') ? 'runtime.result' : 'runtime.item';
+              if (/-incomplete-.*-missing$/.test(pause))
+                f.store.db
+                  .prepare('DELETE FROM events WHERE run_id=? AND type=?')
+                  .run(chat.id, proof);
+              if (pause.endsWith('-claude-format-altered'))
+                f.store.db
+                  .prepare(
+                    "UPDATE events SET data=json_set(data,'$.summary',?) WHERE run_id=? AND type='runtime.result'",
+                  )
+                  .run('Check authorization: [REDACTED] retrying', chat.id);
+            }
+
+            if (pause.includes('-claude') && !deferReply) {
               const stored = f.store.jobs(task.id).find(({ id }) => id === chat.id)!;
               const events = f.store.events(task.id).filter(({ runId }) => runId === chat.id);
               if (pause.endsWith('-setup-error')) {
@@ -1760,7 +1922,9 @@ it.each([
                 });
                 expect(events.some(({ type }) => type === 'runtime.text')).toBe(true);
                 expect(f.store.messageById(task.id, chat.id)?.text).toBe(
-                  'Explained the published findings after the restart',
+                  pause.includes('-claude-format-')
+                    ? 'Check authorization: pending\u00a0before retrying'
+                    : 'Explained the published findings after the restart',
                 );
                 if (pause.endsWith('-claude-no-result'))
                   f.store.db
@@ -2141,6 +2305,10 @@ it.each([
               )
               .run(chat.id, lateChat.neighbor, chat.id, task.id, chat.id, lateChat.neighbor);
         }
+        if (!cutRetry || pause.includes('-cut-before-legacy-'))
+          f.store.db
+            .prepare("DELETE FROM events WHERE type='job.chat_claimed' AND task_id=?")
+            .run(task.id);
         reopened = new Store(join(f.dir, 'state.sqlite'));
         reviewEngine = new Engine(reopened, () =>
           Object.assign(new DemoProvider(reopened!), {
@@ -2332,6 +2500,8 @@ it.each([
       if (vi.isFakeTimers()) vi.useRealTimers();
       await restarted?.stop();
       reopened?.close();
+      await retryWorker?.stop();
+      retryStore?.close();
       await f.close();
     }
   },

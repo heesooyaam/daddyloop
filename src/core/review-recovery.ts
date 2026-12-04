@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { draftFingerprint, publishContentKey } from './broker.js';
-import { matchesRedactedJsonText } from './security.js';
+import { matchesRedactedJsonText, redact } from './security.js';
 import type { Store } from './store.js';
 import {
   requestsHumanInput,
@@ -188,10 +188,19 @@ function legacyConflictFeedback(
   const lastQueue = store.db.prepare(
     "SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND id>? AND id<? ORDER BY id DESC LIMIT 1",
   );
+  const lastClaim = store.db.prepare(
+    `SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.chat_claimed' AND id>? AND id<?
+     AND json_extract(data,'$.generation')=? ORDER BY id DESC LIMIT 1`,
+  );
+  const lastAttachedTurn = store.db.prepare(
+    `SELECT id FROM events WHERE task_id=? AND run_id=? AND type='session.attached' AND id>? AND id<?
+     AND json_extract(data,'$.threadId')=? AND json_extract(data,'$.turnId')=?
+     ORDER BY id DESC LIMIT 1`,
+  );
   const chatActivity = store.db.prepare(
     `SELECT id FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
      AND type IN ('session.attached','runtime.item','runtime.text','runtime.diagnostic',
-       'runtime.error','runtime.usage','runtime.result')
+       'runtime.error','runtime.usage','runtime.result','tool.started')
      ORDER BY id LIMIT 1`,
   );
   const chatMessage = store.db.prepare(
@@ -206,6 +215,7 @@ function legacyConflictFeedback(
   let admitted = false;
   let taskGeneration: number | undefined;
   let pausedGeneration: number | undefined;
+  let pauseEvent: number | undefined;
   let taskReason: string | undefined;
   let pausedReason: string | undefined;
   let restoringFix = false;
@@ -225,11 +235,13 @@ function legacyConflictFeedback(
         confirmed: boolean;
         question?: boolean;
         awaitingResumedReply?: boolean;
+        requiresRecordedReply?: boolean;
       }
     | undefined;
   let pausedChatInput: typeof chatInput;
   let resumedChatId: string | undefined;
   const cancelledFixes = new Set<string>();
+  const carriedReplies = new Map<string, NonNullable<ReturnType<Store['recordedAgentReply']>>>();
   const fixGenerationMatches = () =>
     !latestFix || queuedFixes.get(latestFix) === readJob(latestFix)?.generation;
   const assignedFixCanRun = () =>
@@ -246,6 +258,28 @@ function legacyConflictFeedback(
     if (!terminal || Number(terminal.id) <= stateEvent) return;
     const attempt = lastQueue.get(taskId, job.id, publishedAt, Number(terminal.id));
     if (!attempt || Number(attempt.id) >= stateEvent) return;
+    const claimed = lastClaim.get(taskId, job.id, Number(attempt.id), saveEventId, job.generation);
+    if (claimed)
+      return Number(claimed.id) < stateEvent
+        ? { terminalId: terminal.id, observedStart: true }
+        : undefined;
+    // A replay of deferredResult never starts a model turn during this attempt.
+    if (job.deferredResult) return { terminalId: terminal.id, observedStart: false };
+    const turn =
+      job.threadId &&
+      job.turnId &&
+      lastAttachedTurn.get(
+        taskId,
+        job.id,
+        Number(attempt.id),
+        saveEventId,
+        job.threadId,
+        job.turnId,
+      );
+    if (turn)
+      return Number(turn.id) < stateEvent
+        ? { terminalId: terminal.id, observedStart: true }
+        : undefined;
     const activity = chatActivity.get(taskId, job.id, Number(attempt.id), Number(terminal.id));
     if (activity && Number(activity.id) >= stateEvent) return;
     return { terminalId: terminal.id, observedStart: !!activity };
@@ -265,18 +299,25 @@ function legacyConflictFeedback(
     const candidates = observed.length ? observed : possible;
     return candidates.length === 1 ? candidates[0] : undefined;
   };
+  const replyFor = (id: string, before: number) =>
+    store.recordedAgentReply(taskId, id, before) ?? carriedReplies.get(id);
+  const matchesReplyText = (text: string, recorded: string, structured: boolean) =>
+    structured
+      ? text === recorded || redact(text) === recorded
+      : matchesRedactedJsonText(text, recorded);
   const recordedChatReply = (input: NonNullable<typeof chatInput>, job: Job) => {
     if (!chatRanAt(job, input.at)) return;
     const message = store.messageById(taskId, job.id);
     if (message?.sender !== 'agent' || message.runId !== job.id || message.role !== job.role)
       return;
-    const result = store.recordedAgentResult(taskId, job.id, input.stateEvent);
+    const reply = replyFor(job.id, input.stateEvent);
+    const result = reply?.result;
     if (
       result &&
       (result.status === 'incomplete' || result.status === 'needs_input') &&
       result.checkedHead === pinned.head &&
-      matchesRedactedJsonText(input.reason, result.question || result.summary) &&
-      matchesRedactedJsonText(message.text, result.summary)
+      matchesReplyText(input.reason, result.question || result.summary, reply.structured) &&
+      matchesReplyText(message.text, result.summary, reply.structured)
     )
       return result;
   };
@@ -318,14 +359,16 @@ function legacyConflictFeedback(
     if (!receipt || job.startedAt > String(receipt.at) || job.finishedAt < String(receipt.at))
       return;
     const message = store.messageById(taskId, job.id);
-    const result = store.recordedAgentResult(taskId, job.id, Number(receipt.id));
+    const reply = replyFor(job.id, Number(receipt.id));
+    const result = reply?.result;
     if (
       message?.sender === 'agent' &&
       message.role === job.role &&
       message.runId === job.id &&
+      reply &&
       result?.status === 'completed' &&
       result.checkedHead === pinned.head &&
-      matchesRedactedJsonText(message.text, result.summary)
+      matchesReplyText(message.text, result.summary, reply.structured)
     ) {
       chatInput.confirmed = true;
       chatInput.awaitingResumedReply = false;
@@ -414,7 +457,10 @@ function legacyConflictFeedback(
           pausedChatInput = undefined;
           resumedChatId = undefined;
         } else {
-          if (data.state === 'paused') pausedReason = taskReason;
+          if (data.state === 'paused') {
+            pausedReason = taskReason;
+            pauseEvent = Number(event.id);
+          }
           // Session resume can requeue the fix while restoring the chat's input request.
           pausedChatInput =
             data.state === 'paused' &&
@@ -448,6 +494,7 @@ function legacyConflictFeedback(
                   at: String(event.at),
                   stateEvent: Number(event.id),
                   confirmed: false,
+                  requiresRecordedReply: resumedChatReply,
                 }
               : undefined;
           // Startup can restore inputRequest from the last queued run, repeating the
@@ -571,8 +618,25 @@ function legacyConflictFeedback(
               job.firstAttemptId === (previous.firstAttemptId ?? previous.id) &&
               typeof pausedGeneration === 'number' &&
               queuedChats.get(previous.id) === pausedGeneration - 1
-            )
+            ) {
               resumedChatId = job.id;
+              if (previous.deferredResult && pauseEvent !== undefined) {
+                const reply = replyFor(previous.id, pauseEvent);
+                const saved = previous.deferredResult;
+                if (
+                  reply &&
+                  saved.checkedHead === reply.result.checkedHead &&
+                  saved.status === reply.result.status &&
+                  matchesReplyText(saved.summary, reply.result.summary, reply.structured) &&
+                  matchesReplyText(
+                    saved.question ?? '',
+                    reply.result.question ?? '',
+                    reply.structured,
+                  )
+                )
+                  carriedReplies.set(job.id, reply);
+              }
+            }
           }
           if (typeof taskGeneration === 'number') queuedChats.set(event.run_id, taskGeneration);
           break;
@@ -688,7 +752,13 @@ function legacyConflictFeedback(
         if (!chatRanAt(job, chatInput.at)) break;
         const completed =
           event.type === 'job.completed'
-            ? event.run_id === chatInput.chat && job.status === 'completed'
+            ? event.run_id === chatInput.chat &&
+              job.status === 'completed' &&
+              (chatInput.requiresRecordedReply || replyFor(job.id, chatInput.stateEvent)
+                ? !!job.finishedAt &&
+                  job.finishedAt <= String(event.at) &&
+                  !!recordedChatReply(chatInput, job)
+                : true)
             : event.run_id === chatInput.chat &&
               job.status === 'failed' &&
               data.error === chatInput.reason &&

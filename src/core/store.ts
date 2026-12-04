@@ -348,6 +348,8 @@ export class Store {
         job.firstStartedAt ??= job.startedAt ?? startedAt;
         job.startedAt = startedAt;
         this.saveJob(job);
+        if (job.kind === 'chat')
+          this.event(job.taskId, 'job.chat_claimed', { generation: job.generation }, job.id);
         return job;
       }
     });
@@ -486,9 +488,13 @@ export class Store {
     runId: string,
     before = Number.MAX_SAFE_INTEGER,
   ): AgentResult | undefined {
+    return this.recordedAgentReply(taskId, runId, before)?.result;
+  }
+
+  recordedAgentReply(taskId: string, runId: string, before: number) {
     const result = this.db
       .prepare(
-        `SELECT CASE WHEN type='runtime.result' THEN data ELSE json_extract(data,'$.text') END AS text
+        `SELECT type, CASE WHEN type='runtime.result' THEN data ELSE json_extract(data,'$.text') END AS text
          FROM events WHERE task_id=? AND run_id=? AND id<?
          AND (type='runtime.result' OR (type='runtime.item' AND json_extract(data,'$.type')='agentMessage'
            AND json_extract(data,'$.phase') IS NOT 'commentary'))
@@ -504,7 +510,7 @@ export class Store {
         typeof value.checkedHead === 'string' &&
         (value.question == null || typeof value.question === 'string')
       )
-        return value;
+        return { result: value as AgentResult, structured: result.type === 'runtime.result' };
     } catch {
       /* Earlier agents could leave plain text instead of a structured result. */
     }

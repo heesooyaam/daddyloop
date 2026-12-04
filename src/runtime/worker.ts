@@ -959,8 +959,17 @@ export class Worker {
         }
       }
       job.finishedAt = now();
-      store.saveJob(job);
-      store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
+      const journal = () =>
+        store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
+      if (job.status === 'queued') {
+        store.transaction(() => {
+          store.saveJob(job);
+          journal();
+        });
+      } else {
+        store.saveJob(job);
+        journal();
+      }
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);
