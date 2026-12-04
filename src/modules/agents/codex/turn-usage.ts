@@ -196,6 +196,12 @@ function pointsBeforeReset(
   observed: Map<string, UsageSnapshot>,
   after: Map<string, UsageSnapshot>,
 ) {
+  const before = new Set([...evidence.points.keys()].filter((key) => !after.has(key)));
+  // Totals in the new series, including the start of a call, cannot fall
+  // below the marker. An inferred start identifies the series only.
+  for (const [key, sample] of observed) {
+    if (sample.total.totalTokens < evidence.marker.totalTokens) before.add(key);
+  }
   const neighbors = new Map<string, Set<string>>();
   const connect = (from: string, to: string) => {
     const points = neighbors.get(from) ?? new Set<string>();
@@ -203,17 +209,15 @@ function pointsBeforeReset(
     neighbors.set(from, points);
   };
   for (const [from, targets] of evidence.increments) {
-    if ((!observed.has(from) && !evidence.points.has(from)) || after.has(from)) continue;
-    for (const to of targets.keys()) {
+    if (after.has(from)) continue;
+    for (const [to, sample] of targets) {
       if (!observed.has(to) || after.has(to)) continue;
+      const previous = previousCounts(sample);
+      if (previous && previous.totalTokens < evidence.marker.totalTokens) before.add(to);
+      if (!observed.has(from) && !evidence.points.has(from)) continue;
       connect(from, to);
       connect(to, from);
     }
-  }
-  const before = new Set([...evidence.points.keys()].filter((key) => !after.has(key)));
-  // Totals in the new series start at the marker and cannot fall below it.
-  for (const [key, sample] of observed) {
-    if (sample.total.totalTokens < evidence.marker.totalTokens) before.add(key);
   }
   const pending = [...before];
   for (const key of pending) {
@@ -337,7 +341,6 @@ export function trackUsage(
   let firstMeasured: UsageSnapshot | undefined;
   let snapshot: TurnUsage | undefined;
   let closed = false;
-  let crossedReset = false;
   const measured = new Set<string>();
   const coveredPoints = new Map<string, Counts>();
   const workPoints = new Map<string, Counts>();
@@ -429,10 +432,9 @@ export function trackUsage(
       ({ start, end }) => !later.has(countsKey(start)) && !later.has(countsKey(end)),
     );
     let previous: Counts | undefined;
-    for (const point of evidence.afterMarker.values()) {
-      // Delayed old-series snapshots below the marker can measure growth
-      // even when new-series snapshots arrive between them.
-      if (point.totalTokens >= evidence.marker.totalTokens || !atOrAfterStart(point)) continue;
+    for (const [key, point] of evidence.afterMarker) {
+      // Use arrival order within the proven old series, even above the marker.
+      if (!before.has(key) || !atOrAfterStart(point)) continue;
       if (previous && !countsRegressed(point, previous))
         beforeWindow.push({ start: previous, end: point });
       previous = point;
@@ -526,27 +528,19 @@ export function trackUsage(
       ) {
         const points = new Map(start ? coveredPoints : workPoints);
         if (start) points.set(countsKey(start), start);
-        beforeReset = points.size
-          ? {
-              marker: total,
-              start,
-              points,
-              increments: new Map(workIncrements),
-              forward: [...forward],
-              afterMarker: new Map(),
-            }
-          : undefined;
-        crossedReset ||= firstMeasured !== undefined;
+        beforeReset = {
+          marker: total,
+          start,
+          points,
+          increments: new Map(workIncrements),
+          forward: [...forward],
+          afterMarker: new Map(),
+        };
         coveredFromStart = false;
         baseline = undefined;
         latest = undefined;
         firstMeasured = undefined;
         workPoints.clear();
-        if (!beforeReset) {
-          workSamples.clear();
-          nonzeroWorkPoints.clear();
-          zeroWorkPoints.clear();
-        }
         workIncrements.clear();
         forward.length = 0;
         forwardPoint = undefined;
@@ -556,7 +550,7 @@ export function trackUsage(
       inheritedReset = total;
       if (beforeReset) return recomputeAroundReset(beforeReset);
     },
-    crossedReset: () => crossedReset,
+    crossedReset: () => beforeReset !== undefined,
     boundary(): UsageBoundary | undefined {
       const measuredEnd =
         provedEnd && (!latest || !countsRegressed(provedEnd.total, latest.total))

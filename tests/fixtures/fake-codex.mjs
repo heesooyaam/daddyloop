@@ -222,10 +222,18 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (m.method === 'turn/start') {
     if (mode.startsWith('direct-usage:')) {
       send({ id: m.id, result: { turn: { id: turnId } } });
-      if (mode.includes(':maximum')) usage(turnId, 12);
-      usage(turnId, 7);
-      usage(turnId, 9);
-      if (mode.endsWith(':repeat')) for (const n of [12, 7, 9]) usage(turnId, n);
+      if (mode.includes(':leading-reset:')) {
+        if (mode.endsWith(':first')) fullWindow(turnId);
+        usage(turnId, 1);
+        if (mode.endsWith(':middle')) fullWindow(turnId);
+        windowUsage(turnId, 2);
+        windowUsage(turnId, 1);
+      } else {
+        if (mode.includes(':maximum')) usage(turnId, 12);
+        usage(turnId, 7);
+        usage(turnId, 9);
+        if (mode.endsWith(':repeat')) for (const n of [12, 7, 9]) usage(turnId, n);
+      }
       send({
         method: 'item/agentMessage/delta',
         params: { threadId, turnId, delta: 'samples sent' },
@@ -324,7 +332,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       (!compacted || mode === 'compact-overflows-again')
     ) {
       send({ id: m.id, result: { turn: { id: turnId } } });
-      if (overflowOrder.startsWith('fresh-marker-')) {
+      if (overflowOrder.startsWith('high-direct-')) {
+        usage(turnId, 104);
+        usage(turnId, 100);
+        if (overflowOrder.endsWith('-middle')) fullWindow(turnId);
+        usage(turnId, 101);
+        usage(turnId, 103);
+        if (overflowOrder.endsWith('-last')) fullWindow(turnId);
+      } else if (overflowOrder.startsWith('fresh-marker-')) {
         if (overflowOrder.endsWith('-early')) fullWindow(turnId);
         windowUsage(turnId, 1);
         windowUsage(turnId, 2);
@@ -460,11 +475,29 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         }
       }
       if (checkpointSuccessor) {
-        const first = mode.endsWith(':high') ? 7 : mode.endsWith(':zero') ? 4 : 5;
+        const first = mode.endsWith(':unproven-reset')
+          ? 10
+          : mode.endsWith(':high')
+            ? 7
+            : mode.endsWith(':zero')
+              ? 4
+              : 5;
         windowUsage(id, first);
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
-        if (oldWindowTail) {
+        if (oldWindowTail && mode.includes(':unproven-reset:')) {
+          if (mode.endsWith(':first')) fullWindow(id);
+          usage(id, 7);
+          if (mode.endsWith(':middle')) fullWindow(id);
+          usage(id, 8);
+        } else if (oldWindowTail && mode.includes(':cross-origin:')) {
+          usage(id, 100);
+          if (mode.endsWith(':late')) fullWindow(id);
+          sendUsage(id, { total: counts(9, 8384), last: counts(1) });
+          sendUsage(id, { total: counts(8, 8253), last: counts(1) });
+          if (mode.endsWith(':early')) fullWindow(id);
+          for (const n of [1, 2, 3]) windowUsage(id, n);
+        } else if (oldWindowTail) {
           if (mode.includes(':gap:')) {
             usage(id, 12);
             if (mode.endsWith(':late')) fullWindow(id);
@@ -492,9 +525,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           usage(id, 12);
           if (mode.endsWith(':new-last')) windowUsage(id, 1);
         } else if (knownZero && mode.includes(':positive:')) {
-          usage(id, 3);
-          fullWindow(id);
-          if (mode.endsWith(':replay')) {
+          const markerFirst = mode.includes(':marker-first:');
+          if (markerFirst) fullWindow(id);
+          if (!mode.endsWith(':only-replay')) usage(id, 3);
+          if (!markerFirst) fullWindow(id);
+          if (mode.endsWith(':replay') || mode.endsWith(':only-replay')) {
             usage(id, 1);
             usage(id, 2, 0);
           }

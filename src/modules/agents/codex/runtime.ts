@@ -553,7 +553,16 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       turnId = response.turn.id;
       const earlyCompletion = earlyCompletions.get(turnId);
       if (input.onTurnUsage && !input.signal.aborted) {
-        usage = trackUsage(threadId!, turnId, confirmedBoundary, !input.threadId);
+        // The maintenance or preceding turn may already have reported this
+        // reset. Its totals still need a limit from the first work sample.
+        const preceding = confirmedBoundary ? undefined : foldBoundary(candidates);
+        usage = trackUsage(
+          threadId!,
+          turnId,
+          confirmedBoundary ?? (preceding && serializeUsageBoundary(preceding)),
+          !input.threadId,
+          confirmedBoundary !== undefined,
+        );
         let initialUsage;
         for (const observation of earlyUsage)
           initialUsage = observeUsage(observation.turnId, observation.snapshot) ?? initialUsage;

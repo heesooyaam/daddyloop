@@ -35,7 +35,7 @@ const runtime = (mode: string, usageStore?: Store) =>
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
-it.each(['pair', 'maximum', 'maximum:repeat'])(
+it.each(['pair', 'maximum', 'maximum:repeat', 'leading-reset:first', 'leading-reset:middle'])(
   'retains a directly measured interval when cancelled (%s)',
   async (order) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
@@ -51,11 +51,7 @@ it.each(['pair', 'maximum', 'maximum:repeat'])(
       );
       const expected = {
         turn_id: 'turn-fixture',
-        input_tokens: 200,
-        cached_input_tokens: 50,
-        output_tokens: 60,
-        total_tokens: 262,
-        coverage: 'partial',
+        ...measurement(order.startsWith('leading-reset:') ? 1 : 2),
       };
       expect(f.store.db.prepare(query).get(id)).toMatchObject({ ...expected, status: 'running' });
       await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
@@ -313,6 +309,8 @@ it.each([
 });
 
 it.each([
+  ['high-direct-middle', 4],
+  ['high-direct-last', 4],
   ['fresh-marker-early', 1],
   ['fresh-marker-late', 1],
   ['late-marker-early', 1],
@@ -503,12 +501,16 @@ function measurement(calls: number, coverage = 'partial') {
 }
 
 function windowEvidenceMeasurement(mode: string) {
-  if (mode.includes(':old-window-tail:')) return measurement(3);
+  if (mode.includes(':old-window-tail:'))
+    return measurement(mode.includes(':unproven-reset:') ? 1 : 3);
   if (mode.includes(':split-window:')) return measurement(mode.endsWith(':extra') ? 3 : 2);
   if (mode.includes(':direct-after-marker:')) return measurement(2);
   if (mode.includes(':boundary-reclassify:')) return measurement(2);
   if (mode.includes(':window-gap:')) return measurement(mode.endsWith(':middle') ? 1 : 3);
-  if (mode.includes(':positive:')) return measurement(mode.endsWith(':growth') ? 2 : 1);
+  if (mode.includes(':positive:')) {
+    if (mode.endsWith(':only-replay')) return unknown;
+    return measurement(mode.endsWith(':growth') ? 2 : 1);
+  }
   if (mode.startsWith('known-zero:')) {
     if (mode.includes(':echo')) return unknown;
     return measurement(0, mode.endsWith(':marker') ? 'partial' : 'complete');
@@ -567,6 +569,11 @@ it.each([
   'known-zero:zero:echo:marker',
   'known-zero:zero:forward:marker',
   ...['control', 'replay', 'growth'].map((order) => `known-zero:positive:${order}`),
+  ...['control', 'replay', 'only-replay'].map(
+    (order) => `known-zero:positive:marker-first:${order}`,
+  ),
+  ...['first', 'middle'].map((order) => `crash-before:old-window-tail:unproven-reset:${order}`),
+  ...['early', 'late'].map((order) => `crash-before:old-window-tail:cross-origin:${order}`),
   ...['early', 'late'].map((order) => `crash-before:old-window-tail:gap:${order}`),
   ...['early', 'late'].map((order) => `crash-before:old-window-tail:${order}`),
   ...['pair', 'extra'].map((order) => `crash-before:split-window:${order}`),
@@ -669,9 +676,12 @@ async function verifySuccessorUsage(
 ) {
   const store = new Store(path);
   const engine = new Engine(store, () => new DemoProvider(store));
-  const ambiguous = mode.endsWith('high-replay') || mode.endsWith(':window-gap:middle');
-  const suffix =
-    mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
+  const unprovenReset = mode.includes(':unproven-reset:');
+  const ambiguous =
+    mode.endsWith('high-replay') || mode.endsWith(':window-gap:middle') || unprovenReset;
+  const suffix = unprovenReset
+    ? ':unproven-reset'
+    : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
       ? ':zero'
       : mode.includes('high-') || mode.includes(':window-gap:')
         ? ':high'
