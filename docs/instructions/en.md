@@ -38,9 +38,13 @@ Keep using the preset if completed tasks take fewer rounds and both groups detec
 
 ## Published finding reproduction pilot
 
-Before queuing fixes, the observer selects a small set of published behavioral findings. Pair isolated sessions starting with the same reviewed commit, published finding, original scope and CI conditions. Add the following text to the worker section of a preset in each pilot session. Use the usual worker instructions in control sessions.
+Pair isolated sessions with the same reviewed commit, published findings, original scope and CI conditions. Use the usual worker instructions in control sessions. Add the text below to the worker section of a preset in each pilot session.
 
-> For a selected published behavioral finding, take the finding ID and reviewed commit from the published feedback. In isolated copies or fixtures, run the same focused test with the same command, inputs and expected result against that commit and the proposed fix. If the test is new, copy its code and fixtures onto the original source without the production fix. Exercise the affected entry point and include a neighboring control. The original code must fail on the behavior named in the finding and the fix must pass. If both pass, refine the test and run both again before handoff. A setup or build failure does not establish reproduction. If no suitable comparison is available, state why and follow the usual fix workflow. Start your ordinary report with the finding ID, test case, command, input and observed results. Keep the original requirements and checks.
+1. Once the review is published, pause the task while its first fix is still queued. Publication can immediately queue the fix. For a planned sample, you can hold that queue entry with an unfinished task prerequisite set before review. Use the same hold in both sessions. If the worker already started, leave that pair out of the first-fix comparison.
+2. While the task is paused, select a published finding ID from the review. In the pilot session settings, enable the preset and add `Finding selected for the before/after comparison: <ID>` to the worker instructions. Keep the entire published review in scope in both sessions.
+3. Resume the task to queue a fresh fix with the saved instructions and release the prerequisite if used. A change to session instructions alone leaves the previous queue entry with its original instructions.
+
+> For a selected published behavioral finding, match the selected ID to the published feedback and take the reviewed commit from that feedback. In isolated copies or fixtures, run the same focused test with the same command, inputs and expected result against that commit and the proposed fix. If the test is new, copy its code and fixtures onto the original source without the production fix. Exercise the affected entry point and include a neighboring control. The original code must fail on the behavior named in the finding and the fix must pass. If both pass, refine the test and run both again before handoff. A setup or build failure does not establish reproduction. If no suitable comparison is available, state why and follow the usual fix workflow. Start your ordinary report with the finding ID, test case, command, input and observed results. Keep the original requirements and checks.
 
 Use the same ordinary correction report format in both groups. The observer keeps the group assignment and the paired results keyed by finding ID, reviewed SHA and saved fix SHA outside the review context. If conflict resolution changes the code under test, keep the earlier evidence and rerun the comparison for the commit going to review.
 
@@ -49,7 +53,7 @@ In the session instructions for daddy, give reviewers in both groups the same in
 The offline example tests the SQLite queue through normal job claims. After A, B is interrupted and requeued behind C. The same FIFO assertion fails with A, C, B when reopening the database loses B's original position and passes with A, B, C when the position is preserved. Without reopening, both versions pass.
 
 ```bash
-npm test -- tests/restart-order-pilot.test.ts tests/review-context.test.ts
+npm test -- tests/reproduction-pilot.test.ts tests/restart-order-pilot.test.ts tests/review-context.test.ts
 ```
 
 For each pair, the observer records whether the next full review returns the original behavior, even under a different finding key. Compare the rate across the paired cases and record cases that followed the usual workflow because no suitable test was available. Count actual rounds on completed tasks of comparable size from the session journal using [the review round report](../contributing/en.md#measure-review-rounds). Continue only if the original finding returns less often and the withheld checks show no loss of coverage. If the evidence does not support the hypothesis, retain the reproduction and conclusion in the report.

@@ -3,6 +3,7 @@ import {
   feedbackFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
+  savedCorrectionRun,
 } from './review-recovery.js';
 import { nativeReviewInstruction } from './instructions.js';
 import {
@@ -3011,6 +3012,18 @@ export class Engine {
         !result.disputedCommentIds?.length
       ) {
         const head = await saveFix(task);
+        const feedback = task.feedback;
+        // A conflict run can recheck the published finding on a new merge commit.
+        // Carry the publication only from its own head or a recorded correction.
+        const carriedFeedback =
+          task.fixingMergeConflict &&
+          feedback?.status === 'published' &&
+          (feedback.revision.head === task.revision.head || savedCorrectionRun(this.store, task))
+            ? {
+                feedbackHead: feedback.revision.head,
+                feedbackFingerprint: feedbackFingerprint(feedback),
+              }
+            : undefined;
         this.store.transaction(() => {
           // Recovery can submit this commit even if the following PR read never finishes.
           this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
@@ -3027,6 +3040,7 @@ export class Engine {
               branch: task.pr?.branch,
               targetBranch: task.pr?.targetBranch,
               conflict: task.fixingMergeConflict,
+              ...carriedFeedback,
             },
             job.id,
           );

@@ -29,6 +29,33 @@ export function feedbackFingerprint(snapshot: ReviewSnapshot) {
     .digest('hex');
 }
 
+export function savedCorrectionRun(store: Store, task: Task) {
+  const { feedback, revision, pr } = task;
+  if (feedback?.status !== 'published' || !revision || !pr) return;
+  const receipt = store.db
+    .prepare(
+      `SELECT run_id FROM events WHERE task_id=? AND type='author.fixes_saved'
+       AND json_extract(data,'$.head')=?
+       AND (json_extract(data,'$.branch') IS NULL OR json_extract(data,'$.branch')=?)
+       AND (json_extract(data,'$.targetBranch') IS NULL OR json_extract(data,'$.targetBranch')=?)
+       AND (json_extract(data,'$.revision.head')=? OR (
+         json_extract(data,'$.conflict')=1 AND json_extract(data,'$.feedbackHead')=?
+         AND json_extract(data,'$.feedbackFingerprint')=?
+       ))
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(
+      task.id,
+      revision.head,
+      pr.branch,
+      pr.targetBranch,
+      feedback.revision.head,
+      feedback.revision.head,
+      feedbackFingerprint(feedback),
+    );
+  return typeof receipt?.run_id === 'string' ? receipt.run_id : undefined;
+}
+
 function releasedFeedback(store: Store, taskId: string, attempt: ReviewFixAttempt) {
   // The author reads the published native snapshot at admission, including in pre-upgrade stores.
   let row = store.db
