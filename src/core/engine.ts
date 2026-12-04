@@ -1578,18 +1578,21 @@ export class Engine {
     )
       return { question: redact(task.partialReview.question), head: task.review?.revision.head };
     if (task.openReviewQuestion && task.state !== 'needs_input' && task.state !== 'complete')
-      return { question: task.openReviewQuestion.text, head: task.openReviewQuestion.head };
-    if (
-      task.state === 'needs_input' &&
-      task.inputRequest?.role === 'reviewer' &&
-      task.inputRequest.generation === task.generation &&
-      task.revision &&
-      task.openReviewQuestion?.head === task.revision.head &&
-      task.openReviewQuestion.text === redact(task.reason.trim())
-    )
-      return { question: task.openReviewQuestion.text, head: task.revision.head };
+      return { question: redact(task.openReviewQuestion.text), head: task.openReviewQuestion.head };
     if (task.state !== 'needs_input') return;
+    const request = task.inputRequest;
     const job = this.store.jobs(task.id).at(-1);
+    if (
+      request?.role === 'reviewer' &&
+      request.generation === task.generation &&
+      !request.reviewDispute &&
+      job?.id === request.runId &&
+      job.generation === task.generation &&
+      task.resumeState === 'reviewing' &&
+      !task.reviewFinished &&
+      task.revision
+    )
+      return { question: redact(task.reason.trim()), head: task.revision.head };
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
       return { reason: redact(task.reason) };
     if (!job) return { step: 'review', head: task.revision?.head };
@@ -2438,6 +2441,7 @@ export class Engine {
     };
     const pending = new Map<string, PendingRead>();
     let unassignedFailures = 0;
+    let unassignedRangeFailures = 0;
     const pages = new Map<string, Map<number, SourceRead>>();
     const accountForRanges = (key: string, call: PendingRead) => {
       if (!call.replies.length || call.replies.length + call.rangeFailures !== call.offsets.length)
@@ -2481,18 +2485,20 @@ export class Engine {
           call.offsets.push(offset);
         } else pending.set(key, { offsets: [offset], count: 1, replies: [], rangeFailures: 0 });
       } else if (row.type === 'tool.failed') {
-        if (pending.size === 1) {
+        const rangeFailure =
+          event.error === 'AppError: Choose a publication, comment and offset from this review.';
+        if (pending.size === 1 && !unassignedFailures) {
           for (const [key, call] of pending) {
-            if (
-              event.error === 'AppError: Choose a publication, comment and offset from this review.'
-            )
-              call.rangeFailures++;
+            if (rangeFailure) call.rangeFailures++;
             if (--call.count === 0) {
               pending.delete(key);
               accountForRanges(key, call);
             }
           }
-        } else if (pending.size > 1) unassignedFailures++;
+        } else if (pending.size) {
+          unassignedFailures++;
+          if (rangeFailure) unassignedRangeFailures++;
+        }
       } else if (row.type === 'tool.completed' && event.result) {
         const markdown = typeof event.result.markdown === 'string';
         const key = sourceKey({ ...event.result, list: !markdown });
@@ -2514,8 +2520,14 @@ export class Engine {
         unassignedFailures &&
         [...pending.values()].reduce((total, call) => total + call.count, 0) === unassignedFailures
       ) {
+        if (unassignedFailures === unassignedRangeFailures) {
+          for (const [key, call] of pending) {
+            call.rangeFailures += call.count;
+            accountForRanges(key, call);
+          }
+        }
         pending.clear();
-        unassignedFailures = 0;
+        unassignedFailures = unassignedRangeFailures = 0;
       }
     }
     const matches = (key: string, body: string, location?: unknown) => {
@@ -2622,15 +2634,22 @@ export class Engine {
 
   async conflictingObservedMerge(task: Task, pr: PullRequest) {
     const saved = task.pr;
-    if (task.state !== 'awaiting_merge' || saved?.state !== 'merged') return false;
-    if (
-      pr.state !== 'merged' ||
-      (saved.mergeCommit && saved.mergeCommit !== pr.mergeCommit) ||
-      !sameReviewTarget(saved, pr)
-    )
-      return true;
+    if (task.state !== 'awaiting_merge' || !saved) return false;
+    const key = 'merge.observed:' + task.id + ':' + task.generation;
+    const candidate = this.store.setting<PullRequest>(key);
+    const knownCommit =
+      (saved.state === 'merged' ? saved.mergeCommit : undefined) ?? candidate?.mergeCommit;
+    if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
+      return saved.state === 'merged' || !!candidate;
+    if (knownCommit && knownCommit !== pr.mergeCommit) return true;
+    // Keep the terminal observation separate until the new target base is verified.
+    if (saved.state !== 'merged' && (!candidate || (!candidate.mergeCommit && pr.mergeCommit)))
+      this.store.setSetting(key, pr);
     if (sameRevision(saved, pr)) return false;
-    return !pr.mergeCommit || !(await this.publicationRevisionApplies(task, saved, pr));
+    return (
+      (saved.state === 'merged' && !pr.mergeCommit) ||
+      !(await this.publicationRevisionApplies(task, saved, pr))
+    );
   }
 
   private retainObservedMerge(task: Task, observed: PullRequest, pr: PullRequest) {
@@ -4657,7 +4676,7 @@ export class Engine {
     task.latestClarification = {
       text: answer,
       question:
-        task.openReviewQuestion?.text ??
+        (task.openReviewQuestion && redact(task.openReviewQuestion.text)) ??
         (blocker?.head === task.revision?.head ? blocker?.question : undefined) ??
         (request?.generation === task.generation && task.state === 'needs_input'
           ? redact(task.reason)

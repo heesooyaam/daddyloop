@@ -105,18 +105,21 @@ type CommentEvidence = {
 function couldMaskReviewBody(recorded: string, actual: string) {
   if (recorded === actual) return true;
   if (!recorded.includes('[REDACTED]')) return false;
-  if (recorded === redactCredentialPatterns(actual)) return true;
-  const [prefix, ...rest] = recorded.split('[REDACTED]');
-  const suffix = rest.pop();
-  if (suffix === undefined || !actual.startsWith(prefix) || !actual.endsWith(suffix)) return false;
-  const end = actual.length - suffix.length;
-  let offset = prefix.length;
-  for (const fragment of rest) {
-    const found = actual.indexOf(fragment, offset + minimumRememberedSecretLength);
-    if (found < 0 || found + fragment.length > end) return false;
-    offset = found + fragment.length;
-  }
-  return offset + minimumRememberedSecretLength <= end;
+  const [prefix, ...fragments] = recorded.split('[REDACTED]');
+  const suffix = fragments.pop()!;
+  const matchesRemembered = (body: string) => {
+    if (!body.startsWith(prefix) || !body.endsWith(suffix)) return false;
+    const end = body.length - suffix.length;
+    let offset = prefix.length;
+    for (const fragment of fragments) {
+      const found = body.indexOf(fragment, offset + minimumRememberedSecretLength);
+      if (found < 0 || found + fragment.length > end) return false;
+      offset = found + fragment.length;
+    }
+    return offset + minimumRememberedSecretLength <= end;
+  };
+  const patterned = redactCredentialPatterns(actual);
+  return recorded === patterned || matchesRemembered(actual) || matchesRemembered(patterned);
 }
 
 const draftFingerprint = (s: ReviewSnapshot) =>
@@ -696,23 +699,29 @@ export class Broker {
         evidence.superseded = [...superseded];
         evidence.draftBody = handle.observedBody;
       }
+      if (handle.observedState) evidence.terminalState = handle.observedState;
       discovered = handle;
+      this.store.setSetting(headerKey, evidence);
+      this.store.setSetting(discoveryKey, handle);
+    };
+    const observeMatch = (handle: ReviewHandle, replay = false) => {
       this.store.transaction(() => {
-        this.store.setSetting(headerKey, evidence);
-        this.store.setSetting(discoveryKey, handle);
+        if (
+          (!discovered || discovered.id === handle.id) &&
+          handle.authorId === owner &&
+          handle.revision.head === revision.head &&
+          handle.marker === marker
+        ) {
+          const key = candidateKey(handle.id);
+          for (const candidate of this.store.setting<ReviewHandle[]>(key) ?? [])
+            persistObservation(candidate);
+          this.store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+        }
+        if (!replay) persistObservation(handle);
       });
     };
-    const observeMatch = (handle: ReviewHandle) => {
-      if (
-        (!discovered || discovered.id === handle.id) &&
-        handle.authorId === owner &&
-        handle.revision.head === revision.head
-      ) {
-        for (const candidate of this.store.setting<ReviewHandle[]>(candidateKey(handle.id)) ?? [])
-          persistObservation(candidate);
-      }
-      persistObservation(handle);
-    };
+    // A previous version could bind the ID while only partway through its candidates.
+    if (discovered) observeMatch(discovered, true);
     const observed = confirmed
       ? undefined
       : await provider.inspectReviewStart(
@@ -959,7 +968,7 @@ export class Broker {
       if (relevant[0]?.id !== key || !relevant[1]) return false;
       const laterReads = this.store.db
         .prepare(
-          `SELECT run_id,type,data FROM events WHERE task_id=? AND id>?
+          `SELECT id,run_id,type,data FROM events WHERE task_id=? AND id>?
            AND type IN ('tool.started','tool.completed','tool.failed')
            AND json_extract(data,'$.tool') IN ('read_review','record_decision','add_comment','edit_comment','remove_comment','set_summary')
            ORDER BY id`,
@@ -969,6 +978,14 @@ export class Broker {
         'GET /repos/' + ref.repo + '/pulls/' + ref.number + '/reviews/' + handle.id + ': HTTP ';
       const pendingReads = new Map<string, number>();
       const addMarkers = new Map<string, string>();
+      const commentCalls = new Map<string, { start: number; request?: string }>();
+      const commentWrite = this.store.db.prepare(
+        `SELECT 1 FROM events e LEFT JOIN operations op
+           ON op.id=json_extract(e.data,'$.operationId')
+         WHERE e.task_id=? AND e.type='operation.started' AND e.id>? AND e.id<?
+           AND json_extract(e.data,'$.operationId') GLOB ?
+           AND (op.request IS NULL OR ? IS NULL OR op.request=?)`,
+      );
       for (const row of laterReads) {
         const {
           tool: name,
@@ -990,20 +1007,42 @@ export class Broker {
           if (name === 'add_comment' && args?.key && !pending)
             addMarkers.set(readKey, handle.marker + ':comment:' + args.key);
           else addMarkers.delete(readKey);
+          if ((name === 'edit_comment' || name === 'remove_comment') && !pending) {
+            const parsed = schemas[name].safeParse(args);
+            const payload = parsed.success ? JSON.stringify(parsed.data) : undefined;
+            commentCalls.set(readKey, {
+              start: Number(row.id),
+              request:
+                payload && !payload.includes('[REDACTED]')
+                  ? createHash('sha256').update(payload).digest('hex')
+                  : undefined,
+            });
+          }
           continue;
         }
         if (pending === 1) pendingReads.delete(readKey);
         else if (pending > 1) pendingReads.set(readKey, pending - 1);
-        // A failure on the review GET itself occurs before header or comment callbacks.
+        // A numeric comment ID can require another GET after the write enters the outbox.
         const addMarker = addMarkers.get(readKey);
         addMarkers.delete(readKey);
+        const commentCall = commentCalls.get(readKey);
+        commentCalls.delete(readKey);
         if (row.type === 'tool.failed') {
           if (!error?.startsWith('AppError: ' + reviewGet)) return false;
-          // Of these legacy tools, only a resumed add can issue another review
-          // GET after the initial header was observed.
           if (
-            name === 'add_comment' &&
-            (!addMarker || this.outbox.writeEvidence(task.id, addMarker) === 'unknown')
+            ((name === 'edit_comment' || name === 'remove_comment') &&
+              (pending !== 1 ||
+                !commentCall ||
+                !!commentWrite.get(
+                  task.id,
+                  commentCall.start,
+                  row.id,
+                  handle.marker + ':' + row.run_id + ':' + name + ':*',
+                  commentCall.request ?? null,
+                  commentCall.request ?? null,
+                ))) ||
+            (name === 'add_comment' &&
+              (!addMarker || this.outbox.writeEvidence(task.id, addMarker) === 'unknown'))
           )
             return false;
           continue;

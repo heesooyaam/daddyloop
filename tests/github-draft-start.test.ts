@@ -3137,6 +3137,10 @@ it.each([
   ['clean', 'legacy concurrent success first after 503'],
   ['findings', 'legacy concurrent success first after 503'],
   ['findings', 'legacy failed offset after 503'],
+  ['clean', 'legacy parallel range error first with 456 after 503'],
+  ['clean', 'legacy parallel range success first with 456 after 503'],
+  ['findings', 'legacy parallel range error first with 456 after 503'],
+  ['findings', 'legacy parallel range success first with 456 after 503'],
   ['clean', 'legacy parallel range error first after 503'],
   ['findings', 'legacy parallel range error first after 503'],
   ['clean', 'legacy parallel range success first after 503'],
@@ -3234,7 +3238,9 @@ it.each([
             if (publication === 2 && timing.includes('parallel range')) {
               const args = { publication, commentId, offset: 0 };
               const invalid = { ...args, offset: 999999 };
-              for (const request of [args, invalid])
+              const other = { publication: 1, commentId: '456', offset: 0 };
+              const concurrent = timing.includes('with 456');
+              for (const request of concurrent ? [other, args, invalid] : [args, invalid])
                 input.onEvent('tool.started', { tool: 'read_source_review', arguments: request });
               const result = await input.onTool('read_source_review', args);
               const success = () =>
@@ -3251,6 +3257,10 @@ it.each([
                 },
               );
               if (timing.includes('error first')) success();
+              if (concurrent) {
+                const earlier = await input.onTool('read_source_review', other);
+                input.onEvent('tool.completed', { tool: 'read_source_review', result: earlier });
+              }
             } else if (publication === 2 && timing.includes('parallel')) {
               await Promise.all(
                 (timing.includes('same offset')
@@ -3764,6 +3774,8 @@ it.each([
 );
 
 it.each([
+  ['legacy empty draft', 'claude'],
+  ['masked empty draft', 'claude'],
   ['empty draft', 'codex'],
   ['published summary', 'codex'],
   ['empty draft', 'claude'],
@@ -3782,7 +3794,11 @@ it.each([
       f.due();
       await f.engine.review(f.task.id);
       const oldQuestion = 'Should I validate the cold archive or only the warm cache?';
-      const question = 'Should I check the original or normalized data?';
+      const question =
+        state === 'masked empty draft'
+          ? 'Should I check ROTATED_QUESTION_FIXTURE or normalized data?'
+          : 'Should I check the original or normalized data?';
+      const visibleQuestion = question.replace('ROTATED_QUESTION_FIXTURE', '[REDACTED]');
       const answer = 'The first one.';
       for (const [currentQuestion, publish] of [
         [oldQuestion, true],
@@ -3846,8 +3862,13 @@ it.each([
         const completed = f.store.getTask(f.task.id);
         if (!publish && engine === 'claude') expect(completed.reason).toBe(currentQuestion);
         else expect(f.engine.coordinationBlocker(completed)?.question).toBe(currentQuestion);
+        if (currentQuestion === question && state === 'legacy empty draft') {
+          delete completed.openReviewQuestion;
+          f.store.saveTask(completed);
+        }
         f.restart();
         if (currentQuestion === question) {
+          if (state === 'masked empty draft') rememberSecret('ROTATED_QUESTION_FIXTURE');
           const local = reviewer(f);
           const daddy = new Daddy(
             f.engine,
@@ -3871,7 +3892,7 @@ it.each([
           const signal = new AbortController().signal;
           const taskId = f.task.id;
           expect(await daddy.call(job, 'read_task', { taskId }, 'read', signal)).toMatchObject({
-            task: { blocker: { question } },
+            task: { blocker: { question: visibleQuestion } },
           });
           await expect(
             daddy.call(job, 'retry_review', { taskId }, 'without-answer', signal),
@@ -3891,10 +3912,10 @@ it.each([
         await next.worker.tick();
         await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
         const input = next.run.mock.calls[0][0];
-        expect(input.prompt).toContain(question);
+        expect(input.prompt).toContain(visibleQuestion);
         expect(input.prompt).toContain(answer);
-        expect(input.task.latestClarification).toEqual({ text: answer, question });
-        expect(input.task.review?.id).toBe(state === 'empty draft' ? '124' : '125');
+        expect(input.task.latestClarification).toEqual({ text: answer, question: visibleQuestion });
+        expect(input.task.review?.id).toBe(state.endsWith('empty draft') ? '124' : '125');
       } finally {
         await next.worker.stop();
       }
@@ -4114,6 +4135,41 @@ it.each([
   },
 );
 
+async function failSecondCommentLookup(
+  f: Awaited<ReturnType<typeof reviewFixture>>,
+  job: Parameters<Engine['broker']['call']>[0],
+  tool: 'edit_comment' | 'remove_comment',
+) {
+  const args =
+    tool === 'edit_comment'
+      ? { id: '789', body: 'Edit neighboring finding' }
+      : { id: '789', reason: 'Remove neighboring finding', outcome: 'withdrawn' };
+  const read = f.github.getReview.bind(f.github);
+  const first = vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...params) => {
+    const snapshot = await read(...params);
+    f.options.directReadFailure = true;
+    return snapshot;
+  });
+  f.store.event(f.task.id, 'tool.started', { tool, arguments: args }, job.id);
+  try {
+    await f.engine.broker.call(job, tool, args, 'neighbor').then(
+      () => expect.unreachable('The second GET should fail'),
+      (error) => {
+        expect(error).toMatchObject({ code: 'provider_503' });
+        f.store.event(f.task.id, 'tool.failed', { tool, error: String(error) }, job.id);
+      },
+    );
+    expect(
+      f.store.db
+        .prepare("SELECT 1 FROM operations WHERE id GLOB ? AND status='pending'")
+        .get('*:' + tool + ':neighbor:*'),
+    ).toBeDefined();
+  } finally {
+    first.mockRestore();
+    f.options.directReadFailure = false;
+  }
+}
+
 it.each([
   'receipt',
   'saved header',
@@ -4128,19 +4184,25 @@ it.each([
   'legacy owner edit second lookup fails',
   'legacy failure before GET header',
   'legacy fresh add failure before GET header',
+  'legacy remove failure before GET header',
   'legacy cross tool failure before GET header',
   'legacy rotated owner edit',
+  'legacy compound masked owner edit',
+  'legacy owner edit lookup edit_comment',
+  'legacy owner edit lookup remove_comment',
   'legacy failed masked owner edit',
 ] as const)(
   'replays the confirmed A B A summary after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
     const textB =
-      checkpoint === 'legacy rotated owner edit'
-        ? 'Historical SAMPLE_ROTATED_HEADER'
-        : checkpoint.includes('masked owner edit')
-          ? 'Example api_key: DEMO_ONLY'
-          : 'Summary B';
+      checkpoint === 'legacy compound masked owner edit'
+        ? 'Archive (ONLY_OLD) api_key: x'
+        : checkpoint === 'legacy rotated owner edit'
+          ? 'Historical SAMPLE_ROTATED_HEADER'
+          : checkpoint.includes('masked owner edit')
+            ? 'Example api_key: DEMO_ONLY'
+            : 'Summary B';
     const textA = 'Summary A';
     try {
       await f.engine.review(f.task.id);
@@ -4163,6 +4225,8 @@ it.each([
       });
       run.mockImplementationOnce(async (input) => {
         job = input.job;
+        if (checkpoint.includes('owner edit lookup'))
+          f.comments.push({ id: 789, body: 'Neighbor', html_url: f.task.ref.url });
         await input.onTool('read_review', {}, 'read');
         for (const [call, text] of [
           ['first', textA],
@@ -4184,7 +4248,14 @@ it.each([
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
         f.reviews[0].body = textB + '\n\n' + tag(saved.review!.marker);
-        if (checkpoint.endsWith('decision')) {
+        if (checkpoint === 'legacy compound masked owner edit') rememberSecret('ONLY_OLD');
+        if (checkpoint.includes('owner edit lookup')) {
+          await failSecondCommentLookup(
+            f,
+            replayJob,
+            checkpoint.endsWith('edit_comment') ? 'edit_comment' : 'remove_comment',
+          );
+        } else if (checkpoint.endsWith('decision')) {
           const args = { outcome: 'accepted', reason: 'Reviewed the finding' };
           f.store.event(
             saved.id,
@@ -4308,15 +4379,19 @@ it.each([
         const replayJob = { ...job!, generation: saved.generation };
         const tool = checkpoint.includes('cross tool')
           ? 'edit_comment'
-          : checkpoint.includes('fresh add')
-            ? 'add_comment'
-            : 'read_review';
+          : checkpoint.includes('remove failure')
+            ? 'remove_comment'
+            : checkpoint.includes('fresh add')
+              ? 'add_comment'
+              : 'read_review';
         const args =
           tool === 'add_comment'
             ? { key: 'fresh-finding', body: 'Finding', path: 'app.ts', line: 1 }
             : tool === 'edit_comment'
               ? { body: 'Would write', id: '456' }
-              : {};
+              : tool === 'remove_comment'
+                ? { id: '456', reason: 'Remove finding', outcome: 'withdrawn' }
+                : {};
         f.store.event(saved.id, 'tool.started', { tool, arguments: args }, replayJob.id);
         f.options.directReadFailure = true;
         await f.engine.broker.call(replayJob, tool, args, 'no-header').catch((error) => {
@@ -4386,6 +4461,9 @@ it.each([
   'legacy fresh add failure before GET header',
   'legacy cross tool failure before GET header',
   'legacy rotated owner edit',
+  'legacy compound masked owner edit',
+  'legacy owner edit lookup edit_comment',
+  'legacy owner edit lookup remove_comment',
   'legacy failed masked owner edit',
   'legacy masked replay',
   'legacy masked replay with empty previous value',
@@ -4396,17 +4474,19 @@ it.each([
   async (checkpoint) => {
     const f = await reviewFixture();
     const textB =
-      checkpoint === 'legacy rotated owner edit'
-        ? 'Historical SAMPLE_ROTATED_COMMENT'
-        : checkpoint.endsWith('both plausible')
-          ? 'Archive (OWNER_SAMPLE)'
-          : checkpoint.includes('masked owner edit')
-            ? 'Example api_key: DEMO_ONLY'
-            : checkpoint.includes('empty previous')
-              ? 'Archive ()'
-              : checkpoint.includes('short previous')
-                ? 'Archive (x)'
-                : 'B';
+      checkpoint === 'legacy compound masked owner edit'
+        ? 'Archive (ONLY_OLD) api_key: x'
+        : checkpoint === 'legacy rotated owner edit'
+          ? 'Historical SAMPLE_ROTATED_COMMENT'
+          : checkpoint.endsWith('both plausible')
+            ? 'Archive (OWNER_SAMPLE)'
+            : checkpoint.includes('masked owner edit')
+              ? 'Example api_key: DEMO_ONLY'
+              : checkpoint.includes('empty previous')
+                ? 'Archive ()'
+                : checkpoint.includes('short previous')
+                  ? 'Archive (x)'
+                  : 'B';
     const textA =
       checkpoint.startsWith('legacy masked replay') || checkpoint.endsWith('both plausible')
         ? 'Archive (DEMO_ONLY)'
@@ -4418,9 +4498,11 @@ it.each([
       f.due();
       await f.engine.review(f.task.id);
       const { worker, run } = reviewer(f);
+      const nativeUpdate = f.github.updateComment.bind(f.github);
       const update = vi
         .spyOn(f.github, 'updateComment')
         .mockImplementation(async (_ref, _handle, id, body) => {
+          if (id === '789') return nativeUpdate(_ref, _handle, id, body);
           f.comments[0].body = body;
           return { id, body, url: f.task.ref.url };
         });
@@ -4440,6 +4522,8 @@ it.each([
       run.mockImplementationOnce(async (input) => {
         job = input.job;
         f.comments.push({ id: 456, body: 'Original', html_url: f.task.ref.url });
+        if (checkpoint.includes('owner edit lookup'))
+          f.comments.push({ id: 789, body: 'Neighbor', html_url: f.task.ref.url });
         await input.onTool('read_review', {}, 'read');
         for (const [call, body] of [
           ['first', textA],
@@ -4461,7 +4545,14 @@ it.each([
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
         f.comments[0].body = checkpoint.includes('owner edit') ? textB : textA;
-        if (checkpoint.endsWith('decision')) {
+        if (checkpoint === 'legacy compound masked owner edit') rememberSecret('ONLY_OLD');
+        if (checkpoint.includes('owner edit lookup')) {
+          await failSecondCommentLookup(
+            f,
+            replayJob,
+            checkpoint.endsWith('edit_comment') ? 'edit_comment' : 'remove_comment',
+          );
+        } else if (checkpoint.endsWith('decision')) {
           const args = { outcome: 'accepted', reason: 'Reviewed the finding', commentId: '456' };
           f.store.event(
             saved.id,
@@ -4636,7 +4727,7 @@ it.each([
           f.engine.broker.call(replayJob, 'edit_comment', { id: '456', body: 'C' }, 'fourth'),
         ).rejects.toMatchObject({ code: 'draft_changed' });
         expect(f.comments[0].body).toBe(textB);
-        expect(update).toHaveBeenCalledTimes(3);
+        expect(update.mock.calls.filter((call) => call[2] === '456')).toHaveLength(3);
         return;
       }
       await expect(
@@ -5278,6 +5369,12 @@ it.each([
   'rewritten',
   'external CI',
   'external CI unknown SHA',
+  'external CI second ancestry fails poll',
+  'external CI second ancestry fails reconcile',
+  'external CI ancestry fails poll',
+  'external CI ancestry fails reconcile',
+  'external CI ancestry fails retry',
+  'external CI ancestry fails verify',
   'external CI SHA within poll',
   'external CI merged after prepare with comments',
   'external CI merged after prepare with 503',
@@ -5353,7 +5450,10 @@ it.each([
       if (change === 'rewritten') vi.mocked(f.github.targetAdvanced).mockResolvedValue(false);
       if (change.includes('unknown SHA') || change.includes('SHA within'))
         f.remote.mergeCommit = undefined;
-      if (change.startsWith('external CI') && !/after prepare|SHA before earlier/.test(change)) {
+      if (
+        change.startsWith('external CI') &&
+        !/after prepare|SHA before earlier|ancestry fails/.test(change)
+      ) {
         const read = f.github.getReview.bind(f.github);
         vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...args) => {
           const snapshot = await read(...args);
@@ -5383,6 +5483,37 @@ it.each([
       }
       const send = vi.fn(async () => 'f'.repeat(40));
       vi.spyOn(f.github, 'prepareMerge').mockResolvedValue(send);
+      if (change.includes('ancestry fails')) {
+        const original = { ...f.remote, state: 'open' as const, mergeCommit: undefined };
+        f.remote.base = f.remote.start = 'e'.repeat(40);
+        const compare = vi.mocked(f.github.targetAdvanced).mockClear();
+        const second = change.includes('second ancestry');
+        if (second) compare.mockResolvedValueOnce(true);
+        compare.mockRejectedValueOnce(new AppError('provider_503', 'Unavailable comparison'));
+        f.store.setSetting('autoMerge.result:' + f.task.id, null);
+        if (change.endsWith('poll')) await pollAutoMerge(f.engine, () => false);
+        else {
+          const attempt = change.endsWith('reconcile')
+            ? f.engine.reconcile(f.task.id)
+            : change.endsWith('retry')
+              ? f.engine.review(f.task.id, true)
+              : f.engine.action(f.task.id, 'verify-merge');
+          await expect(attempt).rejects.toMatchObject({ code: 'provider_503' });
+        }
+        expect(compare).toHaveBeenCalledTimes(second ? 2 : 1);
+        f.restart();
+        Object.assign(f.remote, original);
+        f.store.setSetting('autoMerge.result:' + f.task.id, null);
+        await pollAutoMerge(f.engine, () => false);
+        expect(send).not.toHaveBeenCalled();
+        expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+        Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+        f.remote.base = f.remote.start = 'e'.repeat(40);
+        await f.engine.reconcile(f.task.id);
+        expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'verify_merge' }]);
+        expect(send).not.toHaveBeenCalled();
+        return;
+      }
       if (change.includes('comments fail')) {
         f.options.commentsStatus = 503;
         if (change.endsWith('reconcile'))
@@ -6172,6 +6303,116 @@ it.each([
         }
       }
       expect(f.posts).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['published', 0],
+  ['published', 1],
+  ['dismissed', 0],
+  ['dismissed', 1],
+] as const)(
+  'drains saved candidates after interruption at %s header %s',
+  async (state, checkpoint) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      const task = f.store.getTask(f.task.id);
+      const intent = task.draftStart!;
+      const ref = prRef(task);
+      const older = {
+        id: '123',
+        authorId: '12',
+        marker: intent.marker,
+        revision: intent.revision,
+        observedState: 'published',
+        observedBody: 'Earlier published summary',
+      };
+      const latest = { ...older, observedState: state, observedBody: 'Latest owner summary' };
+      const prefix =
+        'review.candidates:' + JSON.stringify([intent.marker, ref, '12', intent.revision.head]);
+      const key =
+        'review.header:review.observation:' +
+        JSON.stringify([
+          task.id,
+          ref.provider,
+          ref.host,
+          ref.repo,
+          ref.number,
+          older.id,
+          older.marker,
+          older.authorId,
+          older.revision.head,
+          older.revision.base,
+          older.revision.start,
+          older.revision.revisionId,
+        ]);
+      f.store.setSetting(prefix + ':123', [older, latest]);
+      f.store.setSetting('review.discovery:' + older.marker, checkpoint ? latest : older);
+      f.store.setSetting(key, {
+        publishedBody:
+          checkpoint && state === 'published' ? latest.observedBody : older.observedBody,
+        supersededPublished:
+          checkpoint && state === 'published'
+            ? [createHash('sha256').update(older.observedBody).digest('hex')]
+            : [],
+      });
+      f.reviews[0].state = 'COMMENTED';
+      f.reviews[0].body = older.observedBody;
+      f.comments.push({ id: 456, body: 'CI finding', html_url: f.task.ref.url });
+      f.remote.checks = 'failing';
+      f.restart();
+      f.due();
+      await f.engine.review(task.id, true);
+      if (f.store.getTask(task.id).state === 'needs_input') await f.engine.review(task.id, true);
+      expect(f.store.activeJobs(task.id)).toHaveLength(0);
+      const author = reviewer(f);
+      try {
+        await author.worker.tick();
+        await author.worker.stop();
+        expect(author.run).not.toHaveBeenCalled();
+      } finally {
+        await author.worker.stop();
+      }
+      f.reviews[0].state = state === 'dismissed' ? 'DISMISSED' : 'COMMENTED';
+      f.reviews[0].body = latest.observedBody;
+      if (f.store.getTask(task.id).state === 'queued') f.due();
+      await f.engine.review(task.id, true);
+      if (state === 'published') {
+        if (!f.store.activeJobs(task.id).length) await f.engine.review(task.id, true);
+        const next = reviewer(f);
+        let consumed = false;
+        next.run.mockImplementationOnce(async (input) => {
+          expect(await input.onTool('read_source_review', { publication: 1 })).toMatchObject({
+            markdown: latest.observedBody,
+          });
+          consumed = true;
+          return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Read publication' };
+        });
+        try {
+          await next.worker.tick();
+          await vi.waitFor(() => {
+            const saved = f.store.getTask(task.id);
+            expect(
+              consumed,
+              JSON.stringify({
+                state: saved.state,
+                reason: saved.reason,
+                jobs: f.store.activeJobs(task.id),
+              }),
+            ).toBe(true);
+          });
+        } finally {
+          await next.worker.stop();
+        }
+      } else {
+        expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        expect(f.store.getTask(task.id).reason).toContain('dismissed');
+      }
+      expect(f.writeAttempts).toEqual(['POST']);
     } finally {
       f.close();
     }
