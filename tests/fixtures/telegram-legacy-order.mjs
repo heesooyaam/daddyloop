@@ -208,9 +208,14 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           JSON.stringify({ ...topic, threadId: 18, groupId: secondGroup }),
         );
     let nextMessageId = 100;
+    let delayCallbackAck = 0;
     const api = new TelegramApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, init) => {
       const method = new URL(url).pathname.split('/').at(-1);
       const body = JSON.parse(init.body);
+      if (method === 'answerCallbackQuery') {
+        clock += delayCallbackAck;
+        delayCallbackAck = 0;
+      }
       if (['answerCallbackQuery', 'editForumTopic'].includes(method))
         return Response.json({ ok: true, result: true });
       assert.ok(['sendMessage', 'editMessageText'].includes(method));
@@ -534,6 +539,18 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           store,
           createTask,
           beforeNextSend,
+          delayCallback: (ms) => {
+            delayCallbackAck = ms;
+          },
+          afterNextTopic: (callback) => {
+            const ensure = bot.workspace.ensureTopic.bind(bot.workspace);
+            bot.workspace.ensureTopic = async (...args) => {
+              bot.workspace.ensureTopic = ensure;
+              const topic = await ensure(...args);
+              callback();
+              return topic;
+            };
+          },
           reply,
           menu: (action, inPrivate = privateChat) => menu(inPrivate, action),
           notify,
@@ -2156,6 +2173,104 @@ try {
           },
           ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
         );
+      for (const [command, label] of [
+        ['worker', '/worker'],
+        ['task', '/task'],
+        ['rename', '/rename'],
+      ])
+        await runCase(
+          '4796852383',
+          'wake-before-confirmation-' + command + '-' + menuFirst,
+          async ({ reply, menu, tick, beforeNextSend, notify }) => {
+            await reply('C', 'Reply C', 'final', null);
+            tick(6);
+            const event = await reply('B', 'Reply B', 'final', 'turn', false, true);
+            if (!menuFirst) {
+              tick(1);
+              await notify(event);
+              tick(-4);
+            } else tick(-3);
+            beforeNextSend(() => tick(1));
+            await menu(command);
+            if (menuFirst) {
+              tick(1);
+              await notify(event);
+            }
+          },
+          ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
+          undefined,
+          { reopen: true },
+        );
+      for (const [command, label] of [
+        ['pool button', 'pool'],
+        ['pause button', 'pause'],
+        ['languageRu', 'language:ru'],
+        ['session merge', 'session merge'],
+        ['task merge', 'task merge'],
+        ['instructions', 'instructions'],
+      ])
+        for (const delay of [1, 0])
+          await runCase(
+            '4796854686',
+            'setting-ack-delay-' + command + '-' + menuFirst + '-' + delay,
+            async ({ daddy, store, reply, menu, tick, beforeNextSend, delayCallback }) => {
+              if (command === 'languageRu') setLocale(store, 'en');
+              await reply('C', 'Reply C', 'final', null);
+              tick(3);
+              if (!menuFirst) {
+                await b(reply);
+                tick(-3);
+              }
+              if (command === 'instructions') {
+                const settings = daddy.settings.bind(daddy);
+                daddy.settings = (...args) => {
+                  daddy.settings = settings;
+                  tick(delay);
+                  return settings(...args);
+                };
+              } else delayCallback(delay);
+              beforeNextSend(() => tick(1));
+              await menu(command);
+              if (menuFirst) {
+                tick(-2);
+                await b(reply);
+              }
+              tick(3);
+            },
+            ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
+            command === 'task merge' ? prepare(false) : undefined,
+            { reopen: true },
+          );
+      for (const [view, label] of [
+        ['settings', 'session merge'],
+        ['languageView', 'language:ru'],
+        ['taskDetails', 'task merge'],
+      ])
+        await runCase(
+          '4796856475',
+          'setting-view-clock-' + view + '-' + menuFirst,
+          async ({ daddy, store, reply, menu, tick }) => {
+            await reply('C', 'Reply C', 'final', null);
+            tick(5);
+            if (!menuFirst) {
+              await b(reply);
+              tick(-4);
+            }
+            if (view === 'settings') await daddy.settings(group, { autoMerge: true });
+            if (view === 'languageView') setLocale(store, 'ru');
+            if (view === 'taskDetails') daddy.taskAutoMerge(group, taskId, 'on');
+            tick(menuFirst ? 2 : 1);
+            await menu(view);
+            if (menuFirst) {
+              tick(-3);
+              await b(reply);
+            }
+            tick(3);
+          },
+          ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
+          view === 'taskDetails' ? prepare(false) : undefined,
+          { reopen: true },
+        );
       for (const [mode, command, label] of [
         ['increase', 'pool', 'pool'],
         ['decrease', 'pool', 'pool'],
@@ -3005,6 +3120,141 @@ try {
           name,
         );
       }
+    for (const mode of ['queued', 'sent', 'clock'])
+      for (const nextQuestion of [false, true]) {
+        const name = 'question-delivery-boundary-' + mode + '-' + nextQuestion;
+        if (!matches('4796864095', name)) continue;
+        const path = join(directory, name + '-' + privateChat);
+        const old = await run(path, false, 0, 'recorded history', {
+          privateChat,
+          drain: mode === 'sent',
+          async history({ store, reply, promote, beforeNextSend, afterNextTopic, tick, drain }) {
+            await reply('C', 'Reply C', 'progress', 'next');
+            if (mode !== 'clock') {
+              beforeNextSend(() => {
+                throw new Error('Interrupted after notification reservation');
+              });
+              await promote();
+            }
+            tick(1);
+            await reply('D', 'Reply D', 'final', null, nextQuestion);
+            if (mode === 'clock') {
+              tick(3);
+              afterNextTopic(() => tick(-2));
+              beforeNextSend(() => tick(2));
+            } else tick(1);
+            await promote();
+            store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+            if (mode === 'sent') {
+              tick(10001);
+              await drain();
+            }
+          },
+        });
+        const c = old.settings.find(({ value }) => value?.options?.key?.endsWith(':C:final'));
+        const cNotice = old.notifications.find(({ id }) => id === c.value.options.notificationId);
+        assert.equal(cNotice.status, mode === 'sent' ? 'sent' : 'queued', name);
+        const calls = [];
+        await replay(path, 'A', true, false, {
+          reopen: true,
+          afterDeadline: true,
+          replay: true,
+          reminder: true,
+          onCall: (method, body) => calls.push({ method, body }),
+        });
+        const cCalls = calls.filter(
+          ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+        );
+        assert.equal(
+          cCalls.length,
+          mode === 'sent' ? 0 : mode === 'clock' ? 2 : 1,
+          '4796864095 ' + name,
+        );
+        assert.equal(mentions(cCalls).length, mode === 'clock' ? 2 : 0, name);
+        const reminders = calls.filter(
+          ({ method, body }) => method === 'sendMessage' && /Reminder:|Напоминание/.test(body.text),
+        );
+        assert.deepEqual(
+          reminders.map(({ body }) => body.text.split('\n').at(-1)),
+          mode === 'clock' ? ['Reply C'] : nextQuestion ? ['Reply D'] : [],
+          name,
+        );
+      }
+    for (const sent of [false, true])
+      for (const input of ['between', 'earlier', 'later']) {
+        const name = 'question-owner-input-' + sent + '-' + input;
+        if (!matches('4796866284', name)) continue;
+        const path = join(directory, name + '-' + privateChat);
+        const old = await run(path, false, 0, 'recorded history', {
+          privateChat,
+          drain: sent,
+          async history({ store, reply, promote, ownerReply, tick, drain }) {
+            if (input === 'earlier') {
+              await ownerReply();
+              tick(1);
+            }
+            await reply('C', 'Reply C', 'progress', 'next');
+            tick(1);
+            if (input === 'between') {
+              await ownerReply();
+              tick(1);
+            }
+            await promote();
+            if (input === 'later') {
+              tick(1);
+              await ownerReply();
+            }
+            store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+            if (sent) {
+              tick(10001);
+              await drain();
+            }
+          },
+        });
+        const calls = [];
+        await replay(path, 'A', true, false, {
+          reopen: true,
+          afterDeadline: true,
+          replay: true,
+          reminder: true,
+          onCall: (method, body) => calls.push({ method, body }),
+        });
+        const reminders = calls.filter(
+          ({ method, body }) => method === 'sendMessage' && /Reminder:|Напоминание/.test(body.text),
+        );
+        assert.deepEqual(
+          reminders.map(({ body }) => body.text.split('\n').at(-1)),
+          input === 'later' ? [] : ['Reply C'],
+          '4796866284 ' + name,
+        );
+        const pings = mentions(calls).filter(
+          ({ body }) => !/Reminder:|Напоминание/.test(body.text),
+        );
+        const publicReplies = calls.filter(
+          ({ method, body }) =>
+            method === 'sendMessage' &&
+            body.text.endsWith('Reply C') &&
+            !/Reminder:|Напоминание/.test(body.text),
+        );
+        assert.equal(publicReplies.length, sent ? 0 : 1, name);
+        if (sent && input === 'between') {
+          const receipt = old.settings.find(({ value }) =>
+            value?.options?.notificationId?.endsWith(':C:final'),
+          );
+          assert.equal(
+            pings[0]?.body.reply_parameters?.message_id,
+            receipt.value.messages[0].id,
+            name,
+          );
+        }
+        // The old delivery can already have acknowledged the mention if the
+        // owner's earlier input preceded even the original progress.
+        assert.equal(
+          pings.length,
+          input === 'later' || (sent && input === 'earlier') ? 0 : 1,
+          name,
+        );
+      }
     for (const closes of [true, false]) {
       const name = 'pre-finalized-' + closes;
       if (!matches('4794474255', name)) continue;
@@ -3510,7 +3760,10 @@ try {
       }
     }
   }
-  if (!selected || /^479(3997277|4473091|5059445|5447059|5770037|6286205|6571240)/.test(selected)) {
+  if (
+    !selected ||
+    /^479(3997277|4473091|5059445|5447059|5770037|6286205|6571240|6858334)/.test(selected)
+  ) {
     const { TelegramDelivery: Writer } = await import(
       pinned('src/integrations/telegram-delivery.ts', recoveryWriters[0])
     );
@@ -3524,7 +3777,16 @@ try {
       replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
     );
     for (const route of [{ chatId: 7 }, { chatId: -10042, threadId: 17 }]) {
-      for (const [waited, boundary, unconfirmed, edited, preconfirmed, editBefore, splitEdit] of [
+      for (const [
+        waited,
+        boundary,
+        unconfirmed,
+        edited,
+        preconfirmed,
+        editBefore,
+        splitEdit,
+        peerState,
+      ] of [
         [false, false],
         [false, true],
         [true, false],
@@ -3539,6 +3801,8 @@ try {
         [false, true, false, true, true, true],
         [false, true, false, true, true, false, true],
         [false, true, false, true, true, true, true],
+        [false, true, false, true, true, true, true, 'sent'],
+        [false, true, false, true, true, false, true, '503'],
       ]) {
         const name =
           'tail-' +
@@ -3550,22 +3814,25 @@ try {
           (edited ? '-edited' : '') +
           (preconfirmed ? '-previously-sent' : '') +
           (editBefore ? '-waited-edit' : '') +
-          (splitEdit ? '-split-edit' : '');
+          (splitEdit ? '-split-edit' : '') +
+          (peerState ? '-' + peerState : '');
         if (
           !matches(
-            splitEdit
-              ? '4796571240'
-              : preconfirmed
-                ? '4796286205'
-                : edited
-                  ? unconfirmed
-                    ? '4795447059'
-                    : '4795770037'
-                  : unconfirmed
-                    ? '4795059445'
-                    : boundary
-                      ? '4794473091'
-                      : '4793997277',
+            peerState
+              ? '4796858334'
+              : splitEdit
+                ? '4796571240'
+                : preconfirmed
+                  ? '4796286205'
+                  : edited
+                    ? unconfirmed
+                      ? '4795447059'
+                      : '4795770037'
+                    : unconfirmed
+                      ? '4795059445'
+                      : boundary
+                        ? '4794473091'
+                        : '4793997277',
             name,
           )
         )
@@ -3581,6 +3848,8 @@ try {
           finishFirst = resolve;
         });
         let flood = true;
+        let unrelatedFailed = false;
+        const peer = route.threadId ? { chatId: 7 } : { chatId: -10042 };
         const writer = new Writer(
           old,
           {
@@ -3589,6 +3858,16 @@ try {
                 assert.equal(body.message_id, 101);
                 if (splitEdit && editBefore) await firstReceipt;
                 return true;
+              }
+              if (body.text === 'wake peer') return { message_id: 60 };
+              if (body.text === 'unrelated menu') {
+                if (!unrelatedFailed) {
+                  unrelatedFailed = true;
+                  throw Object.assign(new Error('HTTP 503'), { telegramStatus: 503 });
+                }
+                await new Promise((_, reject) =>
+                  signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+                );
               }
               if (body.text === '/help') {
                 if (flood) {
@@ -3624,6 +3903,15 @@ try {
         try {
           if (preconfirmed)
             await writer.send(route, card('A'.repeat(splitEdit ? 3799 : 3800)), { key: 'reply' });
+          if (peerState === '503') {
+            clock = deadline - 1000;
+            await writer.send({ chatId: -10042, threadId: 18 }, card('unrelated menu'), {
+              key: 'unrelated',
+              requestedMenu: true,
+            });
+            await new Promise(setImmediate);
+            clock = at;
+          }
           if (splitEdit && editBefore) {
             inFlight = change();
             await new Promise(setImmediate);
@@ -3632,7 +3920,7 @@ try {
             inFlight = startReply();
             await new Promise(setImmediate);
           }
-          await writer.send(route.threadId ? { chatId: 7 } : { chatId: -10042 }, card('/help'), {
+          await writer.send(peer, card('/help'), {
             key: 'other-rate-limit',
             requestedMenu: true,
           });
@@ -3641,7 +3929,18 @@ try {
           finishFirst();
           await new Promise(setImmediate);
           clock = deadline + Number(!boundary);
-          if (splitEdit && editBefore) {
+          if (peerState) {
+            if (editBefore) await inFlight;
+            await writer.send(peer, card('wake peer'), { key: 'wake-peer', requestedMenu: true });
+            await new Promise(setImmediate);
+            const peerReceipt = old.db
+              .prepare(
+                "SELECT value FROM settings WHERE json_extract(value,'$.options.key')='other-rate-limit'",
+              )
+              .get();
+            assert.equal(JSON.parse(peerReceipt.value).status, 'sent', name);
+            if (!editBefore) inFlight = change();
+          } else if (splitEdit && editBefore) {
             await inFlight;
           } else if (preconfirmed) {
             if (editBefore) {
@@ -3690,6 +3989,27 @@ try {
           await inFlight;
           old.close();
         }
+        if (peerState) {
+          const { TelegramDelivery: ReaderDelivery } = await import(
+            replayRevision
+              ? pinned('src/integrations/telegram-delivery.ts', replayRevision)
+              : '../../src/integrations/telegram-delivery.ts'
+          );
+          const reopened = new ReaderStore(upgraded);
+          try {
+            const delivery = new ReaderDelivery(
+              reopened,
+              {
+                call: async () => assert.fail('Queue must restore before sending'),
+              },
+              'tail_fixture:local',
+              () => clock,
+            );
+            await delivery.stop();
+          } finally {
+            reopened.close();
+          }
+        }
         const restored = new ReaderStore(upgraded);
         let releaseTail;
         const holdTail = new Promise((resolve) => {
@@ -3711,7 +4031,8 @@ try {
         const api = new ReaderApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, init) => {
           assert.ok(String(url).endsWith('/sendMessage'));
           const body = JSON.parse(String(init.body));
-          if (body.text === '/help') return Response.json({ ok: true, result: { message_id: 50 } });
+          if (['/help', 'wake peer', 'unrelated menu'].includes(body.text))
+            return Response.json({ ok: true, result: { message_id: 50 } });
           const menu = /^(Task queue|Очередь задач)\n/.test(body.text);
           if (!menu) {
             replyLength += body.text.length;

@@ -165,16 +165,9 @@ export class TelegramDelivery {
       .all()
       .map((row) => ({ key: String(row.key), value: JSON.parse(String(row.value)) as Delivery }))
       .filter(({ value }) => value?.bot === bot && ['queued', 'sending'].includes(value.status));
-    const awaitingFloodRetry = pending.some(
-      ({ value }) =>
-        !isIndependent(value) && value.attempts > 0 && value.nextAttemptAt === this.rateLimitUntil,
-    );
     const recoveringRoutes = new Set(
       pending
-        .filter(
-          ({ value }) =>
-            value.floodRecovery ?? this.legacyFloodPredecessor(value, awaitingFloodRetry),
-        )
+        .filter(({ value }) => value.floodRecovery ?? this.legacyFloodPredecessor(value))
         .map(({ value }) => digest(value.destination)),
     );
     for (const { key: sourceKey, value } of pending) {
@@ -188,7 +181,7 @@ export class TelegramDelivery {
       this.save(key, value);
     }
   }
-  private legacyFloodPredecessor(value: Delivery, awaitingFloodRetry: boolean) {
+  private legacyFloodPredecessor(value: Delivery) {
     if (isIndependent(value) || !this.rateLimitUntil || value.createdAt > this.rateLimitUntil)
       return false;
     // A confirmed message can be undergoing a new edit after the pause. Its
@@ -198,7 +191,9 @@ export class TelegramDelivery {
       (value.createdAt < this.rateLimitUntil &&
         (!confirmed ||
           (value.revision > 1 && value.nextAttemptAt < this.rateLimitUntil) ||
-          ((value.revision === 1 || awaitingFloodRetry) &&
+          // An edit parked between parts is still queued after a different
+          // chat confirms its retry. A fresh edit is in flight instead.
+          ((value.revision === 1 || value.status === 'queued') &&
             value.nextAttemptAt === this.rateLimitUntil &&
             confirmed < splitTelegramText(value.content).length))) ||
       (value.attempts > 0 &&
@@ -287,9 +282,7 @@ export class TelegramDelivery {
           if (
             message.needsReply &&
             message.questionStartedEvent === undefined &&
-            options.notificationId?.endsWith(':final') &&
-            value.status === 'sent' &&
-            value.messages.some(Boolean)
+            options.notificationId?.endsWith(':final')
           )
             this.adoptLegacyQuestionStart(value, message);
           this.separateTurnReceipts(
@@ -477,10 +470,8 @@ export class TelegramDelivery {
         : reservation?.status === 'queued' || reservation?.status === 'pending'
           ? String(reservation.at)
           : new Date(value.createdAt).toISOString();
-    const matching = recorded
-      ? candidates.slice(Number(progress)).filter(({ at }) => at === recorded)
-      : [];
-    const bounded = matching.filter(({ id }) =>
+    const eligible = candidates.slice(Number(progress));
+    const bounded = eligible.filter(({ id }) =>
       anchors.every((anchor) => {
         if (anchor.messageId === message.id) return true;
         const before = reservation
@@ -489,20 +480,29 @@ export class TelegramDelivery {
         return before ? anchor.event < Number(id) : Number(id) < anchor.event;
       }),
     );
+    const matching = recorded ? eligible.filter(({ at }) => at === recorded) : [];
+    const matchingBounds = recorded ? bounded.filter(({ at }) => at === recorded) : [];
+    // Preserve bounds from the original reservation even when its timestamp
+    // now belongs to a successful send or to a different clock period.
+    const possible =
+      bounded.length && bounded.length < eligible.length ? bounded : candidates.slice(earliest);
     const event =
-      bounded.length === 1 || (bounded.length && bounded.length < matching.length)
-        ? bounded[0]
-        : recorded
-          ? candidates
-              .slice(earliest)
-              .reduce<(typeof candidates)[number] | undefined>(
-                (best, row) =>
-                  String(row.at) <= recorded && (!best || String(row.at) > String(best.at))
-                    ? row
-                    : best,
-                undefined,
-              )
-          : candidates[earliest];
+      matchingBounds.length === 1 ||
+      (matchingBounds.length && matchingBounds.length < matching.length)
+        ? matchingBounds[0]
+        : eligible.length === 1
+          ? eligible[0]
+          : possible.length === 1
+            ? possible[0]
+            : recorded
+              ? (possible.reduce<(typeof candidates)[number] | undefined>(
+                  (best, row) =>
+                    String(row.at) <= recorded && (!best || String(row.at) > String(best.at))
+                      ? row
+                      : best,
+                  undefined,
+                ) ?? possible[0])
+              : possible[0];
     if (event?.id == null) return;
     message.questionStartedEvent = Number(event.id);
     this.store.db
@@ -602,10 +602,10 @@ export class TelegramDelivery {
         }),
     );
     const groups = this.store.groups().filter((group) => group.orchestrated);
-    const receiptTimes = this.store.db
-      .prepare('SELECT DISTINCT at FROM bot_receipts ORDER BY at')
+    const receipts = this.store.db
+      .prepare('SELECT id,at FROM bot_receipts ORDER BY id')
       .all()
-      .map(({ at }) => String(at));
+      .map(({ id, at }) => ({ id: Number(id), at: String(at) }));
     const commandPositions = new Map(
       pending.flatMap(({ key, value }) => {
         const scope =
@@ -622,12 +622,12 @@ export class TelegramDelivery {
         const observed = this.legacyObservation(value, scope ?? groups[0]?.id ?? '', subjectOf);
         if (!observed) return [];
         const at = new Date(value.createdAt).toISOString();
-        const receivedAt = receiptTimes.findLast((receipt) => receipt <= at);
+        const received = receipts.findLast((receipt) => receipt.at <= at);
         const matches = commandEvents.filter((event) => {
           if (event.subject !== observed.subject || event.at > at) return false;
           // The released poller records an update before handling a setting
           // change. A later update can instead be a view of that setting.
-          if (event.at !== at && event.at !== receivedAt) return false;
+          if (event.at !== at && (!received || event.at < received.at)) return false;
           if (observed.field === 'locale')
             return event.type === 'preferences.changed' && event.data.locale === observed.value;
           if (observed.field === 'autoMerge')
@@ -648,6 +648,20 @@ export class TelegramDelivery {
         return possible.length === 1 ? [[key, possible[0]] as const] : [];
       }),
     );
+    // The released sender wakes every queued row on this route when
+    // enqueuing a new delivery. Use the wake only when it identifies a
+    // single enqueue. A rewritten turn keeps its old rowid and createdAt.
+    const enqueue = pending.map(({ key, value }) => ({
+      key,
+      route: JSON.stringify([value.ownerId, value.destination.chatId, value.destination.threadId]),
+      at: Date.parse(String(firstDeliveries.get(key)?.queuedAt ?? '')) || value.createdAt,
+    }));
+    const byKey = new Map(enqueue.map((entry) => [entry.key, entry]));
+    const atRoute = new Map<string, number>();
+    for (const { route, at } of enqueue) {
+      const wake = JSON.stringify([route, at]);
+      atRoute.set(wake, (atRoute.get(wake) ?? 0) + 1);
+    }
     const positions = pending.map(({ value, rowPosition }) => ({
       position: value.queuePosition ?? rowPosition,
       tie: value.queuePositionTie ?? rowPosition,
@@ -674,6 +688,28 @@ export class TelegramDelivery {
             !sameDestination(other.value.destination, delivery.value.destination)
           )
             continue;
+          const enqueueReply = byKey.get(delivery.key)!;
+          const enqueueOther = byKey.get(other.key)!;
+          const wake = delivery.value.nextAttemptAt;
+          if (
+            delivery.value.status === 'queued' &&
+            other.value.status === 'queued' &&
+            !delivery.value.attempts &&
+            !other.value.attempts &&
+            !isIndependent(other.value) &&
+            wake === other.value.nextAttemptAt &&
+            enqueueReply.at !== enqueueOther.at &&
+            atRoute.get(JSON.stringify([enqueueReply.route, wake])) === 1
+          ) {
+            if (wake === enqueueReply.at) {
+              lower = index + 1;
+              continue;
+            }
+            if (wake === enqueueOther.at) {
+              upper = Math.min(upper, index);
+              continue;
+            }
+          }
           const command = commandPositions.get(other.key);
           // A visible setting alone can come from either a view or a change.
           // Leave same-time snapshots to the evidence used by legacyReplacementOrder.
