@@ -10,8 +10,27 @@ import type {
   Location,
 } from '../core/types.js';
 import { AppError } from '../core/types.js';
-import { type ReviewProvider, tag } from './provider.js';
+import { type ReviewReadOptions, type ReviewProvider, tag } from './provider.js';
 import { ProviderHttp, type Fetch } from './http.js';
+
+export function githubReviewIdFromUrl(ref: PRRef, value: string | undefined) {
+  if (ref.provider !== 'github' || !value) return;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return;
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.host.toLowerCase() !== ref.host.toLowerCase() ||
+    url.pathname.toLowerCase() !== `/${ref.repo.toLowerCase()}/pull/${ref.number}`
+  )
+    return;
+  return /^#pullrequestreview-([1-9][0-9]*)$/.exec(url.hash)?.[1];
+}
 
 type GHReview = {
   id: number;
@@ -31,6 +50,8 @@ type GHComment = {
   path?: string;
   line?: number;
   original_line?: number;
+  start_line?: number | null;
+  original_start_line?: number | null;
   side?: 'LEFT' | 'RIGHT';
   user?: { login: string };
 };
@@ -46,6 +67,7 @@ const comment = (c: GHComment): ReviewComment => ({
         location: {
           path: c.path,
           line: c.line ?? c.original_line!,
+          startLine: (c.line ? c.start_line : c.original_start_line) ?? undefined,
           side: c.side ?? 'RIGHT',
         },
       }
@@ -312,12 +334,13 @@ export class GitHubProvider implements ReviewProvider {
       throw new AppError('draft_create_unconfirmed', 'GitHub did not confirm the requested draft.');
     return this.handle(review, marker, revision);
   }
-  async getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot> {
+  async getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    options?: ReviewReadOptions,
+  ): Promise<ReviewSnapshot> {
     try {
-      const [value, comments] = await Promise.all([
-        this.http.request<GHReview>('GET', `${path(ref)}/reviews/${review.id}`),
-        this.http.pages<GHComment>(`${path(ref)}/reviews/${review.id}/comments`),
-      ]);
+      const [value, comments] = await this.reviewDetails(ref, review, options);
       return {
         status:
           value.state === 'PENDING'
@@ -343,12 +366,42 @@ export class GitHubProvider implements ReviewProvider {
       throw error;
     }
   }
-  async discardSupersededDraft(ref: PRRef, review: ReviewHandle, snapshot: ReviewSnapshot) {
+  private reviewDetails(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
     const url = `${path(ref)}/reviews/${review.id}`;
-    const [value, user, comments] = await Promise.all([
-      this.http.request<GHReview>('GET', url),
+    const metadata = this.http.request<GHReview>('GET', url);
+    const observe = options?.onPublishedFindings;
+    return Promise.all([
+      metadata,
+      this.http.pages<GHComment>(
+        url + '/comments',
+        observe &&
+          (async (items) => {
+            if (!options?.publicationConfirmed) {
+              const value = await metadata;
+              if (
+                String(value.id) !== review.id ||
+                value.state === 'PENDING' ||
+                value.state === 'DISMISSED' ||
+                value.commit_id !== review.revision.head ||
+                (review.authorId && String(value.user.id) !== review.authorId)
+              )
+                return;
+            }
+            observe(items.map(comment));
+          }),
+      ),
+    ]);
+  }
+  async discardSupersededDraft(
+    ref: PRRef,
+    review: ReviewHandle,
+    snapshot: ReviewSnapshot,
+    options?: ReviewReadOptions,
+  ) {
+    const url = `${path(ref)}/reviews/${review.id}`;
+    const [[value, comments], user] = await Promise.all([
+      this.reviewDetails(ref, review, options),
       this.http.request<{ id: number }>('GET', '/user'),
-      this.http.pages<GHComment>(url + '/comments'),
     ]);
     if (
       value.state !== 'PENDING' ||
@@ -386,9 +439,10 @@ export class GitHubProvider implements ReviewProvider {
     review: ReviewHandle,
     id: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ) {
     if (current?.id === id && current.nodeId) return current;
-    const draft = await this.getReview(ref, review);
+    const draft = await this.getReview(ref, review, options);
     const item = draft.status === 'draft' && draft.comments.find((c) => c.id === id);
     if (!item || !item.nodeId)
       throw new AppError(
@@ -442,8 +496,9 @@ export class GitHubProvider implements ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ) {
-    const item = await this.draftComment(ref, review, id, current);
+    const item = await this.draftComment(ref, review, id, current, options);
     const result = await this.mutation<{
       updatePullRequestReviewComment: {
         pullRequestReviewComment: { id: string; body: string; url: string };
@@ -461,8 +516,14 @@ export class GitHubProvider implements ReviewProvider {
       );
     return { ...item, body: updated.body, url: updated.url };
   }
-  async deleteComment(ref: PRRef, review: ReviewHandle, id: string, current?: ReviewComment) {
-    const item = await this.draftComment(ref, review, id, current);
+  async deleteComment(
+    ref: PRRef,
+    review: ReviewHandle,
+    id: string,
+    current?: ReviewComment,
+    options?: ReviewReadOptions,
+  ) {
+    const item = await this.draftComment(ref, review, id, current, options);
     const result = await this.mutation<{
       deletePullRequestReviewComment: { clientMutationId: string };
     }>(

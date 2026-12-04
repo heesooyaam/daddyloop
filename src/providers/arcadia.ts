@@ -9,7 +9,7 @@ import type {
 } from '../core/types.js';
 import { AppError } from '../core/types.js';
 import { ArcBridge } from '../integrations/arcadia.js';
-import { type ReviewProvider, tag, assertDraft } from './provider.js';
+import { type ReviewProvider, type ReviewReadOptions, tag, assertDraft } from './provider.js';
 type Note = {
   id: number;
   content: string;
@@ -22,7 +22,14 @@ export class ArcadiaProvider implements ReviewProvider {
   constructor(private bridge = new ArcBridge()) {}
   async getPR(ref: PRRef): Promise<PullRequest> {
     const { pr, base } = await this.bridge.metadata(ref.number),
-      diffId = await this.bridge.activeDiff(ref.number);
+      diff = await this.bridge.activeDiffDetails(ref.number);
+    if (diff.head !== pr.from_id)
+      throw new AppError(
+        'diff_unavailable',
+        'Arcanum has not confirmed a diff for the current PR commit',
+        503,
+      );
+    const diffId = diff.id;
     const checks: {
       name: string;
       status: string;
@@ -73,6 +80,7 @@ export class ArcadiaProvider implements ReviewProvider {
       base,
       start: base,
       revisionId: diffId,
+      diffHead: diff.head,
       title: pr.summary,
       body: pr.description ?? '',
       branch: pr.from_branch,
@@ -96,10 +104,18 @@ export class ArcadiaProvider implements ReviewProvider {
             : 'pending',
     };
   }
-  private notes(ref: PRRef, diffId: string) {
+  private notes(
+    ref: PRRef,
+    diffId: string,
+    observe = (notes: Note[], _kind: 'pr' | 'diff') => notes,
+  ) {
     return Promise.all([
-      this.bridge.api<Note[]>(['pr', 'comments', String(ref.number)]),
-      this.bridge.api<Note[]>(['diff', 'comments', '--pr', String(ref.number), diffId]),
+      this.bridge
+        .api<Note[]>(['pr', 'comments', String(ref.number)])
+        .then((notes) => observe(notes, 'pr')),
+      this.bridge
+        .api<Note[]>(['diff', 'comments', '--pr', String(ref.number), diffId])
+        .then((notes) => observe(notes, 'diff')),
     ]);
   }
   private map(ref: PRRef, note: Note, kind: 'pr' | 'diff'): ReviewComment {
@@ -113,7 +129,8 @@ export class ArcadiaProvider implements ReviewProvider {
         ? {
             location: {
               path: anchor.file_path ?? anchor.path!,
-              line: anchor.line,
+              line: anchor.line + Math.max(0, (anchor.size ?? 1) - 1),
+              startLine: (anchor.size ?? 1) > 1 ? anchor.line : undefined,
               side: anchor.side === 'old' ? ('LEFT' as const) : ('RIGHT' as const),
             },
           }
@@ -121,8 +138,14 @@ export class ArcadiaProvider implements ReviewProvider {
     };
   }
   async findReview(ref: PRRef, marker: string) {
-    const { user } = await this.bridge.metadata(ref.number),
-      diffId = await this.bridge.activeDiff(ref.number);
+    const { pr, user } = await this.bridge.metadata(ref.number);
+    const { id: diffId, head } = await this.bridge.activeDiffDetails(ref.number);
+    if (head !== pr.from_id)
+      throw new AppError(
+        'diff_unavailable',
+        'Arcanum has not confirmed a diff for the current PR commit',
+        503,
+      );
     const [notes] = await this.notes(ref, diffId),
       summary = notes.find(
         (n) => n.author?.name === user && n.content.includes(tag(marker)) && !n.deleted_at,
@@ -133,13 +156,19 @@ export class ArcadiaProvider implements ReviewProvider {
           marker,
           nodeId: diffId,
           authorId: user,
-          revision: { head: '', base: '', start: '', revisionId: diffId },
+          revision: { head: pr.from_id, base: '', start: '', revisionId: diffId },
         }
       : undefined;
   }
   async createReview(ref: PRRef, revision: Revision, marker: string): Promise<ReviewHandle> {
-    const { user } = await this.bridge.metadata(ref.number),
-      diffId = revision.revisionId ?? (await this.bridge.activeDiff(ref.number));
+    const { pr, user } = await this.bridge.metadata(ref.number);
+    const { id: diffId, head } = await this.bridge.activeDiffDetails(ref.number);
+    if (head !== pr.from_id || head !== revision.head || diffId !== revision.revisionId)
+      throw new AppError(
+        'diff_unavailable',
+        'Arcanum has not confirmed the pinned diff for this review',
+        503,
+      );
     const [notes, inline] = await this.notes(ref, diffId);
     if ([...notes, ...inline].some((n) => n.author?.name === user && n.is_draft && !n.deleted_at))
       throw new AppError(
@@ -167,23 +196,67 @@ export class ArcadiaProvider implements ReviewProvider {
       revision,
     };
   }
-  async getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot> {
-    const [general, inline] = await this.notes(ref, review.nodeId!);
+  async getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    options?: ReviewReadOptions,
+  ): Promise<ReviewSnapshot> {
     const owned = (note: Note) => !note.deleted_at && note.author?.name === review.authorId;
+    const marked = (note: Note) => note.content.includes(`<!-- ${review.marker}:comment:`);
+    const recorded = new Set(options?.knownCommentIds);
+    const observe = (items: Note[], kind: 'pr' | 'diff') => {
+      options?.onPublishedFindings?.(
+        items
+          .filter(
+            (note) =>
+              owned(note) && !note.is_draft && (marked(note) || recorded.has(`${kind}:${note.id}`)),
+          )
+          .map((note) => this.map(ref, note, kind)),
+        'same-kind',
+      );
+      return items;
+    };
+    const [general, inline] = await this.notes(ref, review.nodeId!, observe);
     const summary = general.find((n) => owned(n) && n.content.includes(tag(review.marker)));
-    const isFinding = (n: Note) => owned(n) && n.content.includes(`<!-- ${review.marker}:comment:`);
-    const notes = [...general.filter(isFinding), ...inline.filter(isFinding)];
-    const unknown = [...general, ...inline].some(
-      (n) => owned(n) && n.is_draft && !n.content.includes(`<!-- ${review.marker}`),
-    );
+    const publishedEvidence = options?.publishedEvidence && summary && !summary.is_draft;
+    const known = summary && !summary.is_draft ? new Set(options?.knownCommentIds) : undefined;
+    const findings = (items: Note[], kind: 'pr' | 'diff') =>
+      items.filter(
+        (n) =>
+          owned(n) &&
+          (n.content.includes(`<!-- ${review.marker}:comment:`) || known?.has(`${kind}:${n.id}`)),
+      );
+    const generalFindings = findings(general, 'pr');
+    const diffFindings = findings(inline, 'diff');
+    const published = [
+      ...generalFindings.filter((note) => !note.is_draft).map((note) => this.map(ref, note, 'pr')),
+      ...diffFindings.filter((note) => !note.is_draft).map((note) => this.map(ref, note, 'diff')),
+    ];
+    options?.onPublishedFindings?.(published);
+    const notes = [...generalFindings, ...diffFindings];
+    const unknown =
+      !publishedEvidence &&
+      [...general, ...inline].some(
+        (n) => owned(n) && n.is_draft && !n.content.includes(`<!-- ${review.marker}`),
+      );
+    const unresolvedIdentity = (items: Note[], kind: 'pr' | 'diff') =>
+      items.some((n) => !n.deleted_at && known?.has(`${kind}:${n.id}`) && !owned(n));
     const partial =
-      unknown || (!!summary && notes.some((n) => !!n.is_draft !== !!summary.is_draft));
+      unresolvedIdentity(general, 'pr') ||
+      unresolvedIdentity(inline, 'diff') ||
+      unknown ||
+      (summary
+        ? notes.some((n) => !!n.is_draft !== !!summary.is_draft)
+        : notes.some((n) => !n.is_draft));
     return {
       status: partial ? 'partial' : !summary ? 'missing' : summary.is_draft ? 'draft' : 'published',
+      ...(partial && {
+        publishedCommentIds: published.map(({ id }) => id),
+      }),
       body: summary?.content ?? '',
       comments: [
-        ...general.filter(isFinding).map((n) => this.map(ref, n, 'pr')),
-        ...inline.filter(isFinding).map((n) => this.map(ref, n, 'diff')),
+        ...generalFindings.map((n) => this.map(ref, n, 'pr')),
+        ...diffFindings.map((n) => this.map(ref, n, 'diff')),
       ],
       url: ref.url,
       revision: review.revision,
@@ -195,6 +268,7 @@ export class ArcadiaProvider implements ReviewProvider {
     body: string,
     marker: string,
     location?: Location,
+    options?: ReviewReadOptions,
   ) {
     const content = `${body}\n\n${tag(marker)}`;
     const args = location
@@ -219,7 +293,7 @@ export class ArcadiaProvider implements ReviewProvider {
       : ['pr', 'create-comment', String(ref.number), '--content', content, '--is-draft'];
     const note = await this.bridge.api<Note>(args, true);
     if (!Number.isSafeInteger(note.id)) throw new Error('Arcanum did not confirm the comment ID');
-    const snapshot = await this.getReview(ref, review);
+    const snapshot = await this.getReview(ref, review, options);
     const actual = snapshot.comments.find((c) => c.body.includes(tag(marker)));
     if (!actual) throw new Error('The newly created Arcanum draft could not be read back');
     return { ...actual, location, marker };
@@ -229,14 +303,21 @@ export class ArcadiaProvider implements ReviewProvider {
     if (!match) throw new Error('Invalid Arcanum comment identity');
     return { kind: match[1], id: match[2] };
   }
-  async updateComment(ref: PRRef, review: ReviewHandle, id: string, body: string) {
+  async updateComment(
+    ref: PRRef,
+    review: ReviewHandle,
+    id: string,
+    body: string,
+    _current?: ReviewComment,
+    options?: ReviewReadOptions,
+  ) {
     const item = this.id(id),
       args =
         item.kind === 'pr'
           ? ['pr', 'update-comment', String(ref.number), item.id, '--content', body]
           : ['diff', 'update-comment', item.id, '--diff-id', review.nodeId!, '--content', body];
     await this.bridge.api(args, true);
-    const snapshot = await this.getReview(ref, review);
+    const snapshot = await this.getReview(ref, review, options);
     const actual = snapshot.comments.find((c) => c.id === id);
     if (!actual) throw new Error('Updated Arcanum comment could not be read back');
     return actual;
@@ -263,8 +344,8 @@ export class ArcadiaProvider implements ReviewProvider {
       true,
     );
   }
-  async publish(ref: PRRef, review: ReviewHandle) {
-    const snapshot = await this.getReview(ref, review);
+  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
+    const snapshot = await this.getReview(ref, review, options);
     assertDraft(snapshot);
     const general = [review.id],
       inline: string[] = [];

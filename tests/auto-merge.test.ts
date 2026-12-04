@@ -1,3 +1,10 @@
+import Fastify from 'fastify';
+import { registerDaddy } from '../src/server/daddy.js';
+import { TelegramWorkspace } from '../src/integrations/telegram-workspace.js';
+import { Store } from '../src/core/store.js';
+import { Engine } from '../src/core/engine.js';
+import { Worker } from '../src/runtime/worker.js';
+import { healthy } from './planning-fixture.js';
 import { buildContext } from '../src/runtime/context.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -1412,6 +1419,7 @@ describe('opt-in GitHub merging', () => {
         expect(f.store.getTask(f.task.id)).toMatchObject({ state: 'fixing', revision: pinned });
         expect(f.store.activeJobs(f.task.id)).toHaveLength(1);
         expect(checkpoint).not.toHaveBeenCalled();
+        vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
         vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
         const saved = 'f'.repeat(40);
         vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue(saved);
@@ -1432,39 +1440,101 @@ describe('opt-in GitHub merging', () => {
       }
     },
   );
-  it('hands an incomplete published fix to conflict repair, keeping the local checkpoint and the worker’s slot', async () => {
-    const f = await setup();
+  it('uses the exact Git checkpoint for conflict repair even when the author copy advances', async () => {
+    const fixture = daddyFixture();
     try {
+      const repo = join(fixture.dir, 'source');
+      mkdirSync(repo);
+      await git(['init'], repo);
+      const commit = (cwd: string, subject: string) =>
+        git(['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-am', subject], cwd);
+      writeFileSync(join(repo, 'file'), 'H1\n');
+      await git(['add', '.'], repo);
+      await commit(repo, 'H1');
+      const head = await git(['rev-parse', 'HEAD'], repo);
+      const remote = join(fixture.dir, 'remote.git');
+      await git(['clone', '--bare', repo, remote], fixture.dir);
+      await git(['push', remote, 'HEAD:refs/heads/feature'], repo);
+      writeFileSync(join(repo, 'file'), 'target\n');
+      await commit(repo, 'Target branch advanced');
+      const target = await git(['rev-parse', 'HEAD'], repo);
+      const cloneUrl = 'ssh://git@github.com/test/repo.git';
+      const f = await setup(
+        fixture,
+        { head, base: head, start: head, branch: 'feature', cloneUrl },
+        repo,
+      );
       await f.daddy.settings(f.group.id, { autoMerge: true });
       const task = f.store.getTask(f.task.id);
       task.state = 'fixing';
-      task.authorWorktree = f.dir;
+      const author = await f.checkouts.prepare(task, 'author');
       f.store.saveTask(task);
       saveWorkerSlots(f.store, f.store.getGroup(f.group.id), [{ number: 1, taskId: task.id }]);
-      f.setRemote({ mergeable: false, mergeConflict: true });
-      const job = f.store.enqueue(task, 'author', 'fix', 'Fix the published findings');
-      f.store.claim();
-      const save = vi.fn(async () => 'c'.repeat(40));
+      f.setRemote({ base: target, start: target, mergeable: false, mergeConflict: true });
+      f.store.enqueue(task, 'author', 'fix', 'Fix the published findings');
+      const job = f.store.claim()!;
+      writeFileSync(join(author, 'file'), 'H2\n');
+      let h2 = '',
+        h3 = '';
       await f.engine.completeJob(
         job,
-        {
-          status: 'incomplete',
-          summary: 'Integration blocked on conflict',
-          checkedHead: task.revision!.head,
+        { status: 'incomplete', summary: 'Integration blocked on conflict', checkedHead: head },
+        async (current, save) => {
+          expect(save?.runId).toBe(job.id);
+          h2 = await f.checkouts.commitFix(current, 'H2', undefined, save);
+          writeFileSync(join(author, 'file'), 'H3\n');
+          await commit(author, 'H3');
+          h3 = await git(['rev-parse', 'HEAD'], author);
+          writeFileSync(join(author, 'staged.txt'), 'keep in index');
+          await git(['add', 'staged.txt'], author);
+          writeFileSync(join(author, 'untracked.txt'), 'keep untracked');
+          await git(['config', 'protocol.allow', 'never'], author);
+          await git(['config', 'protocol.file.allow', 'always'], author);
+          await git(['config', 'url.' + remote + '.insteadOf', cloneUrl], author);
+          return h2;
         },
-        save,
       );
-      f.store.saveJob({ ...job, status: 'completed' });
-      expect(save).toHaveBeenCalledOnce();
+      expect(h2).not.toBe(h3);
       expect(f.store.getTask(task.id)).toMatchObject({
         state: 'fixing',
         fixingMergeConflict: true,
-        conflictCheckpoint: 'c'.repeat(40),
+        conflictCheckpoint: h2,
       });
-      expect(f.store.activeJobs(task.id)).toHaveLength(1);
+      expect(await git(['rev-parse', 'HEAD'], author)).toBe(h3);
+      expect(readFileSync(join(author, 'file'), 'utf8')).toBe('H3\n');
+      const preserved = author + '-before-conflict-' + h2;
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        expect(input.job.role).toBe('author');
+        expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(h2);
+        expect(await git(['rev-parse', 'MERGE_HEAD'], input.cwd)).toBe(target);
+        expect(await git(['rev-parse', 'HEAD'], preserved)).toBe(h3);
+        expect(await git(['show', ':staged.txt'], preserved)).toBe('keep in index');
+        expect(readFileSync(join(preserved, 'untracked.txt'), 'utf8')).toBe('keep untracked');
+        writeFileSync(join(input.cwd, 'file'), 'combined\n');
+        return { status: 'completed', summary: 'Both branches preserved', checkedHead: head };
+      });
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('awaiting_push'));
+      const saved = f.store.getTask(task.id).pendingAuthorHead!;
+      await f.engine.submitSavedFix(task.id, async (current, sha) => {
+        await f.checkouts.pushSavedFix(current, sha);
+        expect(await git(['rev-parse', 'refs/heads/feature'], remote)).toBe(saved);
+        expect(await git(['show', '-s', '--format=%P', saved], remote)).toBe(h2 + ' ' + target);
+        f.setRemote({ head: saved, mergeable: true, mergeConflict: false });
+      });
+      await f.engine.review(task.id);
+      expect(f.store.getTask(task.id).review?.revision.head).toBe(saved);
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        expect(input.job.role).toBe('reviewer');
+        expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(saved);
+        return { status: 'completed', summary: 'Checked the repaired merge', checkedHead: saved };
+      });
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('awaiting_publication'));
+      expect(await git(['rev-parse', 'HEAD'], preserved)).toBe(h3);
       expect(f.daddy.board(f.group.id).workers.slots[0].taskId).toBe(task.id);
     } finally {
-      await f.close();
+      await fixture.close();
     }
   });
 
@@ -1655,6 +1725,223 @@ describe('opt-in GitHub merging', () => {
   });
 });
 
+it.each(
+  ['manual', 'service'].flatMap((publication) =>
+    [false, true]
+      .flatMap((conflict) =>
+        (['before preparation', 'during preparation'] as const).flatMap((phase) =>
+          [false, true].map((omit) => ({
+            publication,
+            conflict,
+            omit,
+            phase,
+            legacy: undefined as string | undefined,
+            retarget: false,
+          })),
+        ),
+      )
+      .concat(
+        ['linked', 'ambiguous'].map((legacy) => ({
+          publication,
+          conflict: true,
+          omit: false,
+          phase: 'before preparation' as const,
+          legacy,
+          retarget: false,
+        })),
+      )
+      .concat([
+        {
+          publication,
+          conflict: true,
+          omit: false,
+          phase: 'during preparation' as const,
+          legacy: undefined,
+          retarget: true,
+        },
+      ]),
+  ),
+)(
+  'hands off current findings after $publication publication (conflict=$conflict, missing=$omit, $phase, legacy=$legacy, retarget=$retarget)',
+  async ({ publication, conflict, omit, phase, legacy, retarget }) => {
+    const f = await setup(daddyFixture(!!legacy));
+    let reopened: Store | undefined;
+    let restartedWorker: Worker | undefined;
+    try {
+      if (conflict) await f.daddy.settings(f.group.id, { autoMerge: true });
+      const id = f.task.id;
+      await f.engine.review(id, true);
+      const draft = f.store.getTask(id);
+      const review = { ...draft.review! };
+      if (legacy) {
+        const initial = await f.provider.getReview(prRef(draft), review);
+        review.id = '147';
+        draft.review = review;
+        f.store.saveTask(draft);
+        f.store.setSetting('demo-review:' + review.id, {
+          ...initial,
+          url: draft.ref.url + '#pullrequestreview-147',
+        });
+      }
+      const job = f.store.claim()!;
+      await f.engine.broker.call(job, 'set_summary', { body: 'Checked the change' });
+      const { id: finding } = (await f.engine.broker.call(job, 'add_comment', {
+        key: 'handoff',
+        body: 'Original finding',
+      })) as { id: string };
+      await f.engine.completeJob(job, {
+        status: 'completed',
+        summary: 'Reviewed',
+        checkedHead: f.task.revision!.head,
+      });
+      f.store.saveJob({ ...job, status: 'completed' });
+      f.setRemote({ mergeable: !conflict, mergeConflict: conflict });
+      const ref = prRef(f.task);
+      if (publication === 'manual') {
+        await f.provider.publish(ref, review);
+        await f.engine.reconcile(id);
+      } else await f.engine.publish(id);
+      const queued = f.store.getTask(id);
+      expect(queued.state).toBe('fixing');
+      expect(!!queued.fixingMergeConflict).toBe(conflict);
+      expect(queued.feedbackReview?.id).toBe(review.id);
+      const edited = 'Updated **Markdown** from the published review';
+      const update = async () => {
+        if (omit) await f.provider.deleteComment(ref, review, finding);
+        else await f.provider.updateComment(ref, review, finding, edited);
+      };
+      if (phase === 'before preparation') await update();
+      vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
+      vi.spyOn(f.checkouts, 'prepare').mockImplementation(async () => {
+        if (!conflict && phase === 'during preparation') await update();
+        return f.dir;
+      });
+      const prepareConflict = vi
+        .spyOn(f.checkouts, 'prepareConflict')
+        .mockImplementation(async () => {
+          if (retarget) f.setRemote({ targetBranch: 'release' });
+          if (phase === 'during preparation') await update();
+          return undefined;
+        });
+      if (legacy) {
+        const old = f.store.getTask(id);
+        delete old.feedbackReview;
+        if (legacy === 'ambiguous') old.feedback!.url = old.ref.url + '#pullrequestreview-148';
+        f.store.saveTask(old);
+        reopened = new Store(join(f.dir, 'state.sqlite'));
+        const provider = new DemoProvider(reopened);
+        const engine = new Engine(reopened, () => provider);
+        engine.recoverInterruptedJobs();
+        restartedWorker = new Worker(engine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy);
+      }
+      const store = reopened ?? f.store;
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        expect(input.job.kind).toBe('fix');
+        if (!omit) {
+          expect(input.prompt).toContain(edited);
+          expect(input.task.feedback?.comments).toMatchObject([{ id: finding, body: edited }]);
+          expect(await input.onTool('read_review', {})).toMatchObject({
+            status: 'published',
+            comments: [{ id: finding, body: edited }],
+          });
+        }
+        return {
+          status: 'needs_input',
+          summary: 'Author received the findings',
+          checkedHead: input.task.revision!.head,
+        };
+      });
+      await (restartedWorker ?? f.worker).tick();
+      await vi.waitFor(() => expect(store.getTask(id).state).toBe('needs_input'));
+      if (retarget) {
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        expect(prepareConflict).toHaveBeenCalledOnce();
+        expect(store.getTask(id).reason).toContain('before the queued fix started');
+        expect(store.getTask(id).pr?.targetBranch).toBe(queued.pr?.targetBranch);
+      } else if (omit || legacy === 'ambiguous') {
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        expect(prepareConflict).toHaveBeenCalledTimes(
+          conflict && phase === 'during preparation' ? 1 : 0,
+        );
+        expect(store.getTask(id).feedback?.comments).toEqual(queued.feedback?.comments);
+      } else {
+        expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+        expect(store.getTask(id).reason).toBe('Author received the findings');
+        expect(prepareConflict).toHaveBeenCalledTimes(conflict ? 1 : 0);
+      }
+    } finally {
+      await restartedWorker?.stop();
+      reopened?.close();
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  'missing finding after restart',
+  'target changed',
+  'checks pending',
+  'unchanged',
+] as const)(
+  'uses the last published evidence and PR state for auto-merge (%s)',
+  async (scenario) => {
+    const f = await setup(daddyFixture(true));
+    let reopened: Store | undefined;
+    try {
+      f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+      const task = f.store.getTask(f.task.id);
+      const ref = prRef(task);
+      const previous = await f.provider.createReview(ref, task.revision!, 'earlier-publication');
+      await f.provider.createComment(ref, previous, 'Known finding', 'known');
+      await f.provider.publish(ref, previous);
+      const original = await f.provider.getReview(ref, previous);
+      f.store.event(task.id, 'review.published', {
+        reviewId: previous.id,
+        handle: previous,
+        snapshot: original,
+      });
+      const job = f.store.jobs(task.id).find((job) => job.kind === 'review')!;
+      delete job.publishedFindingReviews;
+      delete job.publishedFindingReview;
+      await f.engine.refreshFindingEvidence(task, job);
+      f.store.saveJob(job);
+
+      let changed = false;
+      const read = f.provider.getReview.bind(f.provider);
+      vi.spyOn(f.provider, 'getReview').mockImplementation(async (ref, handle) => {
+        const snapshot = await read(ref, handle);
+        if (handle.id !== previous.id || changed) return snapshot;
+        changed = true;
+        if (scenario === 'target changed') f.setRemote({ targetBranch: 'release' });
+        if (scenario === 'checks pending') f.setRemote({ checks: 'pending' });
+        if (scenario === 'missing finding after restart')
+          return {
+            ...snapshot,
+            comments: [...snapshot.comments, { id: 'new', body: 'New finding', url: snapshot.url }],
+          };
+        return snapshot;
+      });
+      await pollAutoMerge(new Engine(f.store, () => f.provider), () => false);
+      expect(changed).toBe(true);
+      expect(f.send).toHaveBeenCalledTimes(scenario === 'unchanged' ? 1 : 0);
+      if (scenario !== 'missing finding after restart') return;
+      reopened = new Store(join(f.dir, 'state.sqlite'));
+      const key = 'autoMerge.result:' + task.id;
+      reopened.setSetting(key, { ...reopened.setting<object>(key), checkedAt: 0 });
+      await pollAutoMerge(new Engine(reopened, () => f.provider), () => false);
+      expect(f.send).not.toHaveBeenCalled();
+      expect(reopened.getTask(task.id).state).toBe('awaiting_merge');
+      expect(reopened.setting(key)).toMatchObject({
+        state: 'waiting',
+        message: 'Published findings could not be confirmed. Retry review before merging.',
+      });
+    } finally {
+      reopened?.close();
+      await f.close();
+    }
+  },
+);
+
 it.each([
   'confirmed',
   'unconfirmed',
@@ -1662,6 +1949,7 @@ it.each([
   'diverged',
   'newer receipt',
   'pending write',
+  'pending local save',
   'raced head',
 ] as const)(
   'retires only the included saved head with matching publication evidence: %s',
@@ -1687,6 +1975,18 @@ it.each([
         f.store.event(t.id, 'author.fixes_saved', { head: 'd'.repeat(40) }, 'missing-job');
       t.pendingAuthorHead = saved;
       if (caseName === 'pending write') t.pendingFix = { revision: before };
+      if (caseName === 'pending local save') {
+        const interrupted = f.store.enqueue(t, 'author', 'fix', 'Another correction');
+        f.store.saveJob({ ...interrupted, status: 'failed' });
+        t.fixSave = {
+          runId: interrupted.id,
+          generation: t.generation,
+          revision: t.revision!,
+          ref: prRef(t),
+          pr,
+          summary: 'The result of the local save is still unknown',
+        };
+      }
       f.store.saveTask(t);
       const fresh = { ...pr, ...(caseName === 'different target' && { targetBranch: 'another' }) };
       Object.assign(f.provider, { targetAdvanced: vi.fn(async () => caseName !== 'diverged') });
@@ -1700,6 +2000,7 @@ it.each([
         f.store.events(t.id).filter((e) => e.type === 'author.confirmed_fix_included'),
       ).toHaveLength(caseName === 'confirmed' ? 1 : 0);
       expect(f.store.getTask(t.id).review).toEqual(t.review);
+      expect(f.store.getTask(t.id).fixSave).toEqual(t.fixSave);
       expect(f.store.getTask(t.id).round).toBe(t.round);
       expect(f.store.activeJobs(t.id)).toHaveLength(0);
     } finally {
@@ -1707,3 +2008,472 @@ it.each([
     }
   },
 );
+
+it.each(
+  ['poll', 'reconcile', 'verify-merge'].flatMap((entry) =>
+    ['exact saved head', 'included', 'unconfirmed', 'diverged'].map((proof) => ({ entry, proof })),
+  ),
+)('accounts for the saved head of a merged PR via $entry ($proof)', async ({ entry, proof }) => {
+  const f = await setup();
+  try {
+    f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+    const task = f.store.getTask(f.task.id);
+    const saved = proof === 'exact saved head' ? task.revision!.head : 'e'.repeat(40);
+    const pr = await f.provider.getPR(prRef(task));
+    const job = f.store.enqueue(task, 'author', 'fix', 'Earlier correction');
+    f.store.saveJob({ ...job, status: 'completed' });
+    f.store.event(
+      task.id,
+      'author.fixes_saved',
+      {
+        revision: { ...task.revision!, head: 'f'.repeat(40) },
+        head: saved,
+        branch: pr.branch,
+        targetBranch: pr.targetBranch,
+      },
+      job.id,
+    );
+    if (proof !== 'unconfirmed') {
+      f.store.event(task.id, 'author.submitted', { head: saved, pushed: true });
+      f.store.event(task.id, 'revision.changed', { revision: { ...task.revision!, head: saved } });
+    }
+    task.pendingAuthorHead = saved;
+    task.state = entry === 'verify-merge' ? 'needs_input' : 'awaiting_merge';
+    f.store.saveTask(task);
+    const expected = proof === 'exact saved head' || proof === 'included';
+    Object.assign(f.provider, { targetAdvanced: vi.fn(async () => proof === 'included') });
+    f.setRemote({ state: 'merged', mergeCommit: 'external' });
+    if (entry === 'poll') await f.poll();
+    else if (entry === 'reconcile') await f.engine.reconcile(task.id);
+    else if (!expected)
+      await expect(f.engine.action(task.id, 'verify-merge')).rejects.toMatchObject({
+        code: 'unsubmitted_changes',
+      });
+    else {
+      await f.engine.action(task.id, 'verify-merge');
+      const check = f.store.claim()!;
+      await f.engine.completeJob(check, {
+        status: 'completed',
+        summary: 'Merged result verified',
+        checkedHead: pr.head,
+      });
+      f.store.saveJob({ ...check, status: 'completed' });
+    }
+    const result = f.store.getTask(task.id);
+    expect(result.state === 'complete').toBe(expected);
+    expect(result.pendingAuthorHead).toBe(proof === 'included' ? undefined : saved);
+    if (expected) expect(result.pr?.mergeCommit).toBe('external');
+    expect(f.send).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(
+  ['poll', 'reconcile'].flatMap((entry) => [false, true].map((pending) => ({ entry, pending }))),
+)(
+  'rechecks merged PR checks after reading earlier findings via $entry (pending=$pending)',
+  async ({ entry, pending }) => {
+    const f = await setup();
+    try {
+      f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+      const task = f.store.getTask(f.task.id);
+      task.state = 'awaiting_merge';
+      f.store.saveTask(task);
+      const ref = prRef(task);
+      const earlier = await f.provider.createReview(ref, task.revision!, 'earlier-publication');
+      await f.provider.createComment(ref, earlier, 'Known finding', 'known');
+      await f.provider.publish(ref, earlier);
+      const original = await f.provider.getReview(ref, earlier);
+      f.store.event(task.id, 'review.published', {
+        reviewId: earlier.id,
+        handle: earlier,
+        snapshot: original,
+      });
+      const job = f.store.jobs(task.id).find((job) => job.kind === 'review')!;
+      delete job.publishedFindingReviews;
+      delete job.publishedFindingReview;
+      const engine = new Engine(f.store, () => f.provider);
+      await engine.refreshFindingEvidence(task, job);
+      f.store.saveJob(job);
+
+      const read = f.provider.getReview.bind(f.provider);
+      let readEarlier = false;
+      let moveChecksToPending = pending;
+      vi.spyOn(f.provider, 'getReview').mockImplementation(async (ref, handle) => {
+        const snapshot = await read(ref, handle);
+        if (handle.id === earlier.id) {
+          readEarlier = true;
+          if (moveChecksToPending) f.setRemote({ checks: 'pending' });
+        }
+        return snapshot;
+      });
+      f.setRemote({ state: 'merged', mergeCommit: 'external' });
+      if (entry === 'poll') await pollAutoMerge(engine, () => false);
+      else await engine.reconcile(task.id);
+      expect(readEarlier).toBe(true);
+      expect(f.store.getTask(task.id)).toMatchObject({
+        state: pending ? 'awaiting_merge' : 'complete',
+        pr: { state: 'merged', mergeCommit: 'external', checks: pending ? 'pending' : 'passing' },
+      });
+      if (pending) {
+        moveChecksToPending = false;
+        f.setRemote({ checks: 'passing' });
+        if (entry === 'poll') {
+          const key = 'autoMerge.result:' + task.id;
+          f.store.setSetting(key, { ...f.store.setting<object>(key), checkedAt: 0 });
+          await pollAutoMerge(engine, () => false);
+        } else await engine.reconcile(task.id);
+        expect(f.store.getTask(task.id)).toMatchObject({
+          state: 'complete',
+          pr: { mergeCommit: 'external', checks: 'passing' },
+        });
+      }
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each(['open poll', 'merged poll', 'merged reconcile', 'coordinator read'] as const)(
+  'retains findings from the current published review across restart (%s)',
+  async (entry) => {
+    const f = await setup(daddyFixture(true));
+    let reopened: Store | undefined;
+    try {
+      f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+      const task = f.store.getTask(f.task.id);
+      const ref = prRef(task);
+      const handle = task.review!;
+      const original = await f.provider.getReview(ref, handle);
+      const finding = await f.provider.createComment(
+        ref,
+        handle,
+        'New finding in current review',
+        'new',
+      );
+      const changed = await f.provider.getReview(ref, handle);
+      task.state = 'awaiting_merge';
+      f.store.saveTask(task);
+      if (entry !== 'open poll') f.setRemote({ state: 'merged', mergeCommit: 'external' });
+      const observe = async (engine: Engine) => {
+        if (entry === 'merged reconcile') await engine.reconcile(task.id);
+        else await pollAutoMerge(engine, () => false);
+      };
+      // Use the fixture's provider instance for both the Engine and the Broker.
+      if (entry === 'coordinator read') {
+        let readReview = false;
+        f.runtime.runSession.mockImplementationOnce(async (input) => {
+          const outcome = await input.onTool('read_task', { taskId: task.id }, 'inspect');
+          expect(JSON.stringify(outcome)).toContain('New finding in current review');
+          readReview = true;
+          return { status: 'completed', summary: 'Saw the published finding', checkedHead: '' };
+        });
+        f.daddy.chat(f.group.id, 'Inspect the task');
+        f.daddy.tick();
+        await vi.waitFor(() => expect(readReview).toBe(true));
+      } else await observe(new Engine(f.store, () => f.provider));
+      expect(f.send).not.toHaveBeenCalled();
+      expect(f.store.getTask(task.id).state).not.toBe('complete');
+      f.store.setSetting('demo-review:' + handle.id, original);
+      reopened = new Store(join(f.dir, 'state.sqlite'));
+      const key = 'autoMerge.result:' + task.id;
+      reopened.setSetting(key, { ...reopened.setting<object>(key), checkedAt: 0 });
+      const recovered = new Engine(reopened, () => f.provider);
+      await observe(recovered);
+      expect(f.send).not.toHaveBeenCalled();
+      expect(reopened.getTask(task.id).state).not.toBe('complete');
+      if (entry === 'open poll') return;
+      if (entry !== 'merged reconcile') await recovered.reconcile(task.id);
+      expect(reopened.getTask(task.id).state).toBe('needs_input');
+      await recovered.action(task.id, 'verify-merge');
+      const missing = reopened.claim()!;
+      await expect(
+        recovered.refreshFindingEvidence(reopened.getTask(task.id), missing),
+      ).rejects.toMatchObject({ code: 'feedback_unconfirmed' });
+      recovered.failJob(missing, new Error('Review evidence incomplete'));
+      reopened.saveJob({ ...missing, status: 'failed' });
+      f.store.setSetting('demo-review:' + handle.id, changed);
+      await recovered.action(task.id, 'verify-merge');
+      const restored = reopened.claim()!;
+      const current = reopened.getTask(task.id);
+      await recovered.refreshFindingEvidence(current, restored);
+      reopened.saveTask(current);
+      reopened.saveJob(restored);
+      await recovered.completeJob(restored, {
+        status: 'completed',
+        summary: 'Verified the restored finding',
+        checkedHead: task.revision!.head,
+        verifiedCommentIds: [finding.id],
+      });
+      reopened.saveJob({ ...restored, status: 'completed' });
+      expect(reopened.getTask(task.id).state).toBe('complete');
+    } finally {
+      reopened?.close();
+      await f.close();
+    }
+  },
+);
+
+it.each(
+  [false, true].flatMap((pollFirst) =>
+    ['web', 'telegram', 'retry'].flatMap((entry) =>
+      (pollFirst ? ['unchanged', 'advanced', 'retargeted'] : ['unchanged']).map((base) => ({
+        pollFirst,
+        entry,
+        base,
+      })),
+    ),
+  ),
+)(
+  'keeps merged verification available with missing CI ($entry, poll=$pollFirst, target=$base)',
+  async ({ pollFirst, entry, base }) => {
+    const f = await setup();
+    const app = Fastify();
+    registerDaddy(app, f.daddy);
+    const api = {
+      replaceCard: async (_callback: unknown, action: () => Promise<unknown>) => action(),
+      call: vi.fn(async () => true),
+      send: vi.fn(async () => ({ message_id: 1 })),
+    } as unknown as TelegramApi;
+    const telegram = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+      const before = f.store.getTask(f.task.id);
+      before.state = 'awaiting_merge';
+      f.store.saveTask(before);
+      const compareBase = base === 'advanced' ? 'd'.repeat(40) : before.revision!.base;
+      f.setRemote({
+        state: 'merged',
+        mergeCommit: 'external',
+        checks: 'missing',
+        ...(base === 'advanced' && { base: compareBase, start: compareBase }),
+        ...(base === 'retargeted' && { targetBranch: 'release' }),
+      });
+      if (pollFirst) await f.poll();
+      else await f.engine.reconcile(f.task.id);
+      const current = f.store.getTask(f.task.id);
+      expect(current.state).toBe('awaiting_merge');
+      if (base === 'retargeted') {
+        expect(current.pr?.state).toBe('open');
+        expect(f.daddy.board(f.group.id).tasks[0].canVerifyMerge).toBe(false);
+        expect(f.store.activeJobs(current.id)).toHaveLength(0);
+        return;
+      }
+      expect(current.pr).toMatchObject({
+        mergeCommit: 'external',
+        checks: 'missing',
+        base: compareBase,
+      });
+      const [item] = taskActivity([current], []);
+      const board = f.daddy.board(f.group.id);
+      const label =
+        base === 'advanced'
+          ? 'Merged result needs verification'
+          : 'Waiting for CI on the merged revision';
+      expect(board.tasks[0].reason).toContain(
+        base === 'advanced' ? 'comparison base changed' : 'CI results are missing',
+      );
+      expect(board.tasks[0].statusLabel).toBe(label);
+      expect(board.tasks[0].canVerifyMerge).toBe(true);
+      expect(queueCard('en', f.group.id, [item]).text).toContain(label);
+      const action = (action: string, generation: number, reason?: string) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/daddy/sessions/${f.group.id}/task-action`,
+          payload: {
+            taskId: current.id,
+            action,
+            expectedGeneration: generation,
+            expectedHead: current.revision!.head,
+            reason,
+          },
+        });
+      expect(
+        (await action('waive-checks', current.generation, 'CI is unavailable')).statusCode,
+      ).toBeGreaterThanOrEqual(400);
+      if (entry === 'web') {
+        expect((await action('verify-merge', current.generation)).statusCode).toBe(200);
+      } else if (entry === 'telegram') {
+        const card = taskCard('en', item);
+        const verify = card.buttons?.flat().find((button) => button?.text === 'Verify merge');
+        expect(verify).toBeDefined();
+        await telegram.handle({
+          update_id: 1,
+          callback_query: {
+            id: 'verify',
+            data: verify!.callback_data,
+            from: { id: 7 },
+            message: { chat: { id: 7, type: 'private' } },
+          },
+        });
+      } else await f.engine.review(f.task.id, true);
+      const job = f.store.claim()!;
+      expect(job.kind).toBe('verify_merge');
+      expect(f.store.getTask(current.id).revision?.base).toBe(compareBase);
+      await f.engine.completeJob(job, {
+        status: 'completed',
+        summary: 'Verified external merge',
+        checkedHead: current.revision!.head,
+      });
+      f.store.saveJob({ ...job, status: 'completed' });
+      const held = f.store.getTask(f.task.id);
+      expect(held.state).toBe('awaiting_checks');
+      expect(held.verifiedMerge?.mergeCommit).toBe('external');
+      expect((await action('waive-checks', held.generation, 'CI is unavailable')).statusCode).toBe(
+        200,
+      );
+      expect(f.store.getTask(f.task.id).state).toBe('complete');
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      await telegram.stop();
+      await app.close();
+      await f.close();
+    }
+  },
+);
+
+it.each(
+  [
+    'first poll',
+    'after CI wait',
+    'recorded on same base',
+    'recorded on older base',
+    'legacy without comparison',
+  ].flatMap((when) => ['web', 'telegram', 'retry'].map((entry) => ({ when, entry }))),
+)('preserves a merged PR with a new finding ($when, $entry)', async ({ when, entry }) => {
+  const f = await setup();
+  const app = Fastify();
+  registerDaddy(app, f.daddy);
+  const api = {
+    replaceCard: async (_callback: unknown, action: () => Promise<unknown>) => action(),
+    call: vi.fn(async () => true),
+    send: vi.fn(async () => ({ message_id: 1 })),
+  } as unknown as TelegramApi;
+  const telegram = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
+  try {
+    f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+    f.daddy.taskAutoMerge(f.group.id, f.task.id, 'on');
+    const before = f.store.getTask(f.task.id);
+    before.state = 'awaiting_merge';
+    f.store.saveTask(before);
+    f.setRemote({ state: 'merged', mergeCommit: 'external', checks: 'missing' });
+    const settings = 'autoMerge.result:' + before.id;
+    if (when === 'after CI wait') {
+      await f.poll();
+      expect(f.store.getTask(before.id).pr).toMatchObject({ state: 'merged', checks: 'missing' });
+      f.setRemote({ checks: 'passing' });
+      f.store.setSetting(settings, { ...f.store.setting<object>(settings), checkedAt: 0 });
+    }
+    const finding = await f.provider.createComment(
+      prRef(before),
+      before.review!,
+      'New finding',
+      'new',
+    );
+    const decided = when.startsWith('recorded');
+    const advanced = when === 'recorded on older base';
+    const legacy = when === 'legacy without comparison';
+    let decisionId: string | undefined;
+    if (decided || legacy) {
+      const decision = f.store.decision(
+        { ...before, snapshot: { ...before.snapshot!, comments: [finding] } },
+        {
+          commentId: finding.id,
+          outcome: 'verified',
+          reason: 'Verified on the original comparison',
+        },
+      );
+      decisionId = decision.id;
+    }
+    if (legacy)
+      f.store.db
+        .prepare(
+          `UPDATE events SET data=json_remove(data,'$.revision')
+        WHERE task_id=? AND type='decision.recorded' AND json_extract(data,'$.id')=?`,
+        )
+        .run(before.id, decisionId!);
+    if (advanced) f.setRemote({ base: 'd'.repeat(40), start: 'd'.repeat(40) });
+    await f.poll();
+    const waiting = f.store.getTask(before.id);
+    expect(waiting.state).not.toBe('complete');
+    expect(waiting.pr).toMatchObject({
+      state: 'merged',
+      mergeCommit: 'external',
+      checks: when === 'after CI wait' ? 'passing' : 'missing',
+    });
+    const [item] = taskActivity([waiting], []);
+    const board = f.daddy.board(f.group.id).tasks[0];
+    expect(board.canVerifyMerge).toBe(true);
+    expect(board.statusLabel).toBe('Merged result needs verification');
+    expect(board.reason).toContain(
+      advanced ? 'comparison base changed' : 'Published findings need verification',
+    );
+    expect(queueCard('en', f.group.id, [item]).text).toContain('Merged result needs verification');
+    expect(queueCard('ru', f.group.id, [item]).text).toContain('Нужна проверка слитого результата');
+
+    if (entry === 'web') {
+      const result = await app.inject({
+        method: 'POST',
+        url: `/api/daddy/sessions/${f.group.id}/task-action`,
+        payload: {
+          taskId: waiting.id,
+          action: 'verify-merge',
+          expectedGeneration: waiting.generation,
+          expectedHead: waiting.revision!.head,
+        },
+      });
+      expect(result.statusCode).toBe(200);
+    } else if (entry === 'telegram') {
+      const button = taskCard('en', item)
+        .buttons?.flat()
+        .find((button) => button?.text === 'Verify merge');
+      expect(button).toBeDefined();
+      await telegram.handle({
+        update_id: 1,
+        callback_query: {
+          id: 'verify',
+          data: button!.callback_data,
+          from: { id: 7 },
+          message: { chat: { id: 7, type: 'private' } },
+        },
+      });
+    } else await f.engine.review(waiting.id, true);
+
+    const verify = async (verifiedCommentIds: string[]) => {
+      const job = f.store.claim()!;
+      expect(job.kind).toBe('verify_merge');
+      const current = f.store.getTask(waiting.id);
+      await f.engine.refreshFindingEvidence(current, job);
+      expect(Object.values(job.reviewFindingIds ?? {}).flat()).toContain(finding.id);
+      f.store.saveTask(current);
+      f.store.saveJob(job);
+      await f.engine.completeJob(job, {
+        status: 'completed',
+        summary: 'Checked the merge',
+        checkedHead: waiting.revision!.head,
+        verifiedCommentIds,
+      });
+      f.store.saveJob({ ...job, status: 'completed' });
+    };
+    await verify([]);
+    if (decided && !advanced) {
+      expect(f.store.getTask(waiting.id).state).toBe('awaiting_checks');
+      return;
+    }
+    expect(f.store.getTask(waiting.id).state).toBe('needs_input');
+    await f.engine.action(waiting.id, 'verify-merge');
+    await verify([finding.id]);
+    expect(f.store.getTask(waiting.id)).toMatchObject({
+      state: when === 'after CI wait' ? 'complete' : 'awaiting_checks',
+      pr: { mergeCommit: 'external' },
+    });
+    expect(f.send).not.toHaveBeenCalled();
+  } finally {
+    await telegram.stop();
+    await app.close();
+    await f.close();
+  }
+});

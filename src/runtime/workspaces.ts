@@ -5,9 +5,13 @@ import {
   writeFileSync,
   readFileSync,
   lstatSync,
+  readdirSync,
+  mkdtempSync,
+  rmSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { AppError, type Task, type Role, type TicketRef } from '../core/types.js';
+import { tmpdir } from 'node:os';
+import { AppError, type Task, type FixSave, type Role, type TicketRef } from '../core/types.js';
 import { git } from './git.js';
 export { git } from './git.js';
 import { isGitAddress } from '../modules/repositories/git-source.js';
@@ -129,6 +133,79 @@ export class Workspaces {
         `The Git working copy belongs to another repository; it was preserved: ${target} (${common})`,
       );
   }
+  async assertReviewerReady(task: Task, cwd: string, signal?: AbortSignal) {
+    if (task.ref.provider === 'arcadia') return this.arc.assertReviewerReady(task, cwd, signal);
+    const bare = join(this.dataDir, 'workspaces', task.id, 'objects.git');
+    await this.verifyCopy(cwd, bare, signal);
+    const head = task.revision?.head;
+    if (!head || !(await this.reviewerTreeMatches(cwd, head, signal)))
+      throw new AppError(
+        'review_workspace_changed',
+        'The reviewer copy changed and was preserved.',
+      );
+  }
+  private async reviewerTreeMatches(cwd: string, head: string, signal?: AbortSignal) {
+    const status = [
+      '-c',
+      'core.fileMode=true',
+      '-c',
+      'core.symlinks=true',
+      '-c',
+      'core.fsmonitor=false',
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+      '--ignore-submodules=none',
+    ];
+    const env = { GIT_OPTIONAL_LOCKS: '0' };
+    if (
+      (await git(['rev-parse', 'HEAD'], cwd, env, signal)) !== head ||
+      (await git(status, cwd, env, signal)) ||
+      (await this.changesHiddenByIndex(cwd, head, status, signal))
+    )
+      return false;
+    const links = await git(['ls-tree', '-rz', head], cwd, env, signal, (entry) =>
+      entry.startsWith('160000 '),
+    );
+    for (const entry of links.split('\0')) {
+      if (!entry) continue;
+      const separator = entry.indexOf('\t');
+      const target = entry.slice('160000 commit '.length, separator);
+      const relativePath = entry.slice(separator + 1);
+      const path = join(cwd, relativePath);
+      const stats = lstatSync(path, { throwIfNoEntry: false });
+      if (!stats) continue;
+      if (!stats.isDirectory() || realpathSync(path) !== resolve(realpathSync(cwd), relativePath))
+        return false;
+      if (!existsSync(join(path, '.git'))) {
+        if (readdirSync(path).length) return false;
+        continue;
+      }
+      if (
+        (await git(['rev-parse', '--show-prefix'], path, env, signal)) !== '' ||
+        !(await this.reviewerTreeMatches(path, target, signal))
+      )
+        return false;
+    }
+    return (await git(['rev-parse', 'HEAD'], cwd, env, signal)) === head;
+  }
+  private async changesHiddenByIndex(
+    cwd: string,
+    head: string,
+    status: string[],
+    signal?: AbortSignal,
+  ) {
+    // Check an index rebuilt from the pinned commit without modifying the reviewer's index.
+    const directory = mkdtempSync(join(tmpdir(), 'daddyloop-review-index-'));
+    const env = { GIT_INDEX_FILE: join(directory, 'index'), GIT_OPTIONAL_LOCKS: '0' };
+    const settings = ['-c', 'core.sparseCheckout=false'];
+    try {
+      await git([...settings, 'read-tree', head], cwd, env, signal);
+      return !!(await git([...settings, ...status], cwd, env, signal));
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
   readPaths(task: Task): string[] {
     return task.ref.provider === 'arcadia'
       ? []
@@ -157,7 +234,7 @@ export class Workspaces {
           );
         } catch {
           const address =
-            sha === task.revision.base && task.pr.targetCloneUrl
+            (sha === task.revision.base || sha === task.pr.mergeCommit) && task.pr.targetCloneUrl
               ? task.pr.targetCloneUrl
               : task.pr.cloneUrl;
           await run(
@@ -185,7 +262,7 @@ export class Workspaces {
           ? checkpoint
           : task.revision.head;
       await run(['--git-dir', bare, 'worktree', 'add', '--detach', target, start], root);
-    } else if (role === 'author') {
+    } else if (role === 'author' && !(task.fixingMergeConflict && task.conflictCheckpoint)) {
       const current = await run(['rev-parse', 'HEAD'], target);
       if (current !== task.revision.head) {
         if (task.authorBaseHead === task.revision.head) {
@@ -215,11 +292,14 @@ export class Workspaces {
         await run(['checkout', '--detach', task.revision.head], target);
       }
     }
-    await this.verifyCopy(target, bare, signal);
     if (role === 'author') {
+      await this.verifyCopy(target, bare, signal);
       task.authorWorktree = target;
       task.authorBaseHead = task.revision.head;
-    } else task.reviewerWorktree = target;
+    } else {
+      await this.assertReviewerReady(task, target, signal);
+      task.reviewerWorktree = target;
+    }
     return target;
   }
   private async savedConflictMerge(cwd: string, head: string, base: string, signal?: AbortSignal) {
@@ -263,13 +343,16 @@ export class Workspaces {
     const merging = await run(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => undefined);
     if (!merging && current !== head && (await this.savedConflictMerge(cwd, head, base, signal)))
       return existsSync(preserved) ? preserved : undefined;
-    if (current !== head || (merging && merging !== base))
+    if (
+      (current !== head && (!task.conflictCheckpoint || merging)) ||
+      (merging && merging !== base)
+    )
       throw new AppError(
         'workspace_diverged',
         'The worker copy has a different commit or unfinished merge. Its changes were preserved.',
       );
     if (!merging) {
-      if (await run(['status', '--porcelain'])) {
+      if (current !== head || (await run(['status', '--porcelain']))) {
         if (task.scope || existsSync(preserved))
           throw new AppError(
             'workspace_dirty',
@@ -313,65 +396,135 @@ export class Workspaces {
     }
     return existsSync(preserved) ? preserved : undefined;
   }
-  async commitFix(task: Task, message: string, signal?: AbortSignal): Promise<string> {
-    if (task.ref.provider === 'arcadia') return this.arc.commit(task, message, signal);
-    if (!task.authorWorktree || !task.revision || !task.pr)
-      throw new AppError('workspace_missing', 'Author workspace is not initialized');
-    const cwd = resolve(task.authorWorktree);
-    const run = (args: string[], env: NodeJS.ProcessEnv = {}) => git(args, cwd, env, signal);
-    if (!cwd.startsWith(resolve(this.dataDir, 'workspaces', task.id) + '/'))
-      throw new AppError(
-        'workspace_invalid',
-        'Author workspace is outside the managed task directory',
-      );
-    await run(['merge-base', '--is-ancestor', task.revision.head, 'HEAD']);
-    const merging = await run(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => undefined);
-    if (task.fixingMergeConflict) {
-      if (
-        !merging &&
-        (await this.savedConflictMerge(
-          cwd,
-          task.conflictCheckpoint ?? task.revision.head,
-          task.revision.base,
-          signal,
-        ))
-      )
-        return run(['rev-parse', 'HEAD']);
-      if (
-        merging !== task.revision.base ||
-        (await run(['rev-parse', 'HEAD'])) !== (task.conflictCheckpoint ?? task.revision.head)
-      )
-        throw new AppError(
-          'merge_target_changed',
-          'The worker copy has no pending merge of the expected target commit.',
-        );
-      // Stage the worker's resolutions, including a choice that changes no file from our side.
-      const markerCheck = [
-        '-c',
-        'core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab',
-        'diff',
-        '--check',
-      ];
+  private fixRef(save: FixSave) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(save.runId)) throw new Error('Invalid fix run ID');
+    return 'refs/daddyloop/fixes/' + save.runId;
+  }
+
+  async recoverFix(task: Task, save: FixSave): Promise<string> {
+    if (task.ref.provider === 'arcadia') return this.arc.recoverFix(task, save);
+    const bare = join(realpathSync(this.dataDir), 'workspaces', task.id, 'objects.git');
+    if (realpathSync(bare) !== bare) throw new Error('The task Git store was redirected');
+    const run = (args: string[]) => git(['--git-dir', bare, ...args], this.dataDir);
+    const head = await run(['rev-parse', '--verify', this.fixRef(save) + '^{commit}']);
+    await run(['merge-base', '--is-ancestor', save.revision.head, head]);
+    return head;
+  }
+
+  async commitFix(
+    task: Task,
+    message: string,
+    signal?: AbortSignal,
+    save?: FixSave,
+  ): Promise<string> {
+    if (task.ref.provider === 'arcadia') return this.arc.commit(task, message, signal, save);
+    const { cwd, revision } = (() => {
       try {
-        await run(markerCheck);
-        await run(['add', '--all', '--', '.']);
-        await run([...markerCheck, '--cached']);
+        if (!task.authorWorktree || !task.revision || !task.pr)
+          throw new AppError('workspace_missing', 'Author workspace is not initialized');
+        const cwd = resolve(task.authorWorktree);
+        if (!cwd.startsWith(resolve(this.dataDir, 'workspaces', task.id) + '/'))
+          throw new AppError(
+            'workspace_invalid',
+            'Author workspace is outside the managed task directory',
+          );
+        return { cwd, revision: task.revision };
       } catch (error) {
-        if (signal?.aborted) throw error;
-        throw new AppError(
-          'unresolved_merge',
-          'Could not stage a clean conflict resolution. Inspect the working copy for remaining conflict markers.',
-        );
+        if (save) throw new AppError('fix_before_commit', String(error));
+        throw error;
       }
-    } else {
-      if (merging)
-        throw new AppError(
-          'unexpected_merge',
-          'An unfinished merge in the worker copy needs inspection.',
-        );
-      if (!(await run(['status', '--porcelain']))) return run(['rev-parse', 'HEAD']);
-      await run(['diff', '--check']);
-      await run(['add', '--all', '--', '.']);
+    })();
+    const run = (args: string[]) => git(args, cwd, {}, signal);
+    const record = async (head: string) => {
+      if (save) await run(['update-ref', this.fixRef(save), head, '']);
+      return head;
+    };
+    let parent: string;
+    let merging: string | undefined;
+    try {
+      if (save) {
+        const bare = join(realpathSync(this.dataDir), 'workspaces', task.id, 'objects.git');
+        if (realpathSync(cwd) !== join(bare, '..', 'author') || realpathSync(bare) !== bare)
+          throw new Error('The author copy is outside the task Git store');
+        await this.verifyCopy(cwd, bare, signal);
+      }
+      parent = await run(['rev-parse', 'HEAD']);
+      await run(['merge-base', '--is-ancestor', revision.head, parent]);
+      merging = await run(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => undefined);
+      if (task.fixingMergeConflict) {
+        const checkpoint = task.conflictCheckpoint ?? revision.head;
+        if (!merging && (await this.savedConflictMerge(cwd, checkpoint, revision.base, signal)))
+          return record(parent);
+        if (merging !== revision.base || parent !== checkpoint)
+          throw new AppError(
+            'merge_target_changed',
+            'The worker copy has no pending merge of the expected target commit.',
+          );
+        const markerCheck = [
+          '-c',
+          'core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab',
+          'diff',
+          '--check',
+        ];
+        try {
+          await run(markerCheck);
+          await run(['add', '--all', '--', '.']);
+          await run([...markerCheck, '--cached']);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          throw new AppError(
+            'unresolved_merge',
+            'Could not stage a clean conflict resolution. Inspect the working copy for remaining conflict markers.',
+          );
+        }
+      } else {
+        if (merging)
+          throw new AppError(
+            'unexpected_merge',
+            'An unfinished merge in the worker copy needs inspection.',
+          );
+        if (!(await run(['status', '--porcelain']))) return record(parent);
+        await run(['diff', '--check']);
+        await run(['add', '--all', '--', '.']);
+      }
+    } catch (error) {
+      if (save) throw new AppError('fix_before_commit', String(error));
+      throw error;
+    }
+    if (save) {
+      const [tree, parentTree] = await Promise.all([
+        run(['write-tree']),
+        run(['rev-parse', parent + '^{tree}']),
+      ]).catch((error) => {
+        throw new AppError('fix_before_commit', String(error));
+      });
+      if (!merging && tree === parentTree) return record(parent);
+      const head = await run([
+        '-c',
+        'user.name=daddyloop',
+        '-c',
+        'user.email=daddyloop@localhost',
+        'commit-tree',
+        tree,
+        '-p',
+        parent,
+        ...(merging ? ['-p', merging] : []),
+        '-m',
+        message,
+      ]).catch((error) => {
+        throw new AppError('fix_before_commit', String(error));
+      });
+      // The private ref is the save point. A crash or checkout change after it
+      // cannot change which object this invocation saved.
+      await record(head);
+      if (
+        !(await run(['symbolic-ref', '-q', 'HEAD']).catch(() => '')) &&
+        (await run(['rev-parse', 'HEAD'])) === parent
+      ) {
+        await run(['update-ref', '--no-deref', 'HEAD', head, parent]);
+        if (merging) await run(['merge', '--quit']);
+      }
+      return head;
     }
     await run([
       '-c',
@@ -386,33 +539,40 @@ export class Workspaces {
   }
   async pushSavedFix(task: Task, head: string, signal?: AbortSignal) {
     if (task.ref.provider === 'arcadia') return this.arc.pushSavedFix(task, head, signal);
-    if (!task.authorWorktree || !task.pr || !task.revision || !/^[a-f0-9]{40,64}$/i.test(head))
-      throw new AppError(
-        'workspace_missing',
-        'A saved author commit and PR workspace are required',
-      );
-    const root = join(realpathSync(this.dataDir), 'workspaces', task.id);
-    const cwd = realpathSync(task.authorWorktree);
-    if (cwd !== join(root, 'author') || realpathSync(root) !== root)
-      throw new AppError(
-        'workspace_invalid',
-        'The author workspace is outside the managed task directory',
-      );
-    await this.verifyCopy(task.authorWorktree, join(root, 'objects.git'), signal);
-    const run = (args: string[], env: NodeJS.ProcessEnv = {}) => git(args, cwd, env, signal);
-    if ((await run(['rev-parse', 'HEAD'])) !== head)
-      throw new AppError(
-        'stale_author_head',
-        'The author branch changed after the fixes were saved',
-      );
-    await run(['merge-base', '--is-ancestor', task.revision.head, head]);
-    await run(['check-ref-format', `refs/heads/${task.pr.branch}`]);
-    const address = this.pushAddress(task);
+    const { cwd, address, env, branch, remoteHead } = await (async () => {
+      if (!task.pr || !task.revision || !/^[a-f0-9]{40,64}$/i.test(head))
+        throw new Error('A saved author commit and PR workspace are required');
+      const cwd = join(realpathSync(this.dataDir), 'workspaces', task.id, 'objects.git');
+      if (
+        realpathSync(cwd) !== cwd ||
+        (await git(['rev-parse', '--is-bare-repository'], cwd, {}, signal)) !== 'true'
+      )
+        throw new Error('The managed task Git store was redirected');
+      const run = (args: string[]) => git(args, cwd, {}, signal);
+      if ((await run(['rev-parse', '--verify', head + '^{commit}'])) !== head)
+        throw new Error('The saved fix is not a commit in the managed task Git store');
+      if (task.fixingMergeConflict) {
+        const parents = await run(['show', '-s', '--format=%P', head]);
+        if (parents !== (task.conflictCheckpoint ?? task.revision.head) + ' ' + task.revision.base)
+          throw new Error('The saved commit does not merge the pinned target');
+      }
+      await run(['merge-base', '--is-ancestor', task.revision.head, head]);
+      const branch = `refs/heads/${task.pr.branch}`;
+      await run(['check-ref-format', branch]);
+      const address = this.pushAddress(task);
+      const env = this.env(task, address);
+      const [remoteHead, remoteRef] = (
+        await git(['ls-remote', '--exit-code', '--refs', '--', address, branch], cwd, env, signal)
+      ).split('\t');
+      if (remoteRef !== branch || (remoteHead !== task.revision.head && remoteHead !== head))
+        throw new Error('The remote source branch no longer points to the expected PR commit');
+      return { cwd, address, env, branch, remoteHead };
+    })().catch((error) => {
+      throw new AppError('fix_before_push', String(error));
+    });
     // An ordinary push cannot overwrite concurrent remote commits.
-    await run(
-      ['push', '--porcelain', '--', address, `${head}:refs/heads/${task.pr.branch}`],
-      this.env(task, address),
-    );
+    if (remoteHead !== head)
+      await git(['push', '--porcelain', '--', address, `${head}:${branch}`], cwd, env, signal);
   }
   async arcPlanDocuments(task: Task, cwd: string) {
     return this.arc.planDocuments(task, cwd);

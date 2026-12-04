@@ -10,6 +10,13 @@ import {
   type Revision,
 } from '../core/types.js';
 
+export interface ReviewReadOptions {
+  publishedEvidence?: boolean;
+  publicationConfirmed?: boolean;
+  onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean | 'same-kind') => void;
+  knownCommentIds?: readonly string[];
+}
+
 export interface ReviewProvider {
   getPR(ref: PRRef): Promise<PullRequest>;
   targetAdvanced?(ref: PRRef, before: string, after: string): Promise<boolean>;
@@ -21,11 +28,12 @@ export interface ReviewProvider {
     marker: string,
     confirmOwner?: (owner: string) => Promise<void>,
   ): Promise<ReviewHandle>;
-  getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot>;
+  getReview(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions): Promise<ReviewSnapshot>;
   discardSupersededDraft?(
     ref: PRRef,
     review: ReviewHandle,
     snapshot: ReviewSnapshot,
+    options?: ReviewReadOptions,
   ): Promise<void>;
   createComment(
     ref: PRRef,
@@ -33,6 +41,7 @@ export interface ReviewProvider {
     body: string,
     marker: string,
     location?: Location,
+    options?: ReviewReadOptions,
   ): Promise<ReviewComment>;
   updateComment(
     ref: PRRef,
@@ -40,15 +49,17 @@ export interface ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ): Promise<ReviewComment>;
   deleteComment(
     ref: PRRef,
     review: ReviewHandle,
     id: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ): Promise<void>;
   updateSummary(ref: PRRef, review: ReviewHandle, body: string): Promise<void>;
-  publish(ref: PRRef, review: ReviewHandle): Promise<void>;
+  publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions): Promise<void>;
 }
 export const tag = (marker: string) => `<!-- ${marker} -->`;
 export function parsePR(url: string, provider?: string): PRRef {

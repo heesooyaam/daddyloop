@@ -1,3 +1,4 @@
+import { canVerifyMerge } from './pr-routing.js';
 import { pauseSessionWork, restoreSessionWork } from './session-pause.js';
 import { githubBackoff } from '../providers/github-quota.js';
 import type { ResourceRecovery } from './resource-recovery.js';
@@ -245,6 +246,7 @@ export class Daddy {
           id: task.id,
           title: task.title,
           state: task.state,
+          canVerifyMerge: canVerifyMerge(task),
           statusLabel: activityStatus({
             ...item,
             mergeStatus: githubActivityStatus(
@@ -1453,7 +1455,11 @@ export class Daddy {
       const task = this.task(group.id, (input as { taskId: string }).taskId);
       const review =
         task.ref.kind !== 'ticket' && task.review
-          ? await this.engine.provider(prRef(task)).getReview(prRef(task), task.review)
+          ? await this.engine.broker.observeReview(
+              task,
+              task.review,
+              this.engine.provider(prRef(task)),
+            )
           : undefined;
       this.active(job, signal);
       return {
@@ -1848,9 +1854,11 @@ export class Daddy {
                 'review_pending',
                 'Wait for the pinned review before sending more instructions to this worker',
               );
-            const review = await this.engine
-              .provider(prRef(task))
-              .getReview(prRef(task), task.review);
+            const review = await this.engine.broker.observeReview(
+              task,
+              task.review,
+              this.engine.provider(prRef(task)),
+            );
             this.active(job, signal);
             const latest = this.task(group.id, task.id);
             if (

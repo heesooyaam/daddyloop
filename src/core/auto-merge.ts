@@ -1,3 +1,4 @@
+import { samePullRequestTarget } from './pr-routing.js';
 import { githubWait, type githubBackoff } from '../providers/github-quota.js';
 import type { Engine } from './engine.js';
 import type { Store } from './store.js';
@@ -147,7 +148,8 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
     if (
       !reviewed(candidate) ||
       candidate.ref.provider !== 'github' ||
-      candidate.pr?.state !== 'open' ||
+      (candidate.pr?.state !== 'open' &&
+        !(candidate.state === 'awaiting_merge' && candidate.pr?.state === 'merged')) ||
       githubWait(store, candidate.ref)
     )
       continue;
@@ -204,13 +206,21 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
       };
       try {
         const provider = engine.provider(ref);
-        const pr = await provider.getPR(ref);
-        await engine.retireIncludedFix(task, pr);
+        const observed = await provider.getPR(ref);
+        const pr = (await engine.retireIncludedFix(task, observed)) ?? observed;
         if (pr.state === 'merged') {
-          if (pr.head !== revision.head)
-            return record('waiting', 'GitHub merged a different revision');
-          if (pr.mergeCommit && store.db.prepare('SELECT 1 FROM operations WHERE id=?').get(key)) {
-            const commit = pr.mergeCommit;
+          const confirmed = await engine.recheckReviewedMerge(task, pr);
+          if (!confirmed.pr) return record('waiting', confirmed.reason);
+          const fresh = confirmed.pr;
+          if (confirmed.reason || fresh.checks !== 'passing') {
+            engine.waitOnMergedRevision(task, fresh, confirmed.reason);
+            return record('waiting', task.reason);
+          }
+          if (
+            fresh.mergeCommit &&
+            store.db.prepare('SELECT 1 FROM operations WHERE id=?').get(key)
+          ) {
+            const commit = fresh.mergeCommit;
             await engine.broker.outbox.perform(
               task.id,
               key,
@@ -220,8 +230,8 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             );
           }
           store.transaction(() => {
-            task.pr = pr;
-            record('merged', 'Merged on GitHub', pr.mergeCommit);
+            task.pr = fresh;
+            record('merged', 'Merged on GitHub', fresh.mergeCommit);
             engine.finishReviewedTask(task, 'Merged on GitHub');
           });
           return;
@@ -270,11 +280,15 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         const send = await provider.prepareMerge(ref);
         const [fresh, review] = await Promise.all([
           provider.getPR(ref),
-          provider.getReview(ref, task.review!),
+          engine.broker.readCurrentReview(task, [], provider),
         ]);
         const final = await observe(fresh, review);
         if (final !== 'merge') return final === 'refresh';
-        if (stopping() || !enabled(store, store.getTask(task.id))) return;
+        if (!(await engine.completedReviewFindingsCurrent(task)))
+          return record('waiting', 'Published findings changed. Retry review before merging.');
+        const confirmed = await provider.getPR(ref);
+        const ready = await observe(confirmed, review);
+        if (ready !== 'merge') return ready === 'refresh';
         const commit = await engine.broker.outbox.perform(
           task.id,
           key,
@@ -285,7 +299,10 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
           },
           async () => {
             const remote = await provider.getPR(ref);
-            return remote.state === 'merged' && remote.head === revision.head && remote.mergeCommit
+            return remote.state === 'merged' &&
+              sameRevision(remote, revision) &&
+              samePullRequestTarget(task.pr, remote) &&
+              remote.mergeCommit
               ? { found: true, value: remote.mergeCommit }
               : { found: false };
           },
@@ -293,7 +310,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             error instanceof AppError && /^provider_(403|404|405|409|422)$/.test(error.code),
         );
         store.transaction(() => {
-          task.pr = { ...fresh, state: 'merged', mergeCommit: commit };
+          task.pr = { ...confirmed, state: 'merged', mergeCommit: commit };
           record('merged', 'Merged on GitHub', commit);
           engine.finishReviewedTask(task, 'Merged on GitHub');
         });
@@ -302,13 +319,17 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
           .prepare("SELECT 1 FROM operations WHERE id=? AND status='pending'")
           .get(key);
         const status = error instanceof AppError && /^provider_([0-9]{3})$/.exec(error.code);
+        const findingsUnavailable =
+          error instanceof AppError && error.code === 'feedback_unconfirmed';
         record(
           pending ? 'uncertain' : 'waiting',
           pending
             ? 'Waiting for GitHub to confirm the previous merge request'
-            : status
-              ? `GitHub refused the auto-merge check (HTTP ${status[1]})`
-              : 'Could not check GitHub auto-merge',
+            : findingsUnavailable
+              ? 'Published findings could not be confirmed. Retry review before merging.'
+              : status
+                ? `GitHub refused the auto-merge check (HTTP ${status[1]})`
+                : 'Could not check GitHub auto-merge',
         );
       }
     });
