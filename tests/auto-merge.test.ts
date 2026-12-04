@@ -2336,8 +2336,8 @@ it.each(
 );
 
 it.each(
-  ['first poll', 'after CI wait'].flatMap((when) =>
-    ['web', 'telegram', 'retry'].map((entry) => ({ when, entry })),
+  ['first poll', 'after CI wait', 'recorded on same base', 'recorded on older base'].flatMap(
+    (when) => ['web', 'telegram', 'retry'].map((entry) => ({ when, entry })),
   ),
 )('preserves a merged PR with a new finding ($when, $entry)', async ({ when, entry }) => {
   const f = await setup();
@@ -2369,6 +2369,19 @@ it.each(
       'New finding',
       'new',
     );
+    const decided = when.startsWith('recorded');
+    const advanced = when === 'recorded on older base';
+    if (decided) {
+      f.store.decision(
+        { ...before, snapshot: { ...before.snapshot!, comments: [finding] } },
+        {
+          commentId: finding.id,
+          outcome: 'verified',
+          reason: 'Verified on the original comparison',
+        },
+      );
+    }
+    if (advanced) f.setRemote({ base: 'd'.repeat(40), start: 'd'.repeat(40) });
     await f.poll();
     const waiting = f.store.getTask(before.id);
     expect(waiting.state).not.toBe('complete');
@@ -2381,7 +2394,9 @@ it.each(
     const board = f.daddy.board(f.group.id).tasks[0];
     expect(board.canVerifyMerge).toBe(true);
     expect(board.statusLabel).toBe('Merged result needs verification');
-    expect(board.reason).toBe('Published findings need verification on the merged revision.');
+    expect(board.reason).toContain(
+      advanced ? 'comparison base changed' : 'Published findings need verification',
+    );
     expect(queueCard('en', f.group.id, [item]).text).toContain('Merged result needs verification');
     expect(queueCard('ru', f.group.id, [item]).text).toContain('Нужна проверка слитого результата');
 
@@ -2430,6 +2445,10 @@ it.each(
       f.store.saveJob({ ...job, status: 'completed' });
     };
     await verify([]);
+    if (decided && !advanced) {
+      expect(f.store.getTask(waiting.id).state).toBe('awaiting_checks');
+      return;
+    }
     expect(f.store.getTask(waiting.id).state).toBe('needs_input');
     await f.engine.action(waiting.id, 'verify-merge');
     await verify([finding.id]);

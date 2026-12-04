@@ -270,6 +270,8 @@ it.each([
     `restart with reviewer symlink replaced and core.symlinks=false (${entry})`,
     `restart with reviewer submodule edited and ignore=all (${entry})`,
     `restart with reviewer HEAD moved during status (${entry})`,
+    `restart with reviewer submodule edited and assume-unchanged (${entry})`,
+    `restart with reviewer submodule edited and skip-worktree (${entry})`,
   ]),
   'restart with reviewer symlink replaced and core.symlinks=true',
   'restart with reviewer symlink clean and core.symlinks=false',
@@ -554,6 +556,8 @@ it.each([
                 ],
                 path,
               );
+              const flag = /and (assume-unchanged|skip-worktree)/.exec(scenario)?.[1];
+              if (flag) await git(['update-index', '--' + flag, 'file'], join(path, 'library'));
               if (!clean) writeFileSync(join(path, 'library', 'file'), 'changed library');
             } else if (executeMode) {
               await git(
@@ -597,6 +601,10 @@ it.each([
         if (submodule)
           expect(readFileSync(join(changedCopy!, 'library', 'file'), 'utf8')).toBe(
             'changed library',
+          );
+        if (submodule && /and (assume-unchanged|skip-worktree)/.test(scenario))
+          expect(await git(['ls-files', '-v', 'file'], join(changedCopy!, 'library'))).toBe(
+            scenario.includes('assume-unchanged') ? 'h file' : 'S file',
           );
         if (tracked)
           expect(readFileSync(join(changedCopy!, 'tracked'), 'utf8')).toBe('unverified contents');

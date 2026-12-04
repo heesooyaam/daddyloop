@@ -186,13 +186,21 @@ export class GitLabProvider implements ReviewProvider {
     review: ReviewHandle,
     options?: ReviewReadOptions,
   ): Promise<ReviewSnapshot> {
-    const [drafts, notes] = await Promise.all([
-      this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.http.pages<Note>(`${path(ref)}/notes`),
-    ]);
     const isSummary = (n: Note) => body(n).includes(tag(review.marker));
     const isComment = (n: Note) => body(n).includes(`<!-- ${review.marker}:comment:`);
     const ownAuthor = (n: Note) => String(n.author_id ?? n.author?.id) === review.authorId;
+    const recorded = new Set(options?.knownCommentIds);
+    const [drafts, notes] = await Promise.all([
+      this.http.pages<Note>(`${path(ref)}/draft_notes`),
+      this.http.pages<Note>(`${path(ref)}/notes`).then((notes) => {
+        options?.onPublishedFindings?.(
+          notes
+            .filter((note) => ownAuthor(note) && (isComment(note) || recorded.has(String(note.id))))
+            .map((note) => mapComment(ref, note)),
+        );
+        return notes;
+      }),
+    ]);
     const draft = drafts.find(isSummary);
     const summary = draft ?? notes.find((n) => isSummary(n) && ownAuthor(n));
     const publishedEvidence = options?.publishedEvidence && summary && !draft;

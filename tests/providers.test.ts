@@ -5,7 +5,7 @@ import { ArcadiaProvider } from '../src/providers/arcadia.js';
 import { ArcBridge } from '../src/integrations/arcadia.js';
 import { DemoRuntime } from '../src/runtime/demo.js';
 import { Worker } from '../src/runtime/worker.js';
-import { now, prRef, type ReviewGroup } from '../src/core/types.js';
+import { AppError, now, prRef, type ReviewGroup } from '../src/core/types.js';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +32,7 @@ function transport(
   const spy = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     const u = new URL(String(url)),
       method = init?.method ?? 'GET';
-    const result = handler(
+    const result = await handler(
       u.pathname + u.search,
       method,
       init?.body ? JSON.parse(String(init.body)) : {},
@@ -833,7 +833,17 @@ async function publicationFixture(provider: string) {
     omitOnce: false,
     remapArc: false,
     sends: 0,
+    failSibling: false,
+    publishOnRead: 0,
+    publishOnEdit: false,
+    collision: false,
+    copyMarker: false,
   };
+  let releaseSibling!: () => void;
+  const sibling = new Promise<void>((resolve) => {
+    releaseSibling = resolve;
+  });
+  const unavailable = () => sibling.then(() => new Response(null, { status: 503 }));
   const markdown = ['Updated general Markdown', 'Updated inline\n\n```ts\ncheckAgain();\n```'];
   const markPublished = (edit = false) => {
     nativeState.published = true;
@@ -854,9 +864,10 @@ async function publicationFixture(provider: string) {
         : nativeState.edited &&
             (nativeState.editOnly === undefined || nativeState.editOnly === index)
           ? markdown[index - 1]
-          : 'Initial wording ' + tag(handle.marker + ':comment:' + index);
+          : 'Initial wording ' +
+            tag(handle.marker + ':comment:' + (nativeState.copyMarker && index === 3 ? 1 : index));
     return {
-      id: base + index,
+      id: nativeState.collision && index === 3 ? 51 : base + index,
       body,
       content: body,
       author: { id: 7, name: 'worker' },
@@ -922,6 +933,7 @@ async function publicationFixture(provider: string) {
       expect(method).toBe('GET');
       if (path.includes('/reviews/10/comments')) return readNotes([1, 2, 3]);
       expect(path).toMatch(/\/reviews\/10$/);
+      if (nativeState.failSibling) return unavailable();
       return {
         id: 10,
         user: { id: 7 },
@@ -936,10 +948,14 @@ async function publicationFixture(provider: string) {
       return {};
     }
     expect(method).toBe('GET');
+    if (path.includes('draft_notes') && nativeState.failSibling) return unavailable();
     if (path.includes('draft_notes') && nativeState.published)
       return [
         ...draftNotes(),
         ...otherDrafts(),
+        ...(nativeState.collision && nativeState.omitted === 1
+          ? [{ ...note(1), id: 51, is_draft: true }]
+          : []),
         ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
       ];
     if (!path.includes('draft_notes') && !nativeState.published) return [];
@@ -954,7 +970,17 @@ async function publicationFixture(provider: string) {
       afterPublish();
       return {} as T;
     }
+    if (args[1] === 'update-comment' && nativeState.publishOnEdit) {
+      markPublished();
+      return {} as T;
+    }
     expect(args[1]).toBe('comments');
+    if (args[0] === 'pr' && nativeState.publishOnRead && !--nativeState.publishOnRead)
+      markPublished();
+    if (args[0] === 'diff' && nativeState.failSibling) {
+      await sibling;
+      throw new AppError('provider_unavailable', 'Unavailable', 503);
+    }
     return (
       args[0] === 'pr'
         ? [
@@ -979,6 +1005,7 @@ async function publicationFixture(provider: string) {
   f.store.saveTask(task);
   vi.spyOn(f.provider, 'getReview').mockImplementation(native.getReview.bind(native));
   vi.spyOn(f.provider, 'publish').mockImplementation(native.publish.bind(native));
+  vi.spyOn(f.provider, 'updateComment').mockImplementation(native.updateComment.bind(native));
   vi.spyOn(workspaces, 'assertReviewerReady').mockResolvedValue();
   vi.spyOn(workspaces, 'prepare').mockResolvedValue('/tmp');
   const expected = markdown.map((body, i) => ({
@@ -1012,6 +1039,7 @@ async function publicationFixture(provider: string) {
     native,
     worker,
     markPublished,
+    releaseSibling,
     editDuringPublication,
     omitDuringPublication,
   };
@@ -2497,6 +2525,12 @@ it.each(
       'set_summary',
       'record_decision',
       'publication',
+      'failed sibling',
+      ...(provider === 'arcadia' ? ['adapter publish', 'adapter edit'] : []),
+      ...(provider === 'gitlab'
+        ? ['draft ID collision read_review', 'draft ID collision reconcile']
+        : []),
+      ...(provider === 'github' ? ['copied GitHub marker'] : []),
       ...(provider === 'github'
         ? []
         : [
@@ -2516,14 +2550,21 @@ it.each(
   let reopened: Store | undefined;
   let worker: Worker | undefined;
   const priorIds = f.expected.map(({ id }) => id);
-  const discoveredId = provider === 'arcadia' ? 'pr:13' : '13';
+  const collision = source.startsWith('draft ID collision');
+  const copied = source === 'copied GitHub marker';
+  const identity = collision || copied;
+  const discoveredId = provider === 'arcadia' ? 'pr:13' : collision ? '51' : '13';
   const partial = source.includes('summary') && source !== 'set_summary';
   const reviewerTool =
     source === 'read_review' ||
     source === 'set_summary' ||
     source === 'record_decision' ||
-    source.endsWith('via read_review');
+    source.endsWith('read_review') ||
+    source === 'failed sibling' ||
+    source === 'adapter edit' ||
+    copied;
   let verifyDiscovered = false;
+  let checkpointTaken = false;
   const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => ({
     status: 'completed' as const,
     summary: 'Verified published findings',
@@ -2536,16 +2577,54 @@ it.each(
       nativeState.unrelatedDraft = true;
       nativeState.omitted = 2;
     }
-    if (reviewerTool) {
+    nativeState.collision = collision;
+    nativeState.copyMarker = copied;
+    if (identity) nativeState.omitted = 1;
+    if (source === 'adapter publish') {
+      nativeState.discovered = true;
+      nativeState.publishOnRead = 2;
+      await expect(engine.broker.publish(task)).rejects.toMatchObject({ code: 'review_not_draft' });
+      expect(nativeState.sends).toBe(0);
+    } else if (reviewerTool) {
       const reviewing = store.getTask(task.id);
       reviewing.state = 'reviewing';
       reviewing.reviewFinished = false;
       store.saveTask(reviewing);
       store.enqueue(reviewing, 'reviewer', 'review', 'Check the review');
       const job = store.claim()!;
-      f.markPublished();
-      nativeState.discovered = true;
-      if (source === 'set_summary')
+      if (source !== 'adapter edit') f.markPublished();
+      if (source === 'failed sibling') {
+        await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
+          status: 'published',
+        });
+        nativeState.failSibling = true;
+      }
+      nativeState.discovered = source !== 'adapter edit';
+      if (source === 'failed sibling') {
+        const failed = expect(engine.broker.call(job, 'read_review', {})).rejects.toThrow();
+        try {
+          // The successful list has been consumed while the sibling call is still waiting.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          await backup(store.db, path);
+          checkpointTaken = true;
+        } finally {
+          f.releaseSibling();
+          await failed;
+        }
+      } else if (source === 'adapter edit') {
+        nativeState.publishOnEdit = true;
+        nativeState.discovered = true;
+        await expect(
+          engine.broker.call(job, 'edit_comment', {
+            id: 'pr:11',
+            body: 'Edited draft',
+          }),
+        ).resolves.toMatchObject({ id: 'pr:11' });
+      } else if (identity) {
+        await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
+          comments: expect.arrayContaining([expect.objectContaining({ id: discoveredId })]),
+        });
+      } else if (source === 'set_summary')
         await expect(
           engine.broker.call(job, 'set_summary', { body: 'New summary' }),
         ).rejects.toThrow();
@@ -2567,7 +2646,7 @@ it.each(
     } else {
       f.markPublished();
       nativeState.discovered = true;
-      nativeState.omitted = 2;
+      nativeState.omitted = identity ? 1 : 2;
       nativeState.unrelatedDraft = partial || source === 'partial publication with another draft';
       if (nativeState.unrelatedDraft)
         await expect(f.native.getReview(prRef(task), task.review!)).resolves.toMatchObject({
@@ -2578,16 +2657,18 @@ it.each(
     }
     const held = store.getTask(task.id);
     expect(held.snapshot?.status).toBe('draft');
-    await backup(store.db, path);
+    if (!checkpointTaken) await backup(store.db, path);
     reopened = new Store(path);
     const recovered = new Engine(reopened, () => f.provider);
     if (reviewerTool) recovered.recoverInterruptedJobs();
     worker = f.worker(run, recovered);
     store.setSetting('demo-pr:1', { ...held.pr, state: 'merged', mergeCommit: 'merge' });
-    nativeState.omitted = -1;
+    nativeState.omitted = identity ? 1 : -1;
+    nativeState.failSibling = false;
     delete nativeState.summary;
     nativeState.unrelatedDraft = false;
-    nativeState.discovered = false;
+    nativeState.discovered = identity;
+    if (source === 'adapter publish') await recovered.reconcile(task.id);
     const attempt = async () => {
       await recovered.action(task.id, 'verify-merge');
       await worker!.tick();
@@ -2597,6 +2678,7 @@ it.each(
     expect(run).not.toHaveBeenCalled();
     expect(reopened.getTask(task.id).state).toBe('needs_input');
     nativeState.discovered = true;
+    nativeState.omitted = -1;
     await attempt();
     expect(run).toHaveBeenCalledOnce();
     expect(reopened.getTask(task.id).state).toBe('needs_input');
@@ -2616,7 +2698,9 @@ it.each(
 
 it.each(
   ['github', 'gitlab', 'arcadia'].flatMap((provider) =>
-    ['read_review', 'reconcile'].map((first) => ({ provider, first })),
+    ['read_review', 'reconcile', ...(provider === 'gitlab' ? ['legacy tool receipt'] : [])].map(
+      (first) => ({ provider, first }),
+    ),
   ),
 )(
   'keeps the edited $provider finding after a first read by $first',
@@ -2657,12 +2741,23 @@ it.each(
           comments: f.expected.map(({ id }) => expect.objectContaining({ id })),
         });
       }
+      if (first === 'legacy tool receipt') {
+        const result = await engine.broker.call(job, 'read_review', {});
+        store.event(task.id, 'tool.completed', { tool: 'read_review', result }, job.id);
+        store.db
+          .prepare(
+            `UPDATE events SET data=json_remove(data,'$.publishedMarkers')
+          WHERE task_id=? AND type='review.findings_observed'`,
+          )
+          .run(task.id);
+      }
       nativeState.edited = true;
       nativeState.editOnly = 1;
-      await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
-        status: 'published',
-        comments: expect.arrayContaining([expect.objectContaining(expected)]),
-      });
+      if (first !== 'legacy tool receipt')
+        await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
+          status: 'published',
+          comments: expect.arrayContaining([expect.objectContaining(expected)]),
+        });
       await backup(store.db, path);
       reopened = new Store(path);
       const recovered = new Engine(reopened, () => f.provider);

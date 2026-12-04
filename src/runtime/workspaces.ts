@@ -137,6 +137,13 @@ export class Workspaces {
     const bare = join(this.dataDir, 'workspaces', task.id, 'objects.git');
     await this.verifyCopy(cwd, bare, signal);
     const head = task.revision?.head;
+    if (!head || !(await this.reviewerTreeMatches(cwd, head, signal)))
+      throw new AppError(
+        'review_workspace_changed',
+        'The reviewer copy changed and was preserved.',
+      );
+  }
+  private async reviewerTreeMatches(cwd: string, head: string, signal?: AbortSignal) {
     const status = [
       '-c',
       'core.fileMode=true',
@@ -149,17 +156,34 @@ export class Workspaces {
       '--untracked-files=all',
       '--ignore-submodules=none',
     ];
+    const env = { GIT_OPTIONAL_LOCKS: '0' };
     if (
-      !head ||
-      (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== head ||
-      (await git(status, cwd, {}, signal)) ||
-      (await this.changesHiddenByIndex(cwd, head, status, signal)) ||
-      (await git(['rev-parse', 'HEAD'], cwd, {}, signal)) !== head
+      (await git(['rev-parse', 'HEAD'], cwd, env, signal)) !== head ||
+      (await git(status, cwd, env, signal)) ||
+      (await this.changesHiddenByIndex(cwd, head, status, signal))
     )
-      throw new AppError(
-        'review_workspace_changed',
-        'The reviewer copy changed and was preserved.',
-      );
+      return false;
+    const links = await git(
+      ['ls-tree', '-rz', '--format=%(objectmode) %(objectname) %(path)', head],
+      cwd,
+      env,
+      signal,
+      (entry) => entry.startsWith('160000 '),
+    );
+    for (const entry of links.split('\0')) {
+      if (!entry) continue;
+      const separator = entry.indexOf(' ', 7);
+      const target = entry.slice(7, separator);
+      const path = join(cwd, entry.slice(separator + 1));
+      if (!existsSync(join(path, '.git'))) continue;
+      if (
+        realpathSync(path) !== resolve(realpathSync(cwd), entry.slice(separator + 1)) ||
+        (await git(['rev-parse', '--show-toplevel'], path, env, signal)) !== realpathSync(path) ||
+        !(await this.reviewerTreeMatches(path, target, signal))
+      )
+        return false;
+    }
+    return (await git(['rev-parse', 'HEAD'], cwd, env, signal)) === head;
   }
   private async changesHiddenByIndex(
     cwd: string,
@@ -169,7 +193,7 @@ export class Workspaces {
   ) {
     // Check an index rebuilt from the pinned commit without modifying the reviewer's index.
     const directory = mkdtempSync(join(tmpdir(), 'daddyloop-review-index-'));
-    const env = { GIT_INDEX_FILE: join(directory, 'index') };
+    const env = { GIT_INDEX_FILE: join(directory, 'index'), GIT_OPTIONAL_LOCKS: '0' };
     const settings = ['-c', 'core.sparseCheckout=false'];
     try {
       await git([...settings, 'read-tree', head], cwd, env, signal);

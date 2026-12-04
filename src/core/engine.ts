@@ -2575,6 +2575,7 @@ export class Engine {
 
   private hasUnverifiedFindings(task: Task, verified: Set<string>, evidence: ReviewSnapshot[]) {
     const decisions = this.store.decisions(task.id);
+    const verifiedDecisions = this.store.verifiedDecisionsOnRevision(task);
     return evidence
       .flatMap((snapshot) => snapshot.comments)
       .some((comment) => {
@@ -2584,7 +2585,7 @@ export class Engine {
             d.commentId === comment.id &&
             d.commentVersion === findingVersion(comment) &&
             (['withdrawn', 'deferred', 'rejected'].includes(d.outcome) ||
-              (d.outcome === 'verified' && d.head === task.revision?.head)),
+              (d.outcome === 'verified' && verifiedDecisions.has(d.id))),
         );
       });
   }

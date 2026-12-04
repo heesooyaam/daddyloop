@@ -12,6 +12,8 @@ import {
 
 export interface ReviewReadOptions {
   publishedEvidence?: boolean;
+  publicationConfirmed?: boolean;
+  onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean) => void;
   knownCommentIds?: readonly string[];
 }
 
@@ -38,6 +40,7 @@ export interface ReviewProvider {
     body: string,
     marker: string,
     location?: Location,
+    options?: ReviewReadOptions,
   ): Promise<ReviewComment>;
   updateComment(
     ref: PRRef,
@@ -45,15 +48,17 @@ export interface ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ): Promise<ReviewComment>;
   deleteComment(
     ref: PRRef,
     review: ReviewHandle,
     id: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ): Promise<void>;
   updateSummary(ref: PRRef, review: ReviewHandle, body: string): Promise<void>;
-  publish(ref: PRRef, review: ReviewHandle): Promise<void>;
+  publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions): Promise<void>;
 }
 export const tag = (marker: string) => `<!-- ${marker} -->`;
 export function parsePR(url: string, provider?: string): PRRef {

@@ -10,7 +10,10 @@ import {
   AppError,
   architectProfileFor,
   now,
+  revisionOf,
+  sameRevision,
   type Task,
+  type Revision,
   type Event,
   type Job,
   type Message,
@@ -524,11 +527,34 @@ export class Store {
       head: task.revision?.head ?? '',
       at: now(),
     };
-    this.db
-      .prepare('INSERT INTO decisions VALUES(?,?,?)')
-      .run(item.id, task.id, JSON.stringify(item));
-    this.event(task.id, 'decision.recorded', item);
+    const record = () => {
+      this.db
+        .prepare('INSERT INTO decisions VALUES(?,?,?)')
+        .run(item.id, task.id, JSON.stringify(item));
+      this.event(task.id, 'decision.recorded', {
+        ...item,
+        ...(item.outcome === 'verified' &&
+          task.revision && { revision: revisionOf(task.revision) }),
+      });
+    };
+    if (this.transactionEvents) record();
+    else this.transaction(record);
     return item;
+  }
+  verifiedDecisionsOnRevision(task: Task) {
+    const rows = this.db
+      .prepare(
+        `SELECT json_extract(data,'$.id') AS id, json_extract(data,'$.revision') AS revision
+       FROM events WHERE task_id=? AND type='decision.recorded'
+       AND json_extract(data,'$.outcome')='verified'
+       AND json_extract(data,'$.head')=? AND json_type(data,'$.revision')='object'`,
+      )
+      .all(task.id, task.revision?.head ?? '');
+    return new Set(
+      rows
+        .filter((row) => sameRevision(JSON.parse(String(row.revision)) as Revision, task.revision))
+        .map(({ id }) => String(id)),
+    );
   }
   decisions(id: string): Decision[] {
     return this.db

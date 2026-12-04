@@ -10,7 +10,7 @@ import type {
   Location,
 } from '../core/types.js';
 import { AppError } from '../core/types.js';
-import { type ReviewProvider, tag } from './provider.js';
+import { type ReviewReadOptions, type ReviewProvider, tag } from './provider.js';
 import { ProviderHttp, type Fetch } from './http.js';
 
 export function githubReviewIdFromUrl(ref: PRRef, value: string | undefined) {
@@ -334,12 +334,30 @@ export class GitHubProvider implements ReviewProvider {
       throw new AppError('draft_create_unconfirmed', 'GitHub did not confirm the requested draft.');
     return this.handle(review, marker, revision);
   }
-  async getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot> {
+  async getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    options?: ReviewReadOptions,
+  ): Promise<ReviewSnapshot> {
     try {
+      const url = `${path(ref)}/reviews/${review.id}`;
       const [value, comments] = await Promise.all([
-        this.http.request<GHReview>('GET', `${path(ref)}/reviews/${review.id}`),
-        this.http.pages<GHComment>(`${path(ref)}/reviews/${review.id}/comments`),
+        this.http.request<GHReview>('GET', url),
+        this.http.pages<GHComment>(url + '/comments').then((items) => {
+          // A confirmed publication keeps its native review ID. Its scoped
+          // comments remain evidence even if the metadata request stalls.
+          if (options?.publicationConfirmed) options.onPublishedFindings?.(items.map(comment));
+          return items;
+        }),
       ]);
+      if (
+        !options?.publicationConfirmed &&
+        value.state !== 'PENDING' &&
+        value.state !== 'DISMISSED' &&
+        value.commit_id === review.revision.head &&
+        (!review.authorId || String(value.user.id) === review.authorId)
+      )
+        options?.onPublishedFindings?.(comments.map(comment));
       return {
         status:
           value.state === 'PENDING'
@@ -408,9 +426,10 @@ export class GitHubProvider implements ReviewProvider {
     review: ReviewHandle,
     id: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ) {
     if (current?.id === id && current.nodeId) return current;
-    const draft = await this.getReview(ref, review);
+    const draft = await this.getReview(ref, review, options);
     const item = draft.status === 'draft' && draft.comments.find((c) => c.id === id);
     if (!item || !item.nodeId)
       throw new AppError(
@@ -464,8 +483,9 @@ export class GitHubProvider implements ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ) {
-    const item = await this.draftComment(ref, review, id, current);
+    const item = await this.draftComment(ref, review, id, current, options);
     const result = await this.mutation<{
       updatePullRequestReviewComment: {
         pullRequestReviewComment: { id: string; body: string; url: string };
@@ -483,8 +503,14 @@ export class GitHubProvider implements ReviewProvider {
       );
     return { ...item, body: updated.body, url: updated.url };
   }
-  async deleteComment(ref: PRRef, review: ReviewHandle, id: string, current?: ReviewComment) {
-    const item = await this.draftComment(ref, review, id, current);
+  async deleteComment(
+    ref: PRRef,
+    review: ReviewHandle,
+    id: string,
+    current?: ReviewComment,
+    options?: ReviewReadOptions,
+  ) {
+    const item = await this.draftComment(ref, review, id, current, options);
     const result = await this.mutation<{
       deletePullRequestReviewComment: { clientMutationId: string };
     }>(

@@ -324,6 +324,7 @@ export class Broker {
     const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
     const key = `${task.review.marker}:${job.id}:${tool}:${callId}:${hash}`;
     const refresh = () => this.observeReview(task, task.review!, provider);
+    const readOptions = () => this.reviewReadOptions(task, task.review!);
     if (tool === 'add_comment') {
       const data = schemas.add_comment.parse(input),
         marker = `${task.review.marker}:comment:${data.key}`;
@@ -376,7 +377,15 @@ export class Broker {
         task.id,
         marker,
         data,
-        () => provider.createComment(prRef(task), task.review!, data.body, marker, location),
+        () =>
+          provider.createComment(
+            prRef(task),
+            task.review!,
+            data.body,
+            marker,
+            location,
+            readOptions(),
+          ),
         async () => {
           const found = (await refresh()).comments.find((c) => c.body.includes(tag(marker)));
           return found ? { found: true, value: found } : { found: false };
@@ -396,7 +405,7 @@ export class Broker {
         async () =>
           old.body === next
             ? old
-            : provider.updateComment(prRef(task), task.review!, data.id, next, old),
+            : provider.updateComment(prRef(task), task.review!, data.id, next, old, readOptions()),
         async () => {
           const found = (await refresh()).comments.find((c) => c.id === data.id && c.body === next);
           return found ? { found: true, value: found } : { found: false };
@@ -413,7 +422,7 @@ export class Broker {
         key,
         data,
         async () => {
-          await provider.deleteComment(prRef(task), task.review!, data.id, old);
+          await provider.deleteComment(prRef(task), task.review!, data.id, old, readOptions());
           return { id: data.id };
         },
         async () => ({
@@ -649,14 +658,41 @@ export class Broker {
     return !!handle.marker && !!marker?.startsWith(`<!-- ${handle.marker}:comment:`);
   }
 
+  private reviewReadOptions(task: Task, handle: ReviewHandle, options: ReviewReadOptions = {}) {
+    const recorded = this.recordedFindings(task, handle);
+    return {
+      ...options,
+      knownCommentIds: options.knownCommentIds ?? recorded.known,
+      publicationConfirmed: recorded.publicationConfirmed,
+      onPublishedFindings: (comments: ReviewComment[], matchMarkers = true) => {
+        this.rememberPublishedFindings(
+          task,
+          handle,
+          {
+            status: 'partial',
+            comments,
+            publishedCommentIds: comments.map(({ id }) => id),
+            body: '',
+            revision: handle.revision,
+            url: prRef(task).url,
+          },
+          matchMarkers,
+        );
+      },
+    };
+  }
+
   async observeReview(
     task: Task,
     handle: ReviewHandle,
     provider = this.provider(prRef(task)),
     options: ReviewReadOptions = {},
   ) {
-    const knownCommentIds = options.knownCommentIds ?? this.recordedFindings(task, handle).known;
-    const snapshot = await provider.getReview(prRef(task), handle, { ...options, knownCommentIds });
+    const snapshot = await provider.getReview(
+      prRef(task),
+      handle,
+      this.reviewReadOptions(task, handle, options),
+    );
     this.rememberPublishedFindings(task, handle, snapshot);
     return snapshot;
   }
@@ -667,7 +703,12 @@ export class Broker {
       ?.find((tag) => tag.startsWith(`<!-- ${handle.marker}:comment:`));
   }
 
-  private rememberPublishedFindings(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+  private rememberPublishedFindings(
+    task: Task,
+    handle: ReviewHandle,
+    snapshot: ReviewSnapshot,
+    matchMarkers = true,
+  ) {
     if (
       !sameRevision(snapshot.revision, handle.revision) ||
       this.hasUnmatchedReviewLink(task, snapshot, handle.id)
@@ -679,14 +720,27 @@ export class Broker {
         : snapshot.status === 'partial'
           ? snapshot.publishedCommentIds
           : undefined;
-    if (!published?.length) return;
+    if (!published?.length && snapshot.status !== 'published') return;
     const recorded = this.recordedFindings(task, handle);
     const known = new Set(recorded.known);
-    const ids = published.filter((id) => !known.has(id));
+    const ids = published?.filter((id) => !known.has(id)) ?? [];
     const positive = new Set(published);
     const candidates = new Map<string, string[]>();
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    if (snapshot.status === 'partial')
+      for (const { id } of snapshot.comments) {
+        if (seen.has(id)) duplicates.add(id);
+        seen.add(id);
+      }
     for (const comment of snapshot.comments) {
-      if (!positive.has(comment.id)) continue;
+      if (
+        !matchMarkers ||
+        task.ref.provider === 'github' ||
+        !positive.has(comment.id) ||
+        duplicates.has(comment.id)
+      )
+        continue;
       const marker = this.draftFindingMarker(handle, comment);
       if (marker && !recorded.publishedMarkers.has(marker))
         candidates.set(marker, [...(candidates.get(marker) ?? []), comment.id]);
@@ -694,8 +748,14 @@ export class Broker {
     const publishedMarkers = [...candidates]
       .filter(([, matches]) => matches.length === 1)
       .map(([marker, matches]) => [marker, matches[0]]);
-    if (ids.length || publishedMarkers.length)
-      this.store.event(task.id, 'review.findings_observed', { handle, ids, publishedMarkers });
+    const confirmed = snapshot.status === 'published' && !recorded.publicationConfirmed;
+    if (ids.length || publishedMarkers.length || confirmed)
+      this.store.event(task.id, 'review.findings_observed', {
+        handle,
+        ids,
+        publishedMarkers,
+        confirmed,
+      });
   }
 
   private *observedPublications(task: Task) {
@@ -707,6 +767,7 @@ export class Broker {
         handle: ReviewHandle;
         ids: string[];
         publishedMarkers?: [string, string][];
+        confirmed?: boolean;
       };
     for (const job of this.store.jobs(task.id)) {
       if (job.kind !== 'review' && job.kind !== 'verify_merge') continue;
@@ -747,13 +808,16 @@ export class Broker {
   recordedFindings(task: Task, handle: ReviewHandle, linkedFeedback = false) {
     const known = new Set<string>();
     let minimumCount = 0;
+    let publicationConfirmed = false;
     const remember = (snapshot?: ReviewSnapshot) => {
       if (
         snapshot?.status === 'published' &&
         sameRevision(snapshot.revision, handle.revision) &&
         !this.hasUnmatchedReviewLink(task, snapshot, handle.id)
-      )
+      ) {
+        publicationConfirmed = true;
         for (const { id } of snapshot.comments) known.add(id);
+      }
     };
     for (const publication of this.publications(task)) {
       if (publication.reviewId !== handle.id) continue;
@@ -805,15 +869,51 @@ export class Broker {
       }
     }
     const publishedMarkers = new Map<string, string>();
-    for (const { handle: observed, ids, publishedMarkers: markers } of this.observedPublications(
-      task,
-    )) {
+    for (const {
+      handle: observed,
+      ids,
+      publishedMarkers: markers,
+      confirmed,
+    } of this.observedPublications(task)) {
       if (observed.id !== handle.id || !sameRevision(observed.revision, handle.revision)) continue;
       for (const id of ids) known.add(id);
+      publicationConfirmed ||= confirmed === true;
       for (const [marker, id] of markers ?? [])
         if (!publishedMarkers.has(marker)) publishedMarkers.set(marker, id);
     }
-    return { known: [...known], minimumCount, publishedMarkers };
+    if (task.ref.provider === 'gitlab' && known.size) {
+      // Older runtimes logged the published tool response, but journaled its IDs without markers.
+      const legacy = this.store.db
+        .prepare(
+          `SELECT json_extract(e.data,'$.result') AS snapshot FROM events e
+         JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
+         WHERE e.task_id=? AND e.type='tool.completed'
+         AND json_extract(j.data,'$.kind')='review'
+         AND json_extract(j.data,'$.role')='reviewer'
+         AND json_extract(e.data,'$.tool')='read_review'
+         AND json_extract(e.data,'$.result.status')='published'
+         AND json_extract(e.data,'$.result.revision.head')=?`,
+        )
+        .all(task.id, handle.revision.head);
+      const candidates = new Map<string, Set<string>>();
+      const ref = prRef(task);
+      for (const row of legacy) {
+        const snapshot = JSON.parse(String(row.snapshot)) as ReviewSnapshot;
+        if (!sameRevision(snapshot.revision, handle.revision) || snapshot.url !== ref.url) continue;
+        for (const comment of snapshot.comments ?? []) {
+          const marker = this.draftFindingMarker(handle, comment);
+          if (!marker || !known.has(comment.id) || comment.url !== `${ref.url}#note_${comment.id}`)
+            continue;
+          const ids = candidates.get(marker) ?? new Set<string>();
+          ids.add(comment.id);
+          candidates.set(marker, ids);
+        }
+      }
+      for (const [marker, ids] of candidates)
+        if (ids.size === 1 && !publishedMarkers.has(marker))
+          for (const id of ids) publishedMarkers.set(marker, id);
+    }
+    return { known: [...known], minimumCount, publishedMarkers, publicationConfirmed };
   }
 
   async readPublishedFindings(
@@ -956,7 +1056,8 @@ export class Broker {
     const matched = new Set<string>();
     for (const draft of draftNotes.values()) {
       const key = this.draftFindingMarker(handle, draft);
-      const publishedId = key && recorded.publishedMarkers.get(key);
+      const publishedId =
+        ref.provider !== 'github' && key ? recorded.publishedMarkers.get(key) : undefined;
       const candidates = native.comments.filter(
         (note) =>
           (ref.provider !== 'gitlab' && note.id === draft.id) ||
@@ -1015,7 +1116,7 @@ export class Broker {
     const baselineKey =
       'review.publish-content:' + key + ':' + handle.revision.head + ':' + handle.revision.base;
     const send = async () => {
-      await provider.publish(ref, handle);
+      await provider.publish(ref, handle, this.reviewReadOptions(task, handle));
       return null;
     };
     await this.outbox.perform(
