@@ -25,6 +25,7 @@ import {
   restoreUsageBoundary,
   serializeUsageBoundary,
   tightenUsageLimit,
+  sameCounts,
   trackUsage,
   workBoundaryLimit,
   type UsageBoundary,
@@ -177,7 +178,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     const precedingUsage = new Map<string, UsageSnapshot[]>();
     const earlyUsage: { turnId: string; snapshot: UsageSnapshot }[] = [];
     const workUsage: UsageSnapshot[] = [];
-    const boundarySamples: UsageSnapshot[] = [];
+    const boundarySamples: { snapshot: UsageSnapshot; crossedReset: boolean }[] = [];
     let boundaryLimit: UsageSnapshot['total'] | undefined;
     let candidates: UsageSnapshot[] = [];
     let usage: ReturnType<typeof trackUsage> | undefined;
@@ -191,13 +192,17 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     const startUsage = (id: string, activeThread: string) => {
       // The preceding turn may already have reported this reset. Its totals
       // still need a limit from a work sample.
-      const preceding = confirmedBoundary ? undefined : foldBoundary(candidates);
+      const preceding = foldBoundary(candidates);
+      const reset = preceding?.reset;
+      const savedReset = confirmedBoundary?.reset;
+      const useSaved =
+        confirmedBoundary && (!reset || (savedReset && sameCounts(reset, savedReset)));
       return trackUsage(
         activeThread,
         id,
-        confirmedBoundary ?? (preceding && serializeUsageBoundary(preceding)),
+        useSaved ? confirmedBoundary : preceding && serializeUsageBoundary(preceding),
         !input.threadId,
-        confirmedBoundary !== undefined,
+        !!useSaved,
       );
     };
     const reconcileUsage = (id: string, activeThread: string, limit?: UsageSnapshot['total']) => {
@@ -228,6 +233,23 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       for (const sample of workUsage) updated = usage.observe(sample) ?? updated;
       return updated ?? { threadId: activeThread, turnId: id, coverage: 'unknown' as const };
     };
+    const sampleLimit = (
+      snapshot: UsageSnapshot,
+      crossedReset: boolean,
+      preceding: UsageSnapshot[],
+    ) => {
+      if (crossedReset && preceding.some((prior) => sameCounts(prior.total, snapshot.total)))
+        return;
+      const limit = workBoundaryLimit(snapshot, preceding);
+      if (
+        crossedReset &&
+        confirmedBoundary &&
+        (countsRegressed(limit, confirmedBoundary.latest.total) ||
+          !countsRegressed(confirmedBoundary.latest.total, snapshot.total))
+      )
+        return;
+      return limit;
+    };
     const observeUsage = (id: string, snapshot: UsageSnapshot): RunTurnUsage | undefined => {
       if (!usage || !turnId || !threadId) return;
       if (id === turnId) {
@@ -236,17 +258,9 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         const updated = usage.observe(snapshot);
         if (snapshot.contextFull || (crossedReset && !usage.isBeforeReset(snapshot)))
           return updated;
-        const measuredLimit = workBoundaryLimit(snapshot, precedingSamples());
-        // A replay at or below a saved boundary cannot move the beginning of
-        // this turn, even when it arrives with the current turn ID.
-        if (
-          crossedReset &&
-          confirmedBoundary &&
-          (countsRegressed(measuredLimit, confirmedBoundary.latest.total) ||
-            !countsRegressed(confirmedBoundary.latest.total, snapshot.total))
-        )
-          return updated;
-        boundarySamples.push(snapshot);
+        boundarySamples.push({ snapshot, crossedReset });
+        const measuredLimit = sampleLimit(snapshot, crossedReset, precedingSamples());
+        if (!measuredLimit) return updated;
         const limit = tightenUsageLimit(boundaryLimit, measuredLimit);
         if (!boundaryLimit || countsRegressed(limit, boundaryLimit)) {
           boundaryLimit = limit;
@@ -260,13 +274,26 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         usage = startUsage(turnId, threadId);
         return;
       }
+      let updated;
+      // A late predecessor reset can make the apparent work reset a replay.
+      // Reclassify the work observations before choosing a limit in that case.
+      if (usage.crossedReset() && snapshot.contextFull) {
+        updated = reconcileUsage(turnId, threadId);
+        if (!usage.crossedReset()) {
+          boundarySamples.length = 0;
+          for (const work of workUsage) {
+            if (!work.contextFull) boundarySamples.push({ snapshot: work, crossedReset: false });
+          }
+        }
+      }
       const preceding = precedingSamples();
-      boundaryLimit = boundarySamples.reduce<UsageSnapshot['total'] | undefined>(
-        (limit, sample) => tightenUsageLimit(limit, workBoundaryLimit(sample, preceding)),
-        undefined,
-      );
-      if (boundaryLimit || snapshot.contextFull)
+      boundaryLimit = boundarySamples.reduce<UsageSnapshot['total'] | undefined>((limit, entry) => {
+        const measured = sampleLimit(entry.snapshot, entry.crossedReset, preceding);
+        return measured ? tightenUsageLimit(limit, measured) : limit;
+      }, undefined);
+      if (boundaryLimit || snapshot.contextFull || boundarySamples.length)
         return reconcileUsage(turnId, threadId, boundaryLimit);
+      return updated;
     };
     let final = '',
       completed = false;

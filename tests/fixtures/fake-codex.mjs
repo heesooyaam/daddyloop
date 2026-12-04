@@ -151,7 +151,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
     }
     if (m.method === 'thread/resume' && checkpointConsumer) {
-      if (refineReset && mode.includes(':before:')) usage('turn-fixture', 3);
+      if (refineReset && mode.includes(':saved-repeat:')) refineWindow('turn-fixture');
+      else if (refineReset && mode.includes(':before:')) {
+        usage('turn-fixture', 3);
+        if (mode.includes(':double:')) usage('turn-fixture', 4);
+      }
       if (knownZero || lateWindow || windowGap || oldWindowTail || splitWindow) return;
       if (equalWindowTotals) windowUsage('turn-fixture', 1);
       if (mode.endsWith(':reverse') || zeroMarkerFirst) fullWindow('turn-fixture');
@@ -239,6 +243,20 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (mode.endsWith(':middle')) fullWindow(turnId);
         windowUsage(turnId, 2);
         windowUsage(turnId, 1);
+      } else if (mode.includes(':direct-bridge:')) {
+        usage(turnId, 7);
+        if (mode.endsWith(':middle')) fullWindow(turnId);
+        usage(turnId, 9);
+        if (mode.endsWith(':last')) fullWindow(turnId);
+      } else if (mode.includes(':overlap:')) {
+        windowUsage(turnId, 10);
+        windowUsage(turnId, 12, 0);
+        if (mode.endsWith(':middle')) fullWindow(turnId);
+        windowUsage(turnId, 13, 2);
+        windowUsage(turnId, 11, 0);
+        if (mode.endsWith(':late')) fullWindow(turnId);
+        windowUsage(turnId, 1);
+        windowUsage(turnId, 2);
       } else if (mode.includes(':split-gap:')) {
         if (mode.endsWith(':first')) fullWindow(turnId);
         for (const n of [5, 4, 2, 1]) windowUsage(turnId, n);
@@ -501,11 +519,34 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
         if (refineReset) {
-          if (repeatRefinement) {
+          if (mode.includes(':double:')) {
+            if (mode.includes(':request:')) {
+              usage('turn-fixture', 3);
+              usage('turn-fixture', 4);
+            }
+            usage(id, 5);
+            fullWindow(id);
+            if (mode.endsWith(':echo')) usage(id, 3);
+            if (mode.includes(':after:')) {
+              send({ id: m.id, result: { turn: { id } } });
+              setTimeout(() => {
+                usage('turn-fixture', 3);
+                usage('turn-fixture', 4);
+                complete(id);
+              }, 25);
+              return;
+            }
+          } else if (mode.includes(':saved-repeat:')) {
+            if (mode.endsWith(':first')) fullWindow(id);
+            windowUsage(id, 3);
+            windowUsage(id, 4);
+            if (mode.endsWith(':last')) fullWindow(id);
+          } else if (repeatRefinement) {
             if (mode.endsWith(':request')) refineWindow('compact-turn');
             fullWindow(id);
             windowUsage(id, 3);
             windowUsage(id, 4);
+            if (mode.endsWith(':after-work')) refineWindow('compact-turn');
           } else {
             if (mode.endsWith(':first')) fullWindow(id);
             usage(id, 4);
@@ -519,11 +560,35 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
               return;
             }
           }
-        } else if (oldWindowTail && mode.includes(':incompatible-breakdown:')) {
+        } else if (
+          oldWindowTail &&
+          (mode.includes(':incompatible-breakdown:') || mode.includes(':inside-call:'))
+        ) {
           usage(id, 100);
           if (mode.endsWith(':late')) fullWindow(id);
-          sendUsage(id, { total: counts(64, 8601), last: counts(1) });
-          sendUsage(id, { total: counts(63, 8470), last: counts(1) });
+          if (mode.includes(':inside-call:')) {
+            sendUsage(id, {
+              total: {
+                inputTokens: 310,
+                cachedInputTokens: 77,
+                outputTokens: 92,
+                totalTokens: 8601,
+              },
+              last: counts(1),
+            });
+            sendUsage(id, {
+              total: {
+                inputTokens: 210,
+                cachedInputTokens: 52,
+                outputTokens: 62,
+                totalTokens: 8470,
+              },
+              last: counts(1),
+            });
+          } else {
+            sendUsage(id, { total: counts(64, 8601), last: counts(1) });
+            sendUsage(id, { total: counts(63, 8470), last: counts(1) });
+          }
           if (mode.endsWith(':early')) fullWindow(id);
           for (const n of [1, 2, 3]) windowUsage(id, n);
         } else if (oldWindowTail && mode.includes(':unproven-reset:')) {
@@ -558,6 +623,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           windowUsage(id, 2);
           if (mode.endsWith(':extra')) windowUsage(id, 3);
           if (mode.endsWith(':repeat')) windowUsage(id, 2);
+        } else if (directAfterMarker && mode.includes(':bridge:')) {
+          usage(id, 7);
+          if (mode.endsWith(':middle')) fullWindow(id);
+          usage(id, 9);
+          if (mode.endsWith(':last')) fullWindow(id);
         } else if (directAfterMarker) {
           if (!mode.endsWith(':pair')) usage(id, 7);
           fullWindow(id);

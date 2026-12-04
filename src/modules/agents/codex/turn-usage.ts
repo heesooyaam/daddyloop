@@ -44,7 +44,7 @@ export function parseUsage(value: unknown) {
 
 export type UsageSnapshot = NonNullable<ReturnType<typeof parseUsage>>;
 
-const sameCounts = (a: Counts, b: Counts) =>
+export const sameCounts = (a: Counts, b: Counts) =>
   a.totalTokens === b.totalTokens &&
   a.inputTokens === b.inputTokens &&
   a.cachedInputTokens === b.cachedInputTokens &&
@@ -199,11 +199,24 @@ function pointsBeforeReset(
 ) {
   const before = new Set([...evidence.points.keys()].filter((key) => !after.has(key)));
   const newSeries = [...after.values()];
-  // Both ends of a call must fit the cumulative ordering of the new series.
-  // An inferred start identifies the series without establishing usage.
+  const newCalls = newSeries.flatMap((sample) => {
+    const start = previousCounts(sample);
+    return start && (sameCounts(start, evidence.marker) || after.has(countsKey(start)))
+      ? [{ start, end: sample.total }]
+      : [];
+  });
+  // An observed call boundary must fit the chain and stay outside the
+  // interior of every call confirmed in that series.
   const excludesNewSeries = (point: Counts) =>
     countsRegressed(point, evidence.marker) ||
-    newSeries.some(({ total }) => countsRegressed(point, total) && countsRegressed(total, point));
+    newSeries.some(({ total }) => countsRegressed(point, total) && countsRegressed(total, point)) ||
+    newCalls.some(
+      ({ start, end }) =>
+        start.totalTokens < point.totalTokens &&
+        point.totalTokens < end.totalTokens &&
+        !countsRegressed(point, start) &&
+        !countsRegressed(end, point),
+    );
   for (const [key, sample] of observed) {
     if (!after.has(key) && excludesNewSeries(sample.total)) before.add(key);
   }
@@ -267,6 +280,26 @@ function measuredGrowth(
   }
   if (!disjoint.length) return;
   return { counts: sumIntervals(disjoint), end: disjoint.at(-1)!.end, intervals: disjoint };
+}
+
+function subtractInterval(interval: UsageInterval, known: UsageInterval): UsageInterval[] {
+  if (!countsRegressed(interval.start, known.end) || !countsRegressed(known.start, interval.end))
+    return [interval];
+
+  const remainder: UsageInterval[] = [];
+  if (
+    !sameCounts(interval.start, known.start) &&
+    !countsRegressed(known.start, interval.start) &&
+    !countsRegressed(interval.end, known.start)
+  )
+    remainder.push({ start: interval.start, end: known.start });
+  if (
+    !sameCounts(known.end, interval.end) &&
+    !countsRegressed(known.end, interval.start) &&
+    !countsRegressed(interval.end, known.end)
+  )
+    remainder.push({ start: known.end, end: interval.end });
+  return remainder;
 }
 
 function sumIntervals(intervals: UsageInterval[]): Counts {
@@ -442,10 +475,13 @@ export function trackUsage(
       ({ start, end }) => !later.has(countsKey(start)) && !later.has(countsKey(end)),
     );
     let previous: Counts | undefined;
+    for (const [key, point] of evidence.points) {
+      if (workSamples.has(key) && before.has(key) && atOrAfterStart(point)) previous = point;
+    }
     for (const [key, point] of evidence.afterMarker) {
       // Use arrival order within the proven old series, even above the marker.
       if (!before.has(key) || !atOrAfterStart(point)) continue;
-      if (previous && !countsRegressed(point, previous))
+      if (previous && !sameCounts(point, previous) && !countsRegressed(point, previous))
         beforeWindow.push({ start: previous, end: point });
       previous = point;
     }
@@ -474,22 +510,19 @@ export function trackUsage(
     const earlierGrowth = measuredGrowth(earlierPoints, evidence.increments, beforeWindow);
     const laterGrowth = measuredGrowth(laterPoints, evidence.increments, []);
     if (laterGrowth) {
-      // Add proven usage in each series and any interval that is disjoint
-      // from both, even if its series is still unknown.
+      // Charge each proven series and the uncovered part of any interval
+      // whose series is still unknown.
       const provedEarlier = new Map([...earlierPoints].filter(([key]) => before.has(key)));
       const provedIntervals = beforeWindow.filter(
         ({ start, end }) => before.has(countsKey(start)) && before.has(countsKey(end)),
       );
       const provedGrowth = measuredGrowth(provedEarlier, evidence.increments, provedIntervals);
       const accounted = [...(provedGrowth?.intervals ?? []), ...laterGrowth.intervals];
-      const additional = earlierGrowth?.intervals.filter((interval) =>
-        accounted.every(
-          (known) =>
-            !countsRegressed(interval.start, known.end) ||
-            !countsRegressed(known.start, interval.end),
-        ),
+      const additional = accounted.reduce(
+        (remaining, known) => remaining.flatMap((interval) => subtractInterval(interval, known)),
+        earlierGrowth?.intervals ?? [],
       );
-      const combined = sumIntervals([...accounted, ...(additional ?? [])]);
+      const combined = sumIntervals([...accounted, ...additional]);
       return record(
         earlierGrowth && earlierGrowth.counts.totalTokens > combined.totalTokens
           ? earlierGrowth.counts

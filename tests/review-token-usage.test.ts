@@ -43,6 +43,10 @@ it.each([
   'leading-reset:middle',
   'split-gap:first',
   'split-gap:last',
+  'direct-bridge:middle',
+  'direct-bridge:last',
+  'overlap:middle',
+  'overlap:late',
 ])('retains a directly measured interval when cancelled (%s)', async (order) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
   const path = join(dir, 'daddyloop.sqlite');
@@ -57,7 +61,7 @@ it.each([
     );
     const expected = {
       turn_id: 'turn-fixture',
-      ...measurement(order.startsWith('leading-reset:') ? 1 : 2),
+      ...measurement(order.startsWith('leading-reset:') ? 1 : order.startsWith('overlap:') ? 4 : 2),
     };
     expect(f.store.db.prepare(query).get(id)).toMatchObject({ ...expected, status: 'running' });
     await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
@@ -320,7 +324,8 @@ it.each([
   ['fresh-marker-late', 1],
   ['late-marker-early', 1],
   ['late-marker-late', 1],
-  ['evidence-gap-middle', 1],
+  // All three observations remain in the old series, so both marker orders measure the span.
+  ['evidence-gap-middle', 4],
   ['evidence-gap-last', 4],
   ['evidence-reverse-middle', 1],
   ['evidence-reverse-last', 1],
@@ -406,8 +411,11 @@ it.each([
     (order) => `compact-usage-window-handoff:split-window:${order}`,
   ),
   ...['first', 'last'].map((order) => `compact-usage-window-handoff:refine-reset:plain:${order}`),
-  ...['before', 'request'].map(
+  ...['before', 'request', 'after-work'].map(
     (order) => `compact-usage-window-handoff:refine-reset:repeat:${order}`,
+  ),
+  ...['middle', 'last'].map(
+    (order) => `compact-usage-window-handoff:direct-after-marker:bridge:${order}`,
   ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
@@ -511,11 +519,14 @@ function measurement(calls: number, coverage = 'partial') {
 
 function windowEvidenceMeasurement(mode: string) {
   if (mode.includes(':refine-reset:'))
-    return mode.includes(':repeat:') ? measurement(2, 'complete') : measurement(1);
+    return mode.includes(':repeat:') || mode.includes(':saved-repeat:')
+      ? measurement(2, 'complete')
+      : measurement(1);
   if (mode.includes(':old-window-tail:'))
     return measurement(mode.includes(':unproven-reset:') ? 1 : 3);
   if (mode.includes(':split-window:')) return measurement(mode.endsWith(':extra') ? 3 : 2);
-  if (mode.includes(':direct-after-marker:')) return measurement(2);
+  if (mode.includes(':direct-after-marker:'))
+    return measurement(mode.endsWith(':pair') || mode.includes(':bridge:') ? 2 : 5);
   if (mode.includes(':boundary-reclassify:')) return measurement(2);
   if (mode.includes(':window-gap:')) return measurement(mode.endsWith(':middle') ? 1 : 3);
   if (mode.includes(':positive:')) {
@@ -584,6 +595,11 @@ it.each([
     (order) => `known-zero:positive:marker-first:${order}`,
   ),
   ...['first', 'middle'].map((order) => `crash-before:old-window-tail:unproven-reset:${order}`),
+  ...['before', 'request', 'after'].flatMap((delivery) =>
+    ['control', 'echo'].map((order) => `known-zero:refine-reset:double:${delivery}:${order}`),
+  ),
+  ...['first', 'last'].map((order) => `known-zero:refine-reset:saved-repeat:${order}`),
+  ...['early', 'late'].map((order) => `crash-before:old-window-tail:inside-call:${order}`),
   ...['before', 'after'].flatMap((delivery) =>
     ['first', 'last'].map((order) => `known-zero:refine-reset:${delivery}:${order}`),
   ),
