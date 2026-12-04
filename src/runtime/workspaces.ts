@@ -183,17 +183,19 @@ export class Workspaces {
       () => undefined,
     );
     signal?.throwIfAborted();
-    const signature = await git(
-      merging ? ['rev-parse', 'HEAD'] : ['show', '-s', '--format=%P', 'HEAD'],
-      cwd,
-      {},
-      signal,
-    );
-    return (pin: NonNullable<Task['obsoleteConflict']>) => {
-      const firstParent = pin.checkpoint ?? pin.revision.head;
-      return merging
-        ? merging === pin.revision.base && signature === firstParent
-        : signature === firstParent + ' ' + pin.revision.base;
+    const [head, ...parents] = (
+      await git(['show', '-s', '--format=%H %P', 'HEAD'], cwd, {}, signal)
+    ).split(' ');
+    return {
+      head,
+      merging,
+      parents,
+      matches(pin: NonNullable<Task['obsoleteConflict']>) {
+        const firstParent = pin.checkpoint ?? pin.revision.head;
+        return merging
+          ? merging === pin.revision.base && head === firstParent
+          : parents.length === 2 && parents[0] === firstParent && parents[1] === pin.revision.base;
+      },
     };
   }
 
@@ -255,8 +257,8 @@ export class Workspaces {
         : [];
     let archived: (typeof previous)[number] | undefined;
     if (previous.length && existsSync(target)) {
-      const matches = await this.conflictSignature(target, signal);
-      const old = previous.find(({ pin }) => matches(pin));
+      const signature = await this.conflictSignature(target, signal);
+      const old = previous.find(({ pin }) => signature.matches(pin));
       if (old) {
         await run(
           [
@@ -274,6 +276,17 @@ export class Workspaces {
           );
         await run(['--git-dir', bare, 'worktree', 'move', target, old.path], root);
         archived = old;
+      } else if (
+        !task.fixingMergeConflict &&
+        (signature.merging ||
+          (signature.parents.length > 1 &&
+            previous.some(({ pin }) => signature.parents.slice(1).includes(pin.revision.base)) &&
+            signature.head !== task.revision.head))
+      ) {
+        throw new AppError(
+          'workspace_diverged',
+          'The worker copy contains an unverified merge. Its changes were preserved for inspection.',
+        );
       }
     }
     if (!archived && !existsSync(target)) {
@@ -281,8 +294,10 @@ export class Workspaces {
       for (const path of paths) {
         if (!existsSync(path)) continue;
         await this.verifyCopy(path, bare, signal);
-        const matches = await this.conflictSignature(path, signal);
-        archived = previous.find((candidate) => candidate.path === path && matches(candidate.pin));
+        const signature = await this.conflictSignature(path, signal);
+        archived = previous.find(
+          (candidate) => candidate.path === path && signature.matches(candidate.pin),
+        );
         if (archived) break;
       }
     }
@@ -309,8 +324,8 @@ export class Workspaces {
         );
         if (previousCopy) {
           await this.verifyCopy(previousCopy.path, bare, signal);
-          const matches = await this.conflictSignature(previousCopy.path, signal);
-          if (matches(previousCopy.pin)) {
+          const signature = await this.conflictSignature(previousCopy.path, signal);
+          if (signature.matches(previousCopy.pin)) {
             await run(['merge-base', '--is-ancestor', task.revision.head, current], bare);
             task.conflictCheckpoint = current;
           }

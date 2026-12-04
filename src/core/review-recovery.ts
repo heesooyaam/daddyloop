@@ -8,6 +8,7 @@ import type { Store } from './store.js';
 import {
   isTicket,
   sameRevision,
+  type Job,
   type Revision,
   type ReviewComment,
   type ReviewFixAttempt,
@@ -222,7 +223,7 @@ function legacyPreparationFailure(store: Store, task: Task, until: number, gener
       !staleConflictPreparationReason(state.reason)
     )
       return;
-    if (state.previousState === 'fixing') return state;
+    if (state.previousState === 'fixing') return { ...state, id: Number(row.id) };
     if (state.previousState !== undefined || state.head !== undefined || !task.groupId) return;
 
     const pause = priorState.get(task.id, row.id);
@@ -360,7 +361,7 @@ export function obsoleteConflictPins(store: Store, task: Task) {
       break;
     contiguous.push(row);
   }
-  let previous: { generation: number; checkpoint?: string } | undefined;
+  let previous: { id: number; generation: number; checkpoint?: string } | undefined;
   const reconstructed: typeof pins = [];
   for (const row of contiguous.reverse()) {
     const {
@@ -399,14 +400,93 @@ export function obsoleteConflictPins(store: Store, task: Task) {
     let firstParent = typeof checkpoint?.head === 'string' ? checkpoint.head : undefined;
     if (!firstParent && previous?.checkpoint && assignment.previousState === 'needs_input') {
       const stopped = legacyPreparationFailure(store, task, Number(row.id), generation - 1);
-      if (stopped?.head === revision.head && stopped.generation === previous.generation)
+      if (
+        stopped?.head === revision.head &&
+        (stopped.generation === previous.generation ||
+          restoredConflictAttempt(store, task, previous, stopped, Number(row.id)))
+      )
         firstParent = previous.checkpoint;
     }
-    previous = { generation, checkpoint: firstParent };
+    previous = { id: Number(row.id), generation, checkpoint: firstParent };
     reconstructed.unshift({ revision, checkpoint: firstParent });
   }
   pins.push(...reconstructed);
   return pins;
+}
+
+// A session can replace a queued repair before it fails. Its replacement keeps
+// the first attempt ID and the journal records each pause that advanced generation.
+function restoredConflictAttempt(
+  store: Store,
+  task: Task,
+  assignment: { id: number; generation: number },
+  stopped: { id: number; generation: number; reason: string },
+  nextPin: number,
+) {
+  if (!task.groupId || stopped.generation <= assignment.generation) return false;
+  const failed = store.db
+    .prepare(
+      `SELECT j.data FROM events e JOIN jobs j
+    ON j.task_id=e.task_id AND j.id=e.run_id
+    WHERE e.task_id=? AND e.id>? AND e.id<? AND e.type='job.failed'
+    AND json_extract(e.data,'$.error')=?
+    AND json_extract(j.data,'$.generation')=? AND json_extract(j.data,'$.kind')='fix'
+    AND json_extract(j.data,'$.role')='author' ORDER BY e.id LIMIT 1`,
+    )
+    .get(task.id, stopped.id, nextPin, stopped.reason, stopped.generation);
+  if (typeof failed?.data !== 'string') return false;
+  const retry: Job = JSON.parse(failed.data);
+  if (!retry.firstAttemptId) return false;
+
+  const queued = store.db.prepare(
+    `SELECT j.data FROM events e JOIN jobs j ON j.task_id=e.task_id AND j.id=e.run_id
+    WHERE e.task_id=? AND e.id>? AND e.id<? AND e.type='job.queued'
+    AND json_extract(j.data,'$.generation')=?
+    AND json_extract(j.data,'$.kind')='fix' AND json_extract(j.data,'$.role')='author'
+    ORDER BY e.id`,
+  );
+  const states = store.db
+    .prepare(
+      `SELECT id,data FROM events WHERE task_id=? AND id>? AND id<?
+    AND type='task.state' AND json_extract(data,'$.generation')>?
+    AND json_extract(data,'$.generation')<=? ORDER BY id`,
+    )
+    .all(task.id, assignment.id, stopped.id, assignment.generation, stopped.generation)
+    .map((row) => ({ ...JSON.parse(String(row.data)), id: Number(row.id) }));
+  if (
+    !states.length ||
+    !queued
+      .all(task.id, assignment.id, states[0].id, assignment.generation)
+      .some((row) => (JSON.parse(String(row.data)) as Job).id === retry.firstAttemptId)
+  )
+    return false;
+
+  let generation = assignment.generation;
+  for (const [index, paused] of states.entries()) {
+    if (paused.state !== 'paused') continue;
+    const resumed = states[index + 1];
+    if (
+      paused.generation !== generation + 1 ||
+      paused.reason !== 'Paused with the session' ||
+      resumed?.state !== 'fixing' ||
+      resumed.generation !== paused.generation ||
+      !sessionPauseRestored(store, task.groupId, paused.id, resumed.id, stopped.id)
+    )
+      return false;
+    const restored = queued
+      .all(task.id, paused.id, resumed.id, resumed.generation)
+      .map((row) => JSON.parse(String(row.data)) as Job);
+    if (
+      !restored.some(
+        (job) =>
+          job.firstAttemptId === retry.firstAttemptId &&
+          (resumed.generation < stopped.generation || job.id === retry.id),
+      )
+    )
+      return false;
+    generation = resumed.generation;
+  }
+  return generation === stopped.generation;
 }
 
 // A legacy boolean has no pin. Recover the one written with the recheck request.

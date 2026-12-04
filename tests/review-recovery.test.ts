@@ -546,6 +546,16 @@ it.each([
   'legacy queued partial recheck after publication',
   'legacy queued partial recheck with advanced base',
   'legacy queued partial recheck with unrelated base',
+  'legacy queued partial recheck with unrelated base and edited finding',
+  'modern queued partial recheck with unrelated base and edited finding',
+  'legacy checkpoint carried with session pause before stale failure from checkpoint',
+  'legacy checkpoint carried with session pause after stale failure from checkpoint',
+  'edited partial finding with unchanged base and auto merge kept on from checkpoint',
+  'edited partial finding with unchanged base and auto merge disabled from checkpoint',
+  'legacy checkpoint carried clearing conflict from checkpoint',
+  'legacy checkpoint carried clearing conflict after local merge from checkpoint',
+  'legacy checkpoint carried clearing conflict with broken history after local merge from checkpoint',
+  'legacy checkpoint carried clearing conflict with foreign parent from checkpoint',
   'modern queued partial recheck with unrelated base',
   'legacy queued partial recheck after target branch changes',
   'modern queued partial recheck after target branch changes',
@@ -851,9 +861,9 @@ it.each([
     const targetClearsConflict =
       variant.includes('clearing conflict') ||
       secondAdvance ||
-      variant.endsWith('auto merge disabled');
+      variant.includes('auto merge disabled');
     const committedOldMerge =
-      variant.endsWith('after local merge commit') ||
+      variant.includes('after local merge') ||
       variant.endsWith('with local commit from checkpoint');
     const oldMergeWithoutReceipt = variant.endsWith('without recorded obsolete merge');
     const premergeEdits = variant.endsWith('with premerge edits');
@@ -862,7 +872,7 @@ it.each([
     const foreignCheckpoint = variant.includes('with foreign parent');
     const brokenCheckpointHistory = variant.includes('with broken history');
     const sameBasePolicyCase = variant.startsWith('edited partial finding with unchanged base');
-    const autoMergeDisabled = variant.endsWith('auto merge disabled');
+    const autoMergeDisabled = variant.includes('auto merge disabled');
     let savedCheckpoint: string | undefined;
     const partialEdited =
       variant === 'partial review edited during preparation' ||
@@ -879,7 +889,8 @@ it.each([
       variant === 'third review already queued as legacy conflict' ||
       variant === 'legacy third full review without summary marker';
     const editedDuringPreparation = variant === 'accepted conflict plan edited during preparation';
-    const untrustedBase = variant.endsWith('with unrelated base');
+    const untrustedBase = variant.includes('with unrelated base');
+    const editedDivergence = variant.endsWith('and edited finding');
     const replacedHeadBeforeAdmission = variant.endsWith('with externally moved head');
     const queuedBaseAdvance =
       variant.endsWith('queued partial recheck with advanced base') ||
@@ -893,7 +904,6 @@ it.each([
       variant === 'feedback recheck publishes partial findings' ||
       legacyPartialQueued ||
       targetBranchChanged ||
-      variant === 'modern queued partial recheck with unrelated base' ||
       queuedBaseAdvance ||
       frozenInstructions;
     const legacyRecheck = variant === 'legacy recheck with failed CI on a replaced head';
@@ -1067,9 +1077,17 @@ it.each([
         await command('commit', '-am', 'advance before the legacy preparation');
         const baseB = await command('rev-parse', 'HEAD');
         update({ base: baseB, start: baseB });
+        if (variant.includes('session pause before')) {
+          await f.daddy.pause(group.id);
+          await f.daddy.resume(group.id);
+        }
         vi.spyOn(f.engine, 'promotePublishedPartialFix').mockResolvedValueOnce(false);
         await runWorkerTurn();
         expect(current().state, current().reason).toBe('needs_input');
+        if (variant.includes('session pause after')) {
+          await f.daddy.pause(group.id);
+          await f.daddy.resume(group.id);
+        }
         await f.engine.reconcile(task.id);
         expect(current()).toMatchObject({
           fixingMergeConflict: true,
@@ -1077,6 +1095,7 @@ it.each([
         });
       }
       let reviewedBase = pr.base;
+      let previousCopy: string | undefined;
       const editAndAdvance = async () => {
         edit({ finding: 'Edited partial finding' });
         if (!targetAdvanceDuringEdit || sameBasePolicyCase) return;
@@ -1138,6 +1157,7 @@ it.each([
             );
             await git(['update-ref', '--no-deref', 'HEAD', foreign], cwd);
           }
+          previousCopy = args[0].authorWorktree;
           await editAndAdvance();
           return preserved;
         });
@@ -1215,7 +1235,14 @@ it.each([
           await f.engine.publish(task.id);
           authorCalls++;
         }
-        if (savedCheckpoint && !foreignCheckpoint && !brokenCheckpointHistory) {
+        if (sameBasePolicyCase && !autoMergeDisabled)
+          expect(current().conflictCheckpoint).toBe(savedCheckpoint);
+        if (
+          !sameBasePolicyCase &&
+          savedCheckpoint &&
+          !foreignCheckpoint &&
+          !brokenCheckpointHistory
+        ) {
           const prepareWorker = f.checkouts.prepare.bind(f.checkouts);
           vi.spyOn(f.checkouts, 'prepare').mockImplementationOnce(async (task, ...args) => {
             // Recover after Git created the replacement but before its checkpoint was saved.
@@ -1225,6 +1252,14 @@ it.each([
           });
         }
         const originalHead = pr.head;
+        const readCopyPin = async () => ({
+          head: await git(['rev-parse', 'HEAD'], previousCopy!),
+          merge: await git(['rev-parse', '--verify', 'MERGE_HEAD'], previousCopy!).catch(
+            () => undefined,
+          ),
+        });
+        const rejectedCopy =
+          foreignCheckpoint || brokenCheckpointHistory ? await readCopyPin() : undefined;
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.role).toBe('author');
           expect(input.prompt).toContain('New independent finding');
@@ -1267,6 +1302,12 @@ it.each([
         if (foreignCheckpoint || brokenCheckpointHistory) {
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(authorCalls);
           expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('workspace_diverged');
+          expect(current().state).toBe('needs_input');
+          expect(current().pendingFix).toBeUndefined();
+          expect(await readCopyPin()).toEqual(rejectedCopy);
+          expect(readFileSync(join(previousCopy!, 'saved-during-merge'), 'utf8')).toBe(
+            'preserve this work\n',
+          );
           return;
         }
         expect(current().state, current().reason).toBe('awaiting_push');
@@ -1790,6 +1831,13 @@ it.each([
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
           if (!targetBranchChanged)
             expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
+          if (editedDivergence) {
+            const reviewId = current().conflictFeedback?.reviewId ?? current().review!.id;
+            const key = 'demo-review:' + reviewId;
+            const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
+            snapshot.comments[0].body = 'Edited after base divergence';
+            f.store.setSetting(key, snapshot);
+          }
           const reopen = new Store(join(f.dir, 'state.sqlite'));
           try {
             const engine = new Engine(reopen, () => f.engine.provider(ref));
@@ -1804,6 +1852,10 @@ it.each([
             expect(next?.job).toMatchObject({ role: 'reviewer', kind: 'review' });
             expect(next?.task.revision?.head).toBe(pr.head);
             expect(next?.task.revision?.base).toBe(pr.base);
+            if (untrustedBase)
+              expect(next?.prompt).toContain(
+                editedDivergence ? 'Edited after base divergence' : 'New partial finding',
+              );
           } else expect(next).toBeUndefined();
           return;
         }

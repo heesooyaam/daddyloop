@@ -1602,12 +1602,10 @@ export class Engine {
       !options.replace &&
       !(await this.targetAdvancedForFix(task, pr))
     ) {
-      this.recheckChangedFeedback(
-        task,
-        pr,
-        this.conflictPublication(task, pr)?.snapshot,
-        'The target branch history changed. Independent review will check the current evidence.',
-      );
+      const reason =
+        'The target branch history changed. Independent review will check the current evidence.';
+      if (!(await this.refreshConflictFeedback(task, pr, reason)))
+        this.recheckChangedFeedback(task, pr, undefined, reason);
       return true;
     }
     if (action.preparation === 'retire-draft') {
@@ -2121,6 +2119,16 @@ export class Engine {
     if (action.kind === 'check-fix-base' && (await this.fixCanContinueOnAdvancedBase(task, pr)))
       return task;
     if (action.kind === 'refresh' || action.kind === 'check-fix-base') {
+      if (
+        task.partialReview &&
+        task.snapshot?.status === 'published' &&
+        (await this.refreshConflictFeedback(
+          task,
+          pr,
+          'The target branch history changed. Independent review will check the current evidence.',
+        ))
+      )
+        return task;
       await this.changeReviewRevision(task, pr);
       return task;
     }
@@ -2710,9 +2718,23 @@ export class Engine {
       : conflictReviewHandle(this.store, task, feedback);
   }
 
-  private async refreshConflictFeedback(task: Task, pr: PullRequest) {
-    const feedback = this.conflictPublication(task, pr);
-    const binding = feedback && this.boundConflictReview(task, feedback);
+  private async refreshConflictFeedback(task: Task, pr: PullRequest, reason?: string) {
+    if (!sameOpenTarget(task.pr, pr) || task.revision?.head !== pr.head) return false;
+    const priorConflict = this.conflictPublication(task, pr);
+    const feedback =
+      priorConflict ??
+      (task.partialReview &&
+      task.review?.id === task.partialReview.reviewId &&
+      task.snapshot?.status === 'published' &&
+      task.snapshot.revision.head === pr.head &&
+      sameRevision(task.snapshot.revision, task.review.revision)
+        ? { reviewId: task.review.id, snapshot: task.snapshot, marker: task.review.marker }
+        : null);
+    const binding =
+      feedback &&
+      (priorConflict
+        ? this.boundConflictReview(task, feedback)
+        : conflictReviewHandle(this.store, task, feedback));
     if (!binding || !feedback) return false;
     const provider = this.provider(prRef(task));
     const native = await provider.getReview(prRef(task), binding.review);
@@ -2722,23 +2744,20 @@ export class Engine {
         'stale_revision',
         'The PR changed while its published findings were read.',
       );
+    const published =
+      native.status === 'published' && sameRevision(feedback.snapshot.revision, native.revision);
     if (
-      native.status === 'published' &&
-      sameRevision(feedback.snapshot.revision, native.revision) &&
+      !reason &&
+      published &&
       feedbackFingerprint(native) === feedbackFingerprint(feedback.snapshot)
     )
       return false;
-    this.recheckChangedFeedback(task, current, native);
+    this.recheckChangedFeedback(task, current, published ? native : undefined, reason);
     return true;
   }
 
   private recordObsoleteConflict(task: Task, pr: PullRequest) {
-    if (
-      task.fixingMergeConflict &&
-      task.revision?.head === pr.head &&
-      task.revision.base !== pr.base &&
-      sameOpenTarget(task.pr, pr)
-    )
+    if (task.fixingMergeConflict && task.revision?.head === pr.head && sameOpenTarget(task.pr, pr))
       task.obsoleteConflict = { revision: task.revision, checkpoint: task.conflictCheckpoint };
   }
 
