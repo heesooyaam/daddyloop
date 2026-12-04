@@ -48,6 +48,7 @@ it.each([
   'overlap:middle',
   'overlap:late',
   ...['control', 'before', 'after'].map((order) => `repeat-point:${order}`),
+  ...['atomic', 'span', 'separate'].map((order) => `disjoint-breakdown:nested:${order}`),
   'disjoint-breakdown:high',
   'disjoint-breakdown:low',
   'disjoint-breakdown:input-gap',
@@ -462,10 +463,13 @@ it.each([
   ...['input-gap', 'input-touch', 'input-cross', 'input-end-control', 'input-end-mismatch'].map(
     (order) => `compact-usage-window-handoff:disjoint-breakdown:${order}`,
   ),
-  ...['forward', 'reverse', 'bridged'].map(
+  ...['atomic', 'span'].map(
+    (order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}`,
+  ),
+  ...['prefix-zero-first', 'prefix-positive-last', 'forward', 'reverse', 'bridged'].map(
     (order) => `compact-usage-window-handoff:seen-call:both-seen:${order}`,
   ),
-  ...['marker', 'plain'].map(
+  ...['marker', 'plain', 'marker-late', 'bridge:echo', 'bridge:new-edge'].map(
     (order) => `compact-usage-window-handoff:stored-copies:isolated:${order}`,
   ),
   ...['forward', 'reverse', 'own-zero'].map(
@@ -574,7 +578,18 @@ function measurement(calls: number, coverage = 'partial') {
 function windowEvidenceMeasurement(mode: string) {
   if (mode.includes('boundary-variants:'))
     return mode.endsWith(':own-zero') ? measurement(0, 'complete') : unknown;
-  if (mode.includes('terminal-path:gap-end:')) return measurement(3, 'complete');
+  if (mode.includes('terminal-path:gap-end:'))
+    return measurement(3, mode.endsWith(':branch-early') ? 'partial' : 'complete');
+  if (mode.includes(':nested:span')) return measurement(3);
+  if (mode.includes(':isolated:bridge:')) return measurement(1);
+  if (mode.includes(':prefix-positive'))
+    return {
+      ...measurement(1),
+      input_tokens: 140,
+      cached_input_tokens: 35,
+      output_tokens: 42,
+      total_tokens: 183,
+    };
   if (mode.includes('terminal-path:work-order:late-edge:'))
     return measurement(3, mode.endsWith(':control') ? 'complete' : 'partial');
   if (mode.includes(':both-seen:'))
@@ -726,12 +741,33 @@ it.each([
         `${source === 'saved' ? '' : 'crash-before:'}predecessor-window:unlinked-start:${source}:${order}`,
     ),
   ),
-  ...['control', 'repeat', 'linked', 'detached'].map((order) => `terminal-path:gap-end:${order}`),
+  ...[
+    'control',
+    'repeat',
+    'linked',
+    'detached',
+    'branch-early',
+    'branch-late',
+    'branch-chain',
+    'old-tail',
+    'tail-control',
+  ].map((order) => `terminal-path:gap-end:${order}`),
   ...['control', 'before', 'after'].map((order) => `terminal-path:work-order:late-edge:${order}`),
   ...['forward', 'reverse', 'cancel-reverse', 'bridged'].map(
     (order) => `seen-call:both-seen:${order}`,
   ),
-  ...['plain', 'cancel-marker'].map((order) => `stored-copies:isolated:${order}`),
+  ...['zero', 'positive'].flatMap((kind) =>
+    ['first', 'last'].flatMap((order) =>
+      ['', 'cancel-'].map((cancel) => `seen-call:both-seen:prefix-${kind}:${cancel}order-${order}`),
+    ),
+  ),
+  ...[
+    'plain',
+    'cancel-marker',
+    'cancel-marker-late',
+    'bridge:cancel-echo',
+    'bridge:cancel-new-edge',
+  ].map((order) => `stored-copies:isolated:${order}`),
   'stored-copies:zero:marker:legacy',
   'stored-copies:missing-last:cancel-marker',
   ...['forward', 'reverse', 'zero-only', 'cancel-forward', 'own-zero', 'missing-last'].map(
@@ -839,6 +875,13 @@ it.each([
         await vi.waitFor(() =>
           expect(store.events(task.id).some((event) => event.type === 'runtime.text')).toBe(true),
         );
+        if (mode.includes(':prefix-') || mode.includes(':isolated:')) {
+          expect.soft(store.db.prepare(query).get(id)).toMatchObject({
+            turn_id: 'turn-second',
+            status: 'running',
+            ...windowEvidenceMeasurement(mode),
+          });
+        }
         await engine.interruptTask(task.id, 'Review interrupted', 'test.interrupted');
         await second.stop();
         const copyPath = join(dir, 'copy.sqlite');
@@ -900,6 +943,7 @@ async function verifySuccessorUsage(
     mode.endsWith('high-replay') ||
     mode.endsWith(':window-gap:middle') ||
     unprovenReset ||
+    mode.endsWith(':branch-early') ||
     (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend'))) ||
     (mode.includes(':late-edge:') && !mode.endsWith(':control'));
   const suffix =
@@ -919,8 +963,9 @@ async function verifySuccessorUsage(
                   ? ':zero'
                   : '';
   const gap = mode.includes(':gap-end:');
+  const oldTail = mode.endsWith(':old-tail') || mode.endsWith(':tail-control');
   const expectedCalls = gap
-    ? mode.endsWith(':linked')
+    ? mode.endsWith(':linked') || oldTail
       ? 2
       : 3
     : suffix === ':rejoin-next'
@@ -941,7 +986,7 @@ async function verifySuccessorUsage(
     await worker.tick();
     await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
     expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
-      ...(ambiguous || mode.endsWith(':detached')
+      ...(ambiguous || mode.endsWith(':detached') || mode.endsWith(':branch-late')
         ? measurement(1)
         : measurement(expectedCalls, 'complete')),
       turn_id: 'turn-third',
@@ -953,8 +998,9 @@ async function verifySuccessorUsage(
         baseline: {
           latest: {
             total: {
-              totalTokens:
-                gap || suffix === ':rejoined' || suffix === ':rejoin-next'
+              totalTokens: oldTail
+                ? 8978
+                : gap || suffix === ':rejoined' || suffix === ':rejoin-next'
                   ? 8847
                   : suffix === ':high'
                     ? 8978

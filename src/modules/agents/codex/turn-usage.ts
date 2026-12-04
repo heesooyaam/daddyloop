@@ -201,6 +201,7 @@ function linkedUsage(increments: UsageIncrements, reset: Counts) {
 interface UsageInterval {
   start: Counts;
   end: Counts;
+  modelCall?: true;
 }
 
 interface ResetEvidence {
@@ -349,14 +350,23 @@ function measuredGrowth(
   points: Map<string, Counts>,
   increments: UsageIncrements,
   forward: UsageInterval[],
+  replayStarts?: ReadonlyMap<string, Counts>,
 ) {
-  const intervals = forward.map((interval) => ({ ...interval }));
+  const intervals: UsageInterval[] = [];
   for (const [key, targets] of increments) {
-    const start = points.get(key);
+    const start = points.get(key) ?? replayStarts?.get(key);
     if (!start) continue;
     for (const [endKey, sample] of targets) {
-      if (points.has(endKey)) intervals.push({ start, end: sample.total });
+      if (points.has(endKey)) intervals.push({ start, end: sample.total, modelCall: true });
     }
+  }
+  for (const span of forward) {
+    if (
+      !intervals.some(
+        ({ start, end }) => sameCounts(start, span.start) && sameCounts(end, span.end),
+      )
+    )
+      intervals.push(span);
   }
   intervals.sort((a, b) => compareCounts(a.start, b.start));
   const disjoint: UsageInterval[] = [];
@@ -378,7 +388,15 @@ function measuredGrowth(
 function subtractInterval(interval: UsageInterval, known: UsageInterval): UsageInterval[] {
   const incomparable = (left: Counts, right: Counts) =>
     countsRegressed(left, right) && countsRegressed(right, left);
+  const strictlyContains = (outer: UsageInterval, inner: UsageInterval) =>
+    !sameCounts(outer.start, inner.start) &&
+    !sameCounts(outer.end, inner.end) &&
+    !countsRegressed(inner.start, outer.start) &&
+    !countsRegressed(outer.end, inner.end);
   if (
+    (known.modelCall &&
+      interval.modelCall &&
+      (strictlyContains(known, interval) || strictlyContains(interval, known))) ||
     endsBefore(known, interval) ||
     endsBefore(interval, known) ||
     incomparable(known.start, interval.start) ||
@@ -429,6 +447,10 @@ export function selectUsageBoundary(
   const anchoredStart = savedSeries && confirmed.seriesStart;
   let terminalRoot = anchoredStart ? countsKey(anchoredStart) : root;
   let reachable = anchoredStart ? reachableUsage(baseline.increments, [terminalRoot]) : after;
+  const ambiguousPrefix =
+    anchoredStart &&
+    reachable.size > 0 &&
+    !terminalUsage(baseline.increments, terminalRoot, reachable);
   if (savedSeries) {
     const savedEnd = countsKey(confirmed.latest.total);
     // A completed checkpoint can prove its end even if individual calls
@@ -446,17 +468,19 @@ export function selectUsageBoundary(
   const selected = before.has(countsKey(baseline.latest.total))
     ? {
         ...baseline,
-        latest: terminal ?? {
-          contextFull: true,
-          total: marker,
-          last: undefined,
-          lastIsZero: undefined,
-        },
+        latest: terminal ??
+          (savedSeries ? confirmed.latest : undefined) ?? {
+            contextFull: true,
+            total: marker,
+            last: undefined,
+            lastIsZero: undefined,
+          },
       }
     : baseline;
   const refinements = savedSeries ? candidates : [...observed.values()];
   const confirmedEnd = terminal?.total ?? (savedSeries ? confirmed.latest.total : undefined);
   const uncertain =
+    ambiguousPrefix ||
     (reachable.size > 0 && !terminal) ||
     refinements.some(
       (sample) =>
@@ -569,6 +593,8 @@ export function trackUsage(
   const coveredPoints = new Map<string, Counts>();
   const workPoints = new Map<string, Counts>();
   const workSamples = new Map<string, UsageSnapshot>();
+  const replayStarts = new Map<string, Counts>();
+  let hasDetachedGrowth = false;
   const nonzeroWorkPoints = new Set<string>();
   const zeroWorkPoints = new Map<string, UsageSnapshot>();
   const workIncrements: UsageIncrements = new Map();
@@ -652,7 +678,7 @@ export function trackUsage(
         latest = received;
       }
       const zeroPoint = observeLast(key, received);
-      const growth = measuredGrowth(workPoints, workIncrements, forward);
+      const growth = measuredGrowth(workPoints, workIncrements, forward, replayStarts);
       const growthEnd = growth && workSamples.get(countsKey(growth.end));
       for (const point of [growthEnd, zeroPoint]) {
         if (point && (!provedEnd || !countsRegressed(point.total, provedEnd.total)))
@@ -694,16 +720,25 @@ export function trackUsage(
           latest?.lastIsZero === false &&
           sameCounts(total, latest.total));
       latest = next;
-      if (!sameCounts(next.total, previousTotal) || (!snapshot && (fresh || measuredZero))) {
-        firstMeasured ??= next;
-        return retain(subtractCounts(next.total, baseline));
-      }
+      if (!sameCounts(next.total, previousTotal) || fresh || measuredZero) firstMeasured ??= next;
     }
-    if (!firstMeasured && isHistoricalPoint) {
+    const anchored = firstMeasured && latest && { start: baseline, end: latest.total };
+    if (connected) {
+      const detached: UsageIncrements = new Map();
+      for (const targets of workIncrements.values()) {
+        for (const [end, sample] of targets) {
+          if (!connected.has(end) && startingUsage?.seen.has(end))
+            rememberIncrement(detached, sample);
+        }
+      }
       const points = new Map([...workSamples].map(([key, sample]) => [key, sample.total]));
-      const growth = measuredGrowth(points, workIncrements, []);
+      const growth = measuredGrowth(points, detached, anchored ? [anchored] : [], replayStarts);
+      hasDetachedGrowth =
+        !!growth &&
+        (!anchored || !sameCounts(growth.counts, subtractCounts(anchored.end, anchored.start)));
       if (growth) return retain(growth.counts);
     }
+    if (anchored) return retain(subtractCounts(anchored.end, anchored.start));
   };
   const recomputeAroundReset = (evidence: ResetEvidence): RunTurnUsage | undefined => {
     const root = countsKey(evidence.marker);
@@ -748,11 +783,19 @@ export function trackUsage(
         continue;
       }
       unresolved ||= !before.has(key);
-      if (!atOrAfterStart(sample.total)) continue;
+      const callStart = previousCounts(sample);
+      const witnessedCall =
+        callStart && replayStarts.has(countsKey(callStart)) && !historicalReport(sample);
+      if (!atOrAfterStart(sample.total) && !witnessedCall) continue;
       earlierPoints.set(key, sample.total);
       // A boundary reached by the predecessor alone says nothing about a
       // zero-token call. Only actual work evidence can report a zero.
-      if (start && before.has(key) && !sameCounts(sample.total, start))
+      if (
+        start &&
+        before.has(key) &&
+        atOrAfterStart(sample.total) &&
+        !sameCounts(sample.total, start)
+      )
         beforeWindow.push({ start, end: sample.total });
     }
     const terminal = end;
@@ -764,8 +807,15 @@ export function trackUsage(
         ? terminal
         : undefined;
 
-    const earlierGrowth = measuredGrowth(earlierPoints, evidence.increments, beforeWindow);
-    const laterGrowth = measuredGrowth(laterPoints, evidence.increments, []);
+    const earlierStarts = new Map([...replayStarts].filter(([key]) => !later.has(key)));
+    const laterStarts = new Map([...replayStarts].filter(([key]) => later.has(key)));
+    const earlierGrowth = measuredGrowth(
+      earlierPoints,
+      evidence.increments,
+      beforeWindow,
+      earlierStarts,
+    );
+    const laterGrowth = measuredGrowth(laterPoints, evidence.increments, [], laterStarts);
     if (laterGrowth) {
       // Charge each proven series and the uncovered part of any interval
       // whose series is still unknown.
@@ -773,7 +823,12 @@ export function trackUsage(
       const provedIntervals = beforeWindow.filter(
         ({ start, end }) => before.has(countsKey(start)) && before.has(countsKey(end)),
       );
-      const provedGrowth = measuredGrowth(provedEarlier, evidence.increments, provedIntervals);
+      const provedGrowth = measuredGrowth(
+        provedEarlier,
+        evidence.increments,
+        provedIntervals,
+        earlierStarts,
+      );
       const accounted = [...(provedGrowth?.intervals ?? []), ...laterGrowth.intervals];
       const additional = accounted.reduce(
         (remaining, known) => remaining.flatMap((interval) => subtractInterval(interval, known)),
@@ -821,9 +876,10 @@ export function trackUsage(
       if (!contextFull) {
         const previous = previousCounts(received);
         const key = countsKey(total);
-        if ((priorOld.has(key) || beforeReset) && historicalReport(received)) {
-          // Keep the replay as corroboration for a zero only if this turn
-          // supplies a new variant at the same point.
+        const replay = historicalReport(received);
+        if (replay) replayStarts.set(key, total);
+        if (replay && (priorOld.has(key) || beforeReset)) {
+          // A copied report can corroborate a newly observed zero.
           observeLast(key, received);
           return beforeReset && recomputeAroundReset(beforeReset);
         }
@@ -861,17 +917,33 @@ export function trackUsage(
         [...workSamples.keys()].some((key) => !after.has(key))
       ) {
         const points = new Map(start ? coveredPoints : workPoints);
+        const copied = new Set<string>();
+        for (const [key, sample] of workSamples) {
+          if (!historicalReport(sample) || novelVariants.has(key)) continue;
+          copied.add(key);
+          points.delete(key);
+          workSamples.delete(key);
+        }
+        const ownIncrements: UsageIncrements = new Map();
+        for (const targets of workIncrements.values()) {
+          for (const sample of targets.values()) {
+            if (!historicalReport(sample)) rememberIncrement(ownIncrements, sample);
+          }
+        }
         if (start) points.set(countsKey(start), start);
         beforeReset = {
           marker: total,
           start,
           points,
-          increments: new Map(workIncrements),
-          forward: [...forward],
+          increments: ownIncrements,
+          forward: forward.filter(
+            ({ start, end }) => !copied.has(countsKey(start)) && !copied.has(countsKey(end)),
+          ),
           afterMarker: new Map(),
           before: new Set(),
         };
         coveredFromStart = false;
+        hasDetachedGrowth = false;
         baseline = undefined;
         latest = undefined;
         firstMeasured = undefined;
@@ -893,7 +965,12 @@ export function trackUsage(
           ? provedEnd
           : latest;
       const end = beforeReset ? beforeReset.end : measuredEnd;
-      if (!end || (!beforeReset && !firstMeasured && !provedEnd) || hasUnresolvedWindowEnd())
+      if (
+        !end ||
+        (!beforeReset && !firstMeasured && !provedEnd) ||
+        hasDetachedGrowth ||
+        hasUnresolvedWindowEnd()
+      )
         return;
       // An interval can end below a plausible terminal sample. In that case the
       // successor must start with its own observed growth until it has a boundary.
@@ -923,6 +1000,7 @@ export function trackUsage(
         coveredFromStart &&
         firstMeasured &&
         snapshot &&
+        !hasDetachedGrowth &&
         !hasUnresolvedWindowEnd()
           ? { ...snapshot, coverage: 'complete' as const }
           : undefined;

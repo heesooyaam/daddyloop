@@ -140,7 +140,57 @@ const interleavedUsage = (id) => {
   windowUsage(id, 1);
   windowUsage(id, 2);
 };
+const nestedCalls = (id) => {
+  const start = mode.endsWith(':separate') ? 9800 : 9570;
+  windowUsage(id, 10);
+  windowUsage(id, 12, mode.endsWith(':span') ? 0 : 2);
+  fullWindow(id);
+  sendUsage(id, {
+    total: {
+      ...counts(0, start + 131),
+      inputTokens: 1150,
+      cachedInputTokens: 288,
+      outputTokens: 345,
+    },
+    last: counts(1),
+  });
+  sendUsage(id, {
+    total: { ...counts(0, start), inputTokens: 1050, cachedInputTokens: 263, outputTokens: 315 },
+    last: counts(0),
+  });
+  windowUsage(id, 1);
+  windowUsage(id, 2);
+};
+const gapBranch = (id) =>
+  sendUsage(id, {
+    total: { ...counts(0, 8660), inputTokens: 350, cachedInputTokens: 88, outputTokens: 105 },
+    last: mode.endsWith(':branch-chain')
+      ? { ...counts(0, 75), inputTokens: 50, cachedInputTokens: 13, outputTokens: 15 }
+      : { ...counts(0, 206), inputTokens: 150, cachedInputTokens: 38, outputTokens: 45 },
+  });
+const largeMarker = (id) =>
+  sendUsage(id, { modelContextWindow: 16384, total: counts(0, 16384), last: counts(0, 16384) });
+const bridgeStart = (id) =>
+  sendUsage(id, {
+    total: counts(1, 16515),
+    last: mode.endsWith('new-edge')
+      ? { ...counts(0, 71), inputTokens: 50, cachedInputTokens: 10, outputTokens: 20 }
+      : counts(1),
+  });
+const bridgeHistory = (id) => {
+  bridgeStart(id);
+  sendUsage(id, { total: counts(6, 17000), last: counts(1) });
+};
+const prefixCall = (id) => {
+  if (mode.includes(':prefix-zero')) windowUsage(id, 2, 0);
+  else
+    sendUsage(id, {
+      total: { ...counts(0, 8506), inputTokens: 240, cachedInputTokens: 60, outputTokens: 72 },
+      last: { ...counts(0, 52), inputTokens: 40, cachedInputTokens: 10, outputTokens: 12 },
+    });
+};
 const disjointBreakdown = (id) => {
+  if (mode.includes(':nested:')) return nestedCalls(id);
   const input = mode.endsWith(':high')
     ? 1400
     : mode.endsWith(':input-touch')
@@ -294,6 +344,17 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       if (mode.endsWith(':repeat')) windowUsage('turn-second', 5);
       if (mode.endsWith(':linked')) windowUsage('turn-second', 6);
       if (mode.endsWith(':detached')) windowUsage('turn-second', 6, 2);
+      if (mode.endsWith(':branch-late') || mode.endsWith(':branch-chain')) gapBranch('turn-second');
+      if (mode.endsWith(':old-tail'))
+        sendUsage('turn-second', {
+          total: {
+            ...counts(0, 9201),
+            inputTokens: 710,
+            cachedInputTokens: 177,
+            outputTokens: 212,
+          },
+          last: counts(4, 600),
+        });
     }
     if (m.method === 'thread/resume' && checkpointConsumer) {
       if (mode.includes(':unlinked-start:saved:')) unresolvedRefinement('turn-fixture');
@@ -321,6 +382,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       if (
         knownZero ||
         mode.includes(':boundary-variants:') ||
+        mode.includes(':stored-copies:isolated:bridge:') ||
         lateWindow ||
         windowGap ||
         oldWindowTail ||
@@ -380,14 +442,18 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       if (compactHandoff && mode.includes(':boundary-variants:')) {
         boundaryZeroVariants(id);
       } else if (compactHandoff && mode.includes(':stored-copies:isolated:')) {
-        previousCall(id);
-        refineWindow(id);
+        if (mode.includes(':bridge:')) bridgeHistory(id);
+        else {
+          previousCall(id);
+          refineWindow(id);
+        }
       } else if (compactHandoff && mode.includes(':stored-copies:zero:')) {
         predecessorWindow(id);
         insidePair(id);
         insidePair(id, false, 0);
       } else if (compactHandoff && mode.includes(':seen-call:')) {
         previousCall(id);
+        if (mode.includes(':both-seen:')) historicalCallPoint(id, 5);
         refineWindow(id);
       } else if (compactHandoff && mode.includes(':live-copies:')) {
         usage(id, 3);
@@ -700,12 +766,17 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           fullWindow(id);
           windowUsage(id, 1);
         } else if (mode.includes(':terminal-path:work-order:') || mode.includes(':gap-end:')) {
+          if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) insidePair(id);
           refineWindow(id);
+          if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 3);
         } else if (mode.includes(':boundary-variants:')) {
           boundaryZeroVariants(id);
         } else if (mode.includes(':stored-copies:isolated:')) {
-          previousCall(id);
-          refineWindow(id);
+          if (mode.includes(':bridge:')) bridgeHistory(id);
+          else {
+            previousCall(id);
+            refineWindow(id);
+          }
         } else if (
           mode.includes(':stored-copies:') ||
           mode.includes(':predecessor-window:stored:') ||
@@ -760,8 +831,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
         if (mode.includes(':gap-end:')) {
-          windowUsage(id, 3);
+          if (!mode.includes(':gap-end:tail-') && !mode.endsWith(':old-tail')) windowUsage(id, 3);
           windowUsage(id, 5);
+          if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 6);
+          if (mode.endsWith(':branch-early')) gapBranch(id);
         } else if (mode.includes(':late-edge:')) {
           windowUsage(id, 3);
           windowUsage(id, 4);
@@ -837,8 +910,16 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
               total: counts(0, 16384),
               last: counts(0, 16384),
             });
-          if (mode.includes(':isolated:')) previousCall(id);
-          else if (!mode.endsWith(':control')) {
+          if (mode.includes(':isolated:')) {
+            if (mode.includes(':bridge:')) {
+              largeMarker(id);
+              sendUsage(id, { total: counts(1, 16515), last: counts(1) });
+              sendUsage(id, { total: counts(2, 16646), last: counts(1) });
+            } else {
+              previousCall(id);
+              if (mode.endsWith('marker-late')) largeMarker(id);
+            }
+          } else if (!mode.endsWith(':control')) {
             const last = mode.includes(':missing-last:') ? null : mode.includes(':zero:') ? 0 : 1;
             insidePair(id, false, last);
           }
@@ -853,7 +934,9 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         } else if (mode.includes(':seen-call:')) {
           if (mode.includes(':both-seen:')) {
             if (mode.endsWith(':bridged')) windowUsage(id, 3);
+            if (mode.includes(':prefix-') && mode.endsWith('-first')) prefixCall(id);
             for (const n of mode.endsWith('reverse') ? [5, 4] : [4, 5]) windowUsage(id, n);
+            if (mode.includes(':prefix-') && mode.endsWith('-last')) prefixCall(id);
           } else {
             if (mode.endsWith(':reverse') || mode.endsWith('cancel-reverse')) windowUsage(id, 4);
             windowUsage(id, 3);
