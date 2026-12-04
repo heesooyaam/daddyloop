@@ -246,8 +246,6 @@ export function conflictReviewHandle(
   feedback: NonNullable<Task['conflictFeedback']>,
 ): { review: ReviewHandle; complete: boolean } | undefined {
   const { snapshot, reviewId } = feedback;
-  const marker = feedback.marker ?? snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
-  if (!marker?.startsWith('daddyloop:' + task.id + ':')) return;
   const published = store.db
     .prepare(
       `SELECT type,data FROM events WHERE task_id=?
@@ -259,8 +257,19 @@ export function conflictReviewHandle(
   const evidence = JSON.parse(published.data);
   const complete = published.type === 'review.published';
   const revision = complete ? evidence.snapshot?.revision : evidence.revision;
-  if (snapshot.status === 'published' && sameRevision(snapshot.revision, revision))
-    return { review: { id: reviewId, marker, revision, authorId: snapshot.authorId }, complete };
+  if (snapshot.status !== 'published' || !sameRevision(snapshot.revision, revision)) return;
+  const marker =
+    feedback.marker ||
+    (complete ? evidence.snapshot?.body : snapshot.body)?.match(
+      /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
+    )?.[1];
+  const ownMarker = marker?.startsWith('daddyloop:' + task.id + ':') ? marker : '';
+  // A bound partial publication is read by native ID. Only a complete, marked review can
+  // become an architect assignment. Legacy count-only records cannot produce this binding.
+  return {
+    review: { id: reviewId, marker: ownMarker, revision, authorId: snapshot.authorId },
+    complete: complete && !!ownMarker,
+  };
 }
 
 // The live PR check has already succeeded. Recover the save that produced the pending head.
@@ -320,7 +329,8 @@ export function restoreFeedbackRecheck(store: Store, task: Task) {
     .prepare(
       `SELECT id, data FROM events WHERE task_id=?
     AND type='task.state' AND json_extract(data,'$.state')='queued'
-    AND json_extract(data,'$.reason')=? ORDER BY id DESC LIMIT 1`,
+    AND json_extract(data,'$.reason')=? AND json_type(data,'$.head')='text'
+    ORDER BY id DESC LIMIT 1`,
     )
     .get(task.id, feedbackRecheckReason);
   if (!request || !target) {
@@ -394,6 +404,7 @@ function confirmedFix(
       ...JSON.parse(String(row.data)),
     }));
   const pauses = new Set<number>();
+  const restoredWaits = new Set<number>();
   for (const [index, paused] of states.entries()) {
     const resumed = states[index + 1];
     if (
@@ -403,14 +414,29 @@ function confirmedFix(
     )
       continue;
     const previous = states[index - 1];
+    const timedOut =
+      previous?.state === 'needs_input' &&
+      (previous.head === receipt.revision.head || restoredWaits.has(previous.id)) &&
+      previous.generation === paused.generation - 1 &&
+      previous.id > Number(legacy.sent) &&
+      previous.reason === unconfirmedFix(receipt.head, receipt.revision.head);
+    if (
+      task.groupId &&
+      paused.reason === 'Paused with the session' &&
+      (previous?.state === 'awaiting_push' || timedOut) &&
+      previous.generation === paused.generation - 1 &&
+      resumed?.generation === paused.generation &&
+      resumed.state === previous.state &&
+      resumed.reason === previous.reason &&
+      sessionPauseRestored(store, task.groupId, paused.id, resumed.id, Number(legacy.id))
+    ) {
+      pauses.add(paused.generation);
+      restoredWaits.add(resumed.id);
+      continue;
+    }
     const waitingForThisFix =
       paused.previousState === 'awaiting_push' ||
-      (paused.previousState === 'needs_input' &&
-        previous?.state === 'needs_input' &&
-        previous.head === receipt.revision.head &&
-        previous.generation === paused.generation - 1 &&
-        previous.id > Number(legacy.sent) &&
-        previous.reason === unconfirmedFix(receipt.head, receipt.revision.head));
+      (paused.previousState === 'needs_input' && timedOut);
     if (
       !resumed &&
       waitingForThisFix &&
@@ -442,14 +468,6 @@ function confirmedFix(
       resumed.previousState === 'paused' &&
       paused.head === receipt.revision.head &&
       resumed.head === receipt.revision.head
-    ) {
-      pauses.add(paused.generation);
-    } else if (
-      task.groupId &&
-      paused.reason === 'Paused with the session' &&
-      states[index - 1]?.state === 'awaiting_push' &&
-      states[index - 1]?.generation === paused.generation - 1 &&
-      sessionPauseRestored(store, task.groupId, paused.id, resumed.id, Number(legacy.id))
     ) {
       pauses.add(paused.generation);
     }

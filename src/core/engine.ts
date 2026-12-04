@@ -2540,9 +2540,25 @@ export class Engine {
       const provider = this.provider(prRef(task));
       const native = binding && (await provider.getReview(prRef(task), binding.review));
 
+      const changedFeedback =
+        feedback &&
+        binding &&
+        native &&
+        (native.status !== 'published' ||
+          !sameRevision(native.revision, feedback.snapshot.revision) ||
+          feedbackFingerprint(native, prepared) !==
+            feedbackFingerprint(feedback.snapshot, prepared) ||
+          (recovery?.reviewId === binding.review.id &&
+            (!sameRevision(native.revision, recovery.revision) ||
+              feedbackFingerprint(native) !== recovery.fingerprint)));
+      let current = pr;
       if (prepared) {
-        const current = await provider.getPR(prRef(task));
-        if (!sameOpenTarget(pr, current) || !sameRevision(pr, current))
+        current = await provider.getPR(prRef(task));
+        if (
+          !sameOpenTarget(pr, current) ||
+          current.head !== pr.head ||
+          (!sameRevision(pr, current) && !changedFeedback)
+        )
           throw new AppError(
             'stale_revision',
             'The PR changed before the queued job started. Reconcile and review the new revision.',
@@ -2552,16 +2568,8 @@ export class Engine {
 
       if (feedback && binding && native) {
         const { review, complete } = binding;
-        if (
-          native.status !== 'published' ||
-          !sameRevision(native.revision, feedback.snapshot.revision) ||
-          feedbackFingerprint(native, prepared) !==
-            feedbackFingerprint(feedback.snapshot, prepared) ||
-          (recovery?.reviewId === review.id &&
-            (!sameRevision(native.revision, recovery.revision) ||
-              feedbackFingerprint(native) !== recovery.fingerprint))
-        ) {
-          this.recheckChangedFeedback(task, pr, native);
+        if (changedFeedback) {
+          this.recheckChangedFeedback(task, current, native);
           return false;
         }
         if (recovery?.reviewId === review.id && !recovery.plan) return false;

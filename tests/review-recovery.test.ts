@@ -532,6 +532,14 @@ it.each([
   'legacy confirmation during resume',
   'legacy timeout confirmed during resume',
   'legacy timeout confirmed after resume',
+  'legacy timeout with session pause confirmed during resume',
+  'legacy timeout with session pause confirmed after resume',
+  'legacy timeout with session pause and unrelated reason',
+  'legacy recheck restored from session pause',
+  'modern recheck restored from session pause',
+  'markerless partial review already saved before upgrade',
+  'edited partial finding with target advance clearing conflict',
+  'edited partial finding with target advance retaining conflict',
   'legacy timeout with unrelated reason',
   'accepted conflict recheck after target advance',
   'legacy recheck with failed CI on a replaced head',
@@ -647,11 +655,12 @@ it.each([
       await f.engine.publish(task.id);
     };
     const undocumented = variant === 'legacy confirmation with undocumented generation change';
-    const unrelatedTimeout = variant === 'legacy timeout with unrelated reason';
     const timedOut = variant.startsWith('legacy timeout ');
+    const unrelatedTimeout = timedOut && variant.endsWith('unrelated reason');
+    const sessionPauseAfterTimeout = variant.startsWith('legacy timeout with session pause ');
     const confirmedOnResume =
       variant === 'legacy confirmation during resume' ||
-      variant === 'legacy timeout confirmed during resume' ||
+      (timedOut && variant.endsWith('during resume')) ||
       unrelatedTimeout;
     const pausedAfterSend =
       variant === 'legacy confirmation paused after push' || confirmedOnResume || timedOut;
@@ -723,6 +732,9 @@ it.each([
             reason: expect.stringContaining(saved),
           });
           if (unrelatedTimeout) {
+            const unrelated = current();
+            unrelated.reason = unrelated.reason.replace(saved, 'f'.repeat(40));
+            f.store.saveTask(unrelated);
             f.store.db
               .prepare(
                 "UPDATE events SET data=json_set(data,'$.reason',replace(json_extract(data,'$.reason'),?,?)) WHERE id=(SELECT max(id) FROM events WHERE task_id=? AND type='task.state')",
@@ -730,7 +742,13 @@ it.each([
               .run(saved, 'f'.repeat(40), task.id);
           }
         }
-        await f.engine.action(task.id, 'pause');
+        if (sessionPauseAfterTimeout) {
+          await f.daddy.pause(group.id);
+          await f.daddy.resume(group.id);
+          expect(current().state).toBe('needs_input');
+        } else {
+          await f.engine.action(task.id, 'pause');
+        }
         if (confirmedOnResume) update({ head: saved, mergeConflict: false, mergeable: true });
         await f.engine.action(task.id, 'resume');
         if (!confirmedOnResume) update({ head: saved, mergeConflict: false, mergeable: true });
@@ -781,10 +799,17 @@ it.each([
     const partialEditEarly = variant === 'partial finding edited before preparation';
     const partialMarkerRemoved =
       variant === 'partial summary marker removed before finding edit during preparation';
+    const markerlessLegacy = variant === 'markerless partial review already saved before upgrade';
+    const targetAdvanceDuringEdit = variant.startsWith(
+      'edited partial finding with target advance',
+    );
+    const targetClearsConflict = variant.endsWith('advance clearing conflict');
     const partialEdited =
       variant === 'partial review edited during preparation' ||
       partialEditEarly ||
-      partialMarkerRemoved;
+      partialMarkerRemoved ||
+      markerlessLegacy ||
+      targetAdvanceDuringEdit;
     const partialMixed =
       partialEdited || variant === 'partial review unchanged before conflict fix';
     const mixed = queuedLegacy || provenMixed || partialMixed || variant === 'review count only';
@@ -796,12 +821,14 @@ it.each([
     const failedNewHead =
       variant === 'new head with failed CI after feedback recheck' || legacyRecheck;
     const advancesAfterRecheck = variant === 'accepted conflict recheck after target advance';
+    const recheckSessionPause = variant.endsWith('recheck restored from session pause');
     const editedFeedback =
       variant === 'accepted conflict plan with edited feedback' ||
       editedDuringPreparation ||
       partialAfterRecheck ||
       failedNewHead ||
-      advancesAfterRecheck;
+      advancesAfterRecheck ||
+      recheckSessionPause;
     const blockDuringRead = variant.endsWith('while reading final review');
     const blockConflict = variant.endsWith('preparing accepted conflict') || blockDuringRead;
     const targetMovesDuringPlanning = variant === 'target moves before the conflict plan starts';
@@ -839,6 +866,13 @@ it.each([
       a = current().conflictCheckpoint!;
       expect(a).toBeTruthy();
     } else if (partialMixed) {
+      if (targetAdvanceDuringEdit) {
+        await command('switch', 'feature');
+        writeFileSync(join(source, 'feature'), 'feature change\n');
+        await command('commit', '-am', 'independent feature change');
+        update({ head: await command('rev-parse', 'HEAD') });
+        await command('switch', 'main');
+      }
       update({ base: advanced, start: advanced });
       const complete = f.engine.completeJob.bind(f.engine);
       vi.spyOn(f.engine, 'completeJob').mockImplementationOnce(async (...args) => {
@@ -914,21 +948,60 @@ it.each([
         if (body.finding) snapshot.comments[0].body = body.finding;
         f.store.setSetting('demo-review:' + bound.reviewId, snapshot);
       };
-      if (partialMarkerRemoved) edit({ summary: 'Plain external summary' });
+      if (partialMarkerRemoved || markerlessLegacy) edit({ summary: 'Plain external summary' });
+      if (markerlessLegacy) {
+        const [repair] = f.store.activeJobs(task.id);
+        expect(await f.engine.admitConflictWork(repair, pr)).toBe(true);
+        const saved = current();
+        expect(saved.conflictFeedback?.snapshot.body).toBe('Plain external summary');
+        delete saved.conflictFeedback!.marker;
+        f.store.saveTask(saved);
+        await f.engine.action(task.id, 'pause');
+        await f.engine.action(task.id, 'resume');
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          expect(reopened.getTask(task.id).conflictFeedback?.marker).toBeUndefined();
+        } finally {
+          reopened.close();
+        }
+      }
+      let reviewedBase = pr.base;
       if (partialEditEarly) edit({ finding: 'Edited partial finding' });
       else
         vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
           const preserved = await prepare(...args);
           edit({ finding: 'Edited partial finding' });
+          if (targetAdvanceDuringEdit) {
+            expect(await git(['ls-files', '-u'], args[0].authorWorktree!)).toContain('feature');
+            writeFileSync(
+              join(source, 'feature'),
+              targetClearsConflict ? 'feature change\n' : 'different upstream change\n',
+            );
+            await command('commit', '-am', 'advance the target during preparation');
+            reviewedBase = await command('rev-parse', 'HEAD');
+            const mergeTree = command('merge-tree', '--write-tree', 'main', 'feature');
+            if (targetClearsConflict) await mergeTree;
+            else await expect(mergeTree).rejects.toThrow();
+            update({
+              base: reviewedBase,
+              start: reviewedBase,
+              mergeConflict: !targetClearsConflict,
+              mergeable: targetClearsConflict,
+            });
+          }
+
           return preserved;
         });
       await runWorkerTurn();
       expect(f.store.busy(task.id)).toBe(false);
+      if (targetAdvanceDuringEdit) await f.engine.reconcile(task.id);
       await runWorkerTurn();
-      expect(f.agentRuntime.run).toHaveBeenCalled();
+      if (targetAdvanceDuringEdit && !f.agentRuntime.run.mock.calls.length) await runWorkerTurn();
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
       const input = f.agentRuntime.run.mock.calls[0][0];
       expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
       expect(input.prompt).toContain('Edited partial finding');
+      expect(input.task.revision?.base).toBe(reviewedBase);
       expect(
         f.store.events(task.id).some((event) => event.type === 'author.conflict_feedback'),
       ).toBe(false);
@@ -1135,6 +1208,11 @@ it.each([
         expect(taskSession(input).readOnly).toBe(true);
         expect(input.prompt).toContain('third failure');
         expect(input.prompt).toContain(b);
+        if (sessionPauseAfterTimeout) {
+          expect(input.prompt).toContain(a);
+          expect(input.prompt).toContain(merge);
+          expect(input.prompt).toContain('"criterion"');
+        }
         return { status: 'completed', checkedHead: b, summary: 'Revised plan for the same worker' };
       });
       await runWorkerTurn();
@@ -1244,6 +1322,11 @@ it.each([
       const previousAdmissions = admissions();
       await runWorkerTurn();
       expect(f.store.busy(task.id)).toBe(false);
+      if (recheckSessionPause) {
+        if (variant.startsWith('legacy')) f.store.saveTask({ ...current(), feedbackRecheck: true });
+        await f.daddy.pause(group.id);
+        await f.daddy.resume(group.id);
+      }
       const reopened = new Store(join(f.dir, 'state.sqlite'));
       try {
         new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
