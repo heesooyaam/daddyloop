@@ -9,6 +9,7 @@ import { Worker } from '../src/runtime/worker.js';
 import { healthy } from './planning-fixture.js';
 import { InstructionPresets } from '../src/core/instruction-presets.js';
 import { AppError, type PullRequest, type Task } from '../src/core/types.js';
+import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { GitHubRetryError } from '../src/providers/github-quota.js';
 import { taskSession } from '../src/runtime/agent.js';
@@ -664,6 +665,32 @@ it.each([
       ),
     ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
   ),
+  ...(['legacy-direct-merge', 'legacy-partial-merge'] as const).flatMap((repair) =>
+    [
+      'session-profile-chat-completion-unicode-literal',
+      'session-profile-chat-completion-unicode-escaped',
+      'session-profile-chat-completion-unicode-receipt',
+      'session-profile-chat-completion-unicode-wrong-text',
+      'session-profile-chat-question-unicode-literal-recovered',
+      'session-profile-chat-question-unicode-escaped-recovered',
+      ...(['reviewer', 'worker'] as const).flatMap(
+        (role) =>
+          [
+            `session-profile-${role}-chat-error-tied-diagnostic`,
+            `session-chat-pause-lineage-${role}-receipt-durable`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-first`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-last`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-failed-first`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-failed-last`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-switch-first`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-switch-before`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-switch-unproved`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-late-original`,
+            `session-chat-pause-lineage-${role}-receipt-neighbor-late-exchanged`,
+          ] as const,
+      ),
+    ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
+  ),
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -739,6 +766,8 @@ it.each([
         pause.endsWith('-commentary-committed') ||
         pause.endsWith('-receipt-detached') ||
         pause.endsWith('-receipt-twice-detached') ||
+        pause.endsWith('-unicode-wrong-text') ||
+        pause.includes('-neighbor-late-') ||
         pause.endsWith('-completion-unfinished') ||
         pause.endsWith('-completion-wrong-result') ||
         pause.endsWith('-lineage-detached') ||
@@ -1007,6 +1036,7 @@ it.each([
 
       let nextChat: Promise<unknown> | undefined;
       let firstChatId: string | undefined;
+      let lateChat: { restored: string; neighbor: string } | undefined;
       const earlyPause =
         (/-lineage-.*-receipt-/.test(pause) && !pause.endsWith('-after')) ||
         pause.endsWith('-receipt-twice-after');
@@ -1017,8 +1047,12 @@ it.each([
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
           const error = new AppError('agent_failed', 'The chat agent stopped');
-          if (pause.includes('-chat-error-tied-') && !pause.endsWith('-unattached'))
-            input.onSession('pilot-thread', 'turn-' + id);
+          if (pause.includes('-chat-error-tied-') && !pause.endsWith('-unattached')) {
+            if (!(pause.endsWith('-diagnostic') && firstChatId))
+              input.onSession('pilot-thread', 'turn-' + id);
+            if (pause.endsWith('-diagnostic'))
+              input.onEvent('runtime.diagnostic', { text: 'Started' });
+          }
           if (outcome === 'failed') {
             if (pause.includes('-chat-error-') && !firstChatId) {
               firstChatId = id;
@@ -1045,11 +1079,13 @@ it.each([
               });
             }
           }
-          const summary = pause.includes('-multiline-')
-            ? 'Check authorization: pending\nbefore retrying'
-            : pause.includes('-redacted-')
-              ? 'Check authorization: pending before retrying'
-              : 'Explained the published findings after the restart';
+          const summary = pause.includes('-unicode-')
+            ? 'Check authorization: pending\u00a0before retrying'
+            : pause.includes('-multiline-')
+              ? 'Check authorization: pending\nbefore retrying'
+              : pause.includes('-redacted-')
+                ? 'Check authorization: pending before retrying'
+                : 'Explained the published findings after the restart';
           const reply = {
             ...result(summary),
             status: outcome === 'failed-after-reply' ? ('incomplete' as const) : outcome,
@@ -1057,6 +1093,23 @@ it.each([
           const answer = pause.includes('-chat-question-')
             ? { ...reply, status: 'needs_input' as const, question: 'Which queue?' }
             : reply;
+          if (pause.includes('-unicode-')) {
+            const raw = JSON.stringify({
+              question: null,
+              ...answer,
+              verifiedCommentIds: [],
+              disputedCommentIds: [],
+            });
+            const wire = pause.includes('-literal') ? raw : raw.replace('\u00a0', '\\u00a0');
+            const runtime = new CodexRuntime({
+              executable: process.execPath,
+              args: [resolve('tests/fixtures/fake-codex.mjs'), 'reply-json', wire],
+              timeoutMs: 5000,
+            });
+            const accepted = await runtime.run({ ...input, tools: [] });
+            expect(accepted).toMatchObject(answer);
+            return accepted;
+          }
           if (/chat-(question|completion)-|-lineage-.*-receipt-/.test(pause)) {
             const phase = pause.includes('-null-')
               ? null
@@ -1153,12 +1206,17 @@ it.each([
           const attached = f.store
             .events(task.id)
             .filter(({ type }) => type === 'session.attached');
-          expect(attached).toHaveLength(2);
+          expect(attached).toHaveLength(pause.endsWith('-diagnostic') ? 1 : 2);
           expect(attached[0].runId).toBe(firstJob.id);
           expect(attached[0].id).toBeLessThan(failure[0].id);
-          expect(attached[1].runId).toBe(secondJob.id);
-          expect(attached[1].id).toBeGreaterThan(failure[1].id);
-          expect(attached[1].id).toBeLessThan(secondFailure.id);
+          const secondStart = pause.endsWith('-diagnostic')
+            ? f.store
+                .events(task.id)
+                .find(({ type, runId }) => type === 'runtime.diagnostic' && runId === second.id)!
+            : attached[1];
+          expect(secondStart.runId).toBe(secondJob.id);
+          expect(secondStart.id).toBeGreaterThan(failure[1].id);
+          expect(secondStart.id).toBeLessThan(secondFailure.id);
         }
         if (pause.endsWith('-exchanged'))
           f.store.db
@@ -1189,6 +1247,12 @@ it.each([
         if (!pause.endsWith('-receipt'))
           f.store.db
             .prepare("DELETE FROM events WHERE run_id=? AND type='job.completed'")
+            .run(chat.id);
+        if (pause.endsWith('-unicode-wrong-text'))
+          f.store.db
+            .prepare(
+              "UPDATE events SET data=replace(data,'retrying','waiting') WHERE run_id=? AND type='runtime.item'",
+            )
             .run(chat.id);
         if (pause.endsWith('-unfinished')) f.store.saveJob({ ...chat, finishedAt: undefined });
         if (pause.endsWith('-wrong-result'))
@@ -1352,7 +1416,62 @@ it.each([
               : pause.endsWith('-late-error')
                 ? 'failed-after-reply'
                 : 'incomplete';
-          await finishChat(chat.id, outcome);
+          if (pause.includes('-neighbor-')) {
+            const later = new Date(Date.now() + 30_000).toISOString();
+            vi.spyOn(provider, 'getPR').mockRejectedValueOnce(
+              new GitHubRetryError(
+                'github_read_unavailable',
+                'GitHub read failed (HTTP 503)',
+                Date.parse(later),
+                false,
+                503,
+              ),
+            );
+            await f.worker.tick();
+            await f.worker.waitForGroup(group.id);
+            const deferred = f.store.jobs(task.id).find(({ id }) => id === chat.id)!;
+            expect(deferred).toMatchObject({
+              status: 'queued',
+              errorCode: 'github_read_unavailable',
+            });
+            const neighborRole = chat.role === 'author' ? 'reviewer' : 'author';
+            const finishNeighbor = async () => {
+              if (pause.includes('-switch-')) {
+                const replacement = await runChat(neighborRole, pause.endsWith('-before'), 'opus');
+                if (replacement) {
+                  replacementChatId = replacement;
+                  await finishChat(replacement);
+                }
+                return;
+              }
+              await f.engine.chat(task.id, neighborRole, 'Explain a separate question');
+              const neighbor = f.store
+                .activeJobs(task.id)
+                .find(({ id, kind }) => kind === 'chat' && id !== chat.id)!;
+              await finishChat(
+                neighbor.id,
+                pause.includes('-late-')
+                  ? 'completed'
+                  : pause.includes('-failed-')
+                    ? 'failed'
+                    : 'incomplete',
+              );
+              if (pause.includes('-late-')) lateChat = { restored: chat.id, neighbor: neighbor.id };
+            };
+            if (!pause.endsWith('-last')) await finishNeighbor();
+            if (!lateChat) {
+              const retry = f.store.jobs(task.id).find(({ id }) => id === chat.id)!;
+              f.store.saveJob({ ...retry, notBefore: undefined });
+              await finishChat(chat.id, 'incomplete');
+              if (pause.endsWith('-last')) await finishNeighbor();
+            }
+          } else {
+            await finishChat(chat.id, pause.endsWith('-receipt-durable') ? 'completed' : outcome);
+            if (pause.endsWith('-receipt-durable'))
+              f.store.db
+                .prepare("DELETE FROM events WHERE run_id=? AND type='job.completed'")
+                .run(chat.id);
+          }
           if (pause.endsWith('-receipt-twice-after')) await pauseAgain();
         }
       }
@@ -1679,6 +1798,32 @@ it.each([
           f.store.db
             .prepare("DELETE FROM events WHERE task_id=? AND run_id=? AND type='job.failed'")
             .run(task.id, firstFix.id);
+        if (lateChat) {
+          const chat = f.store.jobs(task.id).find(({ id }) => id === lateChat!.restored)!;
+          f.store.saveJob({ ...chat, notBefore: undefined });
+          await finishChat(chat.id, 'completed');
+          const completed = f.store
+            .events(task.id)
+            .find(({ type, runId }) => type === 'job.completed' && runId === chat.id)!;
+          expect(completed.id).toBeGreaterThan(lastSave.id);
+          expect(
+            f.store
+              .events(task.id)
+              .find(({ type, runId }) => type === 'message.created' && runId === chat.id)!.id,
+          ).toBeGreaterThan(lastSave.id);
+          expect(
+            f.store
+              .events(task.id)
+              .find(({ type, runId }) => type === 'job.completed' && runId === lateChat!.neighbor)!
+              .id,
+          ).toBeLessThan(lastSave.id);
+          if (pause.endsWith('-exchanged'))
+            f.store.db
+              .prepare(
+                "UPDATE events SET run_id=CASE run_id WHEN ? THEN ? ELSE ? END WHERE task_id=? AND type='job.completed' AND run_id IN (?,?)",
+              )
+              .run(chat.id, lateChat.neighbor, chat.id, task.id, chat.id, lateChat.neighbor);
+        }
         reopened = new Store(join(f.dir, 'state.sqlite'));
         reviewEngine = new Engine(reopened, () =>
           Object.assign(new DemoProvider(reopened!), {

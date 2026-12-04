@@ -12,7 +12,7 @@ let historyConfig;
 let expectToolSuccess = true;
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const m = JSON.parse(line);
-  if (process.argv[3])
+  if (process.argv[3] && mode !== 'reply-json')
     appendFileSync(
       process.argv[3],
       JSON.stringify(m, (key, value) => (key === 'http_headers' ? '[redacted]' : value)) + '\n',
@@ -91,6 +91,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       verifiedCommentIds: [],
       disputedCommentIds: [],
     });
+    if (mode === 'reply-json') result = process.argv[3];
     if (mode === 'malformed') result = 'Agent said done, but no valid structured result';
     if (mode === 'review-history') {
       try {

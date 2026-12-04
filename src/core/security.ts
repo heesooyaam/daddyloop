@@ -38,6 +38,45 @@ export function redactEvent(value: unknown): unknown {
     );
   return value ?? null;
 }
+
+// Older final answers were scrubbed while still encoded as JSON. Match each
+// mask against a span that the scrubber can actually produce from a JSON spelling.
+export function matchesRedactedJsonText(text: string | undefined, recorded: string): boolean {
+  if (text === undefined) return false;
+  const encode = (value: string) => JSON.stringify(value).slice(1, -1);
+  if (text === recorded || redact(encode(text)) === encode(recorded)) return true;
+  const fragments = recorded.split('[REDACTED]');
+  if (fragments.length === 1 || !text.startsWith(fragments[0])) return false;
+  let offsets = new Set([fragments[0].length]);
+  for (let index = 1; index < fragments.length; index++) {
+    const visible = fragments[index];
+    const prefix = encode(fragments[index - 1]);
+    const next = new Set<number>();
+    for (const start of offsets) {
+      for (let end = visible ? start + 1 : text.length; end <= text.length; end++) {
+        if (end <= start) continue;
+        if (!text.startsWith(visible, end)) continue;
+        const boundary = encode(text.slice(end, end + 1));
+        if (boundary && !/^[\s",}]/u.test(boundary)) continue;
+        const hidden = text.slice(start, end);
+        const escaped = Array.from(hidden, (char) =>
+          /[\s",}]/u.test(char)
+            ? '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')
+            : encode(char),
+        ).join('');
+        const expected = prefix + '[REDACTED]' + boundary;
+        if (
+          redact(prefix + encode(hidden) + boundary) === expected ||
+          redact(prefix + escaped + boundary) === expected
+        )
+          next.add(end + visible.length);
+      }
+    }
+    if (!next.size) return false;
+    offsets = next;
+  }
+  return offsets.has(text.length);
+}
 export function safeEqual(a: string, b: string) {
   const x = Buffer.from(a),
     y = Buffer.from(b);
