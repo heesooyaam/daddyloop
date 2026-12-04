@@ -152,17 +152,25 @@ export function serializeUsageBoundary(baseline: UsageBaseline): UsageBoundary {
   };
 }
 
-function linkedUsage(increments: UsageIncrements, reset: Counts) {
-  const pending = [countsKey(reset)];
+function reachableUsage(increments: UsageIncrements, roots: Iterable<string>) {
+  const pending = [...roots];
   const visited = new Set(pending);
-  let latest: UsageSnapshot | undefined;
+  const reached = new Map<string, UsageSnapshot>();
   for (const key of pending) {
     for (const [next, sample] of increments.get(key) ?? []) {
       if (visited.has(next)) continue;
       visited.add(next);
       pending.push(next);
-      if (!latest || !countsRegressed(sample.total, latest.total)) latest = sample;
+      reached.set(next, sample);
     }
+  }
+  return reached;
+}
+
+function linkedUsage(increments: UsageIncrements, reset: Counts) {
+  let latest: UsageSnapshot | undefined;
+  for (const sample of reachableUsage(increments, [countsKey(reset)]).values()) {
+    if (!latest || !countsRegressed(sample.total, latest.total)) latest = sample;
   }
   return latest;
 }
@@ -170,6 +178,15 @@ function linkedUsage(increments: UsageIncrements, reset: Counts) {
 interface UsageInterval {
   start: Counts;
   end: Counts;
+}
+
+interface ResetEvidence {
+  marker: Counts;
+  start?: Counts;
+  points: Map<string, Counts>;
+  increments: UsageIncrements;
+  forward: UsageInterval[];
+  pending: UsageSnapshot[];
 }
 
 function measuredGrowth(
@@ -181,7 +198,9 @@ function measuredGrowth(
   for (const [key, targets] of increments) {
     const start = points.get(key);
     if (!start) continue;
-    for (const sample of targets.values()) intervals.push({ start, end: sample.total });
+    for (const [endKey, sample] of targets) {
+      if (points.has(endKey)) intervals.push({ start, end: sample.total });
+    }
   }
   intervals.sort(
     (a, b) =>
@@ -283,15 +302,16 @@ export function trackUsage(
   let closed = false;
   let crossedReset = false;
   const measured = new Set<string>();
-  const coveredPoints = new Set<string>();
+  const coveredPoints = new Map<string, Counts>();
   const workPoints = new Map<string, Counts>();
   const workSamples = new Map<string, UsageSnapshot>();
   const nonzeroWorkPoints = new Set<string>();
+  const zeroWorkPoints = new Map<string, UsageSnapshot>();
   const workIncrements: UsageIncrements = new Map();
   const forward: UsageInterval[] = [];
   let forwardPoint: Counts | undefined;
   let provedEnd: UsageSnapshot | undefined;
-  let beforeReset: { start: Counts; points: Set<string> } | undefined;
+  let beforeReset: ResetEvidence | undefined;
   const increments = startingUsage?.increments ?? new Map();
   const record = (counts: Counts): TurnUsage | undefined => {
     if (snapshot && (counts.totalTokens < snapshot.totalTokens || sameCounts(counts, snapshot)))
@@ -299,91 +319,133 @@ export function trackUsage(
     snapshot = { threadId, turnId, ...counts, coverage: 'partial' };
     return snapshot;
   };
+  const observePoint = (received: UsageSnapshot): TurnUsage | undefined => {
+    const { total, lastIsZero } = received;
+    const key = countsKey(total);
+    const replayedWorkPoint = inheritedReset && measured.has(key) && !workPoints.has(key);
+    const stale =
+      inheritedReset &&
+      ((measured.has(key) && (!latest || !sameCounts(total, latest.total))) ||
+        (startingUsage?.seen.has(key) && !sameCounts(total, startingUsage.latest.total)));
+    if (!stale) measured.add(key);
+    if (!coveredFromStart) {
+      // A shared absolute total is still an observed endpoint of this turn.
+      // A last-call edge requires both endpoints in this segment of the turn.
+      if (replayedWorkPoint) return;
+      const newPoint = !workPoints.has(key);
+      workPoints.set(key, total);
+      workSamples.set(key, received);
+      rememberIncrement(workIncrements, received);
+      if (newPoint) {
+        if (!stale && forwardPoint && !countsRegressed(total, forwardPoint))
+          forward.push({ start: forwardPoint, end: total });
+        forwardPoint = total;
+      }
+      if (!stale && (!latest || !countsRegressed(total, latest.total))) {
+        baseline ??= total;
+        firstMeasured ??= received;
+        latest = received;
+      }
+      if (lastIsZero === false) nonzeroWorkPoints.add(key);
+      if (lastIsZero === true) zeroWorkPoints.set(key, received);
+      const zeroPoint = nonzeroWorkPoints.has(key) ? zeroWorkPoints.get(key) : undefined;
+      const growth = measuredGrowth(workPoints, workIncrements, forward);
+      const growthEnd = growth && workSamples.get(countsKey(growth.end));
+      for (const point of [growthEnd, zeroPoint]) {
+        if (point && (!provedEnd || !countsRegressed(point.total, provedEnd.total)))
+          provedEnd = point;
+      }
+      if (growth) return record(growth.counts);
+      if (zeroPoint) return record(zero);
+      return;
+    }
+    if (!baseline || countsRegressed(total, baseline)) return;
+    workSamples.set(key, received);
+    if (stale) return;
+    const previousTotal = latest?.total ?? baseline;
+    if (countsRegressed(total, previousTotal)) return;
+    coveredPoints.set(key, total);
+    const measuredZero =
+      lastIsZero === true && latest?.lastIsZero === false && sameCounts(total, latest.total);
+    latest = received;
+    if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
+    firstMeasured ??= received;
+    return record(subtractCounts(total, baseline));
+  };
+  const observeAroundReset = (evidence: ResetEvidence, received: UsageSnapshot) => {
+    evidence.pending.push(received);
+    rememberIncrement(evidence.increments, received);
+    const earlier = reachableUsage(evidence.increments, evidence.points.keys());
+    const later = reachableUsage(evidence.increments, [countsKey(evidence.marker)]);
+    const earlierPoints = new Map(evidence.points);
+    for (const [key, sample] of earlier) {
+      if (!later.has(key)) earlierPoints.set(key, sample.total);
+    }
+
+    let updated: TurnUsage | undefined;
+    if (evidence.start) {
+      for (const [key, sample] of earlier) {
+        if (earlierPoints.has(key))
+          updated = record(subtractCounts(sample.total, evidence.start)) ?? updated;
+      }
+    } else {
+      const growth = measuredGrowth(earlierPoints, evidence.increments, evidence.forward);
+      if (growth) updated = record(growth.counts);
+    }
+
+    // Keep unclassified observations until a later snapshot supplies a missing link.
+    evidence.pending = evidence.pending.filter((sample) => {
+      const key = countsKey(sample.total);
+      if (earlierPoints.has(key)) {
+        measured.add(key);
+        return false;
+      }
+      if (!later.has(key)) return true;
+      updated = observePoint(sample) ?? updated;
+      return false;
+    });
+    return updated;
+  };
   return {
     observe(received: UsageSnapshot): TurnUsage | undefined {
       if (closed) return;
-      const { total, contextFull, lastIsZero } = received;
-      if (contextFull) {
-        // A resumed turn can replay a reset before emitting any measured usage.
-        // Without a baseline, anchor on the first measured total.
-        if (inheritedReset && sameCounts(total, inheritedReset)) return;
-        const linked = linkedUsage(increments, total);
-        if (!linked || !latest || !sameCounts(linked.total, latest.total)) {
-          beforeReset =
-            coveredFromStart && baseline
-              ? { start: baseline, points: new Set([...coveredPoints, countsKey(baseline)]) }
-              : undefined;
-          crossedReset ||= firstMeasured !== undefined;
-          coveredFromStart = false;
-          baseline = undefined;
-          latest = undefined;
-          firstMeasured = undefined;
-          workPoints.clear();
-          workSamples.clear();
-          nonzeroWorkPoints.clear();
-          workIncrements.clear();
-          forward.length = 0;
-          forwardPoint = undefined;
-          provedEnd = undefined;
-          coveredPoints.clear();
-        }
-        inheritedReset = total;
-        return;
+      const { total, contextFull } = received;
+      if (!contextFull) {
+        rememberIncrement(increments, received);
+        return beforeReset ? observeAroundReset(beforeReset, received) : observePoint(received);
       }
-      rememberIncrement(increments, received);
-      const key = countsKey(total);
-      // Filling the window can be delivered before the last pre-overflow measurement.
-      if (beforeReset && inheritedReset && total.totalTokens < inheritedReset.totalTokens) {
-        const previous = previousCounts(received);
-        if (previous && beforeReset.points.has(countsKey(previous))) {
-          beforeReset.points.add(key);
-          measured.add(key);
-          return record(subtractCounts(total, beforeReset.start));
-        }
+      if (inheritedReset && sameCounts(total, inheritedReset)) return;
+      const linked = linkedUsage(increments, total);
+      if (!linked || !latest || !sameCounts(linked.total, latest.total)) {
+        const start = coveredFromStart ? baseline : undefined;
+        const points = new Map(start ? coveredPoints : workPoints);
+        if (start) points.set(countsKey(start), start);
+        beforeReset = points.size
+          ? {
+              marker: total,
+              start,
+              points,
+              increments: new Map(workIncrements),
+              forward: [...forward],
+              pending: [],
+            }
+          : undefined;
+        crossedReset ||= firstMeasured !== undefined;
+        coveredFromStart = false;
+        baseline = undefined;
+        latest = undefined;
+        firstMeasured = undefined;
+        workPoints.clear();
+        workSamples.clear();
+        nonzeroWorkPoints.clear();
+        zeroWorkPoints.clear();
+        workIncrements.clear();
+        forward.length = 0;
+        forwardPoint = undefined;
+        provedEnd = undefined;
+        coveredPoints.clear();
       }
-      const replayedWorkPoint = inheritedReset && measured.has(key) && !workPoints.has(key);
-      const stale =
-        inheritedReset &&
-        ((measured.has(key) && (!latest || !sameCounts(total, latest.total))) ||
-          (startingUsage?.seen.has(key) && !sameCounts(total, startingUsage.latest.total)));
-      if (!stale) measured.add(key);
-      if (!coveredFromStart) {
-        // A shared absolute total is still an observed endpoint of this turn.
-        // A last-call edge requires both endpoints in this segment of the turn.
-        if (replayedWorkPoint) return;
-        const newPoint = !workPoints.has(key);
-        workPoints.set(key, total);
-        workSamples.set(key, received);
-        rememberIncrement(workIncrements, received);
-        if (newPoint) {
-          if (!stale && forwardPoint && !countsRegressed(total, forwardPoint))
-            forward.push({ start: forwardPoint, end: total });
-          if (!stale || !forwardPoint) forwardPoint = total;
-        }
-        if (!stale && (!latest || !countsRegressed(total, latest.total))) {
-          baseline ??= total;
-          firstMeasured ??= received;
-          latest = received;
-        }
-        const growth = measuredGrowth(workPoints, workIncrements, forward);
-        if (growth) {
-          provedEnd = workSamples.get(countsKey(growth.end));
-          return record(growth.counts);
-        }
-        if (lastIsZero === false) nonzeroWorkPoints.add(key);
-        if (lastIsZero === true && nonzeroWorkPoints.has(key)) return record(zero);
-        return;
-      }
-      if (stale || !baseline) return;
-      const previousTotal = latest?.total ?? baseline;
-      if (countsRegressed(total, previousTotal)) return;
-      coveredPoints.add(key);
-      const measuredZero =
-        lastIsZero === true && latest?.lastIsZero === false && sameCounts(total, latest.total);
-      latest = received;
-      if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
-      firstMeasured ??= received;
-      return record(subtractCounts(total, baseline));
+      inheritedReset = total;
     },
     crossedReset: () => crossedReset,
     boundary(): UsageBoundary | undefined {
@@ -392,6 +454,13 @@ export function trackUsage(
           ? provedEnd
           : latest;
       if (!end || (!firstMeasured && !provedEnd)) return;
+      // An interval can end below a plausible terminal sample. In that case the
+      // successor must start with its own observed growth until it has a boundary.
+      if (
+        [...workSamples.values()].some((sample) => countsRegressed(end.total, sample.total)) ||
+        beforeReset?.pending.length
+      )
+        return;
       return serializeUsageBoundary({
         latest: end,
         first: firstMeasured,

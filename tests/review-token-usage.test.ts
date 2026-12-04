@@ -336,10 +336,25 @@ it.each([
   ...['control', 'early', 'late-copy', 'transition', 'echo'].map(
     (order) => `compact-usage-window-handoff:zero-proof:${order}`,
   ),
+  ...['ordered-transition', 'reverse-transition'].map(
+    (order) => `compact-usage-window-handoff:zero-proof:${order}`,
+  ),
+  ...['pair', 'maximum'].map((order) => `compact-usage-window-handoff:direct-shared:${order}`),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
+  ...[
+    'chain-last',
+    'chain-middle',
+    'chain-reversed',
+    'high-last',
+    'high-middle',
+    'resumed-last',
+    'resumed-middle',
+  ].map((order) => `compact-usage-overflow:${order}`),
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
-  const f = await fixture();
+  const f = await fixture(
+    mode.includes('overflow:resumed-') ? { reviewerThreadId: 'codex:thread-fixture' } : {},
+  );
   const agent = registry(f.store, runtime(mode));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
@@ -370,7 +385,7 @@ it.each([
         turn_id: 'turn-after-compact',
         ...(mode.includes(':zero-proof:')
           ? zeroWindowMeasurement(mode)
-          : mode.includes('shared-window-point')
+          : mode.includes('shared-window-point') || mode.includes(':direct-shared:')
             ? partialWindowMeasurement(mode)
             : mode.includes('reversed-window')
               ? {
@@ -389,7 +404,15 @@ it.each([
         ...(mode === 'compact-usage-only-second'
           ? unknown
           : mode.startsWith('compact-usage-overflow:')
-            ? partialWindowMeasurement(':first-point')
+            ? measurement(
+                mode.includes(':high-')
+                  ? 102
+                  : mode.includes(':chain-')
+                    ? 3
+                    : mode.includes(':resumed-')
+                      ? 1
+                      : 2,
+              )
             : { ...measured, coverage: 'partial' }),
       }),
     ]);
@@ -400,6 +423,7 @@ it.each([
 });
 
 function partialWindowMeasurement(mode: string) {
+  if (mode.includes(':direct-shared:')) return measurement(2);
   if (!mode.endsWith(':first-point') && !mode.endsWith(':late-point'))
     return { ...measured, coverage: 'partial' };
   return {
@@ -411,9 +435,19 @@ function partialWindowMeasurement(mode: string) {
   };
 }
 
+function measurement(calls: number, coverage = 'partial') {
+  return {
+    input_tokens: 100 * calls,
+    cached_input_tokens: 25 * calls,
+    output_tokens: 30 * calls,
+    total_tokens: 131 * calls,
+    coverage,
+  };
+}
+
 function zeroWindowMeasurement(mode: string) {
   if (mode.endsWith(':early')) return partialWindowMeasurement(':first-point');
-  if (mode.endsWith(':transition'))
+  if (mode.endsWith('transition'))
     return {
       input_tokens: 0,
       cached_input_tokens: 0,
@@ -445,6 +479,14 @@ it.each([
   ),
   'crash-before:forward-boundary:control',
   'crash-before:forward-boundary:replay',
+  ...['high-control', 'high-replay', 'high-linked', 'high-zero'].map(
+    (order) => `crash-before:forward-boundary:${order}`,
+  ),
+  ...['terminal', 'marker-first'].map(
+    (order) => `crash-before:zero-proof:${order}:ordered-transition`,
+  ),
+  'crash-before:zero-proof:reverse-transition',
+  ...['pair', 'maximum'].map((order) => `crash-before:direct-shared:${order}`),
 ])('retains the window chain after reopening SQLite (%s)', async (mode) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-usage-chain-'));
   const path = join(dir, 'daddyloop.sqlite');
@@ -505,28 +547,33 @@ it.each([
       await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
       expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
         turn_id: 'turn-second',
-        ...(mode.includes(':zero-proof:')
-          ? zeroWindowMeasurement(mode)
-          : mode.startsWith('legacy:') ||
-              (mode.startsWith('crash-before') && !mode.includes(':equal-total:'))
-            ? partialWindowMeasurement(mode)
-            : mode.startsWith('reversed-window')
-              ? {
-                  input_tokens: 300,
-                  cached_input_tokens: 75,
-                  output_tokens: 90,
-                  total_tokens: 393,
-                  coverage: 'complete',
-                }
-              : {
-                  input_tokens: 200,
-                  cached_input_tokens: 50,
-                  output_tokens: 60,
-                  total_tokens: 262,
-                  coverage: 'complete',
-                }),
+        ...(mode.endsWith('high-control') || mode.endsWith('high-linked')
+          ? measurement(3)
+          : mode.includes(':zero-proof:')
+            ? zeroWindowMeasurement(mode)
+            : mode.startsWith('legacy:') ||
+                (mode.startsWith('crash-before') && !mode.includes(':equal-total:'))
+              ? partialWindowMeasurement(mode)
+              : mode.startsWith('reversed-window')
+                ? {
+                    input_tokens: 300,
+                    cached_input_tokens: 75,
+                    output_tokens: 90,
+                    total_tokens: 393,
+                    coverage: 'complete',
+                  }
+                : {
+                    input_tokens: 200,
+                    cached_input_tokens: 50,
+                    output_tokens: 60,
+                    total_tokens: 262,
+                    coverage: 'complete',
+                  }),
       });
-      if (mode.includes(':forward-boundary:')) {
+      if (
+        mode.includes(':forward-boundary:') ||
+        (mode.includes(':zero-proof:') && mode.endsWith('transition'))
+      ) {
         successorThread = store.getTask(task.id).reviewerThreadId;
         expect(successorThread).toBe('codex:thread-fixture');
       }
@@ -534,7 +581,7 @@ it.each([
       await second.stop();
       store.close();
     }
-    if (successorThread) await verifySuccessorUsage(path, successorThread, f.task);
+    if (successorThread) await verifySuccessorUsage(path, successorThread, f.task, mode);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -544,12 +591,15 @@ async function verifySuccessorUsage(
   path: string,
   thread: string | undefined,
   previous: Awaited<ReturnType<typeof fixture>>['task'],
+  mode: string,
 ) {
   const store = new Store(path);
   const engine = new Engine(store, () => new DemoProvider(store));
-  const agent = registry(store, runtime('window-checkpoint-c', store));
+  const suffix = mode.includes('high-') ? ':high' : mode.includes(':zero-proof:') ? ':zero' : '';
+  const agent = registry(store, runtime('window-checkpoint-c' + suffix, store));
   const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
+    const saved = store.setting('codex.reviewUsage:thread-fixture');
     const task = await engine.create({
       ...previous,
       ref: { ...previous.ref, number: 3, url: 'https://demo.local/pull/3' },
@@ -558,10 +608,19 @@ async function verifySuccessorUsage(
     await worker.tick();
     await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
     expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
-      ...partialWindowMeasurement(':first-point'),
+      ...(mode.endsWith('high-replay') ? measurement(1) : measurement(2, 'complete')),
       turn_id: 'turn-third',
-      coverage: 'complete',
     });
+    if (mode.endsWith('high-replay')) expect(saved).toBeFalsy();
+    else
+      expect(saved).toMatchObject({
+        turnId: 'turn-second',
+        baseline: {
+          latest: {
+            total: { totalTokens: suffix === ':high' ? 8978 : suffix === ':zero' ? 8585 : 8716 },
+          },
+        },
+      });
   } finally {
     await worker.stop();
     store.close();
