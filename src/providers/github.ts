@@ -33,6 +33,7 @@ type GHComment = {
   original_line?: number;
   start_line?: number;
   original_start_line?: number;
+  updated_at?: string;
   side?: 'LEFT' | 'RIGHT';
   user?: { login: string };
 };
@@ -346,7 +347,7 @@ export class GitHubProvider implements ReviewProvider {
     ref: PRRef,
     review: ReviewHandle,
     observeHeader?: (snapshot: ReviewSnapshot) => void,
-    observeComments?: (comments: ReviewComment[]) => void,
+    observeComments?: (comments: ReviewComment[], updatedAt?: Map<string, number>) => void,
   ): Promise<ReviewSnapshot> {
     try {
       const url = `${path(ref)}/reviews/${review.id}`;
@@ -370,7 +371,17 @@ export class GitHubProvider implements ReviewProvider {
       observeHeader?.(header);
       const comments = await this.http.pages<GHComment>(
         url + '/comments',
-        observeComments && ((page) => observeComments(page.map(comment))),
+        observeComments &&
+          ((page) =>
+            observeComments(
+              page.map(comment),
+              new Map(
+                page.flatMap((item) => {
+                  const time = Date.parse(item.updated_at ?? '');
+                  return Number.isFinite(time) ? [[String(item.id), time] as const] : [];
+                }),
+              ),
+            )),
       );
       return { ...header, comments: comments.map(comment) };
     } catch (error) {

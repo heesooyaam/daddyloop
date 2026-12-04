@@ -33,7 +33,7 @@ export interface ReviewProvider {
     ref: PRRef,
     review: ReviewHandle,
     observeHeader?: (snapshot: ReviewSnapshot) => void,
-    observeComments?: (comments: ReviewComment[]) => void,
+    observeComments?: (comments: ReviewComment[], updatedAt?: Map<string, number>) => void,
   ): Promise<ReviewSnapshot>;
   discardSupersededDraft?(
     ref: PRRef,
