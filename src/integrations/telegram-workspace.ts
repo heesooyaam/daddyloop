@@ -631,7 +631,7 @@ export class TelegramWorkspace {
   }
 
   // The caller records the selection together with the receipt for the input.
-  private selectCurrentSession(groupId: string) {
+  private selectCurrentSession(groupId: string, board = false) {
     const callbackKey = this.update.getStore()?.selectionCallback;
     if (callbackKey && this.store.setting(callbackKey)) return;
     this.store.setSetting('telegram.currentDaddy', groupId);
@@ -639,18 +639,24 @@ export class TelegramWorkspace {
       this.selectionVersionKey,
       (this.store.setting<number>(this.selectionVersionKey) ?? 0) + 1,
     );
-    if (callbackKey) this.store.setSetting(callbackKey, true);
+    if (callbackKey) this.store.setSetting(callbackKey, { groupId, board });
   }
 
-  async show(groupId: string, destination: Destination, onSelection?: () => void) {
+  async show(
+    groupId: string,
+    destination: Destination,
+    selection?: { onCommit?: () => void },
+    deliveryKey?: string,
+  ) {
     const group = this.authorize(destination, groupId),
       topic = await this.ensureTopic(group);
-    if (destination.chatId === this.pair()?.chatId) {
+    if (selection && destination.chatId === this.pair()?.chatId) {
       this.store.transaction(() => {
-        this.selectCurrentSession(group.id);
+        this.selectCurrentSession(group.id, true);
         this.store.setSetting(this.creationKey(destination), null);
-        onSelection?.();
+        selection.onCommit?.();
       });
+      deliveryKey ??= this.update.getStore()?.selectionCallback;
     }
     await this.api.send(
       destination,
@@ -663,6 +669,8 @@ export class TelegramWorkspace {
         ),
         this.daddy.group(group.id),
       ),
+      undefined,
+      deliveryKey ? { key: deliveryKey } : undefined,
     );
   }
   private async showStatus(groupId: string, destination: Destination) {
@@ -1555,7 +1563,7 @@ export class TelegramWorkspace {
         previous.requestId === undefined &&
         (previous.selectionVersion !== undefined
           ? previous.selectionVersion !== version
-          : this.hasLaterLegacySelection(key));
+          : this.store.setting<string>('telegram.currentDaddy') !== previous.groupId);
       if (
         previous?.completed ||
         superseded ||
@@ -1576,38 +1584,19 @@ export class TelegramWorkspace {
       if (reply.requestId !== undefined && activeChoice) {
         await this.runSelected(activeChoice.update, reply.groupId, destination);
       } else if (privateChat) {
-        await this.show(reply.groupId, destination, () => {
-          // The selection write increments the version in the same transaction.
-          if (this.store.setting<number>(this.selectionVersionKey) !== version + 1)
-            throw new Error(this.t('This action expired. Open a fresh card.'));
-          this.store.setSetting(key, { ...reply, completed: true });
+        await this.show(reply.groupId, destination, {
+          onCommit: () => {
+            // The selection write increments the version in the same transaction.
+            if (this.store.setting<number>(this.selectionVersionKey) !== version + 1)
+              throw new Error(this.t('This action expired. Open a fresh card.'));
+            this.store.setSetting(key, { ...reply, completed: true });
+          },
         });
       } else {
         await this.callback('dad:open:' + reply.groupId, destination);
         this.store.setSetting(key, { ...reply, completed: true });
       }
     });
-  }
-
-  private hasLaterLegacySelection(key: string) {
-    const boundary = key.lastIndexOf(':') + 1;
-    const prefix = key.slice(0, boundary);
-    // Older versions have no completion bit. A newer reply matching the selected
-    // session is evidence that replaying this older selection would move it back.
-    return !!this.store.db
-      .prepare(
-        `SELECT 1 FROM settings
-      WHERE key GLOB ? AND CAST(substr(key, ?) AS INTEGER) > ?
-      AND json_extract(value,'$.requestId') IS NULL
-      AND json_extract(value,'$.groupId') = ?
-      AND coalesce(json_extract(value,'$.completed'), 1) = 1 LIMIT 1`,
-      )
-      .get(
-        prefix + '*',
-        boundary + 1,
-        Number(key.slice(boundary)),
-        this.store.setting<string>('telegram.currentDaddy') ?? '',
-      );
   }
 
   private async runSelected(
@@ -1886,35 +1875,25 @@ export class TelegramWorkspace {
       this.scopedCard(destination, { ...text, buttons }, group, task),
     );
   }
-  private async newSession(workspaceId: string, destination: Destination, workspace?: Workspace) {
-    const pending = this.store.setting<{ text?: string; expiresAt: string }>(
-      this.creationKey(destination),
-    );
-    if (!pending || pending.expiresAt <= now())
-      throw new Error(this.t('This selection expired. Start a new session again.'));
-    const text = pending && pending.expiresAt > now() ? pending.text : undefined;
-    const group = this.daddy.create({
-      workspaceId,
-      workspace,
-      requirements: text,
-    });
-    this.store.setSetting(this.creationKey(destination), null);
-    if (destination.chatId === this.pair()?.chatId)
-      this.store.transaction(() => this.selectCurrentSession(group.id));
-    if (text)
-      this.daddy.chat(group.id, text, undefined, undefined, {
-        channel: 'telegram',
-        ...destination,
-      });
+  private async showCreatedSession(
+    group: ReviewGroup,
+    destination: Destination,
+    resultKey: string,
+  ) {
     const topic = await this.ensureTopic(group);
     if (topic && destination.chatId === topic.chatId && destination.threadId !== topic.threadId) {
-      await this.api.send(destination, {
-        ...new TelegramText().add(
-          this.t('New session created: {title}', { title: group.title }),
-          'bold',
-        ),
-        buttons: [[{ text: this.t('Open session topic'), url: this.link(topic) }]],
-      });
+      await this.api.send(
+        destination,
+        {
+          ...new TelegramText().add(
+            this.t('New session created: {title}', { title: group.title }),
+            'bold',
+          ),
+          buttons: [[{ text: this.t('Open session topic'), url: this.link(topic) }]],
+        },
+        undefined,
+        { key: resultKey },
+      );
       return;
     }
     await this.sessionBoard(group.id, destination, topic ? this.link(topic) : undefined);
@@ -2049,51 +2028,94 @@ export class TelegramWorkspace {
   private async repositoryCallback(data: string, destination: Destination) {
     const match = data.match(/^dad:repo:([A-Za-z0-9_-]+):(use|browse|mode|copies|show)$/);
     if (!match) return false;
-    const key = `telegram.repo:${match[1]}`,
-      choice = this.store.setting<RepoChoice>(key);
-    if (
-      !choice ||
-      choice.expiresAt <= now() ||
-      choice.ownerId !== this.pair()?.userId ||
-      choice.destination.chatId !== destination.chatId ||
-      choice.destination.threadId !== destination.threadId
-    )
-      throw new Error(this.t('This selection expired. Choose the repository again.'));
-    if (choice.groupId) this.authorize(destination, choice.groupId);
-    else if (
-      !choice.creationExpiresAt ||
-      this.store.setting<{ expiresAt: string }>(this.creationKey(destination))?.expiresAt !==
-        choice.creationExpiresAt
-    )
-      throw new Error(this.t('This selection expired. Start a new session again.'));
-    if (match[2] !== 'use')
-      await this.repository(choice, match[2] === 'browse', match[2] === 'copies');
-    else {
-      const selected = await this.daddy.workspaces.selection(choice.workspace, choice.input);
-      const groupId = choice.groupId;
-      if (groupId) {
-        this.authorize(destination, groupId);
-        this.mutate(() => {
-          this.store.setSetting(key, null);
-          this.store.setSetting(this.repoKey(destination, groupId), {
-            workspace: selected,
-            expiresAt: choice.expiresAt,
+    const key = `telegram.repo:${match[1]}`;
+    const resultKey =
+      'telegram.sessionCreate:' +
+      JSON.stringify([
+        this.botIdentity,
+        this.pair()?.userId,
+        destination.chatId,
+        destination.threadId,
+        match[1],
+      ]);
+    return this.daddy.engine.lock(resultKey, async () => {
+      const created = match[2] === 'use' && this.store.setting<string>(resultKey);
+      if (created) {
+        await this.showCreatedSession(this.daddy.group(created), destination, resultKey);
+        return true;
+      }
+      const choice = this.store.setting<RepoChoice>(key);
+      if (
+        !choice ||
+        choice.expiresAt <= now() ||
+        choice.ownerId !== this.pair()?.userId ||
+        choice.destination.chatId !== destination.chatId ||
+        choice.destination.threadId !== destination.threadId
+      )
+        throw new Error(this.t('This selection expired. Choose the repository again.'));
+      if (choice.groupId) this.authorize(destination, choice.groupId);
+      else if (
+        !choice.creationExpiresAt ||
+        this.store.setting<{ expiresAt: string }>(this.creationKey(destination))?.expiresAt !==
+          choice.creationExpiresAt
+      )
+        throw new Error(this.t('This selection expired. Start a new session again.'));
+      if (match[2] !== 'use')
+        await this.repository(choice, match[2] === 'browse', match[2] === 'copies');
+      else {
+        const selected = await this.daddy.workspaces.selection(choice.workspace, choice.input);
+        const groupId = choice.groupId;
+        if (groupId) {
+          this.authorize(destination, groupId);
+          this.mutate(() => {
+            this.store.setSetting(key, null);
+            this.store.setSetting(this.repoKey(destination, groupId), {
+              workspace: selected,
+              expiresAt: choice.expiresAt,
+            });
           });
-        });
-        await this.api.send(
-          destination,
-          new TelegramText()
-            .add('📁 ' + this.t('Repository for next task'), 'bold')
-            .add('\n\n' + selected.repoPath + (selected.scope ? '/' + selected.scope : ''), 'code')
-            .add(
-              '\n\n' +
-                this.t('Send the task now. The following message will use the defaults again.'),
-            ),
-        );
-      } else await this.newSession(choice.workspace.id, destination, selected);
-      this.store.setSetting(key, null);
-    }
-    return true;
+          await this.api.send(
+            destination,
+            new TelegramText()
+              .add('📁 ' + this.t('Repository for next task'), 'bold')
+              .add(
+                '\n\n' + selected.repoPath + (selected.scope ? '/' + selected.scope : ''),
+                'code',
+              )
+              .add(
+                '\n\n' +
+                  this.t('Send the task now. The following message will use the defaults again.'),
+              ),
+          );
+        } else {
+          const pendingKey = this.creationKey(destination);
+          const pending = this.store.setting<{ expiresAt: string; text?: string }>(pendingKey);
+          if (
+            !pending ||
+            pending.expiresAt !== choice.creationExpiresAt ||
+            pending.expiresAt <= now()
+          )
+            throw new Error(this.t('This selection expired. Start a new session again.'));
+          const group = this.daddy.create(
+            {
+              workspaceId: choice.workspace.id,
+              workspace: selected,
+              requirements: pending.text,
+              message: pending.text,
+              messageOrigin: pending.text ? { channel: 'telegram', ...destination } : undefined,
+            },
+            (group) => {
+              this.store.setSetting(resultKey, group.id);
+              this.store.setSetting(pendingKey, null);
+              this.store.setSetting(key, null);
+              if (destination.chatId === this.pair()?.chatId) this.selectCurrentSession(group.id);
+            },
+          );
+          await this.showCreatedSession(group, destination, resultKey);
+        }
+      }
+      return true;
+    });
   }
   private async modules(destination: Destination) {
     const enabled = new Set([
@@ -2861,7 +2883,7 @@ export class TelegramWorkspace {
       );
       return true;
     }
-    await this.show(group.id, destination);
+    await this.show(group.id, destination, action === 'open' ? {} : undefined);
     return true;
   }
   private readonly update = new AsyncLocalStorage<{
@@ -2971,12 +2993,29 @@ export class TelegramWorkspace {
             callback.message?.message_id,
             callback.id,
           ]);
-        if (privateChat && this.store.setting(selectionCallback)) {
+        const selected =
+          privateChat &&
+          this.store.setting<true | { groupId: string; board: boolean }>(selectionCallback);
+        if (selected) {
           await this.api.call('answerCallbackQuery', { callback_query_id: callback.id });
+          if (this.api.delivery?.resumeMenu(destination, selectionCallback)) return true;
+          if (
+            selected !== true &&
+            selected.board &&
+            this.store.setting<string>('telegram.currentDaddy') === selected.groupId
+          )
+            await this.show(selected.groupId, destination, undefined, selectionCallback);
+          else
+            await this.api.send(
+              destination,
+              this.t('This action has already completed'),
+              undefined,
+              { key: selectionCallback },
+            );
           return true;
         }
-        // A pending command's button keeps its existing durable action receipt.
-        if (privateChat && !callback.data?.startsWith('dad:choose:'))
+        // Task choices and session creation store their own durable receipts.
+        if (privateChat && !/^dad:(choose|repo):/.test(callback.data ?? ''))
           this.update.getStore()!.selectionCallback = selectionCallback;
         await this.api.replaceCard(callback, async () => {
           await this.api.call('answerCallbackQuery', { callback_query_id: callback.id });

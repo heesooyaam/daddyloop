@@ -9,7 +9,7 @@ import type { TelegramCard } from '../src/integrations/telegram-text.js';
 import { expect, it, vi } from 'vitest';
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { backup } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
 import { daddyFixture } from './daddy-fixture.js';
 import { profiles, ticketInput } from './planning-fixture.js';
 import type { AgentInput } from '../src/runtime/agent.js';
@@ -1576,9 +1576,19 @@ it('restarts an active shared review while retaining its draft and draft publica
 
 it.each(
   ['http', 'private', 'topic'].flatMap((route) =>
-    ['indented', 'comment', 'inline', 'title', 'definition', 'br', 'hr', 'br blank'].map(
-      (format) => ({ route, format }),
-    ),
+    [
+      'indented',
+      'comment',
+      'inline',
+      'title',
+      'definition',
+      'reference',
+      'br attributed',
+      'hr attributed',
+      'br',
+      'hr',
+      'br blank',
+    ].map((format) => ({ route, format })),
   ),
 )(
   'delivers the current issue brief and planning instruction to both roles via $route, $format',
@@ -1607,17 +1617,25 @@ it.each(
         inline: 'Example `example starts\n' + other + '\nexample ends`',
         title: '[Fixture](https://example.org "lead\n' + other + '\ntail")',
         definition: '[ticket]: https://example.org "lead\n' + other + '\ntail"',
+        reference:
+          '[Fixture][lead\n' +
+          other +
+          '\ntail]\n\n[lead\n' +
+          other +
+          '\ntail]: https://example.org',
+        'br attributed': '<br class="rule">',
+        'hr attributed': '<hr class="rule">',
         br: '<br>',
         hr: '<hr>',
         'br blank': '<br>',
       }[format]!;
       const example =
         'Render this example verbatim:\n\n' +
-        (format === 'br' || format === 'hr' || format === 'br blank'
+        (format.startsWith('br') || format.startsWith('hr')
           ? '<!--\n' + other + '\n-->'
           : literal) +
         '\n\n    step_one()\n    step_two()\n\nPreserve the relative indentation.';
-      const before = ['br', 'hr', 'br blank'].includes(format) ? literal + '\n' : '';
+      const before = /^(br|hr)/.test(format) ? literal + '\n' : '';
       const originalExample = example + (before ? '\n\n' + before : '');
       const task = await local('GitHub issue: ' + issue.source.url + '\n' + originalExample);
       const start = async (description: string) => {
@@ -1802,6 +1820,8 @@ it.each(
             'question during outage',
             'question during restart before return',
             'question during restart after return',
+            'question during restart before save',
+            'question during restart after save',
             'checks changed',
           ].flatMap((change) =>
             ['github', 'gitlab'].map((provider) => ({
@@ -2132,6 +2152,32 @@ it.each(
             };
             const admit = f.engine.admitCIFix.bind(f.engine);
             let captured: Promise<void> | undefined;
+            if (change.endsWith('save')) {
+              const saveJob = f.store.saveJob.bind(f.store);
+              vi.spyOn(f.store, 'saveJob').mockImplementation((job) => {
+                const cut =
+                  !captured &&
+                  job.taskId === task.id &&
+                  job.kind === 'fix' &&
+                  job.status === 'queued' &&
+                  f.daddy.group(group.id).daddyState === 'needs_input';
+                const capture = () => {
+                  mkdirSync(restoredDirectory, { recursive: true });
+                  const snapshot = new DatabaseSync(join(f.dir, 'state.sqlite'), {
+                    readOnly: true,
+                  });
+                  try {
+                    snapshot.prepare('VACUUM INTO ?').run(join(restoredDirectory, 'state.sqlite'));
+                  } finally {
+                    snapshot.close();
+                  }
+                  captured = Promise.resolve();
+                };
+                if (cut && change.endsWith('before save')) capture();
+                saveJob(job);
+                if (cut && change.endsWith('after save')) capture();
+              });
+            }
             if (change.endsWith('before return')) {
               vi.spyOn(f.engine, 'admitCIFix').mockImplementation(async (job) => {
                 const result = await admit(job);
@@ -2160,7 +2206,7 @@ it.each(
               });
             await f.worker.tick();
             if (restart) {
-              if (change.endsWith('before return')) {
+              if (change.endsWith('before return') || change.endsWith('save')) {
                 await vi.waitFor(() => expect(captured).toBeDefined());
                 await captured;
               } else {

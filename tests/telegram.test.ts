@@ -1029,6 +1029,12 @@ it.each([false, true])(
 
 it.each([
   'legacy text',
+  'legacy button before upgrade',
+  'legacy button after upgrade',
+  'legacy invitation after upgrade',
+  'interrupted then refresh resume',
+  'interrupted then refresh pause',
+  'interrupted then explicit same',
   'interrupted text',
   'interrupted then button',
   'sessions button',
@@ -1067,10 +1073,7 @@ it.each([
     );
     await bot.handle(message(10, '/session ' + a.id));
     let first = message(12, '/session ' + b.id);
-    if (
-      (scenario.endsWith('button') && !scenario.startsWith('interrupted')) ||
-      scenario === 'models back'
-    ) {
+    if (scenario === 'sessions button' || scenario === 'models back') {
       await bot.handle(message(11, scenario === 'models back' ? '/models' : '/sessions'));
       if (scenario === 'models back') await bot.handle(message(11 + 20, '/session ' + b.id));
       if (scenario === 'models back') await bot.handle(message(11 + 21, '/models'));
@@ -1102,9 +1105,27 @@ it.each([
         interrupt.mockRestore();
       }
     } else await bot.handle(first);
-    if (scenario === 'interrupted then button') await bot.handle(button(14, c.id));
-    else await bot.handle(message(14, '/session ' + c.id));
-    if (scenario === 'legacy text') {
+    const legacy = scenario.startsWith('legacy');
+    const stripVersion = () =>
+      f.store.db.prepare("DELETE FROM settings WHERE key GLOB 'telegram.selectionVersion:*'").run();
+    if (legacy && scenario.endsWith('after upgrade')) {
+      f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:12', {
+        groupId: b.id,
+      });
+      stripVersion();
+    }
+    const refresh = scenario.includes('refresh');
+    const same = scenario.endsWith('explicit same');
+    const later = same ? a : c;
+    if (refresh) await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
+    else if (scenario.includes('button') && scenario !== 'sessions button')
+      await bot.handle(button(14, c.id));
+    else if (scenario.includes('invitation')) {
+      f.store.setSetting('telegram.currentDaddy', null);
+      await bot.handle(message(13, '/task --no-plan -- Select the target'));
+      await bot.handle(message(14, '/session ' + c.id));
+    } else await bot.handle(message(14, '/session ' + later.id));
+    if (legacy && !scenario.endsWith('after upgrade')) {
       for (const [id, groupId] of [
         [12, b.id],
         [14, c.id],
@@ -1112,15 +1133,17 @@ it.each([
         f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:' + id, {
           groupId,
         });
-      f.store.db.prepare("DELETE FROM settings WHERE key GLOB 'telegram.selectionVersion:*'").run();
+      stripVersion();
     }
-    expect(f.store.setting('telegram.currentDaddy')).toBe(c.id);
+    expect(f.store.setting('telegram.currentDaddy')).toBe(refresh ? a.id : later.id);
     await bot.stop();
     ({ bot, sent } = open());
     await bot.handle({ ...first, update_id: 50 });
     await bot.handle(message(51, '/task --no-plan -- Following'));
-    expect(f.store.tasks(c.id).map(({ requirements }) => requirements)).toEqual(['Following']);
-    expect(f.store.tasks(b.id)).toHaveLength(0);
+    expect(
+      f.store.tasks((refresh ? b : later).id).map(({ requirements }) => requirements),
+    ).toContain('Following');
+    if (!refresh) expect(f.store.tasks(b.id)).toHaveLength(0);
     if (first.callback_query) {
       await bot.handle({
         ...first,
@@ -1135,3 +1158,61 @@ it.each([
     await f.close();
   }
 });
+
+it.each(['before delivery', 'after delivery', 'before delivery then another choice'])(
+  'recovers the callback result without selecting again, %s',
+  async (cut) => {
+    const f = daddyFixture(true);
+    const open = () => {
+      const { api, sent } = transport();
+      const bot = new Telegram(f.engine, api, 'fixture_bot');
+      bot.configure({
+        daddy: f.daddy,
+        catalogue,
+        updates: new UpdateMonitor(f.store, { agents: [] }),
+      });
+      return { bot, api, sent };
+    };
+    let { bot, api, sent } = open();
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      const a = f.daddy.create({ workspaceId: f.workspace.id, title: 'Session A' });
+      const b = f.daddy.create({ workspaceId: f.workspace.id, title: 'Session B' });
+      const click: Update = {
+        update_id: 11,
+        callback_query: {
+          id: 'selection-b',
+          data: 'dad:open:' + b.id,
+          from: { id: 7 },
+          message: { message_id: 10, chat: { id: 7, type: 'private' } },
+        },
+      };
+      if (cut.startsWith('before')) {
+        const interrupted = vi
+          .spyOn(api, 'send')
+          .mockRejectedValueOnce(
+            Object.assign(new Error('Interrupted before delivery'), { code: 'ERR_SQLITE_ERROR' }),
+          );
+        await expect(bot.handle(click)).rejects.toThrow('Interrupted before delivery');
+        interrupted.mockRestore();
+      } else await bot.handle(click);
+      expect(f.store.setting('telegram.currentDaddy')).toBe(b.id);
+      if (cut.includes('another')) await bot.handle(update(12, '/session ' + a.id));
+      await bot.stop();
+      ({ bot, api, sent } = open());
+      await bot.handle(click);
+      await bot.handle({ ...click, update_id: 13 });
+      const cards = sent
+        .filter(({ method }) => method === 'sendMessage')
+        .map(({ body }) => body.text);
+      if (cut === 'before delivery')
+        expect(cards.filter((card) => String(card).includes(b.title))).toHaveLength(1);
+      else if (cut === 'after delivery') expect(cards).toHaveLength(0);
+      else expect(cards.join(' ')).toContain('Действие уже выполнено');
+      expect(f.store.setting('telegram.currentDaddy')).toBe(cut.includes('another') ? a.id : b.id);
+    } finally {
+      await bot.stop();
+      await f.close();
+    }
+  },
+);

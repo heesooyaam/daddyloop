@@ -117,19 +117,23 @@ export class Daddy {
     if (group.deletedAt) throw new AppError('session_deleted', 'This session was deleted', 404);
     return group;
   }
-  create(input: {
-    workspaceId: string;
-    workspace?: Workspace;
-    parentGroupId?: string;
-    createdByAction?: string;
-    profiles?: AgentProfiles;
-    instructions?: SessionInstructions;
-    title?: string;
-    requirements?: string;
-    workerLimit?: number;
-    message?: string;
-    requestId?: string;
-  }) {
+  create(
+    input: {
+      workspaceId: string;
+      workspace?: Workspace;
+      parentGroupId?: string;
+      createdByAction?: string;
+      profiles?: AgentProfiles;
+      instructions?: SessionInstructions;
+      title?: string;
+      requirements?: string;
+      workerLimit?: number;
+      message?: string;
+      messageOrigin?: import('./types.js').Message['origin'];
+      requestId?: string;
+    },
+    onCommit?: (group: ReviewGroup) => void,
+  ) {
     const fingerprint = createHash('sha256')
       .update(
         JSON.stringify({
@@ -194,7 +198,9 @@ export class Daddy {
       this.raiseCapacity(group.workerLimit!);
       this.store.event(group.id, 'daddy.created', { workspaceId: workspace.id });
       if (input.message) {
-        this.store.daddyMessage(group.id, 'user', input.message, undefined, workspace);
+        this.store.daddyMessage(group.id, 'user', input.message, undefined, workspace, {
+          origin: input.messageOrigin,
+        });
         this.enqueue(group, 'user', input.message, workspace);
       }
       if (input.requestId)
@@ -202,6 +208,7 @@ export class Daddy {
           fingerprint,
           groupId: group.id,
         });
+      onCommit?.(group);
     });
     return group;
   }

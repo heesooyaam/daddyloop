@@ -291,6 +291,9 @@ it.each(
     'inline',
     'title',
     'definition',
+    'reference',
+    'br attributed',
+    'hr attributed',
     'br',
     'hr',
     'br blank',
@@ -310,6 +313,10 @@ it.each(
       inline: 'Example `example starts\n' + other + '\nexample ends`',
       title: '[Fixture](https://example.org "lead\n' + other + '\ntail")',
       definition: '[ticket]: https://example.org "lead\n' + other + '\ntail"',
+      reference:
+        '[Fixture][lead\n' + other + '\ntail]\n\n[lead\n' + other + '\ntail]: https://example.org',
+      'br attributed': '<br class="rule">',
+      'hr attributed': '<hr class="rule">',
       br: '<br>',
       hr: '<hr>',
       'br blank': '<br>',
@@ -317,7 +324,7 @@ it.each(
     const requirements =
       'Render this example verbatim:\n\n' +
       example +
-      (format === 'br' || format === 'hr' ? '\n' : '\n\n') +
+      (/^(br|hr)/.test(format) && format !== 'br blank' ? '\n' : '\n\n') +
       'GitHub issue: https://github.com/test/repo/issues/42';
     const http = new ProviderHttp('https://api.github.com', {}, async (input, init) => {
       const path = new URL(String(input)).pathname;

@@ -302,8 +302,9 @@ export class TelegramDelivery {
     const pending = this.pending.get(id);
     if (pending?.status === 'queued') {
       if (this.promoteSessionChoice(pending)) this.save(id, pending);
-      if (this.running.has('menu')) this.wake.add('menu');
-      else void this.flushLane('menu', 10);
+      const lane = laneFor(pending.options);
+      if (this.running.has(lane)) this.wake.add(lane);
+      else void this.flushLane(lane, 10);
     }
     const stored = this.store.setting<Delivery>(id);
     return !!stored && stored.status !== 'cancelled';

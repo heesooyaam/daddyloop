@@ -472,6 +472,10 @@ export class Worker {
               )
             ),
           (claimed) => {
+            if (claimed.kind === 'fix' && !claimed.deferredResult) {
+              const task = store.getTask(claimed.taskId);
+              if (sameRevision(task.ciRepairRevision, task.revision)) claimed.preparingCIFix = true;
+            }
             if (claimed.role === 'author' && claimed.groupId) {
               const group = store.getGroup(claimed.groupId);
               if (!group.orchestrated) return;
@@ -802,6 +806,10 @@ export class Worker {
           return;
         }
         task = store.getTask(job.taskId);
+      }
+      if (job.preparingCIFix) {
+        delete job.preparingCIFix;
+        store.saveJob(job);
       }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,

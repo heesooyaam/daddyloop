@@ -36,7 +36,16 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
   const literalRanges: { start: number; end: number }[] = [];
   const visit = (node: Nodes, offset: number) => {
     if (
-      ['code', 'inlineCode', 'html', 'link', 'definition', 'image'].includes(node.type) &&
+      [
+        'code',
+        'inlineCode',
+        'html',
+        'link',
+        'definition',
+        'image',
+        'linkReference',
+        'imageReference',
+      ].includes(node.type) &&
       node.position
     ) {
       const start = offset + node.position.start.offset!;
@@ -45,7 +54,9 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
       // A standalone line break or horizontal rule ends at its own line.
       const transparent =
         node.type === 'html' &&
-        /^(?: {0,3}<(?:br|hr)[ \t]*\/?[ \t]*>[ \t]*(?:\r\n|\r|\n))+/i.exec(text.slice(start, end));
+        /^(?: {0,3}<(?:br|hr)(?=[ \t/>])(?:[^<>"'\r\n]|"[^"\r\n]*"|'[^'\r\n]*')*>[ \t]*(?:\r\n|\r|\n))+/i.exec(
+          text.slice(start, end),
+        );
       if (transparent) {
         const next = start + transparent[0].length;
         literalRanges.push({ start, end: next });

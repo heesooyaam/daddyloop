@@ -3868,6 +3868,20 @@ export class Engine {
       ) {
         const pending = this.store.getTask(job.taskId);
         if (
+          job.status === 'running' &&
+          job.kind === 'fix' &&
+          job.preparingCIFix &&
+          pending.state === 'fixing' &&
+          pending.generation === job.generation &&
+          sameRevision(pending.ciRepairRevision, pending.revision)
+        ) {
+          job.status = 'queued';
+          delete job.startedAt;
+          delete job.finishedAt;
+          this.store.saveJob(job);
+          continue;
+        }
+        if (
           job.kind === 'plan' &&
           !isTicket(pending) &&
           pending.state === 'fixing' &&

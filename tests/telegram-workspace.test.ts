@@ -1,4 +1,6 @@
 import { join } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/core/store.js';
 import { taskCard } from '../src/integrations/telegram-tasks.js';
 import { reminderOpen, taskRequestKey } from '../src/integrations/telegram-reminders.js';
@@ -1350,3 +1352,111 @@ it('delivers the review budget stop once without an owner tag, including on repl
     await f.close();
   }
 });
+
+it.each(
+  [false, true].flatMap((topic) => ['group', 'message', 'card'].map((cut) => ({ topic, cut }))),
+)(
+  'recovers one created session and its first coordinator turn, cut=$cut topic=$topic',
+  async ({ topic, cut }) => {
+    const f = daddyFixture(true);
+    const restoredDir = join(f.dir, 'restored');
+    const capture = () => {
+      mkdirSync(restoredDir, { recursive: true });
+      const snapshot = new DatabaseSync(join(f.dir, 'state.sqlite'), { readOnly: true });
+      try {
+        snapshot.prepare('VACUUM INTO ?').run(join(restoredDir, 'state.sqlite'));
+      } finally {
+        snapshot.close();
+      }
+    };
+    const chat = topic ? { id: -10042, type: 'supergroup' } : { id: 7, type: 'private' };
+    const message = (id: number, text: string): Update => ({
+      update_id: id,
+      message: {
+        from: { id: 7 },
+        chat,
+        message_id: id,
+        message_thread_id: topic ? 19 : undefined,
+        text,
+      },
+    });
+    const click = (id: number, data: string): Update => ({
+      update_id: id,
+      callback_query: {
+        id: 'click-' + id,
+        from: { id: 7 },
+        data,
+        message: { chat, message_id: id - 1, message_thread_id: topic ? 19 : undefined },
+      },
+    });
+    const open = (fixture: ReturnType<typeof daddyFixture>) => {
+      const sent: { buttons?: { callback_data?: string }[][] }[] = [];
+      const api = {
+        send: vi.fn(async (_destination, card) => {
+          sent.push(card);
+          return { message_id: sent.length };
+        }),
+        call: vi.fn(async () => ({ message_thread_id: 44 })),
+        replaceCard: async (_callback: unknown, action: () => Promise<unknown>) => action(),
+      } as unknown as TelegramApi;
+      return {
+        workspace: new TelegramWorkspace(fixture.daddy, api, 'fixture_bot', () => 'en'),
+        sent,
+        api,
+      };
+    };
+    const { workspace, sent, api } = open(f);
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      if (topic)
+        f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7, title: 'Topic' });
+      await workspace.handle(message(10, '/new Separate feature'));
+      await workspace.handle(click(11, 'dad:new:' + f.workspace.id));
+      const start = click(12, sent.at(-1)!.buttons![0][0].callback_data!);
+      const stopAtCut = () => {
+        capture();
+        throw Object.assign(new Error('Interrupted creation'), { code: 'ERR_SQLITE_ERROR' });
+      };
+      if (cut === 'group') {
+        const create = f.daddy.create.bind(f.daddy);
+        vi.spyOn(f.daddy, 'create').mockImplementationOnce((...args) => {
+          create(...args);
+          return stopAtCut();
+        });
+      } else if (cut === 'message')
+        vi.spyOn(f.store, 'daddyMessage').mockImplementationOnce(stopAtCut);
+      else vi.spyOn(api, 'send').mockImplementationOnce(stopAtCut);
+      await expect(workspace.handle(start)).rejects.toThrow('Interrupted creation');
+      const restored = daddyFixture(true, 1, restoredDir);
+      const reopened = open(restored);
+      try {
+        const previous = restored.daddy.sessions()[0];
+        await reopened.workspace.handle({ ...start, update_id: 13 });
+        await reopened.workspace.handle({ ...start, update_id: 14 });
+        const sessions = restored.daddy.sessions();
+        expect(sessions).toHaveLength(1);
+        const [created] = sessions;
+        expect(created.requirements).toBe('Separate feature');
+        if (previous) expect(created.id).toBe(previous.id);
+        expect(
+          restored.store.messages(created.id).map(({ text, origin }) => [text, origin]),
+        ).toEqual([
+          [
+            'Separate feature',
+            { channel: 'telegram', chatId: chat.id, ...(topic && { threadId: 19 }) },
+          ],
+        ]);
+        expect(restored.store.daddyJobs(created.id)).toMatchObject([{ input: 'Separate feature' }]);
+        await restored.daddy.tick();
+        await vi.waitFor(() => expect(restored.runtime.runSession).toHaveBeenCalledOnce());
+        expect(restored.runtime.runSession.mock.calls[0]![0].prompt).toContain('Separate feature');
+      } finally {
+        await reopened.workspace.stop();
+        await restored.close();
+      }
+    } finally {
+      await workspace.stop();
+      await f.close();
+    }
+  },
+);
