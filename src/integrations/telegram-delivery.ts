@@ -188,6 +188,8 @@ export class TelegramDelivery {
     return (
       !value.messages.some(Boolean) ||
       (value.revision > 1 && value.nextAttemptAt <= this.rateLimitUntil) ||
+      (value.nextAttemptAt === this.rateLimitUntil &&
+        value.messages.filter(Boolean).length < splitTelegramText(value.content).length) ||
       (value.attempts > 0 &&
         (value.nextAttemptAt === this.rateLimitUntil ||
           /429|flood|too many requests/i.test(value.error ?? '')))
@@ -205,6 +207,15 @@ export class TelegramDelivery {
       .all(this.bot);
     if (!rows.length) return;
     this.store.transaction(() => {
+      const noticeOrder = new Map(
+        this.store.db
+          .prepare(
+            `SELECT id,rowid FROM notifications WHERE id GLOB 'telegram:dialog:*'
+             AND status IN ('queued','sent','superseded')`,
+          )
+          .all()
+          .map(({ id, rowid }) => [String(id), Number(rowid)]),
+      );
       const migrated = new Set<string>();
       const replacements = new Set<string>();
       const standalone = new Set<string>();
@@ -237,10 +248,9 @@ export class TelegramDelivery {
           if (
             message.needsReply &&
             message.questionStartedEvent === undefined &&
-            value.status === 'sent' &&
-            value.messages.some(Boolean) &&
             options.notificationId?.endsWith(':final') &&
-            !standalone.has(options.notificationId)
+            ((value.status === 'sent' && value.messages.some(Boolean)) ||
+              standalone.has(options.notificationId))
           )
             this.adoptLegacyQuestionStart(value, message);
           this.separateTurnReceipts(
@@ -332,12 +342,11 @@ export class TelegramDelivery {
         migrated.add(storageKey);
       }
       this.orderMigratedReplies(migrated);
-      this.persistMigratedOrder(replacements);
+      this.persistMigratedOrder(replacements, noticeOrder);
     });
   }
   private adoptLegacyQuestionStart(value: Delivery, message: Message) {
-    // The confirmed ordinary final occupied the turn slot. The question
-    // can only have started at a later event for the same reply.
+    // The ordinary final occupied the turn slot before the same reply became a question.
     const progress = this.store.db
       .prepare(
         "SELECT 1 FROM notifications WHERE id=? AND status IN ('queued','sent','superseded')",
@@ -363,7 +372,10 @@ export class TelegramDelivery {
       )?.offset ?? -1
     );
   }
-  private persistMigratedOrder(replacements: ReadonlySet<string>) {
+  private persistMigratedOrder(
+    replacements: ReadonlySet<string>,
+    noticeOrder: ReadonlyMap<string, number>,
+  ) {
     if (!replacements.size) return;
     const pending = this.store.db
       .prepare(
@@ -379,6 +391,28 @@ export class TelegramDelivery {
         value: JSON.parse(String(row.value)) as Delivery,
         rowPosition: Number(row.rowPosition),
       }));
+    const firstEvent = this.store.db.prepare(
+      `SELECT MIN(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
+       AND json_extract(data,'$.messageId')=?`,
+    );
+    const firstDeliveries = new Map(
+      pending.flatMap(({ key, value }) => {
+        const id = value.options.notificationId?.match(legacyDialog)?.[1];
+        const groupId = value.options.groupId;
+        if (!id || !groupId) return [];
+        const message = this.store.messageById(groupId, id);
+        if (message?.sender !== 'agent') return [];
+        const noticePosition = Math.min(
+          ...(['progress', 'final', undefined] as const).map(
+            (phase) => noticeOrder.get(this.legacyDialogId(value, message, phase)) ?? Infinity,
+          ),
+        );
+        const event = firstEvent.get(groupId, id)?.id;
+        return Number.isFinite(noticePosition) && event != null
+          ? [[key, { groupId, id, notice: noticePosition, event: Number(event) }] as const]
+          : [];
+      }),
+    );
     const positions = pending.map(({ value, rowPosition }) => ({
       position: value.queuePosition ?? rowPosition,
       tie: value.queuePositionTie ?? rowPosition,
@@ -393,7 +427,28 @@ export class TelegramDelivery {
           other.value.createdAt > delivery.value.createdAt ||
           (other.value.createdAt === delivery.value.createdAt && pending.indexOf(other) > position),
       );
-      sorted.splice(next < 0 ? sorted.length : next, 0, delivery);
+      let target = next < 0 ? sorted.length : next;
+      const reply = firstDeliveries.get(delivery.key);
+      if (reply) {
+        let lower = 0;
+        let upper = sorted.length;
+        for (const [index, other] of sorted.entries()) {
+          const neighbor = firstDeliveries.get(other.key);
+          if (
+            !neighbor ||
+            neighbor.groupId !== reply.groupId ||
+            neighbor.id === reply.id ||
+            other.value.ownerId !== delivery.value.ownerId ||
+            !sameDestination(other.value.destination, delivery.value.destination)
+          )
+            continue;
+          if (neighbor.notice < reply.notice && neighbor.event < reply.event) lower = index + 1;
+          if (neighbor.notice > reply.notice && neighbor.event > reply.event)
+            upper = Math.min(upper, index);
+        }
+        if (lower <= upper) target = Math.max(lower, Math.min(upper, target));
+      }
+      sorted.splice(target, 0, delivery);
     }
     for (const [index, delivery] of sorted.entries()) {
       if (delivery === pending[index]) continue;
@@ -766,16 +821,14 @@ export class TelegramDelivery {
         )
         .get(job.taskId, job.id);
       if (!queued) return [];
-      const event = events.find(
-        (event) =>
-          event.subject === job.taskId &&
-          event.id > Number(queued.id) &&
-          event.type === 'task.state' &&
-          event.data.state === 'needs_input' &&
-          event.data.generation === job.generation &&
-          Date.parse(event.at) <= menu.createdAt,
-      );
-      return event ? [{ slot, value: menu, event: event.id }] : [];
+      const event = this.store.db
+        .prepare(
+          `SELECT id FROM events WHERE task_id=? AND id>? AND type='task.state'
+           AND json_extract(data,'$.state')='needs_input'
+           AND json_extract(data,'$.generation')=? ORDER BY id LIMIT 1`,
+        )
+        .get(job.taskId, Number(queued.id), job.generation);
+      return event ? [{ slot, value: menu, event: Number(event.id) }] : [];
     });
     let previousResponse: number | undefined;
     const observationsBySlot = new Map(
@@ -1014,9 +1067,21 @@ export class TelegramDelivery {
       const t = translator(locale);
       if (modules) return text.startsWith('🧩 ' + t('Modules on this server') + '\n');
       if (picker) return text === t('Choose a repository');
+      if (buttons.some(({ callback_data }) => callback_data === 'dad:limits:refresh'))
+        return (
+          text.startsWith('📊 ' + t('Agent usage') + '\n') &&
+          buttons.some(
+            (button) =>
+              button.callback_data === 'dad:limits:refresh' && button.text === t('Refresh limits'),
+          )
+        );
       return (
         (!buttons.length &&
           (text === t('Using workspace defaults') ||
+            text ===
+              t(
+                'Use /task DESCRIPTION to queue work or /task DADDY-ID to check it. Plan checking is on by default. Use /task --no-plan -- DESCRIPTION to skip it. To choose a worker and model, send /task --worker NUMBER --model MODEL --effort EFFORT -- DESCRIPTION.',
+              ) ||
             text === t('Send /group in the private bot chat to connect a Telegram group.') ||
             text ===
               t(
@@ -1238,8 +1303,33 @@ export class TelegramDelivery {
         state.push({ subject, field: 'taskQueuedRole', value: 'reviewer' });
       if (label === t('Task discussion in progress'))
         state.push({ subject, field: 'taskDiscussion', value: true });
-      if (label === t('Waiting for your answer'))
+      if (label === t('Implementing the task'))
+        state.push({ subject, field: 'taskImplementation', value: true });
+      if (label === t('Waiting for your answer')) {
         state.push({ subject, field: 'taskInput', value: true });
+        const endOfRow = text.indexOf('\n\n', offset + length);
+        const detail =
+          layout === 'queue'
+            ? entities.find(
+                (entity) =>
+                  entity.type === 'italic' &&
+                  entity.offset > offset &&
+                  (endOfRow < 0 || entity.offset < endOfRow),
+              )
+            : undefined;
+        const question = detail
+          ? text.slice(detail.offset, detail.offset + detail.length)
+          : layout === 'details' && endOfRow !== -1
+            ? text.slice(endOfRow + 2).split('\n\n')[0]
+            : undefined;
+        if (question)
+          state.push({
+            subject,
+            field:
+              'taskQuestion:' + layout + ':' + (label === 'Waiting for your answer' ? 'en' : 'ru'),
+            value: question,
+          });
+      }
       return state;
     });
   }
@@ -1301,13 +1391,14 @@ export class TelegramDelivery {
     anchors: LegacyReplySlot[],
   ): LegacyOrder[] {
     const { field, subject } = observation;
+    const taskQuestion = field.startsWith('taskQuestion:');
     const worker = field.startsWith('worker:') ? Number(field.slice('worker:'.length)) : null;
     const types =
       worker !== null
         ? ['daddy.worker_configured', 'daddy.settings']
-        : field === 'taskQueuedRole' || field === 'taskDiscussion'
+        : ['taskQueuedRole', 'taskDiscussion', 'taskImplementation'].includes(field)
           ? ['ticket.imported', 'task.state', 'job.queued']
-          : field === 'taskInput'
+          : field === 'taskInput' || taskQuestion
             ? ['ticket.imported', 'task.state']
             : field === 'taskPaused'
               ? ['task.state']
@@ -1329,6 +1420,17 @@ export class TelegramDelivery {
       if (field === 'taskPaused') return data.state === 'paused';
       if (field === 'taskInput') return data.state === 'needs_input';
       if (field === 'taskDiscussion') return type === 'job.queued' && data.kind === 'chat';
+      if (field === 'taskImplementation') return type === 'job.queued' && data.kind === 'implement';
+      if (taskQuestion) {
+        if (data.state !== 'needs_input' || typeof data.reason !== 'string') return false;
+        const t = translator(field.endsWith(':en') ? 'en' : 'ru');
+        const reason = t(redact(data.reason)).trim();
+        if (field.startsWith('taskQuestion:queue:')) {
+          const line = reason.replace(/\s+/g, ' ');
+          return line.length > 140 ? clipTitle(line, 139) + '…' : line;
+        }
+        return clipTitle(reason, 1000);
+      }
       if (field === 'taskQueuedRole') {
         if (type === 'job.queued') return data.role;
         if (type === 'ticket.imported' || data.state === 'discussing') return 'unassigned';

@@ -318,7 +318,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
     }
     if (splitRoute || scenario.startsWith('mixed '))
       store.setSetting('telegram.currentDaddy', group);
-    bot.configure({ daddy });
+    bot.configure({ daddy, usage: { read: async () => ({ agents: [] }) } });
     const notify = async (event) => {
       bot.workspace.onEvent(event);
       await bot.workspace.pending;
@@ -375,6 +375,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         new: '/new',
         groupHelp: '/group',
         renameHelp: '/rename',
+        taskHelp: '/task',
+        limits: '/limits',
         workerHelp: '/worker',
         cleanupHelp: '/cleanup',
         updatesHelp: '/updates',
@@ -477,7 +479,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             await notify(store.events(group).at(-1));
           },
           drain: () => api.delivery.flush(),
-          claimChat: () => assert.ok(store.claim((job) => job.kind === 'chat')),
+          claimChat: (kind = 'chat') => assert.ok(store.claim((job) => job.kind === kind)),
           tick: (delta) => {
             clock += delta;
           },
@@ -496,6 +498,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             const event = store.events(taskId).findLast(({ type }) => type === 'task.state');
             assert.equal(event.data.state, 'needs_input');
             if (enqueue) await notify(event);
+            return event;
           },
           implementTask: () => engine.implement(taskId),
           pauseTask: () => engine.action(taskId, 'pause'),
@@ -718,31 +721,42 @@ async function replay(
       ? pinned('src/integrations/telegram-delivery.ts', replayRevision)
       : '../../src/integrations/telegram-delivery.ts'
   );
-  const store = new CurrentStore(path);
   const actions = [];
-  const delivery = new TelegramDelivery(
-    store,
-    {
-      async call(method, body) {
-        inspect?.onCall(method, body);
-        if (
-          method === 'sendMessage' &&
-          (body.chat_id === -10042 ||
-            (includePrivate && body.chat_id === 7 && body.text !== 'Other chat triggers 429'))
-        )
-          actions.push(
-            (body.chat_id === 7 ? 'private ' : body.message_thread_id === 18 ? '18 ' : '') +
-              (captureTitle && body.text.split('\n').includes('Recovered title')
-                ? 'title card'
-                : sentLabel(body)),
-          );
-        return { message_id: 102 + actions.length };
+  const makeDelivery = (store) =>
+    new TelegramDelivery(
+      store,
+      {
+        async call(method, body) {
+          if (
+            method === 'sendMessage' &&
+            (body.chat_id === -10042 ||
+              (includePrivate && body.chat_id === 7 && body.text !== 'Other chat triggers 429'))
+          )
+            actions.push(
+              (body.chat_id === 7 ? 'private ' : body.message_thread_id === 18 ? '18 ' : '') +
+                (captureTitle && body.text.split('\n').includes('Recovered title')
+                  ? 'title card'
+                  : sentLabel(body)),
+            );
+          const id = 102 + actions.length;
+          inspect?.onCall(method, body, id);
+          return { message_id: id };
+        },
       },
-    },
-    'offline_fixture:local',
-    () => clock,
-  );
+      'offline_fixture:local',
+      () => clock,
+    );
+  if (inspect?.reopen) {
+    for (let i = 0; i < 2; i++) {
+      const current = new CurrentStore(path);
+      await makeDelivery(current).stop();
+      current.close();
+    }
+  }
+  const store = new CurrentStore(path);
+  const delivery = makeDelivery(store);
   let workspace;
+  inspect?.initialize?.(store);
   if (inspect?.replay) {
     const { TelegramWorkspace } = await import(
       replayRevision
@@ -785,6 +799,13 @@ async function replay(
     await delivery.flush();
     if (inspect?.afterDeadline) {
       await replayHistory();
+      await delivery.flush();
+    }
+    await inspect?.afterDrain?.(store, workspace, delivery);
+    if (inspect?.reminder) {
+      clock += 31 * 60_000;
+      workspace.remindOwners();
+      await workspace.pending;
       await delivery.flush();
     }
     if (acknowledgedReply) {
@@ -1759,13 +1780,14 @@ try {
     const runCase = async (id, name, history, expected, prepare, inspect, ownerLabel) => {
       if (!matches(id, name)) return;
       const path = join(directory, 'round-20-' + name + '-' + privateChat);
-      await run(path, false, 0, 'recorded history', {
+      const legacy = await run(path, false, 0, 'recorded history', {
         privateChat,
         history,
         prepare,
         splitRoute: true,
         ownerLabel,
       });
+      inspect?.beforeMigration?.(legacy);
       const deliveries = await replay(path, 'A', true, false, inspect);
       if (expected)
         assert.deepEqual(
@@ -1822,11 +1844,120 @@ try {
           prepare(true),
         );
       }
-      for (const prior of privateChat
-        ? ['renameHelp', 'workerHelp', 'workspaces']
-        : ['renameHelp', 'workerHelp', 'cleanupHelp', 'updatesHelp', 'groupHelp']) {
+      for (const rollback of [false, true]) {
+        const name = 'mixed-turn-row-clock-' + rollback + '-' + menuFirst;
+        const calls = [];
         await runCase(
-          '4793366359',
+          '4793997056',
+          name,
+          async ({ reply, tick }) => {
+            const c = () => reply('C', 'Reply C', 'final', null);
+            if (menuFirst) await c();
+            else await b(reply);
+            if (rollback) tick(-1);
+            if (menuFirst) await b(reply);
+            else await c();
+            if (rollback) tick(1);
+          },
+          menuFirst ? ['C', 'B'] : ['B', 'C'],
+          undefined,
+          {
+            reopen: true,
+            beforeMigration({ events, notifications }) {
+              const expected = menuFirst ? ['C', 'B'] : ['B', 'C'];
+              assert.deepEqual(
+                events
+                  .filter(({ data }) => ['B', 'C'].includes(JSON.parse(data).messageId))
+                  .map(({ data }) => JSON.parse(data).messageId),
+                expected,
+              );
+              assert.deepEqual(
+                notifications.flatMap(({ id }) => id.match(/:([BC]):final$/)?.slice(1) ?? []),
+                expected,
+              );
+            },
+            onCall: (method, body, id) => calls.push({ method, body, id }),
+          },
+        );
+        if (matches('4793997056', name)) {
+          const replies = calls.filter(
+            ({ method, body }) => method === 'sendMessage' && /Reply [BC]$/.test(body.text),
+          );
+          assert.equal(replies.length, 2);
+          assert.ok(replies[0].id < replies[1].id);
+        }
+      }
+      for (const rollbackAfterTransition of [false, true]) {
+        await runCase(
+          '4793998063',
+          'notice-clock-' + rollbackAfterTransition + '-' + menuFirst,
+          async ({ taskQuestion, taskChat, daddy, menu, notify, reply, tick, advance }) => {
+            await taskQuestion('Which version?', false);
+            await daddy.settings(group, {
+              instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+            });
+            advance();
+            await taskChat('author');
+            if (!rollbackAfterTransition) tick(-1);
+            const event = await taskQuestion('Which fixture?', false);
+            if (rollbackAfterTransition) tick(-1);
+            await notify(event);
+            await menu('instructionList');
+            tick(2);
+            if (!menuFirst) await b(reply);
+            await menu('instructions');
+            if (menuFirst) await b(reply);
+          },
+          [
+            'question',
+            'instructions:old',
+            ...(menuFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+          ],
+          prepare(true),
+        );
+      }
+      for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
+        const label =
+          view === 'board' ? 'resume' : view === 'taskDetails' ? 'task merge:old' : '/status';
+        for (const phase of ['implement', 'second question']) {
+          if (phase === 'second question' && !['queueList', 'taskDetails'].includes(view)) continue;
+          await runCase(
+            '4793997803',
+            'task-' + phase + '-' + view + '-' + menuFirst,
+            async ({ taskQuestion, taskChat, implementTask, claimChat, menu, reply }) => {
+              if (phase === 'second question') {
+                await taskChat('author');
+                await taskQuestion('Which version?', false);
+                await taskChat('author');
+              }
+              if (!menuFirst) await b(reply);
+              if (phase === 'implement') {
+                await implementTask();
+                claimChat('implement');
+              } else await taskQuestion('Which fixture?', false);
+              await menu(view);
+              if (menuFirst) await b(reply);
+            },
+            menuFirst
+              ? [phase === 'second question' && view === 'queueList' ? 'question' : label, 'B']
+              : ['B', phase === 'second question' && view === 'queueList' ? 'question' : label],
+            prepare(false),
+          );
+        }
+      }
+      for (const prior of privateChat
+        ? ['renameHelp', 'workerHelp', 'workspaces', 'taskHelp', 'limits']
+        : [
+            'renameHelp',
+            'workerHelp',
+            'cleanupHelp',
+            'updatesHelp',
+            'groupHelp',
+            'taskHelp',
+            'limits',
+          ]) {
+        await runCase(
+          ['taskHelp', 'limits'].includes(prior) ? '4793997548' : '4793366359',
           'rename-after-' + prior + '-' + menuFirst,
           async ({ daddy, menu, advance, reply }) => {
             daddy.rename(group, 'Recovered title');
@@ -1845,7 +1976,7 @@ try {
           ['ru', 'en'],
         ])
           await runCase(
-            '4793366359',
+            ['taskHelp', 'limits'].includes(prior) ? '4793997548' : '4793366359',
             'locale-prompt-' + prior + '-' + from + '-' + menuFirst,
             async ({ store, advance, menu, reply }) => {
               setLocale(store, from);
@@ -1967,6 +2098,116 @@ try {
       );
       assert.equal(mentions.length, 1, '4793375045 ' + label);
       assert.equal(mentions[0].body.reply_parameters?.message_id, id, label);
+    }
+  }
+  for (const privateChat of [false, true]) {
+    const mentions = (calls) =>
+      calls.filter(
+        ({ method, body }) =>
+          method === 'sendMessage' && body.entities?.some(({ url }) => url === 'tg://user?id=7'),
+      );
+    for (const input of ['none', 'before', 'after']) {
+      const name = 'pending-final-' + input;
+      if (!matches('4793998341', name)) continue;
+      const path = join(directory, name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', {
+        privateChat,
+        history: async ({ store, reply, promote, ownerReply, tick }) => {
+          await reply('C', 'Reply C', 'progress', 'next');
+          await promote(false, false);
+          if (input === 'before') await ownerReply();
+          tick(1);
+          await promote();
+          if (input === 'after') {
+            tick(1);
+            await ownerReply();
+          }
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+        },
+      });
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        afterDeadline: true,
+        replay: true,
+        onCall: (method, body) => calls.push({ method, body }),
+      });
+      assert.equal(
+        calls.filter(
+          ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+        ).length,
+        1,
+        name,
+      );
+      assert.equal(mentions(calls).length, input === 'after' ? 0 : 1, '4793998341 ' + name);
+    }
+    for (const previous of ['question', 'final', 'direct']) {
+      const name = 'remind-most-recent-' + previous;
+      if (!matches('4793998841', name)) continue;
+      const path = join(directory, name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', { privateChat, history: async () => {} });
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        replay: true,
+        initialize(store) {
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+          if (previous !== 'direct')
+            store.daddyMessage(group, 'agent', 'Second?', 'second', undefined, {
+              phase: 'progress',
+            });
+          store.finishDaddyReply(group, 'First?', 'first', previous !== 'final');
+          store.finishDaddyReply(group, 'Second?', 'second', true);
+        },
+      });
+      await replay(path, 'A', true, false, {
+        afterDeadline: true,
+        replay: true,
+        reminder: true,
+        onCall: (method, body) => calls.push({ method, body }),
+      });
+      const reminders = mentions(calls).filter(({ body }) =>
+        /Reminder:|Напоминание/.test(body.text),
+      );
+      assert.equal(reminders.length, 1, '4793998841 ' + name);
+      assert.match(reminders[0].body.text, /Second\?$/, name);
+    }
+    for (const after of ['nothing', 'duplicate', 'owner']) {
+      const name = 'question-after-' + after;
+      if (!matches('4793998627', name)) continue;
+      const path = join(directory, name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', { privateChat, history: async () => {} });
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        replay: true,
+        async afterDrain(store, workspace, delivery) {
+          const notify = async (event = store.events(group).at(-1)) => {
+            workspace.onEvent(event);
+            await workspace.pending;
+            await delivery.flush();
+          };
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+          const older = store.finishDaddyReply(group, 'Old final', 'old');
+          await notify();
+          store.daddyMessage(group, 'agent', 'New question?', 'new', undefined, {
+            phase: 'progress',
+          });
+          await notify();
+          store.finishDaddyReply(group, 'New question?', 'new', true);
+          const questionEvent = store.events(group).at(-1);
+          if (after === 'duplicate')
+            assert.equal(store.finishDaddyReply(group, 'Old final', 'old').id, older.id);
+          else if (after === 'owner') store.daddyMessage(group, 'user', 'Already answered');
+          await notify(questionEvent);
+        },
+        onCall: (method, body, id) => calls.push({ method, body, id }),
+      });
+      const sentMentions = mentions(calls);
+      assert.equal(sentMentions.length, after === 'owner' ? 0 : 1, '4793998627 ' + name);
+      if (after !== 'owner') {
+        const original = calls.find(
+          ({ method, body }) => method === 'sendMessage' && body.text.endsWith('New question?'),
+        );
+        assert.equal(sentMentions[0].body.reply_parameters?.message_id, original.id);
+      }
     }
   }
   if (
@@ -2155,6 +2396,179 @@ try {
               old.close();
             }
           }
+        }
+      }
+    }
+  }
+  if (!selected || selected.startsWith('4793997277')) {
+    const { TelegramDelivery: Writer } = await import(
+      pinned('src/integrations/telegram-delivery.ts', recoveryWriters[0])
+    );
+    const { Store: WriterStore } = await import(pinned('src/core/store.ts', recoveryWriters[0]));
+    const { Telegram: ReaderBot, TelegramApi: ReaderApi } = await import(
+      replayRevision
+        ? pinned('src/integrations/telegram.ts', replayRevision)
+        : '../../src/integrations/telegram.ts'
+    );
+    const { Store: ReaderStore } = await import(
+      replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
+    );
+    for (const route of [{ chatId: 7 }, { chatId: -10042, threadId: 17 }]) {
+      for (const waited of [false, true]) {
+        const name = 'tail-' + waited + '-' + route.chatId;
+        if (!matches('4793997277', name)) continue;
+        clock = at;
+        const deadline = at + 10_000;
+        const old = new WriterStore(join(directory, 'old-' + name));
+        const upgraded = join(directory, 'new-' + name);
+        old.setSetting('telegram.pairing', { userId: 7, chatId: 7 });
+        old.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
+        let finishFirst;
+        const firstReceipt = new Promise((resolve) => {
+          finishFirst = resolve;
+        });
+        let flood = true;
+        const writer = new Writer(
+          old,
+          {
+            async call(_method, body, signal) {
+              if (body.text === '/help') {
+                if (flood) {
+                  flood = false;
+                  throw Object.assign(new Error('Flood wait'), {
+                    retryAfter: 10,
+                    telegramStatus: 429,
+                  });
+                }
+                return { message_id: 50 };
+              }
+              if (body.text.length > 1000) {
+                if (waited) await firstReceipt;
+                return { message_id: 101 };
+              }
+              await new Promise((_, reject) =>
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+              );
+            },
+          },
+          'tail_fixture:local',
+          () => clock,
+        );
+        const card = (text) => ({ text, entities: [] });
+        const startReply = () => writer.send(route, card('A'.repeat(4100)), { key: 'reply' });
+        let inFlight;
+        try {
+          if (waited) {
+            inFlight = startReply();
+            await new Promise(setImmediate);
+          }
+          await writer.send(route.threadId ? { chatId: 7 } : { chatId: -10042 }, card('/help'), {
+            key: 'other-rate-limit',
+            requestedMenu: true,
+          });
+          await new Promise(setImmediate);
+          assert.equal(old.setting('telegram.deliveryLimit:tail_fixture:local'), deadline, name);
+          finishFirst();
+          await new Promise(setImmediate);
+          clock = deadline + 1;
+          if (!waited) {
+            await writer.flush();
+            inFlight = startReply();
+          } else void writer.flush();
+          await new Promise(setImmediate);
+          const { value } = old.db
+            .prepare("SELECT value FROM settings WHERE json_extract(value,'$.options.key')='reply'")
+            .get();
+          const reply = JSON.parse(value);
+          assert.equal(reply.status, 'sending');
+          assert.equal(reply.messages[0].id, 101);
+          assert.equal(reply.revision, 1);
+          assert.equal(reply.attempts, 0);
+          assert.equal(reply.nextAttemptAt, waited ? deadline : deadline + 1);
+          old.db.prepare('VACUUM INTO ?').run(upgraded);
+        } finally {
+          finishFirst();
+          await writer.stop();
+          await inFlight;
+          old.close();
+        }
+        const restored = new ReaderStore(upgraded);
+        let releaseTail;
+        const holdTail = new Promise((resolve) => {
+          releaseTail = resolve;
+        });
+        let id = 101;
+        const calls = [];
+        restored.saveGroup({ id: group, title: 'Session', orchestrated: true, worker: {} });
+        restored.setSetting('telegram.currentDaddy', group);
+        if (route.threadId)
+          restored.db
+            .prepare('INSERT INTO telegram_topics VALUES(?,?,?)')
+            .run(
+              '7:-10042:' + group,
+              group,
+              JSON.stringify({ ...route, ownerId: 7, groupId: group, title: 'Session' }),
+            );
+        const api = new ReaderApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, init) => {
+          assert.ok(String(url).endsWith('/sendMessage'));
+          const body = JSON.parse(String(init.body));
+          const menu = /^(Task queue|Очередь задач)\n/.test(body.text);
+          if (!menu) {
+            assert.match(body.text, /^A+$/);
+            assert.ok(body.text.length < 1000);
+            await holdTail;
+          }
+          calls.push([menu ? '/queue' : 'tail', ++id]);
+          return Response.json({ ok: true, result: { message_id: id } });
+        });
+        const engine = { store: restored };
+        const bot = new ReaderBot(engine, api, 'tail_fixture');
+        bot.configure({
+          daddy: {
+            engine,
+            group: (id) => restored.getGroup(id),
+            sessions: () => restored.groups(),
+          },
+        });
+        const reader = api.delivery;
+        try {
+          reader.start();
+          await new Promise(setImmediate);
+          await bot.handle({
+            update_id: 17,
+            message: {
+              message_id: 17,
+              text: '/queue',
+              from: { id: 7 },
+              chat: { id: route.chatId, type: route.threadId ? 'supergroup' : 'private' },
+              message_thread_id: route.threadId,
+            },
+          });
+          await new Promise(setImmediate);
+          assert.deepEqual(calls, waited ? [] : [['/queue', 102]], '4793997277 ' + name);
+          releaseTail();
+          await reader.flush();
+          assert.deepEqual(
+            calls,
+            waited
+              ? [
+                  ['tail', 102],
+                  ['/queue', 103],
+                ]
+              : [
+                  ['/queue', 102],
+                  ['tail', 103],
+                ],
+            name,
+          );
+          const row = restored.db
+            .prepare("SELECT value FROM settings WHERE json_extract(value,'$.options.key')='reply'")
+            .get();
+          assert.equal(JSON.parse(row.value).messages[0].id, 101);
+        } finally {
+          releaseTail();
+          await bot.stop();
+          restored.close();
         }
       }
     }

@@ -4,6 +4,7 @@ import {
   nextReminderId,
   privateAgentReplyAllowed,
   hasReplyAfterQuestion,
+  latestDialogQuestionId,
   type OwnerQuestion,
 } from './telegram-reminders.js';
 import { commandHelp } from './telegram-commands.js';
@@ -2751,13 +2752,8 @@ export class TelegramWorkspace {
         data: { reminder: true },
       };
       for (const task of this.store.tasks(group.id)) this.queueTaskRequest(task, event);
-      const row = this.store.db
-        .prepare(
-          "SELECT id FROM messages WHERE task_id=? AND json_extract(data,'$.sender')='agent' AND json_extract(data,'$.phase')='final' ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(group.id);
-      if (typeof row?.id === 'string' && this.store.messageById(group.id, row.id)?.needsReply)
-        this.onEvent({ ...event, data: { messageId: row.id, reminder: true } });
+      const messageId = latestDialogQuestionId(this.store, group.id);
+      if (messageId) this.onEvent({ ...event, data: { messageId, reminder: true } });
     }
   }
   private replayGroup(group: ReviewGroup, retry = false) {

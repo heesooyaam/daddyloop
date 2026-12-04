@@ -434,7 +434,12 @@ export class Store {
     this.db
       .prepare('INSERT INTO messages VALUES(?,?,?)')
       .run(message.id, groupId, JSON.stringify(message));
-    this.event(groupId, 'daddy.message', { messageId: message.id, sender }, runId);
+    this.event(
+      groupId,
+      'daddy.message',
+      { messageId: message.id, sender, finalized: message.phase === 'final' },
+      runId,
+    );
     return message;
   }
   messageById(taskId: string, id: string): Message | undefined {
@@ -452,13 +457,14 @@ export class Store {
     const previous: Message | undefined = row ? JSON.parse(String(row.data)) : undefined;
     if (previous?.text.trim() === text.trim()) {
       const startsQuestion = needsReply && !previous.needsReply;
+      const finalized = previous.phase !== 'final';
       previous.phase = 'final';
       if (needsReply) previous.needsReply = true;
       const finish = () => {
         const event = this.event(
           groupId,
           'daddy.message',
-          { messageId: previous.id, sender: 'agent' },
+          { messageId: previous.id, sender: 'agent', finalized },
           runId,
         );
         if (startsQuestion) previous.questionStartedEvent = event.id;

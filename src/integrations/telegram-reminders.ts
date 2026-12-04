@@ -32,17 +32,57 @@ export function taskRequestKey(store: Store, task: Task) {
     return request.reviewDispute === 'owner' ? 'dispute:' + request.runId : request.runId;
 }
 
+function questionEvent(store: Store, message: Message) {
+  if (message.questionStartedEvent !== undefined) return message.questionStartedEvent;
+  const row = store.db
+    .prepare(
+      `SELECT MIN(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
+       AND json_extract(data,'$.messageId')=?`,
+    )
+    .get(message.taskId, message.id);
+  return row?.id == null ? undefined : Number(row.id);
+}
+
+export function latestDialogQuestionId(store: Store, groupId: string) {
+  const row = store.db
+    .prepare(
+      `SELECT m.id FROM messages m
+       WHERE task_id=? AND json_extract(data,'$.sender')='agent'
+         AND json_extract(data,'$.phase')='final' AND json_extract(data,'$.needsReply')=1
+       ORDER BY COALESCE(json_extract(m.data,'$.questionStartedEvent'), (
+         SELECT MIN(e.id) FROM events e WHERE e.task_id=m.task_id AND e.type='daddy.message'
+         AND json_extract(e.data,'$.messageId')=m.id
+       )) DESC, m.rowid DESC LIMIT 1`,
+    )
+    .get(groupId);
+  return typeof row?.id === 'string' ? row.id : undefined;
+}
+
 export function hasReplyAfterQuestion(store: Store, message: Message) {
-  if (message.questionStartedEvent !== undefined)
+  const started = questionEvent(store, message);
+  if (started !== undefined)
     return !!store.db
       .prepare(
-        `SELECT 1 FROM events e JOIN messages m
-       ON m.id=json_extract(e.data,'$.messageId') AND m.task_id=e.task_id
-       WHERE e.task_id=? AND e.id>? AND e.type='daddy.message' AND m.id<>?
-       AND (json_extract(e.data,'$.sender')='user'
-         OR json_extract(m.data,'$.phase')='final') LIMIT 1`,
+        `SELECT 1 FROM messages m WHERE m.task_id=? AND m.id<>?
+         AND (
+           json_extract(m.data,'$.questionStartedEvent')>?
+           OR EXISTS (
+             SELECT 1 FROM events e WHERE e.task_id=m.task_id AND e.id>? AND e.type='daddy.message'
+             AND json_extract(e.data,'$.messageId')=m.id AND (
+               json_extract(m.data,'$.sender')='user'
+               OR (
+                 json_extract(m.data,'$.phase')='final'
+                 AND COALESCE(json_extract(e.data,'$.finalized'), NOT EXISTS (
+                   SELECT 1 FROM events earlier WHERE earlier.task_id=e.task_id
+                   AND earlier.type='daddy.message' AND earlier.id<e.id
+                   AND json_extract(earlier.data,'$.messageId')=m.id
+                 ))
+               )
+             )
+           )
+         ) LIMIT 1`,
       )
-      .get(message.taskId, message.questionStartedEvent, message.id);
+      .get(message.taskId, message.id, started, started);
   return !!store.db
     .prepare(
       `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
