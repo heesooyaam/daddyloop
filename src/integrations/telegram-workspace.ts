@@ -2281,7 +2281,9 @@ export class TelegramWorkspace {
       }
       const competingWizard = this.store.db
         .prepare(
-          `SELECT 1 FROM settings
+          `SELECT key, json_extract(value,'$.destination.chatId') AS chatId,
+            json_extract(value,'$.destination.threadId') AS threadId
+            FROM settings
           WHERE key GLOB 'telegram.repo:*' AND key<>?
             AND json_extract(value,'$.creationExpiresAt') IS NOT NULL
             AND json_extract(value,'$.workspace.id')=?
@@ -2290,9 +2292,9 @@ export class TelegramWorkspace {
                 json_extract(value,'$.creationExpiresAt')<>?)
             AND julianday(json_extract(value,'$.creationExpiresAt')) BETWEEN
                 julianday(?) AND julianday(?, '+10 minutes')
-          LIMIT 1`,
+          `,
         )
-        .get(
+        .all(
           key,
           choice.workspace.id,
           choice.destination.chatId,
@@ -2300,6 +2302,17 @@ export class TelegramWorkspace {
           creationExpiresAt,
           group.createdAt,
           group.createdAt,
+        )
+        .some(
+          (other) =>
+            !this.api.delivery?.hasCreationResetAfter(
+              String(other.key),
+              {
+                chatId: Number(other.chatId),
+                threadId: typeof other.threadId === 'number' ? other.threadId : undefined,
+              },
+              created,
+            ),
         );
       if (competingWizard && !pending)
         throw new Error(this.t('This selection expired. Start a new session again.'));
@@ -2678,16 +2691,14 @@ export class TelegramWorkspace {
       },
       true,
     );
-    await this.api.send(
-      destination,
-      workspacePicker(this.locale(), workspaces, key),
-      undefined,
-      deliveryKey ? { key: deliveryKey } : undefined,
-    );
+    await this.api.send(destination, workspacePicker(this.locale(), workspaces, key), undefined, {
+      key: deliveryKey,
+      workspacePicker: deliveryKey ? 'creation' : 'view',
+    });
   }
 
-  private creationMessageId(destination: Destination, pending: SessionCreation) {
-    if (pending.messageId !== undefined || !pending.id) return pending.messageId;
+  private creationMessageId(destination: Destination, pending: SessionCreation, text?: string) {
+    if (pending.messageId !== undefined) return pending.messageId;
     // 3b21299b already stored the source message for /new, outside the wizard.
     const prefix =
       'telegram.newSessionInput:' +
@@ -2700,17 +2711,26 @@ export class TelegramWorkspace {
         destination.threadId ?? 0,
         '',
       ].join(':');
-    const receipt = this.store.db
-      .prepare(
-        `SELECT key FROM settings WHERE substr(key,1,?)=?
+    const receipt =
+      pending.id &&
+      this.store.db
+        .prepare(
+          `SELECT key FROM settings WHERE substr(key,1,?)=?
         ORDER BY value=json_quote(?) DESC, rowid DESC LIMIT 1`,
-      )
-      .get(prefix.length, prefix, pending.id);
+        )
+        .get(prefix.length, prefix, pending.id);
     // Previous plain-text input replaced the wizard ID. The originating /new
     // receipt still provides a lower bound for messages belonging to that wizard.
     const commandId = receipt ? Number(String(receipt.key).slice(prefix.length)) : 0;
-    const previousPicker = this.api.delivery?.legacyCreationInputFloor(destination, pending.id);
-    return Math.max(commandId, previousPicker ?? 0) || undefined;
+    const bounds = this.api.delivery?.legacyCreationInputBounds(
+      destination,
+      pending.id,
+      pending.expiresAt,
+    );
+    const sameGoal = text !== undefined && text === pending.text;
+    return (
+      Math.max(commandId, bounds?.floor ?? 0, sameGoal ? (bounds?.ceiling ?? 0) : 0) || undefined
+    );
   }
 
   private async beginSessionCreation(destination: Destination, key: string, text?: string) {
@@ -2719,7 +2739,7 @@ export class TelegramWorkspace {
       const pending = this.liveCreation(destination);
       if (previous && previous !== pending?.id) return;
       const messageId = this.update.getStore()?.inputMessageId;
-      const currentMessage = pending && this.creationMessageId(destination, pending);
+      const currentMessage = pending && this.creationMessageId(destination, pending, text);
       if (
         !previous &&
         messageId !== undefined &&

@@ -1039,6 +1039,10 @@ it.each([
   'legacy interrupted then navigation',
   'legacy interrupted then navigation from earlier menu',
   'legacy interrupted then rename button pruned before upgrade',
+  'legacy interrupted then rename button delayed response',
+  'legacy interrupted then refresh resume button from unused earlier menu',
+  'legacy interrupted then refresh pause button from unused earlier menu',
+  'legacy interrupted then navigation after rename from earlier menu',
   'legacy interrupted then rename button with new locale',
   'legacy interrupted then rename button with new title',
   'legacy interrupted then refresh pause from unused earlier menu',
@@ -1065,6 +1069,13 @@ it.each([
       catalogue,
       updates: new UpdateMonitor(f.store, { agents: [] }),
     });
+    if (
+      scenario.endsWith('delayed response') ||
+      scenario.includes('button from unused earlier menu')
+    )
+      vi.spyOn(api.delivery! as unknown as { clock(): number }, 'clock').mockImplementation(() =>
+        Date.now(),
+      );
     return { bot, sent };
   };
   let { bot, sent } = open();
@@ -1090,6 +1101,10 @@ it.each([
     await bot.handle(message(10, '/session ' + a.id));
     const earlyMenu = scenario.endsWith('earlier menu');
     const unusedInvitation = scenario.endsWith('unused invitation');
+    const resumeButton = scenario.includes('resume button');
+    const refreshButton = scenario.includes('button from unused earlier menu');
+    const navigationAfterRename = scenario.includes('navigation after rename');
+    const delayedRename = scenario.endsWith('delayed response');
     const ordinaryAfterEarlierMenu = scenario.includes('unused earlier') || unusedInvitation;
     if (unusedInvitation) {
       f.store.setSetting('telegram.currentDaddy', null);
@@ -1104,7 +1119,9 @@ it.each([
         ).toBe(true),
       );
     }
-    if (ordinaryAfterEarlierMenu) await bot.handle(message(46, '/session ' + c.id));
+    if (ordinaryAfterEarlierMenu || navigationAfterRename)
+      await bot.handle(message(46, '/session ' + c.id));
+    if (resumeButton) await bot.handle(message(47, '/pause'));
     let first = message(12, '/session ' + b.id);
     if (scenario === 'sessions button' || scenario === 'models back') {
       await bot.handle(message(11, scenario === 'models back' ? '/models' : '/sessions'));
@@ -1160,7 +1177,10 @@ it.each([
         groupId: b.id,
       });
       if (explicit) {
-        f.store.setSetting('telegram.currentDaddy', null);
+        if (navigationAfterRename) await bot.handle(message(13, '/rename New C'));
+        else f.store.setSetting('telegram.currentDaddy', null);
+        const invitedAt = Date.now();
+        if (delayedRename) vi.setSystemTime(invitedAt);
         if (!earlyMenu)
           await bot.handle(
             message(
@@ -1173,10 +1193,11 @@ it.each([
             ),
           );
         if (navigation || scenario.includes('button')) {
+          const menuTitle = navigationAfterRename ? 'Session C' : c.title;
           const menu = sent
             .filter(
               ({ method, body }) =>
-                method === 'sendMessage' && JSON.stringify(body.reply_markup)?.includes(c.title),
+                method === 'sendMessage' && JSON.stringify(body.reply_markup)?.includes(menuTitle),
             )
             .at(-1)?.body.reply_markup as {
             inline_keyboard: { text: string; callback_data: string }[][];
@@ -1184,16 +1205,54 @@ it.each([
           const choose = button(14, c.id);
           choose.callback_query!.data = menu.inline_keyboard
             .flat()
-            .find(({ text }) => text === c.title)!.callback_data;
-          await bot.handle(choose);
+            .find(({ text }) => text === menuTitle)!.callback_data;
+          if (delayedRename) {
+            const rename = f.daddy.rename.bind(f.daddy);
+            vi.spyOn(f.daddy, 'rename').mockImplementationOnce((...args) => {
+              const result = rename(...args);
+              vi.setSystemTime(invitedAt + 600_002);
+              return result;
+            });
+            vi.setSystemTime(invitedAt + 599_998);
+          }
+          try {
+            await bot.handle(choose);
+          } finally {
+            if (delayedRename) vi.useRealTimers();
+          }
         } else await bot.handle(message(14, '/session ' + c.id));
+      } else if (refreshButton) {
+        const label = resumeButton ? 'Продолжить' : 'Пауза';
+        const board = sent
+          .filter(
+            ({ method, body }) =>
+              method === 'sendMessage' && JSON.stringify(body.reply_markup)?.includes(label),
+          )
+          .at(-1)?.body.reply_markup as {
+          inline_keyboard: { text: string; callback_data: string }[][];
+        };
+        const resume = button(14, c.id);
+        resume.callback_query!.data = board.inline_keyboard
+          .flat()
+          .find(({ text }) => text.includes(label))!.callback_data;
+        // Keep the event in a later millisecond than the previous board.
+        vi.setSystemTime(Date.now() + 10);
+        try {
+          await bot.handle(resume);
+        } finally {
+          vi.useRealTimers();
+        }
       } else if (ordinaryAfterEarlierMenu) {
         await bot.handle(message(14, unusedInvitation ? '/rename Pick C' : '/pause'));
       } else if (refresh) {
         if (scenario.endsWith('resume')) await f.daddy.pause(a.id);
         await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
       }
-      if (scenario.endsWith('pruned before upgrade') || scenario.includes('rename button with'))
+      if (
+        scenario.endsWith('pruned before upgrade') ||
+        scenario.includes('rename button with') ||
+        delayedRename
+      )
         f.store.db
           .prepare("DELETE FROM bot_actions WHERE json_extract(data,'$.kind')='choose-session'")
           .run();
