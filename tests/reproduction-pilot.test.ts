@@ -640,6 +640,30 @@ it.each([
       ),
     ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
   ),
+  ...(['legacy-direct-merge', 'legacy-partial-merge'] as const).flatMap((repair) =>
+    [
+      'session-profile-chat-completion-multiline-receipt',
+      'session-profile-chat-completion-multiline-committed',
+      'session-profile-chat-question-multiline-saved',
+      'session-profile-chat-question-multiline-recovered',
+      ...(['reviewer', 'worker'] as const).flatMap(
+        (role) =>
+          [
+            `session-profile-${role}-chat-error-tied-exchanged`,
+            `session-profile-${role}-chat-error-tied-unattached`,
+            `session-chat-pause-lineage-${role}-receipt-completed`,
+            `session-chat-pause-lineage-${role}-receipt-failed`,
+            `session-chat-pause-lineage-${role}-receipt-late-error`,
+            `session-chat-pause-lineage-${role}-receipt-twice-before`,
+            `session-chat-pause-lineage-${role}-receipt-twice-after`,
+            `session-chat-pause-lineage-${role}-receipt-twice-detached`,
+            `session-chat-pause-lineage-${role}-receipt-profile-before`,
+            `session-chat-pause-lineage-${role}-receipt-profile-during`,
+            `session-chat-pause-lineage-${role}-receipt-profile-unproved`,
+          ] as const,
+      ),
+    ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
+  ),
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -710,9 +734,11 @@ it.each([
         pause.endsWith('-wrong-run') ||
         pause.endsWith('-unproved-base') ||
         pause.endsWith('-wrong-receipt') ||
-        (pause.includes('-chat-error-') && /-(swapped|missing)$/.test(pause)) ||
+        (pause.includes('-chat-error-') &&
+          /-(swapped|missing|exchanged|unattached)$/.test(pause)) ||
         pause.endsWith('-commentary-committed') ||
         pause.endsWith('-receipt-detached') ||
+        pause.endsWith('-receipt-twice-detached') ||
         pause.endsWith('-completion-unfinished') ||
         pause.endsWith('-completion-wrong-result') ||
         pause.endsWith('-lineage-detached') ||
@@ -981,6 +1007,9 @@ it.each([
 
       let nextChat: Promise<unknown> | undefined;
       let firstChatId: string | undefined;
+      const earlyPause =
+        (/-lineage-.*-receipt-/.test(pause) && !pause.endsWith('-after')) ||
+        pause.endsWith('-receipt-twice-after');
       async function finishChat(
         id: string,
         outcome: 'completed' | 'incomplete' | 'failed' | 'failed-after-reply' = 'completed',
@@ -988,6 +1017,8 @@ it.each([
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
           const error = new AppError('agent_failed', 'The chat agent stopped');
+          if (pause.includes('-chat-error-tied-') && !pause.endsWith('-unattached'))
+            input.onSession('pilot-thread', 'turn-' + id);
           if (outcome === 'failed') {
             if (pause.includes('-chat-error-') && !firstChatId) {
               firstChatId = id;
@@ -1014,9 +1045,11 @@ it.each([
               });
             }
           }
-          const summary = pause.includes('-redacted-')
-            ? 'Check authorization: pending before retrying'
-            : 'Explained the published findings after the restart';
+          const summary = pause.includes('-multiline-')
+            ? 'Check authorization: pending\nbefore retrying'
+            : pause.includes('-redacted-')
+              ? 'Check authorization: pending before retrying'
+              : 'Explained the published findings after the restart';
           const reply = {
             ...result(summary),
             status: outcome === 'failed-after-reply' ? ('incomplete' as const) : outcome,
@@ -1057,7 +1090,7 @@ it.each([
           pause.includes('-chat-switch-') ||
           pause.includes('-chat-order-') ||
           /chat-(question|completion)-/.test(pause) ||
-          (pauseAfterChat && !pause.endsWith('-completed'));
+          (pauseAfterChat && (!pause.endsWith('-completed') || earlyPause));
         const outcome = pause.endsWith('-failure-late')
           ? 'failed-after-reply'
           : /(-chat-failed|-lineage-failed|-failure-early)$/.test(pause) ||
@@ -1067,7 +1100,7 @@ it.each([
               ? 'incomplete'
               : 'completed';
         if (replacementChatId) {
-          if (pauseAfterChat && /-receipt-(before|detached)$/.test(pause)) {
+          if (earlyPause) {
             const complete = f.engine.completeJob.bind(f.engine);
             vi.spyOn(f.engine, 'completeJob').mockImplementationOnce(async (...args) => {
               await complete(...args);
@@ -1116,6 +1149,23 @@ it.each([
           .events(task.id)
           .find(({ type, runId }) => type === 'job.failed' && runId === second.id)!;
         expect(secondFailure.id).toBeGreaterThan(failure[1].id);
+        if (tied && !pause.endsWith('-unattached')) {
+          const attached = f.store
+            .events(task.id)
+            .filter(({ type }) => type === 'session.attached');
+          expect(attached).toHaveLength(2);
+          expect(attached[0].runId).toBe(firstJob.id);
+          expect(attached[0].id).toBeLessThan(failure[0].id);
+          expect(attached[1].runId).toBe(secondJob.id);
+          expect(attached[1].id).toBeGreaterThan(failure[1].id);
+          expect(attached[1].id).toBeLessThan(secondFailure.id);
+        }
+        if (pause.endsWith('-exchanged'))
+          f.store.db
+            .prepare(
+              "UPDATE events SET run_id=CASE run_id WHEN ? THEN ? ELSE ? END WHERE task_id=? AND type='job.failed' AND run_id IN (?,?)",
+            )
+            .run(firstJob.id, secondJob.id, firstJob.id, task.id, firstJob.id, secondJob.id);
         expect(f.store.messageById(task.id, firstJob.id)).toBeUndefined();
         expect(f.store.messageById(task.id, secondJob.id)).toBeUndefined();
         for (const { id } of failure) {
@@ -1129,7 +1179,7 @@ it.each([
         const chat = f.store.jobs(task.id).find(({ id }) => id === replacementChatId)!;
         expect(chat).toMatchObject({ status: 'completed', finishedAt: expect.any(String) });
         expect(f.store.messageById(task.id, chat.id)?.text).toBe(f.store.getTask(task.id).reason);
-        if (pause.includes('-redacted-')) {
+        if (/-(redacted|multiline)-/.test(pause)) {
           const answer = f.store
             .events(task.id)
             .find(({ type, runId }) => type === 'runtime.item' && runId === chat.id)!;
@@ -1236,16 +1286,74 @@ it.each([
         if (pause.endsWith('-lineage-detached'))
           f.store.saveJob({ ...finalFix, firstAttemptId: 'unrelated-fix' });
         if (alreadyPaused) {
-          const chat = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+          let chat = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
           const cancelled = f.store.jobs(task.id).find(({ id }) => id === replacementChatId)!;
           expect(cancelled.status).toBe('cancelled');
           expect(chat).toMatchObject({
             firstAttemptId: cancelled.firstAttemptId,
             generation: finalFix.generation,
           });
-          if (pause.endsWith('-receipt-detached'))
+          const pauseAgain = async () => {
+            await f.daddy.pause(group.id);
+            await f.daddy.resume(group.id);
+            finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+          };
+          if (pause.includes('-twice-') && !pause.endsWith('-after')) {
+            await pauseAgain();
+            chat = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+            expect(chat).toMatchObject({
+              firstAttemptId: cancelled.firstAttemptId,
+              generation: finalFix.generation,
+            });
+          }
+          if (pause.endsWith('-detached'))
             f.store.saveJob({ ...chat, firstAttemptId: 'unrelated-chat' });
-          await finishChat(chat.id, 'incomplete');
+
+          if (pause.includes('-profile-')) {
+            const role = chat.role as 'author' | 'reviewer';
+            const profile = { engine: 'claude', model: 'opus', effort: 'high' };
+            const switchProfile = () =>
+              role === 'author'
+                ? f.daddy.configureWorker(group.id, 1, profile, { force: true })
+                : f.daddy.settings(group.id, { profiles: { daddy: profile }, forceDaddy: true });
+            if (pause.endsWith('-before')) {
+              await switchProfile();
+            } else {
+              f.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
+                expect(job.id).toBe(chat.id);
+                await switchProfile();
+                return result('Explained the published findings after the restart');
+              });
+              await f.worker.tick();
+              await f.worker.waitForGroup(group.id);
+              replacementChatId = f.store
+                .activeJobs(task.id)
+                .find(({ kind }) => kind === 'chat')!.id;
+              expect(replacementChatId).not.toBe(chat.id);
+              expect(f.store.events(task.id)).toContainEqual(
+                expect.objectContaining({
+                  type: 'job.queued',
+                  runId: replacementChatId,
+                  data: expect.objectContaining({ replaces: chat.id }),
+                }),
+              );
+              chat = f.store.activeJobs(task.id).find(({ id }) => id === replacementChatId)!;
+            }
+          }
+          // Ensure completion is checked against the restored attempt's own start.
+          const interrupted = f.store
+            .events(task.id)
+            .findLast(({ type }) => type === 'task.state')!;
+          await vi.waitFor(() => expect(new Date().toISOString() > interrupted.at).toBe(true));
+          const outcome = pause.endsWith('-completed')
+            ? 'completed'
+            : pause.endsWith('-failed')
+              ? 'failed'
+              : pause.endsWith('-late-error')
+                ? 'failed-after-reply'
+                : 'incomplete';
+          await finishChat(chat.id, outcome);
+          if (pause.endsWith('-receipt-twice-after')) await pauseAgain();
         }
       }
 

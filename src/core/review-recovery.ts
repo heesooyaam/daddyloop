@@ -185,6 +185,9 @@ function legacyConflictFeedback(
   const lastFailure = store.db.prepare(
     "SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.failed' AND id>? AND id<? ORDER BY id DESC LIMIT 1",
   );
+  const chatAttachment = store.db.prepare(
+    "SELECT id FROM events WHERE task_id=? AND run_id=? AND type='session.attached' AND id>? AND id<? ORDER BY id DESC LIMIT 1",
+  );
   const readJob = (id: string) => {
     const row = jobRecord.get(taskId, id);
     if (typeof row?.data === 'string') return JSON.parse(row.data) as Job;
@@ -226,8 +229,23 @@ function legacyConflictFeedback(
     job.startedAt &&
     job.startedAt <= at &&
     (!job.finishedAt || job.finishedAt >= at);
+  const failedChatAt = (at: string, reason: string, stateEvent: number) => {
+    let candidate: string | undefined;
+    for (const id of queuedChats.keys()) {
+      const job = readJob(id);
+      if (job?.status !== 'failed' || job.error !== reason || !chatRanAt(job, at)) continue;
+      const terminal = lastFailure.get(taskId, id, publishedAt, saveEventId);
+      if (!terminal || Number(terminal.id) <= stateEvent) continue;
+      const attached = chatAttachment.get(taskId, id, publishedAt, saveEventId);
+      if (attached && Number(attached.id) >= stateEvent) continue;
+      if (candidate) return;
+      candidate = id;
+    }
+    return candidate;
+  };
   const matchesRecordedText = (text: string | undefined, recorded: string) =>
-    text !== undefined && (text === recorded || redact(text) === recorded);
+    text !== undefined &&
+    (text === recorded || redact(JSON.stringify(text)) === JSON.stringify(recorded));
   const recordedChatReply = (input: NonNullable<typeof chatInput>, job: Job) => {
     if (!chatRanAt(job, input.at)) return;
     const result = store.recordedAgentResult(taskId, job.id, input.stateEvent);
@@ -352,11 +370,13 @@ function legacyConflictFeedback(
             state === 'needs_input' &&
             chatInput &&
             (chatInput.confirmed ||
-              (data.reason === 'Paused with the session' && interruptedChatReply(chatInput)))
+              (data.reason === 'Paused with the session' &&
+                (chatInput.awaitingResumedReply || interruptedChatReply(chatInput))))
               ? chatInput
               : undefined;
           const resumedChatReply =
-            chatInput?.awaitingResumedReply && precedingChatReply === chatInput.chat;
+            chatInput?.awaitingResumedReply &&
+            (!precedingChatReply || precedingChatReply === chatInput.chat);
           const nextChatInput =
             conflict &&
             data.state === 'needs_input' &&
@@ -365,7 +385,7 @@ function legacyConflictFeedback(
             data.generation === taskGeneration &&
             latestFix
               ? {
-                  chat: precedingChatReply,
+                  chat: resumedChatReply ? chatInput?.chat : precedingChatReply,
                   fix: latestFix,
                   reason: data.reason,
                   at: String(event.at),
@@ -384,7 +404,11 @@ function legacyConflictFeedback(
             chatInput.fix === nextChatInput.fix;
           if (!restoredQuestion) {
             chatInput = nextChatInput;
-            if (chatInput) confirmRecordedCompletion(chatInput);
+            if (chatInput) {
+              if (!chatInput.chat)
+                chatInput.chat = failedChatAt(chatInput.at, chatInput.reason, chatInput.stateEvent);
+              confirmRecordedCompletion(chatInput);
+            }
           }
         }
         if (data.state === 'fixing') {
@@ -443,7 +467,9 @@ function legacyConflictFeedback(
         }
         const job = readJob(event.run_id);
         let replaced = false;
-        if (assignedFixCanRun() && typeof data.replaces === 'string') {
+        const replacingRestoredChat =
+          chat && chatInput?.awaitingResumedReply && chatInput.chat === data.replaces;
+        if ((assignedFixCanRun() || replacingRestoredChat) && typeof data.replaces === 'string') {
           // Reconfiguring an active turn moves the queued fixes in the same transaction.
           const previous = readJob(data.replaces);
           if (
@@ -453,6 +479,7 @@ function legacyConflictFeedback(
             previous.kind === data.kind &&
             job?.role === previous.role &&
             job.kind === previous.kind &&
+            (!replacingRestoredChat || job.input === previous.input) &&
             job.firstAttemptId === (previous.firstAttemptId ?? previous.id) &&
             job.generation > previous.generation &&
             taskGeneration === previous.generation &&
@@ -471,10 +498,12 @@ function legacyConflictFeedback(
           }
         }
         if (chat) {
+          if (replaced && replacingRestoredChat && chatInput) chatInput.chat = event.run_id;
           if (state === 'paused' && pausedChatInput && !pausedChatInput.confirmed) {
             const previous = pausedChatInput.chat && readJob(pausedChatInput.chat);
             if (
               previous &&
+              previous.status === 'cancelled' &&
               job?.kind === 'chat' &&
               job.role === previous.role &&
               job.input === previous.input &&
@@ -583,14 +612,33 @@ function legacyConflictFeedback(
           queuedFixes.get(job.id) === job.generation
         )
           rememberTimeout();
-        if (!chatInput || chatInput.confirmed || !job || !chatRanAt(job, chatInput.at)) break;
+        if (!chatInput || chatInput.confirmed || !job) break;
+        if (
+          chatInput.awaitingResumedReply &&
+          event.type === 'job.completed' &&
+          job.id === chatInput.chat &&
+          job.kind === 'chat' &&
+          job.status === 'completed' &&
+          job.startedAt &&
+          job.generation === taskGeneration &&
+          queuedChats.get(job.id) === taskGeneration
+        ) {
+          // A successful retry leaves needs_input alone. Its own receipt
+          // finishes the pause handoff without a new task.state event.
+          chatInput.confirmed = true;
+          chatInput.awaitingResumedReply = false;
+          break;
+        }
+        if (!chatRanAt(job, chatInput.at)) break;
+        const attached = chatAttachment.get(taskId, job.id, publishedAt, saveEventId);
         const completed =
           event.type === 'job.completed'
             ? event.run_id === chatInput.chat && job.status === 'completed'
-            : (!chatInput.chat || event.run_id === chatInput.chat) &&
+            : event.run_id === chatInput.chat &&
               job.status === 'failed' &&
               data.error === chatInput.reason &&
               job.error === data.error &&
+              (!attached || Number(attached.id) < chatInput.stateEvent) &&
               // Engine and Worker can both journal a failure. The terminal
               // receipt identifies its ordered transition even at equal times.
               lastFailure.get(taskId, job.id, publishedAt, saveEventId)?.id === event.id;
