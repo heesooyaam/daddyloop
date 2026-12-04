@@ -1023,6 +1023,8 @@ export class Engine {
   private invalidate(task: Task, pr: Task['pr'], cancelRunning = true) {
     restoreFeedbackRecheck(this.store, task);
     if (!pr || !needsFeedbackRecheck(task, pr)) delete task.feedbackRecheck;
+    if (!pr || !sameOpenTarget(task.pr, pr) || task.revision?.head !== pr.head)
+      delete task.obsoleteConflict;
     task.generation++;
     this.store.cancelJobs(task.id);
     if (cancelRunning) this.onCancel(task.id);
@@ -1603,7 +1605,11 @@ export class Engine {
       if (!(await this.retireSupersededDraft(task, this.provider(prRef(task))))) return true;
     }
     let checkpoint =
-      action.preparation === 'preserve-checkpoint' ? task.conflictCheckpoint : undefined;
+      action.preparation === 'preserve-checkpoint'
+        ? task.conflictCheckpoint
+        : task.obsoleteConflict?.revision.head === pr.head
+          ? task.obsoleteConflict.checkpoint
+          : undefined;
     if (action.preparation === 'checkpoint') {
       if (!options.checkpoint)
         throw new Error('Conflict repair requires a checkpoint of the author changes');
@@ -1625,6 +1631,7 @@ export class Engine {
           : undefined;
     this.store.transaction(() => {
       if (action.preparation !== 'resume') {
+        if (action.preparation === 'preserve-checkpoint') this.recordObsoleteConflict(task, pr);
         this.invalidate(task, pr, !options.finishingRun);
         task.pendingFix = undefined;
         task.conflictCheckpoint = checkpoint;
@@ -2073,11 +2080,14 @@ export class Engine {
       return task;
     }
     if (staleConflictPreparation(task)) {
-      if (action.kind === 'refresh')
+      if (action.kind === 'refresh') {
+        if (await this.refreshConflictFeedback(task, pr)) return task;
         this.store.transaction(() => {
+          this.recordObsoleteConflict(task, pr);
           this.invalidate(task, pr);
           this.state(task, 'queued', 'New revision is ready for review');
         });
+      }
       return task;
     }
     if (action.kind === 'check-fix-base' && (await this.fixCanContinueOnAdvancedBase(task, pr)))
@@ -2502,6 +2512,49 @@ export class Engine {
       return true;
     });
   }
+  async promotePublishedPartialFix(job: Job, pr: PullRequest) {
+    return this.lock(job.taskId, async () => {
+      const task = this.store.getTask(job.taskId);
+      const review = task.review;
+      if (
+        task.generation !== job.generation ||
+        task.state !== 'fixing' ||
+        task.fixingMergeConflict ||
+        !task.feedbackRecheck ||
+        !task.partialReview ||
+        !review ||
+        task.partialReview.reviewId !== review.id ||
+        task.snapshot?.status !== 'published' ||
+        !sameRevision(task.snapshot.revision, review.revision) ||
+        !sameRevision(task.revision, pr) ||
+        !sameOpenTarget(task.pr, pr) ||
+        pr.draft !== false ||
+        pr.mergeConflict !== true ||
+        !autoMergeEnabled(this.store, task)
+      )
+        return false;
+      const published = this.store.db
+        .prepare(
+          `SELECT json_extract(data,'$.revision') AS revision
+        FROM events WHERE task_id=? AND type='review.findings_published'
+        AND json_extract(data,'$.reviewId')=? ORDER BY id DESC LIMIT 1`,
+        )
+        .get(task.id, review.id);
+      if (
+        typeof published?.revision !== 'string' ||
+        !sameRevision(JSON.parse(published.revision), review.revision)
+      )
+        return false;
+      this.store.transaction(() => {
+        delete task.feedbackRecheck;
+        this.retireRecoveryJob(job);
+        task.conflictFeedback = { reviewId: review.id, snapshot: task.snapshot! };
+        this.queueConflictRepair(task, job.input);
+      });
+      return true;
+    });
+  }
+
   requireConflictRepair(task: Task, pr?: PullRequest) {
     if (
       !pr ||
@@ -2526,17 +2579,9 @@ export class Engine {
       )
         return false;
       this.requireConflictRepair(task, pr);
-      let feedback =
-        task.conflictFeedback === undefined
-          ? legacyConflictFeedback(this.store, task)
-          : task.conflictFeedback;
+      let feedback = this.conflictPublication(task, pr);
       const recovery = task.reviewRecovery;
-      if (feedback?.snapshot.revision.head !== pr.head) feedback = null;
-      const binding =
-        feedback &&
-        (task.review?.id === feedback.reviewId
-          ? { review: task.review, complete: task.reviewFinished && !task.partialReview }
-          : conflictReviewHandle(this.store, task, feedback));
+      const binding = feedback && this.boundConflictReview(task, feedback);
       const provider = this.provider(prRef(task));
       const native = binding && (await provider.getReview(prRef(task), binding.review));
 
@@ -2591,9 +2636,57 @@ export class Engine {
     });
   }
 
+  private conflictPublication(task: Task, pr: PullRequest) {
+    if (!sameOpenTarget(task.pr, pr)) return null;
+    const feedback =
+      task.conflictFeedback === undefined
+        ? legacyConflictFeedback(this.store, task)
+        : task.conflictFeedback;
+    return feedback?.snapshot.revision.head === pr.head ? feedback : null;
+  }
+
+  private boundConflictReview(task: Task, feedback: NonNullable<Task['conflictFeedback']>) {
+    return task.review?.id === feedback.reviewId
+      ? { review: task.review, complete: task.reviewFinished && !task.partialReview }
+      : conflictReviewHandle(this.store, task, feedback);
+  }
+
+  private async refreshConflictFeedback(task: Task, pr: PullRequest) {
+    const feedback = this.conflictPublication(task, pr);
+    const binding = feedback && this.boundConflictReview(task, feedback);
+    if (!binding || !feedback) return false;
+    const provider = this.provider(prRef(task));
+    const native = await provider.getReview(prRef(task), binding.review);
+    const current = await provider.getPR(prRef(task));
+    if (!sameOpenTarget(pr, current) || !sameRevision(pr, current))
+      throw new AppError(
+        'stale_revision',
+        'The PR changed while its published findings were read.',
+      );
+    if (
+      native.status === 'published' &&
+      sameRevision(feedback.snapshot.revision, native.revision) &&
+      feedbackFingerprint(native) === feedbackFingerprint(feedback.snapshot)
+    )
+      return false;
+    this.recheckChangedFeedback(task, current, native);
+    return true;
+  }
+
+  private recordObsoleteConflict(task: Task, pr: PullRequest) {
+    if (
+      task.fixingMergeConflict &&
+      task.revision?.head === pr.head &&
+      task.revision.base !== pr.base &&
+      sameOpenTarget(task.pr, pr)
+    )
+      task.obsoleteConflict = { revision: task.revision, checkpoint: task.conflictCheckpoint };
+  }
+
   private recheckChangedFeedback(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     this.store.transaction(() => {
       delete task.reviewRecovery;
+      this.recordObsoleteConflict(task, pr);
       this.invalidate(task, pr, false);
       if (snapshot.status === 'published' && snapshot.revision.head === pr.head)
         task.feedback = snapshot;

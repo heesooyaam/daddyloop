@@ -648,6 +648,16 @@ export class Worker {
         (startingPR?.state !== 'merged' || startingPR.mergeCommit !== task.pr?.mergeCommit)
       )
         throw new AppError('merge_unconfirmed', 'The merged revision changed before verification');
+      if (
+        job.kind === 'fix' &&
+        task.feedbackRecheck &&
+        task.partialReview &&
+        startingPR &&
+        (await this.engine.promotePublishedPartialFix(job, startingPR))
+      ) {
+        job.status = 'cancelled';
+        return;
+      }
       const repairingConflict = job.kind === 'fix' && task.fixingMergeConflict === true;
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
       if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
@@ -783,6 +793,8 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      const obsoleteCopy =
+        job.kind === 'fix' ? this.workspaces.preservedObsoleteConflict?.(task) : undefined;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -793,8 +805,11 @@ export class Worker {
           : [
               ...(this.workspaces.readPaths?.(task) ?? []),
               ...(preservedCopy ? [preservedCopy] : []),
+              ...(obsoleteCopy ? [obsoleteCopy] : []),
             ],
         prompt: buildContext(store, task, job, [
+          obsoleteCopy &&
+            `The previous merge and its uncommitted changes are preserved at ${obsoleteCopy}. Inspect the saved changes and carry forward what still applies to the current revision.`,
           preservedCopy &&
             `Earlier uncommitted work is preserved at ${preservedCopy}. Inspect its Git diff and untracked files. Reconcile relevant changes with the current merge in your active checkout, leave unrelated files in the preserved copy, and account for the earlier work in your report.`,
           job.kind === 'review' &&

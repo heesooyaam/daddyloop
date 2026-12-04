@@ -134,6 +134,33 @@ export class Workspaces {
       ? []
       : [join(this.dataDir, 'workspaces', task.id, 'objects.git')];
   }
+  preservedObsoleteConflict(task: Task) {
+    const path = this.obsoleteConflictPath(task);
+    if (!path || !existsSync(path)) return;
+    if (!task.scope) return path;
+    const scoped = join(path, task.scope);
+    if (existsSync(scoped) && realpathSync(scoped).startsWith(realpathSync(path) + '/'))
+      return scoped;
+  }
+
+  private obsoleteConflictPath(task: Task) {
+    const obsolete = task.obsoleteConflict;
+    if (
+      task.ref.provider !== 'github' ||
+      !obsolete ||
+      obsolete.revision.head !== task.revision?.head ||
+      obsolete.revision.base === task.revision.base ||
+      !/^[a-f0-9]{40,64}$/.test(obsolete.revision.base)
+    )
+      return;
+    return join(
+      this.dataDir,
+      'workspaces',
+      task.id,
+      'author-before-base-' + obsolete.revision.base,
+    );
+  }
+
   async prepare(task: Task, role: Role, signal?: AbortSignal): Promise<string> {
     if (task.ref.provider === 'arcadia') return this.arc.prepare(task, role, signal);
     const run = (args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) =>
@@ -176,14 +203,34 @@ export class Workspaces {
             `reviewer-${task.revision.head.slice(0, 12)}-${task.revision.start.slice(0, 8)}`,
           );
     if (existsSync(target)) await this.verifyCopy(target, bare, signal);
+    const obsolete = role === 'author' ? this.obsoleteConflictPath(task) : undefined;
+    if (obsolete && existsSync(target)) {
+      const [merging, head] = await Promise.all([
+        run(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], target).catch(() => undefined),
+        run(['rev-parse', 'HEAD'], target),
+      ]);
+      const saved = task.obsoleteConflict!;
+      if (merging === saved.revision.base && head === (saved.checkpoint ?? saved.revision.head)) {
+        if (existsSync(obsolete))
+          throw new AppError(
+            'workspace_diverged',
+            'The previous merge and its working copy need inspection.',
+          );
+        await run(['--git-dir', bare, 'worktree', 'move', target, obsolete], root);
+      }
+    }
+    if (obsolete && existsSync(obsolete)) await this.verifyCopy(obsolete, bare, signal);
     if (!existsSync(target)) {
       const checkpoint = role === 'author' && task.fixingMergeConflict && task.conflictCheckpoint;
       const start =
-        checkpoint &&
+        (obsolete && existsSync(obsolete) && task.obsoleteConflict?.checkpoint) ||
+        (checkpoint &&
         /^[a-f0-9]{40,64}$/.test(checkpoint) &&
         existsSync(join(root, 'author-before-conflict-' + checkpoint))
           ? checkpoint
-          : task.revision.head;
+          : task.revision.head);
+      if (start !== task.revision.head)
+        await run(['merge-base', '--is-ancestor', task.revision.head, start], bare);
       await run(['--git-dir', bare, 'worktree', 'add', '--detach', target, start], root);
     } else if (role === 'author') {
       const current = await run(['rev-parse', 'HEAD'], target);

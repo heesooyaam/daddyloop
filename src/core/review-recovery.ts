@@ -258,17 +258,24 @@ export function conflictReviewHandle(
   const complete = published.type === 'review.published';
   const revision = complete ? evidence.snapshot?.revision : evidence.revision;
   if (snapshot.status !== 'published' || !sameRevision(snapshot.revision, revision)) return;
+  const reviewMarker = (body: string | undefined) =>
+    body?.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const marker =
-    feedback.marker ||
-    (complete ? evidence.snapshot?.body : snapshot.body)?.match(
-      /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
-    )?.[1];
+    feedback.marker || reviewMarker(complete ? evidence.snapshot?.body : snapshot.body);
   const ownMarker = marker?.startsWith('daddyloop:' + task.id + ':') ? marker : '';
-  // A bound partial publication is read by native ID. Only a complete, marked review can
-  // become an architect assignment. Legacy count-only records cannot produce this binding.
+  const keyedFinding =
+    complete && snapshot.comments.find((comment) => findingKey(task.id, comment));
+  const findingMarker = keyedFinding && (reviewMarker(keyedFinding.body) ?? keyedFinding.marker);
+  // Only a publication tied to this saved ID and revision establishes completeness.
+  // Read a markerless snapshot by native ID and recover the original marker from its findings.
   return {
-    review: { id: reviewId, marker: ownMarker, revision, authorId: snapshot.authorId },
-    complete: complete && !!ownMarker,
+    review: {
+      id: reviewId,
+      marker: ownMarker || (findingMarker ? findingMarker.split(':comment:')[0] : ''),
+      revision,
+      authorId: snapshot.authorId,
+    },
+    complete,
   };
 }
 
