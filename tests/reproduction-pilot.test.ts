@@ -428,6 +428,152 @@ it.each([
     pause: 'session-profile-chat-incomplete-unproved',
     alreadyPassing: false,
   },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout-pause',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout-task-pause',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout-task-pause-unproved',
+    alreadyPassing: false,
+  },
+  { pilot: true, repair: 'legacy-direct-merge', pause: 'restore-pending', alreadyPassing: false },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'restore-pending-wrong-run',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-again-completed',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-again-incomplete',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-failed',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-worker-chat-failed',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-switch-before',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-switch-during',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-switch-unproved',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout-pause',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout-task-pause',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout-task-pause-unproved',
+    alreadyPassing: false,
+  },
+  { pilot: true, repair: 'legacy-partial-merge', pause: 'restore-pending', alreadyPassing: false },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'restore-pending-wrong-run',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-chat-again-completed',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-chat-again-incomplete',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-chat-failed',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-worker-chat-failed',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-chat-switch-before',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-chat-switch-during',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-chat-switch-unproved',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'restore-pending-unproved-base',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'restore-pending-unproved-base',
+    alreadyPassing: false,
+  },
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -470,7 +616,8 @@ it.each([
         Object.assign(provider, {
           targetAdvanced: async (_ref: unknown, from: string, to: string) =>
             (from === versions.base && to === versions.upstream) ||
-            (from === versions.fixed && to === versions.external),
+            (from === versions.fixed && to === versions.external) ||
+            (from === versions.upstream && to === versions.newerUpstream),
         }),
       );
       vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
@@ -490,10 +637,12 @@ it.each([
           ? versions.repreparedMerge
           : versions.mergedDirect;
       const sessionPause = pause.startsWith('session');
+      const restoringPending = pause.startsWith('restore-pending');
       const noReport =
         pause.endsWith('-unproved') ||
         pause.endsWith('-no-link') ||
         pause.endsWith('-wrong-run') ||
+        pause.endsWith('-unproved-base') ||
         pause === 'session-profile-detached' ||
         standaloneMerge ||
         repair === 'external' ||
@@ -588,7 +737,7 @@ it.each([
           },
         });
       // Session resume preserves the instructions on the original queue entry.
-      if (sessionPause) await applyPilot();
+      if (sessionPause || restoringPending) await applyPilot();
       if (directMerge) {
         await f.daddy.settings(group.id, { autoMerge: true });
         if (standaloneMerge) {
@@ -619,7 +768,7 @@ it.each([
       if (sessionPause) {
         await f.daddy.pause(group.id);
         await f.daddy.resume(group.id);
-      } else {
+      } else if (!restoringPending) {
         const chat = pause === 'task-with-chat' ? 'Unrelated queued message' : undefined;
         if (chat) await f.engine.chat(task.id, 'author', chat);
         await f.engine.action(task.id, 'pause');
@@ -632,7 +781,7 @@ it.each([
       }
       const resumed = f.store.activeJobs(task.id)[0]!;
       let finalFix = resumed;
-      expect(resumed.id).not.toBe(firstFix.id);
+      if (!restoringPending) expect(resumed.id).not.toBe(firstFix.id);
       if (sessionPause) {
         expect(resumed.firstAttemptId).toBe(firstFix.id);
         const events = f.store.events(task.id);
@@ -753,12 +902,16 @@ it.each([
         return replacementId;
       }
 
-      async function finishChat(id: string, incomplete = false) {
+      async function finishChat(
+        id: string,
+        outcome: 'completed' | 'incomplete' | 'failed' = 'completed',
+      ) {
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
+          if (outcome === 'failed') throw new AppError('agent_failed', 'The chat agent stopped');
           return {
             ...result('Explained the published findings after the restart'),
-            status: incomplete ? 'incomplete' : 'completed',
+            status: outcome,
           };
         });
         await f.worker.tick();
@@ -769,16 +922,42 @@ it.each([
       if (pause.startsWith('session-profile-') || needsDependency) {
         if (needsDependency) await setDependency([prerequisite.id], 'hold-replacement-fix');
         const chatRole = pause.includes('-worker-') ? 'author' : 'reviewer';
-        replacementChatId = await runChat(chatRole, pause.endsWith('-before'));
-        if (replacementChatId)
-          await finishChat(replacementChatId, pause.includes('-chat-incomplete'));
-        if (pause.includes('-chat-incomplete')) {
+        replacementChatId = await runChat(
+          chatRole,
+          pause.endsWith('-before') && !pause.includes('-chat-switch-'),
+        );
+        const incomplete =
+          pause.includes('-chat-incomplete') ||
+          pause.includes('-chat-again-') ||
+          pause.includes('-chat-switch-');
+        const outcome = pause.endsWith('-chat-failed')
+          ? 'failed'
+          : incomplete
+            ? 'incomplete'
+            : 'completed';
+        if (replacementChatId) await finishChat(replacementChatId, outcome);
+        if (outcome !== 'completed') {
           expect(f.store.getTask(task.id).state).toBe('needs_input');
           expect(f.store.activeJobs(task.id)).toContainEqual(
             expect.objectContaining({ id: finalFix.id, kind: 'fix', status: 'queued' }),
           );
         }
       }
+      if (pause.includes('-chat-again-')) {
+        await f.engine.chat(task.id, 'author', 'Explain a second point');
+        await finishChat(
+          f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!.id,
+          pause.endsWith('-incomplete') ? 'incomplete' : 'completed',
+        );
+      }
+      if (pause.includes('-chat-switch-')) {
+        const second = await runChat('author', pause.endsWith('switch-before'));
+        if (second) {
+          replacementChatId = second;
+          await finishChat(second);
+        }
+      }
+
       if (pause.startsWith('session-two-chats')) {
         const first = (await runChat('author', false))!;
         if (pause === 'session-two-chats-finished') {
@@ -842,12 +1021,55 @@ it.each([
           finalFix = retry;
           f.store.saveJob({ ...retry, notBefore: undefined });
         }
-        if (pause === 'session-profile-timeout-pause-unproved') {
+        if (pause.startsWith('session-profile-timeout-pause')) {
           await f.daddy.pause(group.id);
           await f.daddy.resume(group.id);
           finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
           expect(finalFix.firstAttemptId).toBe(timedRetryId);
+        } else if (pause.startsWith('session-profile-timeout-task-pause')) {
+          await f.engine.action(task.id, 'pause');
+          await f.engine.action(task.id, 'resume');
+          finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+          expect(finalFix.id).not.toBe(timedRetryId);
         }
+      }
+      if (restoringPending) {
+        f.store.saveTask({ ...f.store.getTask(task.id), authorWorktree: f.dir });
+        f.agentRuntime.run.mockImplementationOnce(async () => {
+          f.daddy.taskAutoMerge(group.id, task.id, 'off');
+          throw new AppError('run_timeout', 'Stopped the running fix on the original base');
+        });
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        expect(f.store.jobs(task.id).find(({ id }) => id === firstFix.id)?.errorCode).toBe(
+          'run_timeout',
+        );
+        f.daddy.taskAutoMerge(group.id, task.id, 'on');
+        await f.engine.action(task.id, 'resume');
+        setRemote({ base: versions.newerUpstream, start: versions.newerUpstream });
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
+        await f.engine.reconcile(task.id);
+        vi.mocked(f.checkouts.prepareConflict).mockRejectedValueOnce(
+          new AppError('workspace_diverged', 'The saved merge was prepared on the original base'),
+        );
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        const failed = f.store.jobs(task.id).at(-1)!;
+        expect(failed.errorCode).toBe('workspace_diverged');
+        await f.engine.restorePendingConflict(task.id, async () => versions.upstream);
+        expect(f.store.getTask(task.id).revision?.base).toBe(versions.upstream);
+        finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+        expect(f.store.events(task.id)).toContainEqual(
+          expect.objectContaining({
+            type: 'conflict.timeout_retry',
+            runId: finalFix.id,
+            data: expect.objectContaining({ previousRun: failed.id }),
+          }),
+        );
+        timedRetryId = finalFix.id;
+        f.store.saveJob({ ...finalFix, notBefore: undefined });
       }
 
       const evidence = new Map<string, string>();
@@ -1000,8 +1222,17 @@ it.each([
               "UPDATE events SET data=json_set(data,'$.previousRun',?) WHERE task_id=? AND run_id=? AND type='conflict.timeout_retry'",
             )
             .run(firstFix.id, task.id, timedRetryId!);
+        if (pause.endsWith('-unproved-base'))
+          f.store.db
+            .prepare("DELETE FROM events WHERE task_id=? AND run_id=? AND type='job.failed'")
+            .run(task.id, firstFix.id);
         reopened = new Store(join(f.dir, 'state.sqlite'));
-        reviewEngine = new Engine(reopened, () => new DemoProvider(reopened!));
+        reviewEngine = new Engine(reopened, () =>
+          Object.assign(new DemoProvider(reopened!), {
+            targetAdvanced: async (_ref: unknown, from: string, to: string) =>
+              restoringPending && from === versions.upstream && to === versions.newerUpstream,
+          }),
+        );
         restarted = new Worker(reviewEngine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy);
         reviewWorker = restarted;
         await reviewEngine.action(task.id, 'resume');

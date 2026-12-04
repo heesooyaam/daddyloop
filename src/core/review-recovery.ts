@@ -165,7 +165,7 @@ function legacyConflictFeedback(
     .prepare(
       `SELECT type,run_id,data FROM events WHERE task_id=? AND id>? AND id<?
      AND type IN ('revision.changed','task.state','job.queued','conflict.timeout_retry',
-       'message.created','job.completed','job.cancelled','author.feedback_snapshot','author.conflict_checkpoint')
+       'message.created','job.completed','job.failed','job.cancelled','author.feedback_snapshot','author.conflict_checkpoint')
      ORDER BY id`,
     )
     .iterate(taskId, publishedAt, saveEventId);
@@ -188,24 +188,53 @@ function legacyConflictFeedback(
   let pausedGeneration: number | undefined;
   let restoringFix = false;
   let latestFix: string | undefined;
+  const timedOutRevisions: ReviewFixAttempt['before'][] = [];
+  let restoredMerge: string | undefined;
   let timeout: { previous: string; replacement?: string } | undefined;
   let lastChatReply: string | undefined;
-  let chatInput: { chat: string; fix: string; completed: boolean } | undefined;
+  let chatInput: { chat?: string; fix: string; reason: string; confirmed: boolean } | undefined;
   const cancelledFixes = new Set<string>();
   const fixGenerationMatches = () =>
     !latestFix || queuedFixes.get(latestFix) === readJob(latestFix)?.generation;
+  const assignedFixCanRun = () =>
+    state === 'fixing' || (state === 'needs_input' && chatInput?.confirmed);
   const fingerprint = feedbackFingerprint(snapshot);
   for (const event of history) {
     const data = JSON.parse(String(event.data));
     if (timeout && event.type !== (timeout.replacement ? 'conflict.timeout_retry' : 'job.queued'))
       return;
+    if (
+      chatInput &&
+      !chatInput.confirmed &&
+      !['job.completed', 'job.failed'].includes(String(event.type))
+    )
+      chatInput = undefined;
     const precedingChatReply = lastChatReply;
     lastChatReply = undefined;
     switch (event.type) {
       case 'revision.changed': {
-        if (pendingPin || data.revision?.head !== snapshot.revision.head) return;
+        if (pendingPin || restoredMerge || data.revision?.head !== snapshot.revision.head) return;
         if (conflict && (!fixGenerationMatches() || data.generation !== (taskGeneration ?? -1) + 1))
           return;
+        // A failed preparation can return to an earlier, proven timed-out merge.
+        const previous = latestFix && readJob(latestFix);
+        if (
+          conflict &&
+          previous &&
+          previous.status === 'failed' &&
+          previous.startedAt &&
+          previous.generation === taskGeneration &&
+          latestFix &&
+          queuedFixes.get(latestFix) === taskGeneration
+        ) {
+          if (
+            state === 'needs_input' &&
+            previous.errorCode === 'workspace_diverged' &&
+            timedOutRevisions.some((revision) => sameRevision(revision, data.revision)) &&
+            !sameRevision(pinned, data.revision)
+          )
+            restoredMerge = latestFix;
+        }
         pendingPin = data;
         queuedFixes.clear();
         latestFixAttempt.clear();
@@ -219,38 +248,52 @@ function legacyConflictFeedback(
         if (data.head && data.head !== snapshot.revision.head) return;
         if (
           conflict &&
-          (data.state === 'paused' || data.state === 'needs_input') &&
+          (data.state === 'paused' ||
+            (data.state === 'needs_input' &&
+              !(
+                assignedFixCanRun() &&
+                data.previousState === state &&
+                data.generation === taskGeneration
+              ))) &&
           !fixGenerationMatches()
         )
           return;
         if (restoringFix && (data.state !== 'fixing' || data.generation !== pausedGeneration))
           return;
+        const resumedFix = restoringFix;
         restoringFix = false;
         chatInput =
           conflict &&
           data.state === 'needs_input' &&
-          data.previousState === 'fixing' &&
+          assignedFixCanRun() &&
+          data.previousState === state &&
           data.generation === taskGeneration &&
-          latestFix &&
-          precedingChatReply &&
-          queuedChats.get(precedingChatReply) === taskGeneration
-            ? { chat: precedingChatReply, fix: latestFix, completed: false }
+          latestFix
+            ? { chat: precedingChatReply, fix: latestFix, reason: data.reason, confirmed: false }
             : undefined;
         if (data.state === 'fixing') {
           if (
             data.reason ===
             'Continuing conflict resolution in the saved worker copy after a timeout'
           ) {
-            if (
-              !conflict ||
-              pendingPin ||
-              !latestFix ||
-              data.generation !== taskGeneration ||
-              !fixGenerationMatches()
-            )
-              return;
-            timeout = { previous: latestFix };
+            if (pendingPin && restoredMerge) {
+              if (pendingPin.generation !== data.generation) return;
+              pinned = pendingPin.revision;
+              pendingPin = undefined;
+              timeout = { previous: restoredMerge };
+            } else if (!resumedFix) {
+              if (
+                !conflict ||
+                pendingPin ||
+                !latestFix ||
+                data.generation !== taskGeneration ||
+                !fixGenerationMatches()
+              )
+                return;
+              timeout = { previous: latestFix };
+            }
           } else if (data.reason === 'Worker assigned to resolve the GitHub merge conflict') {
+            restoredMerge = undefined;
             if (pendingPin) {
               if (pendingPin.generation !== data.generation) return;
               pinned = pendingPin.revision;
@@ -278,7 +321,7 @@ function legacyConflictFeedback(
         }
         const job = readJob(event.run_id);
         let replaced = false;
-        if (state === 'fixing' && typeof data.replaces === 'string') {
+        if (assignedFixCanRun() && typeof data.replaces === 'string') {
           // Reconfiguring an active turn moves the queued fixes in the same transaction.
           const previous = readJob(data.replaces);
           if (
@@ -333,9 +376,11 @@ function legacyConflictFeedback(
           )
             return;
           restoringFix = true;
-        } else if (state !== 'fixing' || (job.firstAttemptId && !replaced)) return;
+        } else if (!assignedFixCanRun() || (job.firstAttemptId && !replaced)) return;
         if (typeof taskGeneration !== 'number') return;
         queuedFixes.set(event.run_id, taskGeneration);
+        if (chatInput?.confirmed && replaced && chatInput.fix === data.replaces)
+          chatInput.fix = event.run_id;
         latestFix = event.run_id;
         latestFixAttempt.set(firstAttempt, event.run_id);
         if (!conflict) {
@@ -358,15 +403,19 @@ function legacyConflictFeedback(
           previous.kind !== 'fix' ||
           !previous.startedAt ||
           previous.status !== 'failed' ||
-          previous.errorCode !== 'run_timeout' ||
-          previous.generation !== taskGeneration ||
-          queuedFixes.get(timeout.previous) !== taskGeneration
+          (restoredMerge
+            ? previous.errorCode !== 'workspace_diverged' ||
+              previous.generation !== taskGeneration - 1
+            : previous.errorCode !== 'run_timeout' ||
+              previous.generation !== taskGeneration ||
+              queuedFixes.get(timeout.previous) !== taskGeneration)
         )
           return;
         queuedFixes.set(timeout.replacement, taskGeneration);
         latestFixAttempt.set(timeout.replacement, timeout.replacement);
         latestFix = timeout.replacement;
         timeout = undefined;
+        restoredMerge = undefined;
         break;
       }
       case 'message.created': {
@@ -381,14 +430,36 @@ function legacyConflictFeedback(
         }
         break;
       }
-      case 'job.completed': {
-        if (chatInput && event.run_id === chatInput.chat && data.kind === 'chat') {
-          const chat = readJob(chatInput.chat);
-          chatInput.completed =
-            chat?.kind === 'chat' &&
-            chat.status === 'completed' &&
-            chat.generation === taskGeneration;
-        }
+      case 'job.completed':
+      case 'job.failed': {
+        if (typeof event.run_id !== 'string') break;
+        const job = readJob(event.run_id);
+        if (
+          event.type === 'job.failed' &&
+          conflict &&
+          job?.kind === 'fix' &&
+          job.status === 'failed' &&
+          job.errorCode === 'run_timeout' &&
+          job.startedAt &&
+          queuedFixes.get(job.id) === job.generation &&
+          !timedOutRevisions.some((revision) => sameRevision(revision, pinned))
+        )
+          timedOutRevisions.push(pinned);
+        if (!chatInput || chatInput.confirmed || job?.kind !== 'chat') break;
+        const completed =
+          event.type === 'job.completed'
+            ? event.run_id === chatInput.chat && job.status === 'completed'
+            : !chatInput.chat &&
+              job.status === 'failed' &&
+              data.error === chatInput.reason &&
+              job.error === data.error;
+        if (
+          completed &&
+          job.startedAt &&
+          job.generation === taskGeneration &&
+          queuedChats.get(job.id) === taskGeneration
+        )
+          chatInput.confirmed = true;
         break;
       }
       case 'job.cancelled': {
@@ -412,9 +483,10 @@ function legacyConflictFeedback(
   const savedGeneration = queuedFixes.get(runId);
   if (
     (state === 'fixing' ||
-      (state === 'needs_input' && chatInput?.completed && chatInput.fix === runId)) &&
+      (state === 'needs_input' && chatInput?.confirmed && chatInput.fix === runId)) &&
     conflict &&
     !timeout &&
+    !restoredMerge &&
     !cancelledFixes.has(runId) &&
     !needsCheckpoint &&
     !pendingPin &&
