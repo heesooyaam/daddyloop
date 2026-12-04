@@ -10,7 +10,13 @@ import { Engine } from '../src/core/engine.js';
 import { activityStatus } from '../src/core/task-activity.js';
 import { taskCard } from '../src/integrations/telegram-tasks.js';
 import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
-import { prRef, type AgentResult, type Job, type PullRequest } from '../src/core/types.js';
+import {
+  AppError,
+  prRef,
+  type AgentResult,
+  type Job,
+  type PullRequest,
+} from '../src/core/types.js';
 import {
   recoveryEvidence,
   repeatedReviewFindings,
@@ -548,6 +554,21 @@ it.each([
   'legacy queued partial recheck with unrelated base',
   'legacy queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and edited finding',
+  'legacy checkpoint carried with session pause before stale failure after timeout from checkpoint',
+  'legacy checkpoint carried with task pause before stale failure after timeout from checkpoint',
+  'legacy checkpoint carried with session pause before stale failure after timeout missing link from checkpoint',
+  'legacy checkpoint carried with task pause before stale failure after timeout missing link from checkpoint',
+  'legacy checkpoint carried with session pause before stale failure after timeout between pauses from checkpoint',
+  'legacy checkpoint carried clearing conflict with missing base after local merge and child from checkpoint',
+  'edited partial finding with unchanged base interrupted after local merge from checkpoint',
+  'edited partial finding with unchanged base interrupted during open merge from checkpoint',
+  'legacy queued partial recheck with unrelated base and edited finding after legacy reconcile',
+  'modern queued partial recheck with unrelated base and edited finding after legacy reconcile',
+  'legacy queued partial recheck with unrelated base and unavailable review',
+  'modern queued partial recheck with unrelated base and unavailable review',
+  'modern queued partial recheck with unrelated base and available review',
+  'modern queued partial recheck with unrelated base and pending CI during admission',
+  'modern queued partial recheck with unrelated base and pending CI before admission',
   'legacy checkpoint carried with session pause before stale failure from checkpoint',
   'legacy checkpoint carried with task pause before stale failure from checkpoint',
   'legacy checkpoint carried with missing task pause before stale failure from checkpoint',
@@ -881,9 +902,16 @@ it.each([
     const carriedCheckpoint = variant.startsWith('legacy checkpoint carried');
     const foreignCheckpoint = variant.includes('with foreign parent');
     const missingBase = variant.includes('with missing base');
+    const timeoutBeforePause = variant.includes('after timeout');
+    const missingTimeoutLink = variant.includes('timeout missing link');
+    const localMergeChild = variant.includes('local merge and child');
+    const interruptedRecheck = variant.includes('unchanged base interrupted');
     const missingTaskPause = variant.includes('with missing task pause');
     const brokenCheckpointHistory =
-      variant.includes('with broken history') || missingBase || missingTaskPause;
+      variant.includes('with broken history') ||
+      missingBase ||
+      missingTaskPause ||
+      missingTimeoutLink;
     const legacySameBaseRecheck = variant.includes('old recheck');
     const sameBasePolicyCase = variant.startsWith('edited partial finding with unchanged base');
     const autoMergeDisabled = variant.includes('auto merge disabled');
@@ -905,7 +933,12 @@ it.each([
     const editedDuringPreparation = variant === 'accepted conflict plan edited during preparation';
     const untrustedBase = variant.includes('with unrelated base');
     const editedDivergence = variant.includes('and edited finding');
-    const editAfterReconcile = variant.endsWith('after reconcile');
+    const legacyReconcile = variant.endsWith('after legacy reconcile');
+    const editAfterReconcile = legacyReconcile || variant.endsWith('after reconcile');
+    const checkAccountability = variant.endsWith('available review');
+    const reviewUnavailable = variant.endsWith('unavailable review');
+    const pendingDuringAdmission = variant.includes('pending CI during');
+    const pendingBeforeAdmission = variant.includes('pending CI before');
     const replacedHeadBeforeAdmission = variant.endsWith('with externally moved head');
     const queuedBaseAdvance =
       variant.endsWith('queued partial recheck with advanced base') ||
@@ -1088,6 +1121,20 @@ it.each([
         }
       }
       if (carriedCheckpoint) {
+        if (timeoutBeforePause) {
+          if (variant.includes('timeout between pauses')) {
+            await f.daddy.pause(group.id);
+            await f.daddy.resume(group.id);
+          }
+          f.agentRuntime.run.mockImplementationOnce(async () => {
+            throw new AppError('run_timeout', 'Agent exceeded the configured run time limit');
+          });
+          await runWorkerTurn();
+          const [continuation] = f.store.activeJobs(task.id);
+          expect(continuation?.timeoutRetry).toBe(true);
+          f.store.saveJob({ ...continuation, notBefore: undefined });
+          f.agentRuntime.run.mockClear();
+        }
         if (variant.includes('task pause before')) {
           await f.engine.action(task.id, 'pause', 'Keep the work paused');
           await f.engine.action(task.id, 'resume');
@@ -1099,7 +1146,14 @@ it.each([
         writeFileSync(join(source, 'feature'), 'intermediate upstream conflict\n');
         await command('commit', '-am', 'advance before the legacy preparation');
         const baseB = await command('rev-parse', 'HEAD');
-        update({ base: baseB, start: baseB });
+        const advanceBase = () => update({ base: baseB, start: baseB });
+        if (timeoutBeforePause)
+          vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
+            const paths = await prepare(...args);
+            advanceBase();
+            return paths;
+          });
+        else advanceBase();
         vi.spyOn(f.engine, 'promotePublishedPartialFix').mockResolvedValueOnce(false);
         await runWorkerTurn();
         expect(current().state, current().reason).toBe('needs_input');
@@ -1156,6 +1210,11 @@ it.each([
             writeFileSync(join(args[0].authorWorktree!, 'feature'), 'resolved against old base\n');
             await f.checkouts.commitFix(args[0], 'Resolved before SQLite receipt');
             await expect(prepare(...args)).resolves.toBeUndefined();
+            if (localMergeChild) {
+              const ordinary = { ...args[0], fixingMergeConflict: false };
+              writeFileSync(join(ordinary.authorWorktree!, 'later-local-file'), 'local work\n');
+              await f.checkouts.commitFix(ordinary, 'Local change after the merge');
+            }
           }
           if (foreignCheckpoint) {
             const cwd = args[0].authorWorktree!;
@@ -1213,8 +1272,8 @@ it.each([
       expect(input.prompt).toContain('Edited partial finding');
       expect(input.task.revision?.base).toBe(reviewedBase);
       expect(
-        f.store.events(task.id).some((event) => event.type === 'author.conflict_feedback'),
-      ).toBe(false);
+        f.store.events(task.id).filter((event) => event.type === 'author.conflict_feedback'),
+      ).toHaveLength(timeoutBeforePause ? 1 : 0);
       if (targetAdvanceDuringEdit) {
         if (autoMergeDisabled) await f.daddy.settings(group.id, { autoMerge: false });
         expect(current().state).toBe('awaiting_publication');
@@ -1233,7 +1292,11 @@ it.each([
           f.store.db
             .prepare("DELETE FROM events WHERE task_id=? AND type='author.conflict_preparing'")
             .run(task.id);
-          if (missingBase)
+          if (missingTimeoutLink)
+            f.store.db
+              .prepare("DELETE FROM events WHERE task_id=? AND type='conflict.timeout_retry'")
+              .run(task.id);
+          else if (missingBase)
             f.store.db
               .prepare(
                 "DELETE FROM events WHERE task_id=? AND type='revision.changed' AND json_extract(data,'$.revision.base')=?",
@@ -1289,6 +1352,23 @@ it.each([
           });
         }
         const originalHead = pr.head;
+        if (interruptedRecheck) {
+          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            expect(input.prompt).toContain('New independent finding');
+            writeFileSync(join(input.cwd, 'retained-new-edit'), 'written before restart\n');
+            const reopen = new Store(join(f.dir, 'state.sqlite'));
+            try {
+              new Engine(reopen, () => new DemoProvider(reopen)).recoverInterruptedJobs();
+            } finally {
+              reopen.close();
+            }
+            return { status: 'incomplete', summary: 'Interrupted', checkedHead: originalHead };
+          });
+          await runWorkerTurn();
+          expect(current().state).toBe('needs_input');
+          await f.engine.action(task.id, 'resume');
+          authorCalls++;
+        }
         const readCopyPin = async () => ({
           head: await git(['rev-parse', 'HEAD'], previousCopy!),
           merge: await git(['rev-parse', '--verify', 'MERGE_HEAD'], previousCopy!).catch(
@@ -1300,6 +1380,10 @@ it.each([
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.role).toBe('author');
           expect(input.prompt).toContain('New independent finding');
+          if (interruptedRecheck)
+            expect(readFileSync(join(input.cwd, 'retained-new-edit'), 'utf8')).toBe(
+              'written before restart\n',
+            );
           if (savedCheckpoint)
             expect(readFileSync(join(input.cwd, 'checkpoint-change'), 'utf8')).toBe(
               'saved before merging\n',
@@ -1346,6 +1430,10 @@ it.each([
           expect(current().state).toBe('needs_input');
           expect(current().pendingFix).toBeUndefined();
           expect(await readCopyPin()).toEqual(rejectedCopy);
+          if (localMergeChild)
+            expect(readFileSync(join(previousCopy!, 'later-local-file'), 'utf8')).toBe(
+              'local work\n',
+            );
           expect(readFileSync(join(previousCopy!, 'saved-during-merge'), 'utf8')).toBe(
             'preserve this work\n',
           );
@@ -1372,7 +1460,14 @@ it.each([
         ).toBe(
           (savedCheckpoint ?? originalHead) + (targetClearsConflict ? '' : ' ' + reviewedBase),
         );
-        if (variant.includes('pause before stale failure')) {
+        if (interruptedRecheck)
+          expect(
+            await git(
+              ['show', current().pendingAuthorHead + ':retained-new-edit'],
+              current().authorWorktree!,
+            ),
+          ).toBe('written before restart');
+        if (interruptedRecheck || variant.includes('pause before stale failure')) {
           const saved = current().pendingAuthorHead!;
           const cwd = current().authorWorktree!;
           await git(['config', 'protocol.allow', 'never'], cwd);
@@ -1915,11 +2010,56 @@ it.each([
             const engine = new Engine(reopen, () => f.engine.provider(ref));
             engine.recoverInterruptedJobs();
             await engine.reconcile(task.id);
+            if (legacyReconcile) {
+              const old = reopen.getTask(task.id);
+              delete old.feedbackRecheckReview;
+              reopen.saveTask(old);
+            }
           } finally {
             reopen.close();
           }
           if (editAfterReconcile) editDivergedFinding();
+          if (reviewUnavailable) {
+            const key = 'demo-review:' + reviewId;
+            const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
+            f.store.setSetting(key, { ...snapshot, status: 'missing', comments: [] });
+          }
+          if (checkAccountability)
+            f.agentRuntime.run.mockImplementationOnce(async () => ({
+              status: 'completed',
+              summary: 'No new findings',
+              checkedHead: pr.head,
+            }));
+          if (pendingDuringAdmission || pendingBeforeAdmission) {
+            f.store.saveTask({
+              ...current(),
+              policy: { ...current().policy, requireChecks: true },
+            });
+            update({ checks: pendingBeforeAdmission ? 'pending' : 'passing' });
+            if (pendingDuringAdmission) {
+              const read = DemoProvider.prototype.getReview;
+              vi.spyOn(DemoProvider.prototype, 'getReview').mockImplementation(async function (
+                this: DemoProvider,
+                ...args
+              ) {
+                if (args[1].id === reviewId) update({ checks: 'pending' });
+                return read.call(this, ...args);
+              });
+            }
+          }
           await runWorkerTurn();
+          if (pendingDuringAdmission || pendingBeforeAdmission) {
+            expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+            expect(current().state).toBe('awaiting_review_checks');
+            vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
+            update({ checks: 'passing' });
+            await f.engine.review(task.id);
+            await runWorkerTurn();
+          }
+          if (checkAccountability) {
+            expect(current().state).toBe('needs_input');
+            expect(current().reason).toContain('previously published findings');
+          }
           const next = f.agentRuntime.run.mock.calls[calls + 1]?.[0];
           if (untrustedBase || replacedHeadBeforeAdmission) {
             expect(next?.job).toMatchObject({ role: 'reviewer', kind: 'review' });

@@ -1,5 +1,7 @@
 import {
   feedbackRecheckReason,
+  targetDivergenceRecheckReason,
+  conflictTimeoutRetryReason,
   staleConflictPreparationReason,
   unconfirmedFix,
 } from './pr-routing.js';
@@ -280,6 +282,82 @@ export function conflictReviewHandle(
   };
 }
 
+// Before the recheck stored a handle, its queued transition was the durable
+// boundary between the old publication and the replacement review.
+export function legacyFeedbackRecheckReview(store: Store, task: Task): ReviewHandle | undefined {
+  const snapshot = task.feedback;
+  const target = reviewTarget(task);
+  if (!target || snapshot?.status !== 'published' || !snapshot.comments.length) return;
+  const queued = store.db
+    .prepare(
+      `SELECT id,json_extract(data,'$.generation') AS generation
+    FROM events WHERE task_id=? AND type='task.state'
+    AND json_extract(data,'$.state')='queued' AND json_extract(data,'$.head')=?
+    AND json_extract(data,'$.reason') IN (?, ?) ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id, snapshot.revision.head, feedbackRecheckReason, targetDivergenceRecheckReason);
+  if (!queued) return;
+  const revision = store.db
+    .prepare(
+      `SELECT id FROM events WHERE task_id=? AND type='revision.changed' AND id<?
+    AND json_extract(data,'$.generation')=? AND json_extract(data,'$.revision.head')=? AND json_extract(data,'$.target')=?
+    ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id, queued.id, queued.generation, snapshot.revision.head, target);
+  if (!revision) return;
+
+  const publications = store.db
+    .prepare(
+      `SELECT id,type,data FROM events WHERE task_id=? AND id<?
+    AND type IN ('review.published','review.findings_published')
+    AND coalesce(json_extract(data,'$.snapshot.revision.head'),json_extract(data,'$.revision.head'))=?
+    ORDER BY id DESC`,
+    )
+    .all(task.id, revision.id, snapshot.revision.head);
+  const reviewOperation = store.db.prepare(
+    `SELECT id FROM operations WHERE task_id=? AND status='done' AND json_extract(result,'$.id')=?
+    AND json_extract(result,'$.revision.head')=?`,
+  );
+  const commentOperation = store.db.prepare(
+    `SELECT 1 FROM operations WHERE task_id=? AND status='done' AND id GLOB ?
+    AND json_extract(result,'$.id')=?`,
+  );
+  const matches = new Map<string, ReviewHandle>();
+  for (const publication of publications) {
+    if (
+      historyMoved(
+        store,
+        task.id,
+        Number(publication.id),
+        Number.MAX_SAFE_INTEGER,
+        snapshot.revision.head,
+        target,
+      )
+    )
+      break;
+    const evidence = JSON.parse(String(publication.data));
+    if (typeof evidence.reviewId !== 'string') continue;
+    const recorded = evidence.snapshot as ReviewSnapshot | undefined;
+    const marker = reviewOperation.get(task.id, evidence.reviewId, snapshot.revision.head)?.id;
+    const ownMarker = typeof marker === 'string' && marker.startsWith('daddyloop:' + task.id + ':');
+    const sameFindings = recorded
+      ? snapshot.comments.every(({ id }) => recorded.comments.some((comment) => comment.id === id))
+      : ownMarker &&
+        snapshot.comments.every(({ id }) =>
+          commentOperation.get(task.id, marker + ':comment:*', id),
+        );
+    if (!sameFindings || !sameRevision(recorded?.revision ?? evidence.revision, snapshot.revision))
+      continue;
+    const binding = conflictReviewHandle(store, task, {
+      reviewId: evidence.reviewId,
+      snapshot,
+      marker: ownMarker ? marker : undefined,
+    });
+    if (binding) matches.set(evidence.reviewId, binding.review);
+  }
+  if (matches.size === 1) return matches.values().next().value;
+}
+
 // The live PR check has already succeeded. Recover the save that produced the pending head.
 export function legacySavedFixReceipt(store: Store, task: Task, original: Revision, head: string) {
   if (!sameRevision(task.revision, original) || !task.pr) return;
@@ -448,19 +526,49 @@ function restoredConflictAttempt(
     .prepare(
       `SELECT id,data FROM events WHERE task_id=? AND id>? AND id<?
     AND type='task.state' AND json_extract(data,'$.generation')>?
-    AND json_extract(data,'$.generation')<=? ORDER BY id`,
+    AND json_extract(data,'$.generation')<=?
+    AND NOT (json_extract(data,'$.state') IS 'fixing'
+      AND json_extract(data,'$.previousState') IS 'fixing'
+      AND json_extract(data,'$.reason') IS ?)
+    ORDER BY id`,
     )
-    .all(task.id, assignment.id, stopped.id, assignment.generation, stopped.generation)
+    .all(
+      task.id,
+      assignment.id,
+      stopped.id,
+      assignment.generation,
+      stopped.generation,
+      conflictTimeoutRetryReason,
+    )
     .map((row) => ({ ...JSON.parse(String(row.data)), id: Number(row.id) }));
   const jobsBetween = (after: number, before: number, generation: number) =>
     queued
       .all(task.id, after, before, generation)
       .map((row) => JSON.parse(String(row.data)) as Job);
+  const timeoutLink = store.db.prepare(
+    `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type='conflict.timeout_retry'
+    AND json_extract(data,'$.previousRun')=? AND id>? AND id<?`,
+  );
+  const latestContinuation = (after: number, before: number, generation: number) => {
+    const [first, ...retries] = jobsBetween(after, before, generation);
+    if (!first) return;
+    let current = first;
+    for (const replacement of retries) {
+      if (
+        current.errorCode !== 'run_timeout' ||
+        !replacement.timeoutRetry ||
+        !timeoutLink.get(task.id, replacement.id, current.id, after, before)
+      )
+        return;
+      current = replacement;
+    }
+    return { first, current };
+  };
   if (!states.length) return false;
-  const [original, extra] = jobsBetween(assignment.id, states[0].id, assignment.generation);
-  if (!original || extra) return false;
+  const original = latestContinuation(assignment.id, states[0].id, assignment.generation);
+  if (!original) return false;
 
-  let current = original;
+  let current = original.current;
   for (let index = 0; index < states.length; index += 2) {
     const paused = states[index];
     const resumed = states[index + 1];
@@ -480,9 +588,9 @@ function restoredConflictAttempt(
       resumed.head === head &&
       resumed.reason === 'Worker assigned to resolve the GitHub merge conflict'
     ) {
-      const [replacement, other] = jobsBetween(resumed.id, end, resumed.generation);
-      if (!replacement || other || replacement.firstAttemptId) return false;
-      current = replacement;
+      const resumedAttempt = latestContinuation(resumed.id, end, resumed.generation);
+      if (!resumedAttempt || resumedAttempt.first.firstAttemptId) return false;
+      current = resumedAttempt.current;
     } else {
       if (
         paused.reason !== 'Paused with the session' ||
@@ -497,7 +605,9 @@ function restoredConflictAttempt(
         replacement.firstAttemptId !== (current.firstAttemptId ?? current.id)
       )
         return false;
-      current = replacement;
+      const continuation = latestContinuation(paused.id, end, resumed.generation);
+      if (!continuation) return false;
+      current = continuation.current;
     }
   }
   return current.id === retry.id;

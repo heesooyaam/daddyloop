@@ -286,7 +286,11 @@ export class Workspaces {
       } else if (
         !task.fixingMergeConflict &&
         (signature.merging ||
-          (signature.parents.length > 1 && signature.head !== task.revision.head))
+          (signature.head !== task.revision.head &&
+            (await run(
+              ['rev-list', '--merges', '--max-count=1', task.revision.head + '..HEAD'],
+              target,
+            ))))
       ) {
         throw new AppError(
           'workspace_diverged',
@@ -408,12 +412,7 @@ export class Workspaces {
     await run(['merge-base', '--is-ancestor', task.revision.head, head]);
     const current = await run(['rev-parse', 'HEAD']);
     const merging = await run(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => undefined);
-    if (
-      !merging &&
-      current !== head &&
-      (await this.savedConflictMerge(cwd, head, base, signal)) &&
-      !(await run(['status', '--porcelain']))
-    )
+    if (!merging && current !== head && (await this.savedConflictMerge(cwd, head, base, signal)))
       return existsSync(preserved) ? preserved : undefined;
     if (current !== head || (merging && merging !== base))
       throw new AppError(

@@ -268,6 +268,12 @@ export function nextPrAction(
 export const feedbackRecheckReason =
   'Published findings changed. Independent review will check the current evidence.';
 
+export const targetDivergenceRecheckReason =
+  'The target branch history changed. Independent review will check the current evidence.';
+
+export const conflictTimeoutRetryReason =
+  'Continuing conflict resolution in the saved worker copy after a timeout';
+
 export function unconfirmedFix(head: string, remote: string) {
   return `Submission of saved fix ${head} is unconfirmed; the PR still shows ${remote}. Inspect the outcome and resume to retry this exact commit.`;
 }

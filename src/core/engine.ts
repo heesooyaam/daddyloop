@@ -3,6 +3,7 @@ import {
   feedbackFingerprint,
   conflictReviewHandle,
   legacyConflictFeedback,
+  legacyFeedbackRecheckReview,
   legacySavedFixReceipt,
   restoreFeedbackRecheck,
   reviewTarget,
@@ -15,6 +16,8 @@ import {
   needsReviewChecks,
   needsFeedbackRecheck,
   feedbackRecheckReason,
+  targetDivergenceRecheckReason,
+  conflictTimeoutRetryReason,
   unconfirmedFix,
   completionGate,
   hasReleasedReview,
@@ -514,18 +517,21 @@ export class Engine {
         job.errorCode = 'review_admission_changed';
         return true;
       }
-      if (!needsReviewChecks(task, pr)) return false;
-      this.store.transaction(() => {
-        if (sameRevision(task.revision, pr)) task.pr = pr;
-        task.reviewAfterChecks = {
-          input: job.input,
-          freshContextRetry: job.freshContextRetry,
-          timeoutRetry: job.timeoutRetry,
-        };
-        this.parkForCI(task, job);
-      });
-      return true;
+      return this.deferReviewForChecks(task, job, pr);
     });
+  }
+  private deferReviewForChecks(task: Task, job: Job, pr: PullRequest) {
+    if (!needsReviewChecks(task, pr)) return false;
+    this.store.transaction(() => {
+      if (sameRevision(task.revision, pr)) task.pr = pr;
+      task.reviewAfterChecks = {
+        input: job.input,
+        freshContextRetry: job.freshContextRetry,
+        timeoutRetry: job.timeoutRetry,
+      };
+      this.parkForCI(task, job);
+    });
+    return true;
   }
   async skipObsoleteCIFix(job: Job, pr: PullRequest) {
     return this.lock(job.taskId, async () => {
@@ -1605,10 +1611,8 @@ export class Engine {
       !options.replace &&
       !(await this.targetAdvancedForFix(task, pr))
     ) {
-      const reason =
-        'The target branch history changed. Independent review will check the current evidence.';
-      if (!(await this.refreshConflictFeedback(task, pr, reason)))
-        this.recheckChangedFeedback(task, pr, undefined, reason);
+      if (!(await this.refreshConflictFeedback(task, pr, targetDivergenceRecheckReason)))
+        this.recheckChangedFeedback(task, pr, undefined, targetDivergenceRecheckReason);
       return true;
     }
     if (action.preparation === 'retire-draft') {
@@ -2126,11 +2130,7 @@ export class Engine {
       if (
         task.partialReview &&
         task.snapshot?.status === 'published' &&
-        (await this.refreshConflictFeedback(
-          task,
-          pr,
-          'The target branch history changed. Independent review will check the current evidence.',
-        ))
+        (await this.refreshConflictFeedback(task, pr, targetDivergenceRecheckReason))
       )
         return task;
       await this.changeReviewRevision(task, pr);
@@ -2793,27 +2793,39 @@ export class Engine {
   async refreshFeedbackForReview(job: Job, pr: PullRequest) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
-      const review = task.feedbackRecheckReview;
       if (task.generation !== job.generation || !sameOpenTarget(task.pr, pr))
         throw new AppError('stale_revision', 'The PR changed before the reviewer started.');
-      if (!review || !needsFeedbackRecheck(task, pr) || review.revision.head !== pr.head)
-        return task;
+      if (!needsFeedbackRecheck(task, pr)) return task;
+      const review = task.feedbackRecheckReview ?? legacyFeedbackRecheckReview(this.store, task);
       const provider = this.provider(prRef(task));
-      const snapshot = await provider.getReview(prRef(task), review);
+      const snapshot =
+        review?.revision.head === pr.head
+          ? await provider.getReview(prRef(task), review)
+          : undefined;
       const current = await provider.getPR(prRef(task));
       if (
         !sameOpenTarget(pr, current) ||
         !sameRevision(pr, current) ||
+        !sameRevision(task.revision, current) ||
         this.store.getTask(task.id).generation !== job.generation
       )
         throw new AppError(
           'stale_revision',
           'The PR changed while its published findings were read.',
         );
-      task.feedback =
-        snapshot.status === 'published' && sameRevision(snapshot.revision, review.revision)
-          ? snapshot
-          : undefined;
+      if (snapshot?.status === 'published' && sameRevision(snapshot.revision, review?.revision)) {
+        const previous = task.feedback;
+        const ids = new Set(snapshot.comments.map(({ id }) => id));
+        task.feedback = {
+          ...snapshot,
+          comments: [
+            ...snapshot.comments,
+            ...(previous?.comments.filter(({ id }) => !ids.has(id)) ?? []),
+          ],
+        };
+        task.feedbackRecheckReview = review;
+      }
+      if (this.deferReviewForChecks(task, job, current)) return;
       this.store.saveTask(task);
       return task;
     });
@@ -4194,11 +4206,7 @@ export class Engine {
   }
   private enqueueConflictContinuation(task: Task, job: Job) {
     this.store.saveJob(job);
-    this.state(
-      task,
-      'fixing',
-      'Continuing conflict resolution in the saved worker copy after a timeout',
-    );
+    this.state(task, 'fixing', conflictTimeoutRetryReason);
     const retry = this.store.enqueue(
       task,
       'author',
