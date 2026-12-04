@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
+import { draftFingerprint, publishContentKey } from './broker.js';
 import type { Store } from './store.js';
 import {
   sameRevision,
   type ReviewComment,
   type ReviewFixAttempt,
+  type ReviewHandle,
   type ReviewRecovery,
   type ReviewSnapshot,
   type Task,
@@ -33,7 +35,8 @@ export function savedCorrectionRun(store: Store, task: Task) {
   const { feedback, revision, pr } = task;
   if (feedback?.status !== 'published' || !revision || !pr) return;
   const fingerprint = feedbackFingerprint(feedback);
-  const reviewed = feedback.revision;
+  const publishedFeedback = feedback;
+  const reviewed = publishedFeedback.revision;
   const { branch, targetBranch } = pr;
   const saves = store.db.prepare(
     `SELECT id,run_id,data FROM events WHERE task_id=? AND type='author.fixes_saved'
@@ -96,6 +99,7 @@ export function savedCorrectionRun(store: Store, task: Task) {
                 task.id,
                 edge.run_id,
                 saved.revision,
+                publishedFeedback,
                 eventId,
                 priorPublication.get(task.id, eventId),
               )
@@ -131,68 +135,148 @@ function legacyConflictFeedback(
   taskId: string,
   runId: string,
   revision: ReviewFixAttempt['before'],
+  feedback: ReviewSnapshot,
   saveEventId: number,
   publication?: { id?: unknown; type?: unknown; data?: unknown },
 ) {
-  if (publication?.type !== 'review.published' || typeof publication.data !== 'string') return;
-  const { snapshot, reviewId } = JSON.parse(publication.data) as {
+  if (typeof publication?.data !== 'string') return;
+  const publishedAt = Number(publication.id);
+  const published = JSON.parse(publication.data) as {
     snapshot?: ReviewSnapshot;
     reviewId?: string;
+    revision?: ReviewFixAttempt['before'];
+    comments?: number;
   };
-  if (!reviewId || snapshot?.status !== 'published' || !snapshot.comments.length) return;
+  if (!published.reviewId) return;
+  const snapshot = publication.type === 'review.published' ? published.snapshot : feedback;
+  if (snapshot?.status !== 'published' || !snapshot.comments.length) return;
+  if (
+    publication.type === 'review.findings_published' &&
+    (!sameRevision(published.revision, snapshot.revision) ||
+      published.comments !== snapshot.comments.length ||
+      !confirmedPartialContent(store, taskId, published.reviewId, snapshot, publishedAt))
+  )
+    return;
 
-  // The old publisher recorded the review, repinned the PR and queued the
-  // conflict fix in that order. A later standalone conflict has its own pin.
-  const [pin, assigned, queued] = store.db
+  // Follow the assignment while it still belongs to this publication and
+  // source head. Preparing a newer target does not replace the source review.
+  const history = store.db
     .prepare(
-      'SELECT id,type,run_id,data FROM events WHERE task_id=? AND id>? AND id<? ORDER BY id LIMIT 3',
+      `SELECT type,run_id,data FROM events WHERE task_id=? AND id>? AND id<?
+     AND type IN ('revision.changed','task.state','job.queued','author.feedback_snapshot','author.conflict_checkpoint')
+     ORDER BY id`,
     )
-    .all(taskId, Number(publication.id), saveEventId);
+    .iterate(taskId, publishedAt, saveEventId);
+  let state = 'awaiting_publication';
+  let pinned = snapshot.revision;
+  let pendingPin: { revision: ReviewFixAttempt['before']; generation: number } | undefined;
+  let conflict = false;
+  let needsCheckpoint = false;
+  let queuedRun: unknown;
+  let admitted = false;
+  const fingerprint = feedbackFingerprint(snapshot);
+  for (const event of history) {
+    const data = JSON.parse(String(event.data));
+    switch (event.type) {
+      case 'revision.changed':
+        if (pendingPin || data.revision?.head !== snapshot.revision.head) return;
+        pendingPin = data;
+        queuedRun = undefined;
+        break;
+      case 'task.state':
+        if (data.head && data.head !== snapshot.revision.head) return;
+        if (data.state === 'fixing') {
+          if (data.reason === 'Worker assigned to resolve the GitHub merge conflict') {
+            if (pendingPin) {
+              if (pendingPin.generation !== data.generation) return;
+              pinned = pendingPin.revision;
+              pendingPin = undefined;
+              if (!conflict && state !== 'awaiting_publication') {
+                if (!admitted) return;
+                needsCheckpoint = true;
+              }
+            } else if (!conflict) return;
+            conflict = true;
+          } else if (
+            pendingPin ||
+            (conflict &&
+              data.reason !==
+                'Continuing conflict resolution in the saved worker copy after a timeout')
+          )
+            return;
+        } else if (pendingPin || (data.state !== 'paused' && data.state !== 'needs_input')) return;
+        state = data.state;
+        break;
+      case 'job.queued':
+        if (state !== 'fixing' || pendingPin || data.role !== 'author' || data.kind !== 'fix')
+          return;
+        queuedRun = event.run_id;
+        if (!conflict) admitted = false;
+        break;
+      case 'author.feedback_snapshot':
+        if (!conflict && event.run_id === queuedRun)
+          admitted =
+            data.status === 'published' &&
+            sameRevision(data.revision, snapshot.revision) &&
+            feedbackFingerprint(data) === fingerprint;
+        break;
+      case 'author.conflict_checkpoint':
+        if (conflict && queuedRun && data.head && sameRevision(data.revision, pinned))
+          needsCheckpoint = false;
+        break;
+    }
+  }
   if (
-    pin?.type !== 'revision.changed' ||
-    assigned?.type !== 'task.state' ||
-    queued?.type !== 'job.queued' ||
-    typeof queued.run_id !== 'string'
+    state === 'fixing' &&
+    conflict &&
+    !needsCheckpoint &&
+    !pendingPin &&
+    queuedRun === runId &&
+    sameRevision(pinned, revision)
   )
-    return;
-  const pinned = JSON.parse(String(pin.data));
-  const assignment = JSON.parse(String(assigned.data));
-  const job = JSON.parse(String(queued.data));
+    return snapshot;
+}
+
+function confirmedPartialContent(
+  store: Store,
+  taskId: string,
+  reviewId: string,
+  snapshot: ReviewSnapshot,
+  publishedAt: number,
+) {
+  const operation = store.db
+    .prepare(
+      `SELECT result FROM operations WHERE task_id=? AND status='done'
+     AND id=json_extract(result,'$.marker') AND json_extract(result,'$.id')=?`,
+    )
+    .get(taskId, reviewId);
+  if (typeof operation?.result !== 'string') return false;
+  const handle = JSON.parse(operation.result) as ReviewHandle;
   if (
-    !sameRevision(pinned.revision, revision) ||
-    assignment.generation !== pinned.generation ||
-    assignment.previousState !== 'awaiting_publication' ||
-    assignment.state !== 'fixing' ||
-    assignment.reason !== 'Worker assigned to resolve the GitHub merge conflict' ||
-    assignment.head !== revision.head ||
-    job.role !== 'author' ||
-    job.kind !== 'fix'
+    !handle.authorId ||
+    handle.authorId !== snapshot.authorId ||
+    handle.revision.head !== snapshot.revision.head ||
+    store.setting<string>(publishContentKey({ ...handle, revision: snapshot.revision })) !==
+      draftFingerprint(snapshot)
   )
-    return;
-  const currentQueue = store.db
-    .prepare(
-      `SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.queued'
-       AND json_extract(data,'$.role')='author' AND json_extract(data,'$.kind')='fix'
-       AND id>=? AND id<? ORDER BY id DESC LIMIT 1`,
-    )
-    .get(taskId, runId, queued.id, saveEventId);
-  if (!currentQueue) return;
-  // A pause, resume or retry can queue a new run for the same repair. Stop
-  // carrying the assignment when the task is repinned or leaves that repair.
-  const ended = store.db
-    .prepare(
-      `SELECT 1 FROM events WHERE task_id=? AND id>? AND id<? AND (
-       type='revision.changed' OR (type='task.state' AND (
-         json_extract(data,'$.state') NOT IN ('fixing','paused','needs_input')
-         OR (json_extract(data,'$.state')='fixing' AND json_extract(data,'$.reason') NOT IN (
-           'Worker assigned to resolve the GitHub merge conflict',
-           'Continuing conflict resolution in the saved worker copy after a timeout'
-         ))
-       ))
-     ) LIMIT 1`,
-    )
-    .get(taskId, queued.id, saveEventId);
-  return ended ? undefined : snapshot;
+    return false;
+  const confirmed = store.db.prepare(
+    `SELECT 1 FROM operations o JOIN events e ON e.task_id=o.task_id
+     AND json_extract(e.data,'$.operationId')=o.id
+     WHERE o.task_id=? AND o.status='done' AND (o.id GLOB ? OR o.id GLOB ?)
+       AND json_extract(o.result,'$.id')=? AND json_extract(o.result,'$.body')=?
+       AND e.type IN ('operation.completed','operation.recovered') AND e.id<? LIMIT 1`,
+  );
+  return snapshot.comments.every(({ id, body }) =>
+    confirmed.get(
+      taskId,
+      handle.marker + ':comment:*',
+      handle.marker + ':*:edit_comment:*',
+      id,
+      body,
+      publishedAt,
+    ),
+  );
 }
 
 function releasedFeedback(

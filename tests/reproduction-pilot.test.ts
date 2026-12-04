@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { publishContentKey } from '../src/core/broker.js';
 import { Engine } from '../src/core/engine.js';
 import { Store } from '../src/core/store.js';
 import { Worker } from '../src/runtime/worker.js';
@@ -60,6 +61,10 @@ function queueVersions(directory: string) {
   const faulty = commit('Lose queue position after restart', broken, base);
   const fixed = commit('Preserve queue position', good, faulty);
   const upstream = commit('Advance main', good, base);
+  const newerUpstream = commit('Advance main again', good, upstream);
+  const checkpoint = commit('Preserve the unfinished first fix', broken, faulty);
+  const repreparedMerge = commit('Fix FIFO and merge the new target', good, faulty, newerUpstream);
+  const checkpointMerge = commit('Finish the saved fix and merge main', good, checkpoint, upstream);
   const external = commit('External change', good, fixed);
   const merged = commit('Merge main and keep the fix', good, fixed, upstream);
   const mergedDirect = commit('Fix FIFO and merge main', good, faulty, upstream);
@@ -89,6 +94,10 @@ function queueVersions(directory: string) {
     faulty,
     fixed,
     upstream,
+    newerUpstream,
+    checkpoint,
+    repreparedMerge,
+    checkpointMerge,
     external,
     merged,
     mergedExternal,
@@ -112,7 +121,11 @@ it.each([
   { pilot: true, repair: 'legacy-merge-after-push', alreadyPassing: false },
   { pilot: true, repair: 'legacy-direct-merge', alreadyPassing: false },
   { pilot: true, repair: 'legacy-standalone-merge', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-standalone-merge', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-reprepared-merge', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-checkpoint-merge', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-merge', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-count-only', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-mismatch', alreadyPassing: false },
   { pilot: true, repair: 'external', alreadyPassing: false },
   { pilot: true, repair: undefined, alreadyPassing: true },
 ] as const)(
@@ -165,19 +178,33 @@ it.each([
       const pushed = repair?.endsWith('-after-push') ?? false;
       const legacy = repair?.startsWith('legacy-') ?? false;
       const standaloneMerge = repair === 'legacy-standalone-merge';
-      const directMerge = repair === 'legacy-direct-merge' || standaloneMerge;
+      const reprepared = repair === 'legacy-reprepared-merge';
+      const checkpointed = repair === 'legacy-checkpoint-merge';
+      const partial = repair?.startsWith('legacy-partial-') ?? false;
+      const directMerge =
+        repair === 'legacy-direct-merge' || standaloneMerge || reprepared || partial;
+      const firstMerged = checkpointed
+        ? versions.checkpointMerge
+        : reprepared
+          ? versions.repreparedMerge
+          : versions.mergedDirect;
+      const noReport =
+        standaloneMerge ||
+        repair === 'external' ||
+        repair === 'legacy-partial-count-only' ||
+        repair === 'legacy-partial-mismatch';
       const merge =
         repair === 'merge' || repair === 'merge-after-push' || repair === 'legacy-merge-after-push';
       const fixedVersion = (task: Task) => {
         if (task.fixingMergeConflict) {
-          if (directMerge) return versions.mergedDirect;
+          if (directMerge || checkpointed) return firstMerged;
           return pushed ? versions.mergedExternal : versions.merged;
         }
         if (task.ciRepairRevision) {
           if (repair === 'ci-unchanged') return fixedHead;
           return pushed ? versions.ciExternal : versions.ciFixed;
         }
-        return fixedHead;
+        return checkpointed ? versions.checkpoint : fixedHead;
       };
       vi.spyOn(f.checkouts, 'commitFix').mockImplementation(async (task) => fixedVersion(task));
 
@@ -195,6 +222,25 @@ it.each([
       });
       await f.engine.action(prerequisite.id, 'pause');
       f.store.saveTask({ ...task, dependsOn: [prerequisite.id] });
+      if (partial) {
+        const createReview = DemoProvider.prototype.createReview;
+        vi.spyOn(DemoProvider.prototype, 'createReview').mockImplementationOnce(async function (
+          this: DemoProvider,
+          ref,
+          revision,
+          marker,
+        ) {
+          const handle = {
+            ...(await createReview.call(this, ref, revision, marker)),
+            authorId: 'native-reviewer',
+          };
+          f.store.setSetting('demo-review:' + handle.id, {
+            ...(await this.getReview(ref, handle)),
+            authorId: handle.authorId,
+          });
+          return handle;
+        });
+      }
       await f.engine.review(task.id);
       const review = f.store.claim()!;
       const other = (await f.engine.broker.call(review, 'add_comment', {
@@ -205,12 +251,18 @@ it.each([
         key: 'retry-order',
         body: 'Preserve FIFO after reopening the queue.',
       })) as { id: string };
+      if (partial)
+        await f.engine.broker.call(review, 'set_summary', { body: 'Verified two findings' });
       const result = (summary: string, checkedHead = reviewedHead) => ({
         status: 'completed' as const,
         summary,
         checkedHead,
       });
-      await f.engine.completeJob(review, result('Checked FIFO and error handling'));
+      const handle = f.store.getTask(task.id).review!;
+      await f.engine.completeJob(review, {
+        ...result('Checked FIFO and error handling'),
+        status: partial ? 'incomplete' : 'completed',
+      });
       f.store.saveJob({ ...review, status: 'completed' });
       if (directMerge) {
         await f.daddy.settings(group.id, { autoMerge: true });
@@ -218,8 +270,8 @@ it.each([
           await f.engine.publish(task.id);
           setRemote({ head: versions.external });
           await f.engine.reconcile(task.id);
-        } else {
-          await provider.publish(ref, f.store.getTask(task.id).review!);
+        } else if (!partial) {
+          await provider.publish(ref, handle);
         }
         setRemote({
           head: reviewedHead,
@@ -228,7 +280,8 @@ it.each([
           mergeable: false,
           mergeConflict: true,
         });
-        await f.engine.reconcile(task.id);
+        if (partial) await f.engine.publish(task.id);
+        else await f.engine.reconcile(task.id);
         expect(f.store.getTask(task.id).fixingMergeConflict).toBe(true);
       } else {
         await f.engine.publish(task.id);
@@ -278,6 +331,15 @@ it.each([
         expect(session.instructions).toContain(workerPrompt);
         expect(session.instructions.includes(selection)).toBe(pilot);
         expect(session.instructions).not.toContain(reviewerPrompt);
+        if (checkpointed && !input.task.fixingMergeConflict) {
+          setRemote({
+            base: versions.upstream,
+            start: versions.upstream,
+            mergeable: false,
+            mergeConflict: true,
+          });
+          return { ...result('Preserve the half-finished FIFO fix'), status: 'incomplete' };
+        }
         const sameCheck =
           /run the same focused test with the same command, inputs and expected result against that commit and the proposed fix/i;
         const refine = /if both pass, refine the test and run both again before handoff/i;
@@ -347,9 +409,9 @@ it.each([
         const saved = f.store
           .events(task.id)
           .filter((event) => event.type === 'author.fixes_saved');
-        expect(saved).toHaveLength(directMerge ? 1 : 2);
+        expect(saved).toHaveLength(directMerge || checkpointed ? 1 : 2);
         const lastSave = saved.at(-1)!;
-        if (directMerge) expect(lastSave.data).toMatchObject({ conflict: true });
+        if (directMerge || checkpointed) expect(lastSave.data).toMatchObject({ conflict: true });
         expect(lastSave.data).not.toHaveProperty('reviewId');
         if (pushed) {
           expect(f.store.events(task.id)).toContainEqual(
@@ -365,6 +427,18 @@ it.each([
             "UPDATE events SET data=json_remove(data,'$.feedbackHead','$.feedbackFingerprint') WHERE task_id=? AND type='author.fixes_saved'",
           )
           .run(task.id);
+        if (partial) {
+          const key = publishContentKey(handle);
+          expect(f.store.setting(key)).toEqual(expect.any(String));
+          if (repair === 'legacy-partial-count-only') {
+            f.store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+            f.store.db
+              .prepare('DELETE FROM operations WHERE task_id=? AND id GLOB ?')
+              .run(task.id, handle.marker + ':comment:*');
+          }
+          if (repair === 'legacy-partial-mismatch')
+            f.store.setSetting(key, 'different fingerprint');
+        }
         reopened = new Store(join(f.dir, 'state.sqlite'));
         reviewEngine = new Engine(reopened, () => new DemoProvider(reopened!));
         restarted = new Worker(reviewEngine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy);
@@ -376,8 +450,36 @@ it.each([
         });
       }
 
-      if (directMerge) {
-        await recoverLegacyFix(versions.mergedDirect);
+      if (reprepared) {
+        setRemote({ base: versions.newerUpstream, start: versions.newerUpstream });
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        expect(f.store.getTask(task.id).state).toBe('needs_input');
+        await f.engine.reconcile(task.id);
+        expect(f.store.getTask(task.id).revision?.base).toBe(versions.newerUpstream);
+        expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', status: 'queued' }]);
+      }
+      if (checkpointed) {
+        await f.daddy.settings(group.id, { autoMerge: true });
+        vi.mocked(f.checkouts.prepare).mockImplementationOnce(async (task) => {
+          task.authorWorktree = f.dir;
+          return f.dir;
+        });
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        expect(f.store.getTask(task.id)).toMatchObject({
+          fixingMergeConflict: true,
+          conflictCheckpoint: versions.checkpoint,
+        });
+        expect(f.store.events(task.id).map(({ type }) => type)).toContain(
+          'author.feedback_snapshot',
+        );
+        expect(f.store.events(task.id).map(({ type }) => type)).toContain(
+          'author.conflict_checkpoint',
+        );
+      }
+      if (directMerge || checkpointed) {
+        await recoverLegacyFix(firstMerged);
       } else {
         await runFix(fixedHead);
         const directReport = evidence.get(fixedHead)!;
@@ -414,7 +516,7 @@ it.each([
         expect(evidence.get(merged)).toContain(`Before ${reviewedHead}: A, C, B`);
         expect(evidence.get(merged)).toContain(`After ${merged}: A, B, C`);
       }
-      if (repair && !merge && !directMerge) {
+      if (repair && !merge && !directMerge && !checkpointed) {
         if (pushed) {
           setRemote({ checks: 'pending' });
           await f.engine.review(task.id);
@@ -463,7 +565,7 @@ it.each([
       expect(input.prompt).not.toContain(selection);
       expect(input.prompt).not.toContain(preset.name);
       expect(input.prompt).toContain(other.id);
-      if (repair === 'external' || standaloneMerge) {
+      if (noReport) {
         expect(input.task.feedback?.revision.head).toBe(reviewedHead);
         expect(input.prompt).not.toContain('"correctionReport"');
       } else {
