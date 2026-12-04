@@ -137,6 +137,12 @@ it.each([
   { pilot: true, repair: 'external', pause: 'task', alreadyPassing: false },
   { pilot: true, repair: undefined, pause: 'task', alreadyPassing: true },
   { pilot: true, repair: 'legacy-direct-merge', pause: 'session', alreadyPassing: false },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-running-fix',
+    alreadyPassing: false,
+  },
   { pilot: true, repair: 'legacy-direct-merge', pause: 'task-with-chat', alreadyPassing: false },
   { pilot: true, repair: 'legacy-partial-merge', pause: 'session', alreadyPassing: false },
   { pilot: true, repair: 'legacy-partial-merge', pause: 'task-with-chat', alreadyPassing: false },
@@ -174,6 +180,54 @@ it.each([
     pilot: true,
     repair: 'legacy-direct-merge',
     pause: 'session-profile-detached',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-worker-before',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-worker-during',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-twice',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-twice-unproved',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-worker-before',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-worker-during',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-twice',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-twice-unproved',
     alreadyPassing: false,
   },
 ] as const)(
@@ -238,7 +292,7 @@ it.each([
           : versions.mergedDirect;
       const sessionPause = pause.startsWith('session');
       const noReport =
-        pause === 'session-profile-unproved' ||
+        pause.endsWith('-unproved') ||
         pause === 'session-profile-detached' ||
         standaloneMerge ||
         repair === 'external' ||
@@ -376,6 +430,7 @@ it.each([
         await f.engine.action(task.id, 'resume');
       }
       const resumed = f.store.activeJobs(task.id)[0]!;
+      let finalFix = resumed;
       expect(resumed.id).not.toBe(firstFix.id);
       if (sessionPause) {
         expect(resumed.firstAttemptId).toBe(firstFix.id);
@@ -391,14 +446,17 @@ it.each([
       let replacementChatId: string | undefined;
       if (pause.startsWith('session-profile-')) {
         const profile = { engine: 'claude', model: 'sonnet', effort: 'high' };
-        const beforeChat = pause === 'session-profile-before';
+        const beforeChat = pause.endsWith('-before');
+        const chatRole = pause.includes('-worker-') ? 'author' : 'reviewer';
         const changeProfile = () =>
-          f.daddy.settings(group.id, {
-            profiles: { daddy: profile },
-            forceDaddy: true,
-          });
+          chatRole === 'author'
+            ? f.daddy.configureWorker(group.id, 1, profile, { force: true })
+            : f.daddy.settings(group.id, {
+                profiles: { daddy: profile },
+                forceDaddy: true,
+              });
 
-        await f.engine.chat(task.id, 'reviewer', 'Explain the published findings');
+        await f.engine.chat(task.id, chatRole, 'Explain the published findings');
         const chat = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
         if (beforeChat) await changeProfile();
         let finishChat!: () => void;
@@ -407,7 +465,7 @@ it.each([
         });
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(chat.id);
-          expect(input.job.role).toBe('reviewer');
+          expect(input.job.role).toBe(chatRole);
           await held;
           return result('Explained the published findings');
         });
@@ -453,7 +511,48 @@ it.each([
           await f.worker.waitForGroup(group.id);
         }
       }
+      if (pause.startsWith('session-profile-twice')) {
+        const previous = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+        expect(previous).toMatchObject({ id: resumed.id, generation: resumed.generation + 1 });
+        await f.daddy.pause(group.id);
+        await f.daddy.resume(group.id);
+        finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+        expect(finalFix.id).not.toBe(resumed.id);
+        expect(finalFix).toMatchObject({
+          firstAttemptId: firstFix.id,
+          generation: previous.generation + 1,
+        });
+      }
       f.store.saveTask({ ...f.store.getTask(task.id), dependsOn: [] });
+      if (pause === 'session-running-fix') {
+        let finishFix!: () => void;
+        const held = new Promise<void>((resolve) => {
+          finishFix = resolve;
+        });
+        f.agentRuntime.run.mockImplementationOnce(async () => {
+          await held;
+          return result('Interrupted fix');
+        });
+        try {
+          await f.worker.tick();
+          await vi.waitFor(() =>
+            expect(f.agentRuntime.run.mock.calls.at(-1)?.[0].job.id).toBe(resumed.id),
+          );
+          const profile = { engine: 'claude', model: 'sonnet', effort: 'high' };
+          expect(await f.daddy.configureWorker(group.id, 1, profile, { force: true })).toEqual({
+            restarted: true,
+          });
+          finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+          expect(finalFix).toMatchObject({
+            firstAttemptId: firstFix.id,
+            generation: resumed.generation + 1,
+          });
+          expect(finalFix.id).not.toBe(resumed.id);
+        } finally {
+          finishFix();
+        }
+        await f.worker.waitForGroup(group.id);
+      }
 
       const evidence = new Map<string, string>();
       f.agentRuntime.run.mockImplementation(async (input) => {
@@ -553,7 +652,7 @@ it.each([
           .filter((event) => event.type === 'author.fixes_saved');
         expect(saved).toHaveLength(directMerge || checkpointed ? 1 : 2);
         const lastSave = saved.at(-1)!;
-        if (pause !== 'task') expect(lastSave.runId).toBe(resumed.id);
+        if (pause !== 'task') expect(lastSave.runId).toBe(finalFix.id);
         if (directMerge || checkpointed) expect(lastSave.data).toMatchObject({ conflict: true });
         expect(lastSave.data).not.toHaveProperty('reviewId');
         if (pushed) {
@@ -582,7 +681,7 @@ it.each([
           if (repair === 'legacy-partial-mismatch')
             f.store.setSetting(key, 'different fingerprint');
         }
-        if (pause === 'session-profile-unproved')
+        if (pause.endsWith('-unproved'))
           f.store.db
             .prepare(
               "UPDATE events SET data=json_remove(data,'$.replaces') WHERE task_id=? AND run_id=? AND type='job.queued'",

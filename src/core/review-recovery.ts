@@ -173,9 +173,9 @@ function legacyConflictFeedback(
   let pendingPin: { revision: ReviewFixAttempt['before']; generation: number } | undefined;
   let conflict = false;
   let needsCheckpoint = false;
-  const queuedFixes = new Set<string>();
-  const restoredGenerations = new Map<string, number>();
-  const reviewerChats = new Set<string>();
+  const queuedFixes = new Map<string, number>();
+  const latestFixAttempt = new Map<string, string>();
+  const queuedChats = new Set<string>();
   const jobRecord = store.db.prepare('SELECT data FROM jobs WHERE task_id=? AND id=?');
   const readJob = (id: string) => {
     const row = jobRecord.get(taskId, id);
@@ -183,6 +183,7 @@ function legacyConflictFeedback(
   };
   let ordinaryRun: string | undefined;
   let admitted = false;
+  let taskGeneration: number | undefined;
   let pausedGeneration: number | undefined;
   let restoringFix = false;
   const fingerprint = feedbackFingerprint(snapshot);
@@ -193,8 +194,8 @@ function legacyConflictFeedback(
         if (pendingPin || data.revision?.head !== snapshot.revision.head) return;
         pendingPin = data;
         queuedFixes.clear();
-        restoredGenerations.clear();
-        reviewerChats.clear();
+        latestFixAttempt.clear();
+        queuedChats.clear();
         ordinaryRun = undefined;
         break;
       }
@@ -224,55 +225,69 @@ function legacyConflictFeedback(
             return;
         } else if (pendingPin || (data.state !== 'paused' && data.state !== 'needs_input')) return;
         state = data.state;
+        taskGeneration = data.generation;
         pausedGeneration = state === 'paused' ? data.generation : undefined;
         break;
       }
       case 'job.queued': {
-        if (data.role === 'reviewer' && data.kind === 'chat' && typeof event.run_id === 'string') {
-          // Reconfiguring an active chat moves the queued fixes in the same transaction.
-          if (
-            state === 'fixing' &&
-            typeof data.replaces === 'string' &&
-            reviewerChats.has(data.replaces)
-          ) {
-            const previous = readJob(data.replaces);
-            const replacement = readJob(event.run_id);
-            if (
-              previous?.role === 'reviewer' &&
-              previous.kind === 'chat' &&
-              previous.status === 'cancelled' &&
-              previous.startedAt &&
-              replacement?.role === 'reviewer' &&
-              replacement.kind === 'chat' &&
-              replacement.firstAttemptId === (previous.firstAttemptId ?? previous.id) &&
-              replacement.generation === previous.generation + 1
-            ) {
-              for (const [fix, generation] of restoredGenerations) {
-                if (generation === previous.generation)
-                  restoredGenerations.set(fix, replacement.generation);
-              }
-            }
-          }
-          reviewerChats.add(event.run_id);
+        const chat = data.kind === 'chat';
+        const fix = data.kind === 'fix' && data.role === 'author';
+        if (!chat && !fix) break;
+        if (typeof event.run_id !== 'string') {
+          if (fix) return;
           break;
         }
-        if (data.role !== 'author' || data.kind !== 'fix') break;
-        if (pendingPin || typeof event.run_id !== 'string') return;
+        const job = readJob(event.run_id);
+        let replaced = false;
+        if (state === 'fixing' && typeof data.replaces === 'string') {
+          // Reconfiguring an active turn moves the queued fixes in the same transaction.
+          const previous = readJob(data.replaces);
+          if (
+            previous?.status === 'cancelled' &&
+            previous.startedAt &&
+            previous.role === data.role &&
+            previous.kind === data.kind &&
+            job?.role === previous.role &&
+            job.kind === previous.kind &&
+            job.firstAttemptId === (previous.firstAttemptId ?? previous.id) &&
+            job.generation === previous.generation + 1 &&
+            (chat
+              ? queuedChats.has(previous.id)
+              : queuedFixes.get(previous.id) === previous.generation)
+          ) {
+            for (const [id, generation] of queuedFixes) {
+              if (id !== previous.id && generation === previous.generation)
+                queuedFixes.set(id, job.generation);
+            }
+            if (taskGeneration === previous.generation) taskGeneration = job.generation;
+            replaced = true;
+          }
+        }
+        if (chat) {
+          queuedChats.add(event.run_id);
+          break;
+        }
+        if (pendingPin || job?.role !== 'author' || job.kind !== 'fix') return;
+        const firstAttempt = job.firstAttemptId ?? job.id;
         if (state === 'paused') {
-          // Session resume queues a replacement before it journals the restored task state.
-          const restored = readJob(event.run_id);
+          // Session resume carries the last attempt into the pause's generation.
+          // Its firstAttemptId still identifies the original job after further pauses.
+          const previousId = latestFixAttempt.get(firstAttempt);
+          const previous = previousId && readJob(previousId);
           if (
             typeof pausedGeneration !== 'number' ||
-            restored?.role !== 'author' ||
-            restored.kind !== 'fix' ||
-            typeof restored?.firstAttemptId !== 'string' ||
-            !queuedFixes.has(restored.firstAttemptId)
+            !previousId ||
+            queuedFixes.get(previousId) !== pausedGeneration - 1 ||
+            !previous ||
+            previous.status !== 'cancelled' ||
+            previous.generation !== pausedGeneration - 1
           )
             return;
-          restoredGenerations.set(event.run_id, pausedGeneration);
           restoringFix = true;
-        } else if (state !== 'fixing') return;
-        queuedFixes.add(event.run_id);
+        } else if (state !== 'fixing' || (job.firstAttemptId && !replaced)) return;
+        if (typeof taskGeneration !== 'number') return;
+        queuedFixes.set(event.run_id, taskGeneration);
+        latestFixAttempt.set(firstAttempt, event.run_id);
         if (!conflict) {
           ordinaryRun = event.run_id;
           admitted = false;
@@ -292,14 +307,14 @@ function legacyConflictFeedback(
         break;
     }
   }
-  const restoredGeneration = restoredGenerations.get(runId);
+  const savedGeneration = queuedFixes.get(runId);
   if (
     state === 'fixing' &&
     conflict &&
     !needsCheckpoint &&
     !pendingPin &&
-    queuedFixes.has(runId) &&
-    (restoredGeneration === undefined || readJob(runId)?.generation === restoredGeneration) &&
+    savedGeneration !== undefined &&
+    readJob(runId)?.generation === savedGeneration &&
     sameRevision(pinned, revision)
   )
     return snapshot;
