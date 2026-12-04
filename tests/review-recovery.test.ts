@@ -558,6 +558,29 @@ it.each([
   'modern queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID',
   'modern queued partial recheck with unrelated base and legacy publication with direct native URL and copied marker',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker before early CI repeated poll queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker before early CI repeated poll queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker after early 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker missing publication after early 503',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct native URL before early CI repeated poll queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL before early CI repeated poll queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL after early 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL missing publication after early 503',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct remembered ID before early CI repeated poll queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID before early CI repeated poll queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID after early 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID missing publication after early 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker after admitted 503',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read pause after proof',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pause before proof',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker missing publication',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition mixed ordering',
+  'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition mixed ordering',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition mixed ordering',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition matching write ordering',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition matching response ordering',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files before creation ordinary after recheck old active copy dirty from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files before creation ordinary after recheck old active copy from checkpoint',
   'legacy queued partial recheck with unrelated base and legacy publication with direct marker before early CI twice queued reviewer',
   'legacy queued partial recheck with unrelated base and legacy publication with direct native URL before early CI twice queued reviewer',
   'legacy queued partial recheck with unrelated base and legacy publication with direct remembered ID before early CI twice queued reviewer',
@@ -1084,11 +1107,17 @@ it.each([
     const overlappingEdition = variant.includes('overlapping edition');
     const ordinaryAfterRecheck = variant.includes('ordinary after recheck');
     const checkpointFiles = variant.includes('checkpoint preserved files');
-    const lostPublication = variant.endsWith('missing publication');
+    const lostPublication = variant.includes('missing publication');
+    const earlyReadRetry = variant.endsWith('after early 503');
+    const admittedRetry = variant.endsWith('after admitted 503');
+    const mixedEditOrdering = variant.endsWith('mixed ordering');
     const wrongHandleAfterRetry = variant.endsWith('wrong handle after 503');
     const freshSummary = variant.endsWith('fresh summary and recorded operations');
     const missingEditCompletion = variant.endsWith('missing completion') && overlappingEdition;
-    const delayedResponse = variant.endsWith('delayed response') || missingEditCompletion;
+    const delayedResponse =
+      variant.endsWith('delayed response') ||
+      missingEditCompletion ||
+      variant.includes('matching response ordering');
     const wrongHandleAfterCI = variant.endsWith('wrong handle after CI');
     const draftOnlyAfterCI = variant.includes('only draft after CI');
     const hasConfirmedDraftReplacement =
@@ -1841,6 +1870,18 @@ it.each([
             } finally {
               reopen.close();
             }
+            if (variant.includes('old active copy')) {
+              const cwd = current().authorWorktree!;
+              const archive = cwd + '-before-conflict-' + finalCheckpoint;
+              const common = await git(['rev-parse', '--git-common-dir'], archive);
+              await git(
+                ['--git-dir', common, 'worktree', 'add', '--detach', cwd, savedCheckpoint!],
+                archive,
+              );
+              expect(await git(['rev-parse', 'HEAD'], cwd)).toBe(savedCheckpoint);
+              if (variant.includes('old active copy dirty'))
+                writeFileSync(join(cwd, 'uncommitted-on-P'), 'preserve this edit');
+            }
             authorCalls++;
           }
         }
@@ -1945,6 +1986,18 @@ it.each([
           };
         });
         await runWorkerTurn();
+        if (variant.includes('old active copy dirty')) {
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(authorCalls);
+          expect(current().state).toBe('needs_input');
+          expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('workspace_diverged');
+          const cwd = current().authorWorktree!;
+          expect(await git(['rev-parse', 'HEAD'], cwd)).toBe(savedCheckpoint);
+          expect(readFileSync(join(cwd, 'uncommitted-on-P'), 'utf8')).toBe('preserve this edit');
+          expect(
+            readFileSync(join(cwd + '-before-conflict-' + finalCheckpoint, 'keep-local'), 'utf8'),
+          ).toBe('uncommitted on Q\n');
+          return;
+        }
         if (foreignCheckpoint || brokenCheckpointHistory) {
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(authorCalls);
           expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('workspace_diverged');
@@ -2513,12 +2566,12 @@ it.each([
                   body: 'New partial finding published version ' + i,
                 });
             }
-            if (overlappingEdition) {
-              const id = findings[1].id;
+            const overlap = async (index: number, delayedResponse: boolean) => {
+              const id = findings[index].id;
               const finalText =
                 publicationSize === 11
-                  ? 'New partial finding published version 1'
-                  : 'New partial finding 1';
+                  ? 'New partial finding published version ' + index
+                  : 'New partial finding ' + index;
               // Make the first call write last at the provider.
               await f.engine.broker.call(input.job, 'edit_comment', {
                 id,
@@ -2580,6 +2633,12 @@ it.each([
               expect(native.comments.find((comment) => comment.id === id)?.body).toContain(
                 finalText,
               );
+            };
+            if (overlappingEdition) {
+              await overlap(1, delayedResponse);
+              if (mixedEditOrdering || variant.includes('matching response ordering'))
+                await overlap(2, true);
+              if (variant.includes('matching write ordering')) await overlap(2, false);
             }
             if (variant.endsWith('with restored edition')) {
               await f.engine.broker.call(input.job, 'edit_comment', {
@@ -2867,7 +2926,10 @@ it.each([
             reopen.close();
           }
           if (exactFresh) f.store.setSetting('demo-review:' + reviewId, originalPublication);
-          if (freshSummary || (exactCached && pendingDuringAdmission))
+          if (
+            freshSummary ||
+            (exactCached && (pendingDuringAdmission || variant.endsWith('pause before proof')))
+          )
             f.store.setSetting('demo-review:' + reviewId, {
               ...originalPublication!,
               comments: freshSummary
@@ -2904,6 +2966,35 @@ it.each([
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
             f.store.setSetting(key, { ...snapshot, status: 'missing', comments: [] });
           }
+          if (admittedRetry)
+            f.agentRuntime.run.mockImplementationOnce(async (input) => {
+              expect(input.task.feedback?.comments.map(({ id }) => id)).toEqual([deletedId]);
+              const read = vi
+                .spyOn(DemoProvider.prototype, 'getReview')
+                .mockRejectedValueOnce(
+                  new GitHubRetryError(
+                    'github_read_unavailable',
+                    'GitHub read failed (HTTP 503).',
+                    Date.now() - 1,
+                    false,
+                    503,
+                  ),
+                );
+              try {
+                await expect(
+                  input.onTool('read_review', {}, '503-after-admission'),
+                ).rejects.toMatchObject({
+                  code: 'github_read_unavailable',
+                });
+              } finally {
+                read.mockRestore();
+              }
+              return {
+                status: 'completed',
+                checkedHead: pr.head,
+                summary: 'Retry interrupted read',
+              };
+            });
           if (checkAccountability)
             f.agentRuntime.run.mockImplementationOnce(async (input) => ({
               status: 'completed',
@@ -2915,7 +3006,7 @@ it.each([
                   .filter(({ id }) => id !== deletedId)
                   .map(({ id }) => id),
               }),
-              ...(ambiguousIdentity && {
+              ...((ambiguousIdentity || lostPublication) && {
                 verifiedCommentIds: input.task.feedback?.comments.map(({ id }) => id),
               }),
             }));
@@ -2980,6 +3071,33 @@ it.each([
                 return snapshot;
               });
             restoreReviewRead = () => mockedRead.mockRestore();
+          }
+          if (earlyReadRetry || admittedRetry) {
+            await f.engine.review(task.id);
+            const [job] = f.store.activeJobs(task.id);
+            const error = new GitHubRetryError(
+              'github_read_unavailable',
+              'GitHub read failed (HTTP 503).',
+              Date.now() - 1,
+              false,
+              503,
+            );
+            if (earlyReadRetry) {
+              vi.spyOn(DemoProvider.prototype, 'getPR').mockRejectedValueOnce(error);
+            }
+            await runWorkerTurn();
+            vi.mocked(DemoProvider.prototype.getPR).mockRestore?.();
+            expect(f.store.activeJobs(task.id)).toMatchObject([{ id: job.id, status: 'queued' }]);
+            const reopened = new Store(join(f.dir, 'state.sqlite'));
+            try {
+              expect(reopened.activeJobs(task.id)[0].id).toBe(job.id);
+            } finally {
+              reopened.close();
+            }
+          }
+          if (variant.endsWith('pause before proof')) {
+            await f.daddy.pause(group.id);
+            await f.daddy.resume(group.id);
           }
           if (wrongHandleAfterRetry) {
             await f.engine.review(task.id);
@@ -3076,6 +3194,16 @@ it.each([
               }
               if (freshTextAfterCI) editDivergedFinding();
             }
+            if (variant.includes('repeated poll')) {
+              const jobs = f.store.jobs(task.id).length;
+              await f.engine.review(task.id);
+              expect(f.store.jobs(task.id)).toHaveLength(jobs);
+              expect(current().state).toBe('awaiting_review_checks');
+            }
+            if (variant.endsWith('pause after proof')) {
+              await f.daddy.pause(group.id);
+              await f.daddy.resume(group.id);
+            }
             vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
             update({ checks: 'passing' });
             await f.engine.review(task.id);
@@ -3116,7 +3244,7 @@ it.each([
               expect(current().reason).toContain('previously published findings');
             }
           }
-          const next = f.agentRuntime.run.mock.calls[calls + 1]?.[0];
+          const next = f.agentRuntime.run.mock.calls[calls + 1 + Number(admittedRetry)]?.[0];
           if (legacyEmptyFeedback || discardedDraft) {
             const restored = next?.task.feedback?.comments ?? [];
             expect(restored).toHaveLength(publicationSize || (anotherFinding ? 2 : 1));
@@ -3143,7 +3271,10 @@ it.each([
             expect(next?.task.revision?.base).toBe(pr.base);
             if (untrustedBase)
               expect(next?.prompt).toContain(
-                editedDivergence || freshTextAfterCI || (exactCached && pendingDuringAdmission)
+                editedDivergence ||
+                  freshTextAfterCI ||
+                  (exactCached &&
+                    (pendingDuringAdmission || variant.endsWith('pause before proof')))
                   ? 'Edited after base divergence'
                   : 'New partial finding',
               );

@@ -533,6 +533,7 @@ export class Worker {
     this.active.set(job.taskId, abort);
     this.runningJobs.set(job.taskId, job);
     const store = this.engine.store;
+    let feedbackAdmissionStarted = false;
     try {
       let task = store.getTask(job.taskId);
       const isolatedReview =
@@ -817,6 +818,7 @@ export class Worker {
         ...new Set([...oldCopies, ...(preservedCopy ? [preservedCopy] : [])]),
       ];
       if (job.kind === 'review' && task.feedbackRecheck && startingPR) {
+        feedbackAdmissionStarted = true;
         const ready = await this.engine.refreshFeedbackForReview(job, startingPR);
         if (!ready) return;
         task = ready;
@@ -1002,7 +1004,18 @@ export class Worker {
       }
       job.finishedAt = now();
       store.saveJob(job);
-      store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
+      store.event(
+        job.taskId,
+        `job.${job.status}`,
+        {
+          kind: job.kind,
+          error: job.error,
+          ...(job.kind === 'review' && job.status === 'queued' && !feedbackAdmissionStarted
+            ? { beforeFeedbackAdmission: true }
+            : {}),
+        },
+        job.id,
+      );
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);

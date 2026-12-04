@@ -322,6 +322,14 @@ export class Workspaces {
             return path ? [{ pin, path }] : [];
           })
         : [];
+    const checkpoint =
+      role === 'author'
+        ? task.fixingMergeConflict
+          ? task.conflictCheckpoint
+          : ordinaryFix && task.obsoleteConflict?.revision.head === task.revision.head
+            ? task.obsoleteConflict.checkpoint
+            : undefined
+        : undefined;
     let archived: (typeof previous)[number] | undefined;
     if (role === 'author' && (ordinaryFix || pins.length) && existsSync(target)) {
       const signature = await this.conflictSignature(target, signal);
@@ -354,6 +362,11 @@ export class Workspaces {
                 (pin.checkpoint ?? pin.revision.head) === expectedParent)),
         );
       if (old) {
+        if (ordinaryFix && checkpoint && old.pin.checkpoint !== checkpoint)
+          throw new AppError(
+            'workspace_diverged',
+            'The active merge does not include the assigned checkpoint. Its files were preserved.',
+          );
         await run(
           [
             'merge-base',
@@ -375,14 +388,6 @@ export class Workspaces {
         );
       }
     }
-    const checkpoint =
-      role === 'author'
-        ? task.fixingMergeConflict
-          ? task.conflictCheckpoint
-          : ordinaryFix && task.obsoleteConflict?.revision.head === task.revision.head
-            ? task.obsoleteConflict.checkpoint
-            : undefined
-        : undefined;
     let checkpointPreserved = false;
     if (!archived && !existsSync(target)) {
       const candidates = previous.flatMap(({ pin, path }) =>
@@ -441,7 +446,39 @@ export class Workspaces {
       await run(['--git-dir', bare, 'worktree', 'add', '--detach', target, start], root);
       if (archived && task.fixingMergeConflict) task.conflictCheckpoint = archived.pin.checkpoint;
     } else if (role === 'author') {
-      const current = await run(['rev-parse', 'HEAD'], target);
+      let current = await run(['rev-parse', 'HEAD'], target);
+      // An older preparation may have created a clean replacement on P while
+      // SQLite still assigns its descendant Q. Check Q even when author already exists.
+      if (ordinaryFix && checkpoint && current !== checkpoint) {
+        try {
+          if (!/^[a-f0-9]{40,64}$/.test(checkpoint)) throw new Error('Invalid checkpoint SHA');
+          await run(['merge-base', '--is-ancestor', task.revision.head, checkpoint], bare);
+          if (
+            !(await run(['merge-base', '--is-ancestor', checkpoint, current], bare).then(
+              () => true,
+              () => false,
+            ))
+          ) {
+            await run(['merge-base', '--is-ancestor', current, checkpoint], bare);
+            const saved = join(root, 'author-before-conflict-' + checkpoint);
+            await this.verifyCopy(saved, bare, signal);
+            const signature = await this.conflictSignature(saved, signal);
+            if (
+              signature.head !== checkpoint ||
+              signature.merging ||
+              (await run(['status', '--porcelain'], target))
+            )
+              throw new Error('The saved checkpoint or active copy cannot be used safely.');
+            await run(['checkout', '--detach', checkpoint], target);
+            current = checkpoint;
+          }
+        } catch {
+          throw new AppError(
+            'workspace_diverged',
+            'The active worker copy cannot continue from the assigned checkpoint. Its files were preserved.',
+          );
+        }
+      }
       if (task.fixingMergeConflict && !task.conflictCheckpoint && current !== task.revision.head) {
         // A restart between creating the replacement and saving the task can leave the
         // checkpoint in Git only. Require the preserved merge to identify that checkpoint.

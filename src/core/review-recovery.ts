@@ -367,14 +367,39 @@ function confirmedPartialComments(
   const candidates = editions(writes) ?? [];
   const startedOrder = [...writes].sort((a, b) => Number(a.first) - Number(b.first));
   // Provider writes and response delivery can complete in different orders.
-  // Try both journal orders before entering the bounded version search.
-  for (const versions of [candidates, editions(startedOrder)]) {
-    const latest = versions?.map((choices) => choices.at(-1)!);
-    if (
-      latest?.length === expectedCount &&
-      draftFingerprint({ ...snapshot, comments: latest }) === fingerprint
-    )
-      return latest;
+  const completed = candidates.map((choices) => choices.at(-1)!);
+  const started = editions(startedOrder)?.map((choices) => choices.at(-1)!);
+  const matches = (comments: ReviewComment[]) =>
+    draftFingerprint({ ...snapshot, comments }) === fingerprint;
+  if (completed.length === expectedCount && matches(completed)) return completed;
+  if (started?.length === expectedCount) {
+    if (matches(started)) return started;
+    // Keep the search proportional to the IDs whose latest version differs.
+    const byId = new Map(started.map((comment) => [comment.id, comment]));
+    if (completed.length === expectedCount && completed.every(({ id }) => byId.has(id))) {
+      const choices = completed.flatMap((comment, index) => {
+        const alternative = byId.get(comment.id)!;
+        return comment.body === alternative.body &&
+          JSON.stringify(comment.location) === JSON.stringify(alternative.location)
+          ? []
+          : [{ index, alternative }];
+      });
+      const selected = [...completed];
+      const toggled = new Set<number>();
+      for (let attempt = 0; attempt < 2048; attempt++) {
+        // Enumerate the combinations of only these differing editions.
+        let bit = 0;
+        while (toggled.delete(bit)) {
+          selected[choices[bit].index] = completed[choices[bit].index];
+          bit++;
+        }
+        const choice = choices[bit];
+        if (!choice) break;
+        selected[choice.index] = choice.alternative;
+        toggled.add(bit);
+        if (matches(selected)) return selected;
+      }
+    }
   }
   if (candidates.length < expectedCount) return;
   if (candidates.length > 100) return;
@@ -461,6 +486,7 @@ export function recordedRecheckPublication(store: Store, task: Task, jobId: stri
       )
       WHERE waiting.task_id=? AND waiting.type='task.state' AND waiting.id>?
       AND json_extract(waiting.data,'$.state')='awaiting_review_checks'
+      AND coalesce(json_extract(waiting.data,'$.previousState'),'reviewing')!='awaiting_review_checks'
       AND json_extract(waiting.data,'$.head')=?
       AND NOT EXISTS (
         SELECT 1 FROM events held WHERE held.task_id=waiting.task_id
@@ -478,7 +504,8 @@ export function recordedRecheckPublication(store: Store, task: Task, jobId: stri
       AND json_extract(event.data,'$.kind')='review'
       AND json_extract(job.data,'$.role')='reviewer'
       AND (
-        json_extract(event.data,'$.error') IS NOT NULL OR (
+        (json_extract(event.data,'$.error') IS NOT NULL
+          AND coalesce(json_extract(event.data,'$.beforeFeedbackAdmission'),0)=0) OR (
           event.run_id<>? AND json_extract(job.data,'$.startedAt') IS NOT NULL
           AND NOT EXISTS (
             SELECT 1 FROM events held WHERE held.task_id=event.task_id AND held.run_id=event.run_id
@@ -490,17 +517,27 @@ export function recordedRecheckPublication(store: Store, task: Task, jobId: stri
     .get(task.id, queued.id, jobId);
   const receipt = store.db
     .prepare(
-      `SELECT data FROM events WHERE task_id=? AND type='review.checks_after_feedback' AND id>?
-    AND json_extract(data,'$.generation')=? AND json_extract(data,'$.target')=?
-    ORDER BY id DESC LIMIT 1`,
+      `SELECT e.id,e.data FROM events e WHERE e.task_id=?
+      AND e.type IN ('review.checks_after_feedback','review.feedback_admitted') AND e.id>?
+      AND json_extract(e.data,'$.target')=?
+      AND NOT EXISTS (
+        SELECT 1 FROM events later WHERE later.task_id=e.task_id AND later.id>e.id
+        AND later.type IN ('revision.changed','review.published','review.findings_published','ticket.pr_connected')
+      )
+      ORDER BY e.id DESC LIMIT 1`,
     )
-    .get(task.id, queued.id, task.generation, target);
-  const proved =
+    .get(task.id, queued.id, target);
+  const proof =
     receipt &&
     (JSON.parse(String(receipt.data)) as {
+      generation: number;
       review: ReviewHandle;
       comments: ReviewComment[];
     });
+  const proved =
+    proof && feedbackReceiptContinues(store, task, Number(receipt?.id), proof.generation)
+      ? proof
+      : undefined;
   const savedMarker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const savedReviewId = snapshot.url.match(/#pullrequestreview-(\d+)$/)?.[1];
   const matches = new Map<
@@ -602,18 +639,58 @@ export function recordedRecheckPublication(store: Store, task: Task, jobId: stri
           : confirmed.comments,
     };
   }
+  const remembered = task.feedbackRecheckReview;
+  const directId =
+    savedReviewId ??
+    (remembered && sameRevision(remembered.revision, snapshot.revision)
+      ? remembered.id
+      : undefined);
+  // A native link still excludes all other IDs when its publication record is lost.
+  if (directId && !matches.has(directId)) return { ambiguous: true } as const;
   if (!legacyWait && !priorReviewer) {
-    const remembered = task.feedbackRecheckReview;
-    const directId =
-      savedReviewId ??
-      (remembered && sameRevision(remembered.revision, snapshot.revision)
-        ? remembered.id
-        : undefined);
-    if (directId) return matches.get(directId) ?? ({ ambiguous: true } as const);
+    if (directId) return matches.get(directId);
+    if (savedMarker?.startsWith('daddyloop:' + task.id + ':')) {
+      const byMarker = store.db
+        .prepare(
+          `SELECT json_extract(result,'$.id') AS id FROM operations
+        WHERE task_id=? AND id=? AND status='done' AND json_extract(result,'$.marker')=id`,
+        )
+        .get(task.id, savedMarker);
+      if (typeof byMarker?.id === 'string')
+        return matches.get(byMarker.id) ?? ({ ambiguous: true } as const);
+    }
     if (identifiedReviews.size === 1) return matches.get([...identifiedReviews][0]);
   }
-  if (matches.size === 1) return matches.values().next().value;
-  if (matches.size > 1 || legacyWait || priorReviewer) return { ambiguous: true } as const;
+  if (matches.size === 1 && !legacyWait && !priorReviewer) return matches.values().next().value;
+  if (matches.size || legacyWait || priorReviewer) return { ambiguous: true } as const;
+}
+
+// A receipt is scoped to the current recheck. Session pause is the only
+// generation change that can carry this proof without another admission.
+function feedbackReceiptContinues(store: Store, task: Task, after: number, generation: number) {
+  if (generation === task.generation) return true;
+  if (!task.groupId || generation > task.generation) return false;
+  const states = store.db
+    .prepare(
+      "SELECT id,data FROM events WHERE task_id=? AND type='task.state' AND id>? ORDER BY id",
+    )
+    .all(task.id, after)
+    .map((row) => ({ id: Number(row.id), ...JSON.parse(String(row.data)) }));
+  for (const [index, state] of states.entries()) {
+    if (state.generation === generation) continue;
+    const restored = states[index + 1];
+    if (
+      state.generation !== generation + 1 ||
+      state.state !== 'paused' ||
+      state.reason !== 'Paused with the session' ||
+      restored?.generation !== state.generation ||
+      restored.state === 'paused' ||
+      !sessionPauseRestored(store, task.groupId, state.id, restored.id, Number.MAX_SAFE_INTEGER)
+    )
+      return false;
+    generation++;
+  }
+  return generation === task.generation;
 }
 
 // The live PR check has already succeeded. Recover the save that produced the pending head.

@@ -2907,7 +2907,21 @@ export class Engine {
         });
         return;
       }
-      this.store.saveTask(task);
+      this.store.transaction(() => {
+        if (recorded && confirmedComments)
+          this.store.event(
+            task.id,
+            'review.feedback_admitted',
+            {
+              generation: task.generation,
+              target: reviewTarget(task),
+              review: recorded.review,
+              comments: confirmedComments,
+            },
+            job.id,
+          );
+        this.store.saveTask(task);
+      });
       return task;
     });
   }
