@@ -20,6 +20,9 @@ import { DemoProvider } from '../src/providers/demo.js';
 
 it('shares task IDs, the queue and worker profiles between Telegram and the web API', async () => {
   const f = daddyFixture(true);
+  // Keep the file-backed WAL for restart and rollback checks. This fixture simulates
+  // service interruptions and can checkpoint without syncing every committed update.
+  f.store.db.exec('PRAGMA synchronous=NORMAL');
   const app = Fastify();
   registerDaddy(app, f.daddy);
   const sent: { method: string; body: Record<string, unknown> }[] = [];
