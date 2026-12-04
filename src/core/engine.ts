@@ -2774,6 +2774,12 @@ export class Engine {
         this.updateRecheckFeedback(task, snapshot);
       task.feedbackRecheck = revisionOf(pr);
       task.feedbackRecheckReview = review?.revision.head === pr.head ? review : undefined;
+      if (task.feedbackRecheckReview)
+        this.store.event(task.id, 'review.recheck_source', {
+          generation: task.generation,
+          target: reviewTarget(task),
+          review: task.feedbackRecheckReview,
+        });
       this.state(task, 'queued', reason);
     });
   }
@@ -2799,7 +2805,7 @@ export class Engine {
       if (!needsFeedbackRecheck(task, pr)) return task;
       const publication = recordedRecheckPublication(this.store, task);
       const recorded = publication && 'review' in publication ? publication : undefined;
-      const review = task.feedbackRecheckReview ?? recorded?.review;
+      const review = recorded?.review ?? (publication ? undefined : task.feedbackRecheckReview);
       const provider = this.provider(prRef(task));
       const snapshot =
         review?.revision.head === pr.head
@@ -2841,7 +2847,7 @@ export class Engine {
       if (this.deferReviewForChecks(task, job, current)) return;
       if (
         (publication && 'ambiguous' in publication) ||
-        (recorded?.count !== undefined && (task.feedback?.comments.length ?? 0) < recorded.count)
+        (recorded?.count !== undefined && recorded.count > 0 && !recorded.comments)
       ) {
         this.store.transaction(() => {
           task.resumeState = 'reviewing';

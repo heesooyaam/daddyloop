@@ -349,14 +349,13 @@ function confirmedPartialComments(
     } else {
       if (typeof comment?.id !== 'string' || typeof comment.body !== 'string') return;
       const candidates = versions.get(comment.id) ?? [];
-      if (
-        !candidates.some(
-          (candidate) =>
-            candidate.body === comment.body &&
-            JSON.stringify(candidate.location) === JSON.stringify(comment.location),
-        )
-      )
-        candidates.push(comment);
+      const earlier = candidates.findIndex(
+        (candidate) =>
+          candidate.body === comment.body &&
+          JSON.stringify(candidate.location) === JSON.stringify(comment.location),
+      );
+      if (earlier !== -1) candidates.splice(earlier, 1);
+      candidates.push(comment);
       versions.set(comment.id, candidates);
     }
   }
@@ -429,9 +428,26 @@ export function recordedRecheckPublication(store: Store, task: Task) {
     `SELECT 1 FROM operations WHERE task_id=? AND status='done' AND id GLOB ?
     AND json_extract(result,'$.id')=?`,
   );
+  const source = store.db
+    .prepare(
+      `SELECT data FROM events WHERE task_id=? AND type='review.recheck_source' AND id>? AND id<?
+    AND json_extract(data,'$.generation')=? AND json_extract(data,'$.target')=?
+    ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id, revision.id, queued.id, queued.generation, target);
+  const sourceReview =
+    source && (JSON.parse(String(source.data)).review as ReviewHandle | undefined);
+  const legacyWait =
+    !sourceReview &&
+    store.db
+      .prepare(
+        `SELECT 1 FROM events WHERE task_id=? AND type='task.state' AND id>?
+    AND json_extract(data,'$.state')='awaiting_review_checks' AND json_extract(data,'$.head')=?
+    LIMIT 1`,
+      )
+      .get(task.id, queued.id, snapshot.revision.head);
   const savedMarker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const savedReviewId = snapshot.url.match(/#pullrequestreview-(\d+)$/)?.[1];
-  let unidentifiedPartial = false;
   const matches = new Map<
     string,
     { review: ReviewHandle; comments?: ReviewComment[]; count?: number }
@@ -452,27 +468,21 @@ export function recordedRecheckPublication(store: Store, task: Task) {
       break;
     const evidence = JSON.parse(String(publication.data));
     const reviewId: unknown = evidence.reviewId;
-    if (
-      typeof reviewId !== 'string' ||
-      matches.has(reviewId) ||
-      (task.feedbackRecheckReview && task.feedbackRecheckReview.id !== reviewId)
-    )
-      continue;
+    if (typeof reviewId !== 'string' || matches.has(reviewId)) continue;
 
     const recorded = evidence.snapshot as ReviewSnapshot | undefined;
     if (!sameRevision(recorded?.revision ?? evidence.revision, snapshot.revision)) continue;
     const marker = reviewOperation.get(task.id, reviewId, snapshot.revision.head)?.id;
     const ownMarker = typeof marker === 'string' && marker.startsWith('daddyloop:' + task.id + ':');
-    if (!task.feedbackRecheckReview && savedReviewId && savedReviewId !== reviewId) continue;
     const identified =
-      task.feedbackRecheckReview?.id === reviewId ||
       savedReviewId === reviewId ||
-      (ownMarker && marker === savedMarker);
-    if (!identified && !snapshot.comments.length) {
-      if (publication.type === 'review.findings_published' && Number(evidence.comments) > 0)
-        unidentifiedPartial = true;
-      continue;
-    }
+      (ownMarker && marker === savedMarker) ||
+      (snapshot.comments.length > 0 &&
+        snapshot.comments.every(({ id }) =>
+          recorded
+            ? recorded.comments.some((comment) => comment.id === id)
+            : ownMarker && commentOperation.get(task.id, marker + ':comment:*', id),
+        ));
     const comments =
       recorded?.status === 'published'
         ? recorded.comments
@@ -486,18 +496,6 @@ export function recordedRecheckPublication(store: Store, task: Task) {
               snapshot,
             )
           : undefined;
-    const sameFindings =
-      identified ||
-      (recorded
-        ? snapshot.comments.every(({ id }) =>
-            recorded.comments.some((comment) => comment.id === id),
-          )
-        : ownMarker &&
-          snapshot.comments.every(({ id }) =>
-            commentOperation.get(task.id, marker + ':comment:*', id),
-          ));
-
-    if (!sameFindings) continue;
     const binding = conflictReviewHandle(store, task, {
       reviewId,
       snapshot,
@@ -515,9 +513,15 @@ export function recordedRecheckPublication(store: Store, task: Task) {
       });
     }
   }
-  if (identifiedReviews.size === 1) return matches.get([...identifiedReviews][0]);
-  if (matches.size === 1 && !unidentifiedPartial) return matches.values().next().value;
-  if (matches.size > 1 || unidentifiedPartial) return { ambiguous: true } as const;
+  if (sourceReview) {
+    const confirmed = sameRevision(sourceReview.revision, snapshot.revision)
+      ? matches.get(sourceReview.id)
+      : undefined;
+    return confirmed ? { ...confirmed, review: sourceReview } : ({ ambiguous: true } as const);
+  }
+  if (matches.size === 1) return matches.values().next().value;
+  if (!legacyWait && identifiedReviews.size === 1) return matches.get([...identifiedReviews][0]);
+  if (matches.size > 1) return { ambiguous: true } as const;
 }
 
 // The live PR check has already succeeded. Recover the save that produced the pending head.
@@ -686,7 +690,7 @@ function documentedConflictAttempt(
   );
   const states = store.db
     .prepare(
-      `SELECT id,data FROM events WHERE task_id=? AND id>? AND id<?
+      `SELECT id,at,data FROM events WHERE task_id=? AND id>? AND id<?
     AND type='task.state' AND json_extract(data,'$.generation')>?
     AND json_extract(data,'$.generation')<=?
     AND NOT (json_extract(data,'$.state') IS 'fixing'
@@ -702,7 +706,7 @@ function documentedConflictAttempt(
       stopped.generation,
       conflictTimeoutRetryReason,
     )
-    .map((row) => ({ ...JSON.parse(String(row.data)), id: Number(row.id) }));
+    .map((row) => ({ ...JSON.parse(String(row.data)), id: Number(row.id), at: String(row.at) }));
   const profileChanges = store.db
     .prepare(
       `SELECT e.id,e.at,e.data,old.data AS previous,new.data AS replacement
@@ -773,6 +777,7 @@ function documentedConflictAttempt(
   };
 
   let current = original.current;
+  let restoredBeforeFirstRun: string | undefined;
   let generation = assignment.generation;
   for (let index = 0; index < transitions.length; index++) {
     const paused = transitions[index];
@@ -799,7 +804,9 @@ function documentedConflictAttempt(
         current.generation >= next &&
         (Array.isArray(evidence.carried)
           ? evidence.carried.includes(current.id)
-          : queuedAtProfileChange(current, paused.id, at))
+          : (restoredBeforeFirstRun === current.id &&
+              (!current.startedAt || current.startedAt >= at)) ||
+            queuedAtProfileChange(current, paused.id, at))
       ) {
         // Older profile changes updated the queued fix row in place.
         continuation = latestContinuation(paused.id, end, next, current);
@@ -851,6 +858,12 @@ function documentedConflictAttempt(
         return false;
       const continuation = latestContinuation(paused.id, end, resumed.generation);
       if (!continuation) return false;
+      if (
+        replacement.id === continuation.current.id &&
+        (!replacement.startedAt || replacement.startedAt >= String(resumed.at ?? ''))
+      ) {
+        restoredBeforeFirstRun = replacement.id;
+      }
       current = continuation.current;
     }
   }

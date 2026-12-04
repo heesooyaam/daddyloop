@@ -379,6 +379,8 @@ export class Workspaces {
       const candidates = previous.flatMap(({ pin, path }) =>
         this.conflictArchives(path).map((archive) => ({ pin, path: archive })),
       );
+      const matching = new Map<string, (typeof candidates)[number]>();
+      const checkpoint = task.fixingMergeConflict ? task.conflictCheckpoint : undefined;
       for (const path of new Set(candidates.map((candidate) => candidate.path))) {
         await this.verifyCopy(path, bare, signal);
         const signature = await this.conflictSignature(path, signal);
@@ -389,13 +391,23 @@ export class Workspaces {
           signature,
           signal,
         );
-        archived =
+        const candidate =
           localMerge &&
           candidates.find(
-            (candidate) => candidate.path === path && localMerge.matches(candidate.pin),
+            ({ path: archive, pin }) =>
+              archive === path &&
+              localMerge.matches(pin) &&
+              (!checkpoint || pin.checkpoint === checkpoint),
           );
-        if (archived) break;
+        if (!candidate) continue;
+        matching.set(candidate.pin.checkpoint ?? candidate.pin.revision.head, candidate);
       }
+      if (matching.size === 1) archived = matching.values().next().value;
+      else if (matching.size > 1 || (checkpoint && candidates.length))
+        throw new AppError(
+          'workspace_diverged',
+          'The saved conflict copies do not identify the assigned checkpoint. They were preserved for inspection.',
+        );
     }
     if (!existsSync(target)) {
       const checkpoint = role === 'author' && task.fixingMergeConflict && task.conflictCheckpoint;

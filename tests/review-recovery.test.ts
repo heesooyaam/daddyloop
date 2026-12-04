@@ -555,6 +555,23 @@ it.each([
   'legacy queued partial recheck with unrelated base',
   'legacy queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and edited finding',
+  'legacy checkpoint carried with profile change during author chat after repeated provider read with pause after 503 from checkpoint',
+  'legacy checkpoint carried with profile change during reviewer chat after repeated provider read with pause after 503 from checkpoint',
+  'legacy checkpoint carried with profile change during author chat after repeated provider read with pause before 503 from checkpoint',
+  'legacy checkpoint carried with profile change during reviewer chat after repeated provider read with pause before 503 with generation receipt from checkpoint',
+  'legacy checkpoint carried with profile change during author chat after repeated provider read with pause after 503 without replaces from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint before move from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint after move from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint after creation from checkpoint',
+  'modern queued partial recheck with unrelated base and legacy publication with unique markerless full review',
+  'modern queued partial recheck with unrelated base and legacy publication with unique markerless partial review',
+  'legacy queued partial recheck with unrelated base and legacy publication with wrong handle after CI',
+  'modern queued partial recheck with unrelated base and legacy publication with wrong handle after CI',
+  'modern queued partial recheck with unrelated base and legacy publication with only draft after CI',
+  'modern queued partial recheck with unrelated base and legacy publication with only draft after CI and original summary',
+  'modern queued partial recheck with unrelated base and legacy publication with only draft after CI with stored snapshot',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with restored edition',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with restored edition',
   'legacy checkpoint carried with profile change during author chat after repeated provider read from checkpoint',
   'legacy checkpoint carried with profile change during reviewer chat after repeated provider read from checkpoint',
   'legacy checkpoint carried with profile change during author chat after repeated provider read with generation receipt from checkpoint',
@@ -982,6 +999,8 @@ it.each([
     const missingTimeoutLink = variant.includes('timeout missing link');
     const localMergeChild = variant.includes('local merge and child');
     const interruptedTwice = variant.includes('second transfer');
+    const newerCheckpoint = variant.includes('at newer checkpoint');
+    let finalCheckpoint: string | undefined;
     const secondChild = variant.includes('with second transfer');
     const wrongMergeParent = variant.includes('with wrong parent');
     const profileChange = variant.includes('with profile change');
@@ -1023,8 +1042,15 @@ it.each([
     const editAfterReconcile = legacyReconcile || variant.endsWith('after reconcile');
     const deletedFinding = variant.includes('and deleted finding');
     const oldPublication = variant.includes('legacy publication');
+    const wrongHandleAfterCI = variant.endsWith('wrong handle after CI');
+    const draftOnlyAfterCI = variant.includes('only draft after CI');
+    const hasConfirmedDraftReplacement =
+      variant.endsWith('and original summary') || variant.endsWith('with stored snapshot');
+    const uniqueMarkerless = variant.includes('unique markerless');
+    const fullMarkerless = variant.endsWith('markerless full review');
     const ambiguousIdentity =
-      variant.includes('ambiguous identity') && !variant.endsWith('saved marker');
+      (variant.includes('ambiguous identity') && !variant.endsWith('saved marker')) ||
+      wrongHandleAfterCI;
     const staleDraftDuringCI = variant.endsWith('stale draft during CI');
     const freshTextAfterCI = variant.endsWith('fresh text after CI');
     const staleTextDuringCI = variant.endsWith('stale text during CI') || freshTextAfterCI;
@@ -1044,7 +1070,8 @@ it.each([
       variant.endsWith('with verification') ||
       discardedDraft ||
       staleDraftDuringCI ||
-      staleTextDuringCI;
+      staleTextDuringCI ||
+      (draftOnlyAfterCI && hasConfirmedDraftReplacement);
 
     const anotherFinding = variant.endsWith('with another finding');
     const advanceBeforeRead = variant.endsWith('advancing before final read');
@@ -1054,8 +1081,11 @@ it.each([
 
     const reviewUnavailable = variant.endsWith('unavailable review');
     const pendingDuringAdmission =
-      variant.includes('pending CI during') || staleDraftDuringCI || staleTextDuringCI;
-    const pendingBeforeAdmission = variant.includes('pending CI before');
+      variant.includes('pending CI during') ||
+      staleDraftDuringCI ||
+      staleTextDuringCI ||
+      draftOnlyAfterCI;
+    const pendingBeforeAdmission = variant.includes('pending CI before') || wrongHandleAfterCI;
     const replacedHeadBeforeAdmission = variant.endsWith('with externally moved head');
     const queuedBaseAdvance =
       variant.endsWith('queued partial recheck with advanced base') ||
@@ -1262,6 +1292,15 @@ it.each([
       let originalRepairId: string | undefined;
       if (carriedCheckpoint) {
         originalRepairId = f.store.activeJobs(task.id)[0]?.id;
+        let queuedRepairId = originalRepairId;
+        const pauseWithQueuedFix = async () => {
+          await f.daddy.pause(group.id);
+          await f.daddy.resume(group.id);
+          const [job] = f.store.activeJobs(task.id);
+          expect(job.firstAttemptId).toBe(originalRepairId);
+          queuedRepairId = job.id;
+        };
+        if (variant.includes('pause before 503')) await pauseWithQueuedFix();
         if (repeatedProviderRead) {
           const nativeRead = DemoProvider.prototype.getReview;
           let refused = false;
@@ -1284,18 +1323,19 @@ it.each([
             await runWorkerTurn();
             expect(refused).toBe(true);
             expect(f.store.activeJobs(task.id)).toMatchObject([
-              { id: originalRepairId, status: 'queued' },
+              { id: queuedRepairId, status: 'queued' },
             ]);
             expect(
               f.store
                 .events(task.id)
-                .filter((event) => event.type === 'job.queued' && event.runId === originalRepairId),
+                .filter((event) => event.type === 'job.queued' && event.runId === queuedRepairId),
             ).toHaveLength(2);
             expect(f.agentRuntime.run).not.toHaveBeenCalled();
           } finally {
             read.mockRestore();
           }
         }
+        if (variant.includes('pause after 503')) await pauseWithQueuedFix();
         if (profileChange) {
           const chatRole = variant.includes('reviewer chat') ? 'reviewer' : 'author';
           const chat = variant.includes(' chat');
@@ -1329,7 +1369,7 @@ it.each([
                 .activeJobs(task.id)
                 .find((job) => job.id === replaced!.runId)!;
               f.store.saveJob({ ...continuation, status: 'completed' });
-              expect(f.store.activeJobs(task.id)[0]?.id).toBe(originalRepairId);
+              expect(f.store.activeJobs(task.id)[0]?.id).toBe(queuedRepairId);
             }
             if (!variant.includes('with generation receipt')) {
               const legacy = {
@@ -1636,6 +1676,32 @@ it.each([
               existsSync(join(path, 'later-local-file')),
             );
             expect(archive).toBeTruthy();
+            if (newerCheckpoint) {
+              await git(['merge', '--abort'], input.cwd);
+              writeFileSync(join(input.cwd, 'second-checkpoint'), 'from the newer checkpoint\n');
+              finalCheckpoint = await f.checkouts.commitFix(
+                { ...input.task, fixingMergeConflict: false },
+                'New checkpoint Q',
+              );
+              expect(await git(['rev-parse', finalCheckpoint + '^'], input.cwd)).toBe(
+                savedCheckpoint,
+              );
+              const pinned = current();
+              pinned.conflictCheckpoint = finalCheckpoint;
+              f.store.saveTask(pinned);
+              f.store.event(
+                task.id,
+                'author.conflict_preparing',
+                {
+                  checkpoint: finalCheckpoint,
+                  revision: pinned.revision,
+                  target: reviewTarget(pinned),
+                },
+                input.job.id,
+              );
+              input.task.conflictCheckpoint = finalCheckpoint;
+              await f.checkouts.prepareConflict(input.task);
+            }
             writeFileSync(join(input.cwd, 'feature'), 'Second merge resolution\n');
             if (!secondChild) writeFileSync(join(input.cwd, 'second-local-file'), 'saved again\n');
             await f.checkouts.commitFix(input.task, 'Second local resolution');
@@ -1645,6 +1711,16 @@ it.each([
                 { ...input.task, fixingMergeConflict: false },
                 'Second local edit',
               );
+            }
+            if (newerCheckpoint && !variant.includes('before move')) {
+              const common = await git(['rev-parse', '--git-common-dir'], input.cwd);
+              const archive = input.cwd + '-before-base-' + reviewedBase + '-1';
+              await git(['--git-dir', common, 'worktree', 'move', input.cwd, archive], input.cwd);
+              if (variant.includes('after creation'))
+                await git(
+                  ['--git-dir', common, 'worktree', 'add', '--detach', input.cwd, finalCheckpoint!],
+                  archive,
+                );
             }
             const reopen = new Store(join(f.dir, 'state.sqlite'));
             try {
@@ -1699,6 +1775,12 @@ it.each([
             expect(readFileSync(join(input.cwd, 'checkpoint-change'), 'utf8')).toBe(
               'saved before merging\n',
             );
+          if (finalCheckpoint) {
+            expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(finalCheckpoint);
+            expect(readFileSync(join(input.cwd, 'second-checkpoint'), 'utf8')).toBe(
+              'from the newer checkpoint\n',
+            );
+          }
           const mergeHead = await git(['rev-parse', '--verify', 'MERGE_HEAD'], input.cwd).catch(
             () => undefined,
           );
@@ -1803,7 +1885,8 @@ it.each([
             current().authorWorktree!,
           ),
         ).toBe(
-          (savedCheckpoint ?? originalHead) + (targetClearsConflict ? '' : ' ' + reviewedBase),
+          (finalCheckpoint ?? savedCheckpoint ?? originalHead) +
+            (targetClearsConflict ? '' : ' ' + reviewedBase),
         );
         if (interruptedRecheck)
           expect(
@@ -1834,6 +1917,14 @@ it.each([
             expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
             expect(input.task.revision?.head).toBe(saved);
             expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(saved);
+            if (finalCheckpoint) {
+              expect(readFileSync(join(input.cwd, 'second-checkpoint'), 'utf8')).toBe(
+                'from the newer checkpoint\n',
+              );
+              expect(await git(['show', '-s', '--format=%P', 'HEAD'], input.cwd)).toBe(
+                finalCheckpoint + ' ' + reviewedBase,
+              );
+            }
             expect(readFileSync(join(input.cwd, 'checkpoint-change'), 'utf8')).toBe(
               'saved before merging\n',
             );
@@ -2223,7 +2314,7 @@ it.each([
         return;
       }
       let recheckBase = lastBase;
-      if (advancesAfterRecheck) {
+      if (advancesAfterRecheck || uniqueMarkerless) {
         writeFileSync(join(source, 'feature'), 'target advanced before the reviewer starts\n');
         await command('commit', '-am', 'advance before the reviewer starts');
         recheckBase = await command('rev-parse', 'HEAD');
@@ -2238,7 +2329,7 @@ it.each([
             body: 'Independent check incomplete',
           });
           const finding = await f.engine.broker.call(input.job, 'add_comment', {
-            key: 'criterion',
+            key: fullMarkerless ? 'markerless-full' : 'criterion',
             body: 'New partial finding',
             path: 'feature',
             line: 1,
@@ -2314,6 +2405,19 @@ it.each([
                   body: 'New partial finding published version ' + i,
                 });
             }
+            if (variant.endsWith('with restored edition')) {
+              await f.engine.broker.call(input.job, 'edit_comment', {
+                id: findings[1].id,
+                body: 'Temporary version',
+              });
+              await f.engine.broker.call(input.job, 'edit_comment', {
+                id: findings[1].id,
+                body:
+                  publicationSize === 11
+                    ? 'New partial finding published version 1'
+                    : 'New partial finding 1',
+              });
+            }
           }
           if (anotherFinding)
             await f.engine.broker.call(input.job, 'add_comment', {
@@ -2337,7 +2441,7 @@ it.each([
           }
         }
         return {
-          status: 'incomplete',
+          status: fullMarkerless ? 'completed' : 'incomplete',
           summary: 'Observed the updated finding',
           checkedHead: input.task.revision!.head,
         };
@@ -2450,7 +2554,7 @@ it.each([
                   ?.comments[0].id
               : undefined;
           if (legacyEmptyFeedback) expect(deletedId).toBeTruthy();
-          if (oldPublication && !variant.endsWith('with stored snapshot')) {
+          if (oldPublication && !uniqueMarkerless && !variant.endsWith('with stored snapshot')) {
             expect(reviewId).toBeTruthy();
             f.store.db
               .prepare(
@@ -2461,7 +2565,12 @@ it.each([
           const editDivergedFinding = () => {
             const key = 'demo-review:' + reviewId;
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
-            if (ambiguousIdentity) snapshot.body = 'Externally edited summary';
+            if (
+              ambiguousIdentity ||
+              uniqueMarkerless ||
+              (draftOnlyAfterCI && !variant.endsWith('and original summary'))
+            )
+              snapshot.body = 'Externally edited summary';
             if (deletedFinding || (legacyEmptyFeedback && !freshTextAfterCI))
               snapshot.comments.shift();
             else snapshot.comments[0].body = 'Edited after base divergence';
@@ -2480,8 +2589,19 @@ it.each([
             await engine.reconcile(task.id);
             if (legacyReconcile || legacyEmptyFeedback) {
               const old = reopen.getTask(task.id);
-              if (legacyReconcile || ambiguousIdentity || variant.endsWith('without handle'))
+              if (
+                legacyReconcile ||
+                ambiguousIdentity ||
+                uniqueMarkerless ||
+                variant.endsWith('without handle')
+              ) {
                 delete old.feedbackRecheckReview;
+                reopen.db
+                  .prepare(
+                    "DELETE FROM events WHERE task_id=? AND type='review.recheck_source' AND json_extract(data,'$.generation')=?",
+                  )
+                  .run(task.id, old.generation);
+              }
               if (legacyEmptyFeedback) {
                 old.feedback!.comments = old.feedback!.comments.filter(
                   ({ id }) => id !== deletedId,
@@ -2592,6 +2712,33 @@ it.each([
           if (pendingDuringAdmission || pendingBeforeAdmission) {
             expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
             expect(current().state).toBe('awaiting_review_checks');
+            if (wrongHandleAfterCI || draftOnlyAfterCI) {
+              const db = new Store(join(f.dir, 'state.sqlite'));
+              try {
+                const old = db.getTask(task.id);
+                if (wrongHandleAfterCI) {
+                  const earlier = db.events(task.id).findLast((event) => {
+                    const snapshot = (event.data as { snapshot?: typeof old.feedback }).snapshot;
+                    return (
+                      event.type === 'review.published' &&
+                      snapshot?.revision.base === old.feedback?.revision.base &&
+                      snapshot?.revision.head === old.feedback?.revision.head &&
+                      !!snapshot?.comments.length
+                    );
+                  })!;
+                  expect(earlier).toBeTruthy();
+                  const { reviewId: id, snapshot } = earlier.data as {
+                    reviewId: string;
+                    snapshot: NonNullable<typeof old.feedback>;
+                  };
+                  old.feedback = snapshot;
+                  old.feedbackRecheckReview = { id, revision: snapshot.revision, marker: '' };
+                } else old.feedback!.comments = [staleDraft!];
+                db.saveTask(old);
+              } finally {
+                db.close();
+              }
+            }
             if (staleDraftDuringCI || staleTextDuringCI) {
               const db = new Store(join(f.dir, 'state.sqlite'));
               try {
@@ -2610,7 +2757,11 @@ it.each([
             await f.engine.review(task.id);
             await runWorkerTurn();
           }
-          if (ambiguousIdentity || mismatchedFingerprint) {
+          if (
+            ambiguousIdentity ||
+            mismatchedFingerprint ||
+            (draftOnlyAfterCI && !hasConfirmedDraftReplacement)
+          ) {
             expect(current().state).toBe('needs_input');
             expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
             return;
