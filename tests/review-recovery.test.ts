@@ -558,6 +558,32 @@ it.each([
   'modern queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID',
   'modern queued partial recheck with unrelated base and legacy publication with direct native URL and copied marker',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary confirming earlier ID with another finding',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with another finding',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker with original summary with another finding',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker missing publication and creation',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503 missing retry event',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with original summary with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker missing publication and creation',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503 missing retry event',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker during feedback read 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker after early 503 session pause',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL during feedback read 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL after early 503 session pause',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID during feedback read 503',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID after early 503 session pause',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read task pause after proof',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read profile change after proof',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read session pauses after proof',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint restart before admission',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint restart after admission',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition crossed writes and responses',
+  'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition crossed writes and responses',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition crossed writes and responses',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files before creation ordinary after recheck old active copy collision untracked from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files before creation ordinary after recheck old active copy collision ignored from checkpoint',
   'legacy queued partial recheck with unrelated base and legacy publication with direct marker before early CI repeated poll queued reviewer',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker before early CI repeated poll queued reviewer',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker after early 503',
@@ -1108,10 +1134,13 @@ it.each([
     const ordinaryAfterRecheck = variant.includes('ordinary after recheck');
     const checkpointFiles = variant.includes('checkpoint preserved files');
     const lostPublication = variant.includes('missing publication');
-    const earlyReadRetry = variant.endsWith('after early 503');
+    const earlyReadRetry = variant.includes('after early 503');
+    const retryOnFeedbackRead = variant.endsWith('during feedback read 503');
+    const crossedEditOrder = variant.endsWith('crossed writes and responses');
+    const collision = variant.includes('old active copy collision');
     const admittedRetry = variant.endsWith('after admitted 503');
     const mixedEditOrdering = variant.endsWith('mixed ordering');
-    const wrongHandleAfterRetry = variant.endsWith('wrong handle after 503');
+    const wrongHandleAfterRetry = variant.includes('wrong handle after 503');
     const freshSummary = variant.endsWith('fresh summary and recorded operations');
     const missingEditCompletion = variant.endsWith('missing completion') && overlappingEdition;
     const delayedResponse =
@@ -1879,6 +1908,17 @@ it.each([
                 archive,
               );
               expect(await git(['rev-parse', 'HEAD'], cwd)).toBe(savedCheckpoint);
+              if (collision) {
+                if (variant.includes('collision ignored')) {
+                  const excludes = join(f.dir, 'checkpoint-excludes');
+                  writeFileSync(excludes, 'second-checkpoint\n');
+                  await git(['config', 'core.excludesFile', excludes], cwd);
+                }
+                writeFileSync(join(cwd, 'second-checkpoint'), 'local only copy');
+                expect(await git(['status', '--porcelain'], cwd)).toBe(
+                  variant.includes('collision ignored') ? '' : '?? second-checkpoint',
+                );
+              }
               if (variant.includes('old active copy dirty'))
                 writeFileSync(join(cwd, 'uncommitted-on-P'), 'preserve this edit');
             }
@@ -1986,13 +2026,15 @@ it.each([
           };
         });
         await runWorkerTurn();
-        if (variant.includes('old active copy dirty')) {
+        if (variant.includes('old active copy dirty') || collision) {
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(authorCalls);
           expect(current().state).toBe('needs_input');
           expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('workspace_diverged');
           const cwd = current().authorWorktree!;
           expect(await git(['rev-parse', 'HEAD'], cwd)).toBe(savedCheckpoint);
-          expect(readFileSync(join(cwd, 'uncommitted-on-P'), 'utf8')).toBe('preserve this edit');
+          expect(
+            readFileSync(join(cwd, collision ? 'second-checkpoint' : 'uncommitted-on-P'), 'utf8'),
+          ).toBe(collision ? 'local only copy' : 'preserve this edit');
           expect(
             readFileSync(join(cwd + '-before-conflict-' + finalCheckpoint, 'keep-local'), 'utf8'),
           ).toBe('uncommitted on Q\n');
@@ -2585,10 +2627,28 @@ it.each([
               const entered = new Promise<void>((resolve) => {
                 started = resolve;
               });
+              let releaseResponse!: () => void;
+              let temporaryWritten!: () => void;
+              const response = new Promise<void>((resolve) => {
+                releaseResponse = resolve;
+              });
+              const temporaryApplied = new Promise<void>((resolve) => {
+                temporaryWritten = resolve;
+              });
               const updateNative = DemoProvider.prototype.updateComment;
               const delayed = vi
                 .spyOn(DemoProvider.prototype, 'updateComment')
                 .mockImplementation(async function (this: DemoProvider, ...args) {
+                  if (
+                    crossedEditOrder &&
+                    args[2] === id &&
+                    args[3].startsWith('Intermediate text')
+                  ) {
+                    const written = await updateNative.call(this, ...args);
+                    temporaryWritten();
+                    await response;
+                    return written;
+                  }
                   if (
                     args[2] === id &&
                     args[3].startsWith(delayedResponse ? 'Intermediate text' : finalText)
@@ -2610,12 +2670,19 @@ it.each([
               );
               try {
                 await entered;
-                await f.engine.broker.call(
+                const temporary = f.engine.broker.call(
                   input.job,
                   'edit_comment',
                   { id, body: delayedResponse ? finalText : 'Intermediate text' },
                   'temporary',
                 );
+                if (crossedEditOrder) {
+                  await temporaryApplied;
+                  release();
+                  await final;
+                  releaseResponse();
+                }
+                await temporary;
               } finally {
                 release();
                 await final;
@@ -2782,6 +2849,7 @@ it.each([
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
           if (!targetBranchChanged)
             expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
+          let earlierFindingId: string | undefined;
           const reviewId = current().conflictFeedback?.reviewId ?? current().review?.id;
           const originalPublication = f.store.setting<NonNullable<typeof input.task.feedback>>(
             'demo-review:' + reviewId,
@@ -2875,6 +2943,8 @@ it.each([
                   );
                 })!;
                 expect(earlier).toBeTruthy();
+                earlierFindingId = (earlier.data as { snapshot: NonNullable<typeof old.feedback> })
+                  .snapshot.comments[0].id;
                 const originalMarker = originalPublication!.body.match(
                   /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
                 )?.[1];
@@ -2882,6 +2952,10 @@ it.each([
                 old.feedback!.body = directHandle
                   ? 'Externally edited summary'
                   : originalPublication!.body;
+                if (variant.includes('with copied summary'))
+                  old.feedback!.body = (
+                    earlier.data as { snapshot: NonNullable<typeof old.feedback> }
+                  ).snapshot.body;
                 delete old.feedbackRecheckReview;
                 if (directHandle)
                   old.feedbackRecheckReview = {
@@ -2914,6 +2988,14 @@ it.each([
                     "DELETE FROM events WHERE task_id=? AND type IN ('review.published','review.findings_published') AND json_extract(data,'$.reviewId')=?",
                   )
                   .run(task.id, directUrl ? '10006' : reviewId!);
+              if (variant.endsWith('and creation')) {
+                const deleted = reopen.db
+                  .prepare(
+                    "DELETE FROM operations WHERE task_id=? AND json_extract(result,'$.id')=?",
+                  )
+                  .run(task.id, reviewId!);
+                expect(deleted.changes).toBeGreaterThan(0);
+              }
               if (exactCached) {
                 old.feedback = originalPublication;
                 reopen.db
@@ -2928,7 +3010,10 @@ it.each([
           if (exactFresh) f.store.setSetting('demo-review:' + reviewId, originalPublication);
           if (
             freshSummary ||
-            (exactCached && (pendingDuringAdmission || variant.endsWith('pause before proof')))
+            (exactCached &&
+              (pendingDuringAdmission ||
+                variant.endsWith('pause before proof') ||
+                variant.includes('restart ')))
           )
             f.store.setSetting('demo-review:' + reviewId, {
               ...originalPublication!,
@@ -3000,7 +3085,13 @@ it.each([
               status: 'completed',
               summary: 'No new findings',
               checkedHead: pr.head,
-              ...(verifyLegacyFinding && { verifiedCommentIds: [deletedId!] }),
+              ...(verifyLegacyFinding && {
+                verifiedCommentIds: variant.includes('confirming earlier ID')
+                  ? [earlierFindingId!]
+                  : anotherFinding
+                    ? originalPublication!.comments.map(({ id }) => id)
+                    : [deletedId!],
+              }),
               ...(publicationSize && {
                 verifiedCommentIds: originalPublication!.comments
                   .filter(({ id }) => id !== deletedId)
@@ -3072,7 +3163,7 @@ it.each([
               });
             restoreReviewRead = () => mockedRead.mockRestore();
           }
-          if (earlyReadRetry || admittedRetry) {
+          if (earlyReadRetry || admittedRetry || retryOnFeedbackRead) {
             await f.engine.review(task.id);
             const [job] = f.store.activeJobs(task.id);
             const error = new GitHubRetryError(
@@ -3085,7 +3176,11 @@ it.each([
             if (earlyReadRetry) {
               vi.spyOn(DemoProvider.prototype, 'getPR').mockRejectedValueOnce(error);
             }
+            const failingRead = retryOnFeedbackRead
+              ? vi.spyOn(DemoProvider.prototype, 'getReview').mockRejectedValueOnce(error)
+              : undefined;
             await runWorkerTurn();
+            failingRead?.mockRestore();
             vi.mocked(DemoProvider.prototype.getPR).mockRestore?.();
             expect(f.store.activeJobs(task.id)).toMatchObject([{ id: job.id, status: 'queued' }]);
             const reopened = new Store(join(f.dir, 'state.sqlite'));
@@ -3095,7 +3190,7 @@ it.each([
               reopened.close();
             }
           }
-          if (variant.endsWith('pause before proof')) {
+          if (variant.endsWith('pause before proof') || variant.endsWith('503 session pause')) {
             await f.daddy.pause(group.id);
             await f.daddy.resume(group.id);
           }
@@ -3133,7 +3228,37 @@ it.each([
             read.mockRestore();
             expect(f.store.activeJobs(task.id)).toMatchObject([{ id: job.id, status: 'queued' }]);
             const reopened = new Store(join(f.dir, 'state.sqlite'));
-            reopened.close();
+            try {
+              if (variant.endsWith('missing retry event')) {
+                const removed = reopened.db
+                  .prepare(
+                    "DELETE FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND json_extract(data,'$.error') IS NOT NULL",
+                  )
+                  .run(task.id, job.id);
+                expect(removed.changes).toBe(1);
+              }
+              expect(reopened.activeJobs(task.id)[0]).toMatchObject({
+                id: job.id,
+                status: 'queued',
+              });
+            } finally {
+              reopened.close();
+            }
+          }
+          if (variant.includes('restart ') && exactCached) {
+            await f.engine.review(task.id);
+            const job = f.store.claim((job) => job.taskId === task.id && job.kind === 'review')!;
+            if (variant.endsWith('restart after admission'))
+              await f.engine.refreshFeedbackForReview(job, pr);
+            const reopened = new Store(join(f.dir, 'state.sqlite'));
+            try {
+              const engine = new Engine(reopened, () => new DemoProvider(reopened));
+              engine.recoverInterruptedJobs();
+              expect(reopened.getTask(task.id).state).toBe('needs_input');
+              await engine.review(task.id, true);
+            } finally {
+              reopened.close();
+            }
           }
           await runWorkerTurn();
           if (changeHeadDuringRead || changeTargetDuringRead) {
@@ -3204,6 +3329,22 @@ it.each([
               await f.daddy.pause(group.id);
               await f.daddy.resume(group.id);
             }
+            if (variant.endsWith('session pauses after proof')) {
+              for (let i = 0; i < 2; i++) {
+                await f.daddy.pause(group.id);
+                await f.daddy.resume(group.id);
+              }
+            }
+            if (variant.endsWith('task pause after proof')) {
+              await f.engine.action(task.id, 'pause');
+              await f.engine.action(task.id, 'resume');
+            }
+            if (variant.endsWith('profile change after proof'))
+              await f.engine.setTaskAgent(task.id, 'author', {
+                engine: 'claude',
+                model: 'sonnet',
+                effort: 'high',
+              });
             vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
             update({ checks: 'passing' });
             await f.engine.review(task.id);
@@ -3237,7 +3378,7 @@ it.each([
             return;
           }
           if (checkAccountability) {
-            if (verifyLegacyFinding)
+            if (verifyLegacyFinding && !variant.includes('confirming earlier ID'))
               expect(current().state, current().reason).toBe('awaiting_publication');
             else {
               expect(current().state).toBe('needs_input');
@@ -3274,7 +3415,9 @@ it.each([
                 editedDivergence ||
                   freshTextAfterCI ||
                   (exactCached &&
-                    (pendingDuringAdmission || variant.endsWith('pause before proof')))
+                    (pendingDuringAdmission ||
+                      variant.endsWith('pause before proof') ||
+                      variant.includes('restart ')))
                   ? 'Edited after base divergence'
                   : 'New partial finding',
               );

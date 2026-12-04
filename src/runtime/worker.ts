@@ -819,7 +819,9 @@ export class Worker {
       ];
       if (job.kind === 'review' && task.feedbackRecheck && startingPR) {
         feedbackAdmissionStarted = true;
-        const ready = await this.engine.refreshFeedbackForReview(job, startingPR);
+        const ready = await this.engine.refreshFeedbackForReview(job, startingPR, () => {
+          feedbackAdmissionStarted = false;
+        });
         if (!ready) return;
         task = ready;
         abort.signal.throwIfAborted();
@@ -1003,19 +1005,21 @@ export class Worker {
         }
       }
       job.finishedAt = now();
-      store.saveJob(job);
-      store.event(
-        job.taskId,
-        `job.${job.status}`,
-        {
-          kind: job.kind,
-          error: job.error,
-          ...(job.kind === 'review' && job.status === 'queued' && !feedbackAdmissionStarted
-            ? { beforeFeedbackAdmission: true }
-            : {}),
-        },
-        job.id,
-      );
+      store.transaction(() => {
+        store.saveJob(job);
+        store.event(
+          job.taskId,
+          `job.${job.status}`,
+          {
+            kind: job.kind,
+            error: job.error,
+            ...(job.kind === 'review' && job.status === 'queued' && !feedbackAdmissionStarted
+              ? { beforeFeedbackAdmission: true }
+              : {}),
+          },
+          job.id,
+        );
+      });
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);

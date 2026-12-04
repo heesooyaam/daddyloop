@@ -339,6 +339,22 @@ export class Store {
           job.profile =
             architectProfileFor(task, job.groupId ? this.getGroup(job.groupId) : undefined) ??
             this.setting<AgentProfiles>('agents.defaults')?.daddy;
+        if (
+          job.kind === 'review' &&
+          job.error &&
+          job.startedAt &&
+          !this.db
+            .prepare(
+              "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND at>=? AND json_extract(data,'$.error')=?",
+            )
+            .get(job.taskId, job.id, job.startedAt, job.error)
+        )
+          this.event(
+            job.taskId,
+            'review.retry_without_receipt',
+            { generation: job.generation },
+            job.id,
+          );
         job.status = 'running';
         onClaim?.(job);
         const startedAt = now();

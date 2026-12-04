@@ -469,7 +469,7 @@ export class Workspaces {
               (await run(['status', '--porcelain'], target))
             )
               throw new Error('The saved checkpoint or active copy cannot be used safely.');
-            await run(['checkout', '--detach', checkpoint], target);
+            await run(['checkout', '--no-overwrite-ignore', '--detach', checkpoint], target);
             current = checkpoint;
           }
         } catch {

@@ -2825,7 +2825,7 @@ export class Engine {
     };
   }
 
-  async refreshFeedbackForReview(job: Job, pr: PullRequest) {
+  async refreshFeedbackForReview(job: Job, pr: PullRequest, onReadRetry?: () => void) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
       if (task.generation !== job.generation || !sameOpenTarget(task.pr, pr))
@@ -2835,11 +2835,18 @@ export class Engine {
       const recorded = publication && 'review' in publication ? publication : undefined;
       const review = recorded?.review ?? (publication ? undefined : task.feedbackRecheckReview);
       const provider = this.provider(prRef(task));
-      const snapshot =
-        review?.revision.head === pr.head
-          ? await provider.getReview(prRef(task), review)
-          : undefined;
-      const current = await provider.getPR(prRef(task));
+      let snapshot: ReviewSnapshot | undefined;
+      let current: PullRequest;
+      try {
+        snapshot =
+          review?.revision.head === pr.head
+            ? await provider.getReview(prRef(task), review)
+            : undefined;
+        current = await provider.getPR(prRef(task));
+      } catch (error) {
+        if (error instanceof GitHubRetryError) onReadRetry?.();
+        throw error;
+      }
       if (
         !sameOpenTarget(pr, current) ||
         current.head !== pr.head ||
@@ -4186,17 +4193,19 @@ export class Engine {
           );
           continue;
         }
-        job.status = 'failed';
-        job.error = interruptedByRestart;
-        job.errorCode = 'server_restarted';
-        job.finishedAt = now();
-        this.store.saveJob(job);
-        const task = this.store.getTask(job.taskId);
-        task.resumeState = task.state;
-        task.generation++;
-        this.store.cancelJobs(task.id);
-        this.state(task, 'needs_input', job.error);
-        this.store.event(task.id, 'job.interrupted', {}, job.id);
+        this.store.transaction(() => {
+          job.status = 'failed';
+          job.error = interruptedByRestart;
+          job.errorCode = 'server_restarted';
+          job.finishedAt = now();
+          this.store.saveJob(job);
+          const task = this.store.getTask(job.taskId);
+          task.resumeState = task.state;
+          task.generation++;
+          this.store.cancelJobs(task.id);
+          this.state(task, 'needs_input', job.error);
+          this.store.event(task.id, 'job.interrupted', {}, job.id);
+        });
       }
   }
   async interruptTask(id: string, reason: string, source: string) {
@@ -4437,66 +4446,71 @@ export class Engine {
       existing.groupId && role === 'reviewer' ? `group:${existing.groupId}` : id,
       async () => {
         const task = this.store.getTask(id);
-        if (role === 'reviewer' && task.groupId) {
-          if (
-            this.store
-              .jobs()
-              .some(
-                (job) =>
-                  job.groupId === task.groupId &&
-                  job.role === 'reviewer' &&
-                  ['queued', 'running'].includes(job.status),
-              )
-          )
-            throw new AppError(
-              'reviewer_busy',
-              'Wait for the shared reviewer queue to become idle before changing its model',
-            );
-          const group = this.store.getGroup(task.groupId);
-          if (group.daddy.engine !== profile.engine) {
-            this.store.event(id, 'agent.engine_changed', {
-              previous: group.daddy.engine,
-              current: profile.engine,
-              coordination: group.daddyThreadId,
-              review: group.reviewerThreadId,
-            });
-            group.daddyThreadId = undefined;
-            group.reviewerThreadId = undefined;
-          }
-          group.daddy = profile;
-          group.generation++;
-          this.store.saveGroup(group);
-        } else {
-          if (this.store.busy(id))
-            throw new AppError(
-              'task_busy',
-              'Wait for this task to become idle before changing its model',
-            );
-          if (role === 'author') {
-            this.applyAuthorProfile(task, profile);
-            if (task.workerRequest) task.workerRequest.profile = profile;
-          } else {
-            const agents = this.effectiveAgents(task);
-            if (agents.daddy.engine !== profile.engine) {
+        const previousGeneration = task.generation;
+        return this.store.transaction(() => {
+          if (role === 'reviewer' && task.groupId) {
+            if (
+              this.store
+                .jobs()
+                .some(
+                  (job) =>
+                    job.groupId === task.groupId &&
+                    job.role === 'reviewer' &&
+                    ['queued', 'running'].includes(job.status),
+                )
+            )
+              throw new AppError(
+                'reviewer_busy',
+                'Wait for the shared reviewer queue to become idle before changing its model',
+              );
+            const group = this.store.getGroup(task.groupId);
+            if (group.daddy.engine !== profile.engine) {
               this.store.event(id, 'agent.engine_changed', {
-                previous: agents.daddy.engine,
+                previous: group.daddy.engine,
                 current: profile.engine,
-                thread: task.reviewerThreadId,
+                coordination: group.daddyThreadId,
+                review: group.reviewerThreadId,
               });
-              task.reviewerThreadId = undefined;
+              group.daddyThreadId = undefined;
+              group.reviewerThreadId = undefined;
             }
-            task.agents = { ...agents, daddy: profile };
+            group.daddy = profile;
+            group.generation++;
+            this.store.saveGroup(group);
+          } else {
+            if (this.store.busy(id))
+              throw new AppError(
+                'task_busy',
+                'Wait for this task to become idle before changing its model',
+              );
+            if (role === 'author') {
+              this.applyAuthorProfile(task, profile);
+              if (task.workerRequest) task.workerRequest.profile = profile;
+            } else {
+              const agents = this.effectiveAgents(task);
+              if (agents.daddy.engine !== profile.engine) {
+                this.store.event(id, 'agent.engine_changed', {
+                  previous: agents.daddy.engine,
+                  current: profile.engine,
+                  thread: task.reviewerThreadId,
+                });
+                task.reviewerThreadId = undefined;
+              }
+              task.agents = { ...agents, daddy: profile };
+            }
+            task.contextVersion++;
+            task.generation++;
+            this.store.saveTask(task);
           }
-          task.contextVersion++;
-          task.generation++;
-          this.store.saveTask(task);
-        }
-        this.store.event(id, 'agents.updated', {
-          role,
-          profile,
-          groupId: role === 'reviewer' ? task.groupId : undefined,
+          this.store.event(id, 'agents.updated', {
+            role,
+            generation: task.generation,
+            previousGeneration,
+            profile,
+            groupId: role === 'reviewer' ? task.groupId : undefined,
+          });
+          return this.effectiveAgents(this.store.getTask(id));
         });
-        return this.effectiveAgents(this.store.getTask(id));
       },
     );
   }
