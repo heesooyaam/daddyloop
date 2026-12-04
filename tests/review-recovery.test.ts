@@ -554,6 +554,21 @@ it.each([
   'legacy queued partial recheck with unrelated base',
   'legacy queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and edited finding',
+  'legacy checkpoint carried clearing conflict with checkpoint merge before restart from checkpoint',
+  'legacy checkpoint carried clearing conflict with checkpoint merge without restart from checkpoint',
+  'legacy checkpoint carried clearing conflict after local merge and child from checkpoint',
+  'legacy checkpoint carried clearing conflict without any pins from checkpoint',
+  'legacy checkpoint carried clearing conflict without any pins after local merge and child from checkpoint',
+  'legacy checkpoint carried with session pause after stale failure after timeout from checkpoint',
+  'legacy checkpoint carried with session pause after stale failure after timeout missing link from checkpoint',
+  'legacy queued partial recheck with unrelated base and deleted finding before reconcile',
+  'modern queued partial recheck with unrelated base and deleted finding before reconcile',
+  'legacy queued partial recheck with unrelated base and deleted finding after reconcile',
+  'modern queued partial recheck with unrelated base and deleted finding after reconcile',
+  'modern queued partial recheck with unrelated base and advancing before final read',
+  'modern queued partial recheck with unrelated base and advancing during final read',
+  'modern queued partial recheck with unrelated base and changed head during final read',
+  'modern queued partial recheck with unrelated base and changed target during final read',
   'legacy checkpoint carried with session pause before stale failure after timeout from checkpoint',
   'legacy checkpoint carried with task pause before stale failure after timeout from checkpoint',
   'legacy checkpoint carried with session pause before stale failure after timeout missing link from checkpoint',
@@ -631,6 +646,7 @@ it.each([
   'target moves before the conflict plan starts',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const f = daddyFixture(true);
+  let restoreReviewRead: (() => void) | undefined;
   try {
     const source = join(f.dir, 'source');
     const remotePath = join(f.dir, 'remote.git');
@@ -902,6 +918,9 @@ it.each([
     const carriedCheckpoint = variant.startsWith('legacy checkpoint carried');
     const foreignCheckpoint = variant.includes('with foreign parent');
     const missingBase = variant.includes('with missing base');
+    const withoutPins = variant.includes('without any pins');
+    const checkpointContainsMerge = variant.includes('with checkpoint merge');
+
     const timeoutBeforePause = variant.includes('after timeout');
     const missingTimeoutLink = variant.includes('timeout missing link');
     const localMergeChild = variant.includes('local merge and child');
@@ -910,6 +929,7 @@ it.each([
     const brokenCheckpointHistory =
       variant.includes('with broken history') ||
       missingBase ||
+      withoutPins ||
       missingTaskPause ||
       missingTimeoutLink;
     const legacySameBaseRecheck = variant.includes('old recheck');
@@ -935,7 +955,13 @@ it.each([
     const editedDivergence = variant.includes('and edited finding');
     const legacyReconcile = variant.endsWith('after legacy reconcile');
     const editAfterReconcile = legacyReconcile || variant.endsWith('after reconcile');
-    const checkAccountability = variant.endsWith('available review');
+    const deletedFinding = variant.includes('and deleted finding');
+    const checkAccountability = variant.endsWith('available review') || deletedFinding;
+    const advanceBeforeRead = variant.endsWith('advancing before final read');
+    const advanceDuringRead = variant.endsWith('advancing during final read');
+    const changeHeadDuringRead = variant.endsWith('changed head during final read');
+    const changeTargetDuringRead = variant.endsWith('changed target during final read');
+
     const reviewUnavailable = variant.endsWith('unavailable review');
     const pendingDuringAdmission = variant.includes('pending CI during');
     const pendingBeforeAdmission = variant.includes('pending CI before');
@@ -1022,6 +1048,28 @@ it.each([
       await review('findings for the conflict worker', undefined, true);
       if (fromCheckpoint) {
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          if (checkpointContainsMerge) {
+            // Create a local merge before the service checkpoints the author edits.
+            const tree = await git(['rev-parse', 'HEAD^{tree}'], input.cwd);
+            const commit = (...parents: string[]) =>
+              git(
+                [
+                  '-c',
+                  'user.name=Worker',
+                  '-c',
+                  'user.email=worker@localhost',
+                  'commit-tree',
+                  tree,
+                  ...parents.flatMap((parent) => ['-p', parent]),
+                  '-m',
+                  'Local worker history',
+                ],
+                input.cwd,
+              );
+            const parent = await commit(base);
+            const localMerge = await commit(pr.head, parent);
+            await git(['update-ref', '--no-deref', 'HEAD', localMerge], input.cwd);
+          }
           writeFileSync(join(input.cwd, 'checkpoint-change'), 'saved before merging\n');
           advance();
           return {
@@ -1296,6 +1344,12 @@ it.each([
             f.store.db
               .prepare("DELETE FROM events WHERE task_id=? AND type='conflict.timeout_retry'")
               .run(task.id);
+          else if (withoutPins)
+            f.store.db
+              .prepare(
+                "DELETE FROM events WHERE task_id=? AND type='revision.changed' AND json_extract(data,'$.revision.head')=? AND json_extract(data,'$.revision.base')<>?",
+              )
+              .run(task.id, pr.head, pr.base);
           else if (missingBase)
             f.store.db
               .prepare(
@@ -1339,6 +1393,7 @@ it.each([
           expect(current().conflictCheckpoint).toBe(savedCheckpoint);
         if (
           !sameBasePolicyCase &&
+          !variant.includes('without restart') &&
           savedCheckpoint &&
           !foreignCheckpoint &&
           !brokenCheckpointHistory
@@ -1405,6 +1460,16 @@ it.each([
               'preserve this work\n',
             );
           }
+          if (localMergeChild && !brokenCheckpointHistory) {
+            const archive = input.readPaths?.find((path) =>
+              existsSync(join(path, 'later-local-file')),
+            );
+            expect(archive).toBeTruthy();
+            writeFileSync(
+              join(input.cwd, 'later-local-file'),
+              readFileSync(join(archive!, 'later-local-file')),
+            );
+          }
           if (premergeEdits) {
             const archive = input.readPaths?.find((path) =>
               existsSync(join(path, 'saved-before-merge')),
@@ -1444,6 +1509,13 @@ it.each([
           await git(['show', current().pendingAuthorHead + ':feature'], current().authorWorktree!),
         ).toBe('fixed after independent review');
         expect(f.agentRuntime.run.mock.calls[authorCalls][0].job.role).toBe('author');
+        if (localMergeChild)
+          expect(
+            await git(
+              ['show', current().pendingAuthorHead + ':later-local-file'],
+              current().authorWorktree!,
+            ),
+          ).toBe('local work');
         if (premergeEdits)
           expect(
             await git(
@@ -2001,10 +2073,11 @@ it.each([
           const editDivergedFinding = () => {
             const key = 'demo-review:' + reviewId;
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
-            snapshot.comments[0].body = 'Edited after base divergence';
+            if (deletedFinding) snapshot.comments = [];
+            else snapshot.comments[0].body = 'Edited after base divergence';
             f.store.setSetting(key, snapshot);
           };
-          if (editedDivergence && !editAfterReconcile) editDivergedFinding();
+          if ((editedDivergence || deletedFinding) && !editAfterReconcile) editDivergedFinding();
           const reopen = new Store(join(f.dir, 'state.sqlite'));
           try {
             const engine = new Engine(reopen, () => f.engine.provider(ref));
@@ -2047,7 +2120,58 @@ it.each([
               });
             }
           }
+          if (
+            advanceBeforeRead ||
+            advanceDuringRead ||
+            changeHeadDuringRead ||
+            changeTargetDuringRead
+          ) {
+            const diverged = pr.base;
+            const nextBase = await command(
+              'commit-tree',
+              diverged + '^{tree}',
+              '-p',
+              diverged,
+              '-m',
+              'Advance after reconciliation',
+            );
+            await command('merge-base', '--is-ancestor', diverged, nextBase);
+            let advanced = advanceBeforeRead;
+            if (advanceBeforeRead) update({ base: nextBase, start: nextBase });
+            const read = DemoProvider.prototype.getReview;
+            const mockedRead = vi
+              .spyOn(DemoProvider.prototype, 'getReview')
+              .mockImplementation(async function (this: DemoProvider, ...args) {
+                const snapshot = await read.call(this, ...args);
+                const [, handle] = args;
+                if (!advanced && handle.id === reviewId) {
+                  advanced = true;
+                  if (changeHeadDuringRead) update({ head: nextBase });
+                  else if (changeTargetDuringRead) update({ targetBranch: 'release' });
+                  else update({ base: nextBase, start: nextBase });
+                }
+                // GitHub returns the pinned base from the handle with the native head.
+                if (snapshot.status === 'draft')
+                  return {
+                    ...snapshot,
+                    body: 'Review in progress.\n\n<!-- ' + handle.marker + ' -->',
+                    revision: { ...handle.revision, head: snapshot.revision.head },
+                  };
+                return snapshot;
+              });
+            restoreReviewRead = () => mockedRead.mockRestore();
+          }
           await runWorkerTurn();
+          if (changeHeadDuringRead || changeTargetDuringRead) {
+            expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+            expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
+            return;
+          }
+          if (advanceDuringRead) {
+            expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+            await f.engine.reconcile(task.id);
+            await runWorkerTurn();
+          }
           if (pendingDuringAdmission || pendingBeforeAdmission) {
             expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
             expect(current().state).toBe('awaiting_review_checks');
@@ -2167,6 +2291,7 @@ it.each([
     await review();
     expect(current().state).toBe('awaiting_merge');
   } finally {
+    restoreReviewRead?.();
     await f.close();
   }
 });

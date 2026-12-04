@@ -480,8 +480,7 @@ export function obsoleteConflictPins(store: Store, task: Task) {
       const stopped = legacyPreparationFailure(store, task, Number(row.id), generation - 1);
       if (
         stopped?.head === revision.head &&
-        (stopped.generation === previous.generation ||
-          restoredConflictAttempt(store, task, previous, stopped, Number(row.id)))
+        documentedConflictAttempt(store, task, previous, stopped, Number(row.id))
       )
         firstParent = previous.checkpoint;
     }
@@ -492,16 +491,16 @@ export function obsoleteConflictPins(store: Store, task: Task) {
   return pins;
 }
 
-// Both kinds of pause advance the generation. The session restores the old job
-// lineage, while resuming a task queues a new job after the pinned repair transition.
-function restoredConflictAttempt(
+// Track timeout continuations within a generation and persist the attempt's
+// identity across either form of pause.
+function documentedConflictAttempt(
   store: Store,
   task: Task,
   assignment: { id: number; generation: number },
   stopped: { id: number; generation: number; reason: string },
   nextPin: number,
 ) {
-  if (stopped.generation <= assignment.generation) return false;
+  if (stopped.generation < assignment.generation) return false;
   const failed = store.db
     .prepare(
       `SELECT j.data FROM events e JOIN jobs j
@@ -564,8 +563,11 @@ function restoredConflictAttempt(
     }
     return { first, current };
   };
-  if (!states.length) return false;
-  const original = latestContinuation(assignment.id, states[0].id, assignment.generation);
+  const original = latestContinuation(
+    assignment.id,
+    states[0]?.id ?? stopped.id,
+    assignment.generation,
+  );
   if (!original) return false;
 
   let current = original.current;

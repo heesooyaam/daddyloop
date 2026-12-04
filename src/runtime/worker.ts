@@ -676,7 +676,7 @@ export class Worker {
         ? this.workspaces.dataDir
         : isTicket(task)
           ? await this.workspaces.prepareTicket(task, job.role, abort.signal)
-          : oldConflictPins.length
+          : job.kind === 'fix' && task.ref.provider === 'github'
             ? await this.workspaces.prepare(task, job.role, abort.signal, oldConflictPins)
             : await this.workspaces.prepare(
                 task,

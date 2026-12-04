@@ -178,18 +178,19 @@ export class Workspaces {
     );
   }
 
-  private async conflictSignature(cwd: string, signal?: AbortSignal) {
-    const merging = await git(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], cwd, {}, signal).catch(
-      () => undefined,
-    );
+  private async conflictSignature(cwd: string, signal?: AbortSignal, commit?: string) {
+    const merging = commit
+      ? undefined
+      : await git(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], cwd, {}, signal).catch(
+          () => undefined,
+        );
     signal?.throwIfAborted();
     const [head, ...parents] = (
-      await git(['show', '-s', '--format=%H %P', 'HEAD'], cwd, {}, signal)
+      await git(['show', '-s', '--format=%H %P', commit ?? 'HEAD'], cwd, {}, signal)
     ).split(' ');
     return {
       head,
       merging,
-      parents,
       matches(pin: NonNullable<Task['obsoleteConflict']>) {
         const firstParent = pin.checkpoint ?? pin.revision.head;
         return merging
@@ -199,13 +200,57 @@ export class Workspaces {
     };
   }
 
+  private async ordinaryFixMerge(
+    cwd: string,
+    head: string,
+    pins: NonNullable<Task['obsoleteConflict']>[],
+    signal?: AbortSignal,
+  ) {
+    const signature = await this.conflictSignature(cwd, signal);
+    if (signature.merging) return signature;
+    if (signature.head === head) return;
+
+    // A recorded checkpoint already covers its ancestry. Only check local
+    // merges above the PR head and any checkpoint on that history.
+    const checkpoints = new Set(
+      pins.flatMap((pin) =>
+        pin.revision.head === head && /^[a-f0-9]{40,64}$/.test(pin.checkpoint ?? '')
+          ? [pin.checkpoint!]
+          : [],
+      ),
+    );
+    const boundaries = [head];
+    for (const checkpoint of checkpoints) {
+      try {
+        await git(['merge-base', '--is-ancestor', head, checkpoint], cwd, {}, signal);
+        await git(['merge-base', '--is-ancestor', checkpoint, signature.head], cwd, {}, signal);
+        boundaries.push(checkpoint);
+      } catch {
+        signal?.throwIfAborted();
+      }
+    }
+    const merge = await git(
+      [
+        'rev-list',
+        '--first-parent',
+        '--merges',
+        '--max-count=1',
+        signature.head,
+        '--not',
+        ...boundaries,
+      ],
+      cwd,
+      {},
+      signal,
+    );
+    if (merge) return this.conflictSignature(cwd, signal, merge);
+  }
+
   async prepare(
     task: Task,
     role: Role,
     signal?: AbortSignal,
-    pins: NonNullable<Task['obsoleteConflict']>[] = task.obsoleteConflict
-      ? [task.obsoleteConflict]
-      : [],
+    fixPins?: NonNullable<Task['obsoleteConflict']>[],
   ): Promise<string> {
     if (task.ref.provider === 'arcadia') return this.arc.prepare(task, role, signal);
     const run = (args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) =>
@@ -248,6 +293,12 @@ export class Workspaces {
             `reviewer-${task.revision.head.slice(0, 12)}-${task.revision.start.slice(0, 8)}`,
           );
     if (existsSync(target)) await this.verifyCopy(target, bare, signal);
+    const pins = fixPins ?? (task.obsoleteConflict ? [task.obsoleteConflict] : []);
+    const ordinaryFix =
+      role === 'author' &&
+      !task.fixingMergeConflict &&
+      (fixPins !== undefined || pins.length > 0) &&
+      task.ref.provider === 'github';
     const previous =
       role === 'author'
         ? pins.flatMap((pin) => {
@@ -256,16 +307,18 @@ export class Workspaces {
           })
         : [];
     let archived: (typeof previous)[number] | undefined;
-    if (role === 'author' && pins.length && existsSync(target)) {
-      const signature = await this.conflictSignature(target, signal);
-      if (task.fixingMergeConflict && !task.conflictCheckpoint) {
+    if (role === 'author' && (ordinaryFix || pins.length) && existsSync(target)) {
+      const signature = ordinaryFix
+        ? await this.ordinaryFixMerge(target, task.revision.head, pins, signal)
+        : await this.conflictSignature(target, signal);
+      if (signature && task.fixingMergeConflict && !task.conflictCheckpoint) {
         const currentPin = pins.find(
           (pin) =>
             pin.checkpoint && sameRevision(pin.revision, task.revision) && signature.matches(pin),
         );
         if (currentPin) task.conflictCheckpoint = currentPin.checkpoint;
       }
-      const old = previous.find(({ pin }) => signature.matches(pin));
+      const old = signature && previous.find(({ pin }) => signature.matches(pin));
       if (old) {
         await run(
           [
@@ -283,15 +336,7 @@ export class Workspaces {
           );
         await run(['--git-dir', bare, 'worktree', 'move', target, old.path], root);
         archived = old;
-      } else if (
-        !task.fixingMergeConflict &&
-        (signature.merging ||
-          (signature.head !== task.revision.head &&
-            (await run(
-              ['rev-list', '--merges', '--max-count=1', task.revision.head + '..HEAD'],
-              target,
-            ))))
-      ) {
+      } else if (ordinaryFix && signature) {
         throw new AppError(
           'workspace_diverged',
           'The worker copy contains an unverified merge. Its changes were preserved for inspection.',
@@ -303,10 +348,12 @@ export class Workspaces {
       for (const path of paths) {
         if (!existsSync(path)) continue;
         await this.verifyCopy(path, bare, signal);
-        const signature = await this.conflictSignature(path, signal);
-        archived = previous.find(
-          (candidate) => candidate.path === path && signature.matches(candidate.pin),
-        );
+        const signature = ordinaryFix
+          ? await this.ordinaryFixMerge(path, task.revision.head, pins, signal)
+          : await this.conflictSignature(path, signal);
+        archived =
+          signature &&
+          previous.find((candidate) => candidate.path === path && signature.matches(candidate.pin));
         if (archived) break;
       }
     }

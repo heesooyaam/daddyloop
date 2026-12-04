@@ -2783,11 +2783,25 @@ export class Engine {
       this.recordObsoleteConflict(task, pr);
       this.invalidate(task, pr, false);
       if (snapshot?.status === 'published' && snapshot.revision.head === pr.head)
-        task.feedback = snapshot;
+        this.updateRecheckFeedback(task, snapshot);
       task.feedbackRecheck = revisionOf(pr);
       task.feedbackRecheckReview = review?.revision.head === pr.head ? review : undefined;
       this.state(task, 'queued', reason);
     });
+  }
+
+  private updateRecheckFeedback(task: Task, snapshot: ReviewSnapshot) {
+    const previous = task.feedback;
+    const ids = new Set(snapshot.comments.map(({ id }) => id));
+    task.feedback = {
+      ...snapshot,
+      comments: [
+        ...snapshot.comments,
+        ...(previous?.status === 'published' && sameRevision(previous.revision, snapshot.revision)
+          ? previous.comments.filter(({ id }) => !ids.has(id))
+          : []),
+      ],
+    };
   }
 
   async refreshFeedbackForReview(job: Job, pr: PullRequest) {
@@ -2805,24 +2819,32 @@ export class Engine {
       const current = await provider.getPR(prRef(task));
       if (
         !sameOpenTarget(pr, current) ||
-        !sameRevision(pr, current) ||
-        !sameRevision(task.revision, current) ||
+        current.head !== pr.head ||
+        !sameRevision(task.revision, pr) ||
         this.store.getTask(task.id).generation !== job.generation
       )
         throw new AppError(
           'stale_revision',
           'The PR changed while its published findings were read.',
         );
+      if (!sameRevision(pr, current)) {
+        const advanced =
+          task.ref.provider === 'github' &&
+          current.draft === false &&
+          pr.base !== current.base &&
+          (await provider.targetAdvanced?.(prRef(task), pr.base, current.base)) === true;
+        if (!advanced || this.store.getTask(task.id).generation !== job.generation)
+          throw new AppError(
+            'stale_revision',
+            'The PR changed while its published findings were read.',
+          );
+        await this.changeReviewRevision(task, current);
+        job.status = 'cancelled';
+        job.errorCode = 'review_admission_changed';
+        return;
+      }
       if (snapshot?.status === 'published' && sameRevision(snapshot.revision, review?.revision)) {
-        const previous = task.feedback;
-        const ids = new Set(snapshot.comments.map(({ id }) => id));
-        task.feedback = {
-          ...snapshot,
-          comments: [
-            ...snapshot.comments,
-            ...(previous?.comments.filter(({ id }) => !ids.has(id)) ?? []),
-          ],
-        };
+        this.updateRecheckFeedback(task, snapshot);
         task.feedbackRecheckReview = review;
       }
       if (this.deferReviewForChecks(task, job, current)) return;
