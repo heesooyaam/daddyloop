@@ -270,6 +270,10 @@ it.each([
     `restart with reviewer symlink replaced and core.symlinks=false (${entry})`,
     `restart with reviewer submodule edited and ignore=all (${entry})`,
     `restart with reviewer HEAD moved during status (${entry})`,
+    `restart with reviewer submodule edited and assume-unchanged Cyrillic (${entry})`,
+    `restart with reviewer submodule clean with trailing space (${entry})`,
+    `restart with reviewer submodule missing metadata (${entry})`,
+    `restart with reviewer submodule clean after deinit (${entry})`,
     `restart with reviewer submodule edited and assume-unchanged (${entry})`,
     `restart with reviewer submodule edited and skip-worktree (${entry})`,
   ]),
@@ -339,6 +343,11 @@ it.each([
       if (scenario.includes('fileMode=')) chmodSync(join(source, 'tracked'), 0o755);
       const symlink = scenario.includes('reviewer symlink');
       const submodule = scenario.includes('reviewer submodule');
+      const modulePath = scenario.includes('Cyrillic')
+        ? 'библиотека'
+        : scenario.includes('trailing space')
+          ? 'library '
+          : 'library';
       const headRace = scenario.includes('reviewer HEAD');
       const changesDuringStatus = scenario.includes('moved during status');
       if (symlink) symlinkSync('tracked', join(source, 'alias'));
@@ -350,7 +359,7 @@ it.each([
         await git(['add', '.'], library);
         await commit(library, 'Library revision');
         await git(
-          ['-c', 'protocol.file.allow=always', 'submodule', 'add', library, 'library'],
+          ['-c', 'protocol.file.allow=always', 'submodule', 'add', library, modulePath],
           source,
         );
       }
@@ -498,17 +507,19 @@ it.each([
           await actualGit(['update-ref', '--no-deref', 'HEAD', h3!], path);
         };
         const status = changesDuringStatus
-          ? vi.spyOn(gitDriver, 'git').mockImplementation(async (args, cwd, env, signal) => {
-              if (
-                h3 &&
-                !moved &&
-                cwd === changedCopy &&
-                args.includes('status') &&
-                !env?.GIT_INDEX_FILE
-              )
-                await moveHead(cwd);
-              return actualGit(args, cwd, env, signal);
-            })
+          ? vi
+              .spyOn(gitDriver, 'git')
+              .mockImplementation(async (args, cwd, env, signal, keepRecord) => {
+                if (
+                  h3 &&
+                  !moved &&
+                  cwd === changedCopy &&
+                  args.includes('status') &&
+                  !env?.GIT_INDEX_FILE
+                )
+                  await moveHead(cwd);
+                return actualGit(args, cwd, env, signal, keepRecord);
+              })
           : undefined;
         vi.spyOn(restarted.provider, 'getPR').mockImplementation(async (ref) => {
           const pr = await getPR(ref);
@@ -551,14 +562,17 @@ it.each([
               await git(
                 [
                   'config',
-                  'submodule.library.ignore',
+                  `submodule.${modulePath}.ignore`,
                   scenario.includes('ignore=none') ? 'none' : 'all',
                 ],
                 path,
               );
               const flag = /and (assume-unchanged|skip-worktree)/.exec(scenario)?.[1];
-              if (flag) await git(['update-index', '--' + flag, 'file'], join(path, 'library'));
-              if (!clean) writeFileSync(join(path, 'library', 'file'), 'changed library');
+              if (flag) await git(['update-index', '--' + flag, 'file'], join(path, modulePath));
+              if (scenario.includes('missing metadata')) unlinkSync(join(path, modulePath, '.git'));
+              if (scenario.includes('after deinit'))
+                await git(['submodule', 'deinit', '--', modulePath], path);
+              if (!clean) writeFileSync(join(path, modulePath, 'file'), 'changed library');
             } else if (executeMode) {
               await git(
                 ['config', 'core.fileMode', scenario.endsWith('false') ? 'false' : 'true'],
@@ -582,7 +596,11 @@ it.each([
           status?.mockRestore();
         }
         expect(store.getTask(task.id).state, store.getTask(task.id).reason).toBe(
-          clean ? 'awaiting_publication' : 'needs_input',
+          clean
+            ? scenario.endsWith('(verify-merge)')
+              ? 'complete'
+              : 'awaiting_publication'
+            : 'needs_input',
         );
         if (clean) {
           expect(runtime.run).toHaveBeenCalledOnce();
@@ -599,11 +617,11 @@ it.each([
           expect(readFileSync(join(changedCopy!, 'alias'), 'utf8')).toBe('tracked');
         }
         if (submodule)
-          expect(readFileSync(join(changedCopy!, 'library', 'file'), 'utf8')).toBe(
+          expect(readFileSync(join(changedCopy!, modulePath, 'file'), 'utf8')).toBe(
             'changed library',
           );
         if (submodule && /and (assume-unchanged|skip-worktree)/.test(scenario))
-          expect(await git(['ls-files', '-v', 'file'], join(changedCopy!, 'library'))).toBe(
+          expect(await git(['ls-files', '-v', 'file'], join(changedCopy!, modulePath))).toBe(
             scenario.includes('assume-unchanged') ? 'h file' : 'S file',
           );
         if (tracked)

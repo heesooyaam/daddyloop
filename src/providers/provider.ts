@@ -13,7 +13,7 @@ import {
 export interface ReviewReadOptions {
   publishedEvidence?: boolean;
   publicationConfirmed?: boolean;
-  onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean) => void;
+  onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean | 'same-kind') => void;
   knownCommentIds?: readonly string[];
 }
 
@@ -33,6 +33,7 @@ export interface ReviewProvider {
     ref: PRRef,
     review: ReviewHandle,
     snapshot: ReviewSnapshot,
+    options?: ReviewReadOptions,
   ): Promise<void>;
   createComment(
     ref: PRRef,

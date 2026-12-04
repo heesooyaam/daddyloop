@@ -2336,9 +2336,13 @@ it.each(
 );
 
 it.each(
-  ['first poll', 'after CI wait', 'recorded on same base', 'recorded on older base'].flatMap(
-    (when) => ['web', 'telegram', 'retry'].map((entry) => ({ when, entry })),
-  ),
+  [
+    'first poll',
+    'after CI wait',
+    'recorded on same base',
+    'recorded on older base',
+    'legacy without comparison',
+  ].flatMap((when) => ['web', 'telegram', 'retry'].map((entry) => ({ when, entry }))),
 )('preserves a merged PR with a new finding ($when, $entry)', async ({ when, entry }) => {
   const f = await setup();
   const app = Fastify();
@@ -2371,8 +2375,10 @@ it.each(
     );
     const decided = when.startsWith('recorded');
     const advanced = when === 'recorded on older base';
-    if (decided) {
-      f.store.decision(
+    const legacy = when === 'legacy without comparison';
+    let decisionId: string | undefined;
+    if (decided || legacy) {
+      const decision = f.store.decision(
         { ...before, snapshot: { ...before.snapshot!, comments: [finding] } },
         {
           commentId: finding.id,
@@ -2380,7 +2386,15 @@ it.each(
           reason: 'Verified on the original comparison',
         },
       );
+      decisionId = decision.id;
     }
+    if (legacy)
+      f.store.db
+        .prepare(
+          `UPDATE events SET data=json_remove(data,'$.revision')
+        WHERE task_id=? AND type='decision.recorded' AND json_extract(data,'$.id')=?`,
+        )
+        .run(before.id, decisionId!);
     if (advanced) f.setRemote({ base: 'd'.repeat(40), start: 'd'.repeat(40) });
     await f.poll();
     const waiting = f.store.getTask(before.id);

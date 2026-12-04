@@ -212,7 +212,7 @@ export class ArcadiaProvider implements ReviewProvider {
               owned(note) && !note.is_draft && (marked(note) || recorded.has(`${kind}:${note.id}`)),
           )
           .map((note) => this.map(ref, note, kind)),
-        false,
+        'same-kind',
       );
       return items;
     };

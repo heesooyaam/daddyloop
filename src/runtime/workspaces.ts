@@ -5,6 +5,7 @@ import {
   writeFileSync,
   readFileSync,
   lstatSync,
+  readdirSync,
   mkdtempSync,
   rmSync,
 } from 'node:fs';
@@ -163,22 +164,25 @@ export class Workspaces {
       (await this.changesHiddenByIndex(cwd, head, status, signal))
     )
       return false;
-    const links = await git(
-      ['ls-tree', '-rz', '--format=%(objectmode) %(objectname) %(path)', head],
-      cwd,
-      env,
-      signal,
-      (entry) => entry.startsWith('160000 '),
+    const links = await git(['ls-tree', '-rz', head], cwd, env, signal, (entry) =>
+      entry.startsWith('160000 '),
     );
     for (const entry of links.split('\0')) {
       if (!entry) continue;
-      const separator = entry.indexOf(' ', 7);
-      const target = entry.slice(7, separator);
-      const path = join(cwd, entry.slice(separator + 1));
-      if (!existsSync(join(path, '.git'))) continue;
+      const separator = entry.indexOf('\t');
+      const target = entry.slice('160000 commit '.length, separator);
+      const relativePath = entry.slice(separator + 1);
+      const path = join(cwd, relativePath);
+      const stats = lstatSync(path, { throwIfNoEntry: false });
+      if (!stats) continue;
+      if (!stats.isDirectory() || realpathSync(path) !== resolve(realpathSync(cwd), relativePath))
+        return false;
+      if (!existsSync(join(path, '.git'))) {
+        if (readdirSync(path).length) return false;
+        continue;
+      }
       if (
-        realpathSync(path) !== resolve(realpathSync(cwd), entry.slice(separator + 1)) ||
-        (await git(['rev-parse', '--show-toplevel'], path, env, signal)) !== realpathSync(path) ||
+        (await git(['rev-parse', '--show-prefix'], path, env, signal)) !== '' ||
         !(await this.reviewerTreeMatches(path, target, signal))
       )
         return false;

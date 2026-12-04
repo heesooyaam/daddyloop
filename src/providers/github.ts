@@ -340,24 +340,7 @@ export class GitHubProvider implements ReviewProvider {
     options?: ReviewReadOptions,
   ): Promise<ReviewSnapshot> {
     try {
-      const url = `${path(ref)}/reviews/${review.id}`;
-      const [value, comments] = await Promise.all([
-        this.http.request<GHReview>('GET', url),
-        this.http.pages<GHComment>(url + '/comments').then((items) => {
-          // A confirmed publication keeps its native review ID. Its scoped
-          // comments remain evidence even if the metadata request stalls.
-          if (options?.publicationConfirmed) options.onPublishedFindings?.(items.map(comment));
-          return items;
-        }),
-      ]);
-      if (
-        !options?.publicationConfirmed &&
-        value.state !== 'PENDING' &&
-        value.state !== 'DISMISSED' &&
-        value.commit_id === review.revision.head &&
-        (!review.authorId || String(value.user.id) === review.authorId)
-      )
-        options?.onPublishedFindings?.(comments.map(comment));
+      const [value, comments] = await this.reviewDetails(ref, review, options);
       return {
         status:
           value.state === 'PENDING'
@@ -383,12 +366,42 @@ export class GitHubProvider implements ReviewProvider {
       throw error;
     }
   }
-  async discardSupersededDraft(ref: PRRef, review: ReviewHandle, snapshot: ReviewSnapshot) {
+  private reviewDetails(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
     const url = `${path(ref)}/reviews/${review.id}`;
-    const [value, user, comments] = await Promise.all([
-      this.http.request<GHReview>('GET', url),
+    const metadata = this.http.request<GHReview>('GET', url);
+    const observe = options?.onPublishedFindings;
+    return Promise.all([
+      metadata,
+      this.http.pages<GHComment>(
+        url + '/comments',
+        observe &&
+          (async (items) => {
+            if (!options?.publicationConfirmed) {
+              const value = await metadata;
+              if (
+                String(value.id) !== review.id ||
+                value.state === 'PENDING' ||
+                value.state === 'DISMISSED' ||
+                value.commit_id !== review.revision.head ||
+                (review.authorId && String(value.user.id) !== review.authorId)
+              )
+                return;
+            }
+            observe(items.map(comment));
+          }),
+      ),
+    ]);
+  }
+  async discardSupersededDraft(
+    ref: PRRef,
+    review: ReviewHandle,
+    snapshot: ReviewSnapshot,
+    options?: ReviewReadOptions,
+  ) {
+    const url = `${path(ref)}/reviews/${review.id}`;
+    const [[value, comments], user] = await Promise.all([
+      this.reviewDetails(ref, review, options),
       this.http.request<{ id: number }>('GET', '/user'),
-      this.http.pages<GHComment>(url + '/comments'),
     ]);
     if (
       value.state !== 'PENDING' ||

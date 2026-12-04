@@ -1047,7 +1047,12 @@ export class Engine {
       key,
       { review: handle.id, head: source.revision.head, body },
       async () => {
-        await provider.discardSupersededDraft!(ref, handle, source);
+        await provider.discardSupersededDraft!(
+          ref,
+          handle,
+          source,
+          this.broker.reviewReadOptions(task, handle),
+        );
         return null;
       },
       async () => ({

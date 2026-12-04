@@ -658,7 +658,11 @@ export class Broker {
     return !!handle.marker && !!marker?.startsWith(`<!-- ${handle.marker}:comment:`);
   }
 
-  private reviewReadOptions(task: Task, handle: ReviewHandle, options: ReviewReadOptions = {}) {
+  reviewReadOptions(
+    task: Task,
+    handle: ReviewHandle,
+    options: ReviewReadOptions = {},
+  ): ReviewReadOptions {
     const recorded = this.recordedFindings(task, handle);
     return {
       ...options,
@@ -707,7 +711,7 @@ export class Broker {
     task: Task,
     handle: ReviewHandle,
     snapshot: ReviewSnapshot,
-    matchMarkers = true,
+    matchMarkers: boolean | 'same-kind' = true,
   ) {
     if (
       !sameRevision(snapshot.revision, handle.revision) ||
@@ -733,6 +737,20 @@ export class Broker {
         if (seen.has(id)) duplicates.add(id);
         seen.add(id);
       }
+    const draft =
+      task.review?.id === handle.id &&
+      task.snapshot?.status === 'draft' &&
+      sameRevision(task.snapshot.revision, handle.revision)
+        ? task.snapshot
+        : undefined;
+    const draftKinds = new Map(
+      matchMarkers === 'same-kind'
+        ? draft?.comments.map(
+            (comment) =>
+              [this.draftFindingMarker(handle, comment), comment.id.split(':')[0]] as const,
+          )
+        : [],
+    );
     for (const comment of snapshot.comments) {
       if (
         !matchMarkers ||
@@ -742,7 +760,11 @@ export class Broker {
       )
         continue;
       const marker = this.draftFindingMarker(handle, comment);
-      if (marker && !recorded.publishedMarkers.has(marker))
+      if (
+        marker &&
+        !recorded.publishedMarkers.has(marker) &&
+        (matchMarkers !== 'same-kind' || draftKinds.get(marker) === comment.id.split(':')[0])
+      )
         candidates.set(marker, [...(candidates.get(marker) ?? []), comment.id]);
     }
     const publishedMarkers = [...candidates]
@@ -881,17 +903,17 @@ export class Broker {
       for (const [marker, id] of markers ?? [])
         if (!publishedMarkers.has(marker)) publishedMarkers.set(marker, id);
     }
-    if (task.ref.provider === 'gitlab' && known.size) {
-      // Older runtimes logged the published tool response, but journaled its IDs without markers.
+    if (task.ref.provider === 'gitlab' && handle.marker) {
+      // Old tool receipts can be the only durable record of a publication.
       const legacy = this.store.db
         .prepare(
           `SELECT json_extract(e.data,'$.result') AS snapshot FROM events e
          JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
          WHERE e.task_id=? AND e.type='tool.completed'
-         AND json_extract(j.data,'$.kind')='review'
+         AND json_extract(j.data,'$.kind') IN ('review','chat')
          AND json_extract(j.data,'$.role')='reviewer'
          AND json_extract(e.data,'$.tool')='read_review'
-         AND json_extract(e.data,'$.result.status')='published'
+         AND json_extract(e.data,'$.result.status') IN ('published','partial')
          AND json_extract(e.data,'$.result.revision.head')=?`,
         )
         .all(task.id, handle.revision.head);
@@ -900,13 +922,43 @@ export class Broker {
       for (const row of legacy) {
         const snapshot = JSON.parse(String(row.snapshot)) as ReviewSnapshot;
         if (!sameRevision(snapshot.revision, handle.revision) || snapshot.url !== ref.url) continue;
-        for (const comment of snapshot.comments ?? []) {
+        const partial = snapshot.status === 'partial';
+        const published = new Set(snapshot.publishedCommentIds);
+        const drafts = new Set<string>();
+        const notes = snapshot.comments ?? [];
+        // Check the summary or the row marker to bind the tool result to the native review.
+        const markedSummary = snapshot.body?.includes(tag(handle.marker));
+        for (const comment of notes) {
           const marker = this.draftFindingMarker(handle, comment);
-          if (!marker || !known.has(comment.id) || comment.url !== `${ref.url}#note_${comment.id}`)
+          if (!marker && !markedSummary) continue;
+          if (partial && comment.url === ref.url) {
+            if (marker) drafts.add(JSON.stringify([marker, comment.id]));
             continue;
+          }
+          if (
+            comment.url !== `${ref.url}#note_${comment.id}` ||
+            (partial && !published.has(comment.id))
+          )
+            continue;
+          known.add(comment.id);
+          if (!marker) continue;
           const ids = candidates.get(marker) ?? new Set<string>();
           ids.add(comment.id);
           candidates.set(marker, ids);
+        }
+        // An older writer could attach a published number to the colliding draft's marker.
+        for (const [marker, id] of publishedMarkers) {
+          if (
+            drafts.has(JSON.stringify([marker, id])) &&
+            notes.some(
+              (note) =>
+                note.id === id &&
+                note.url === `${ref.url}#note_${id}` &&
+                published.has(id) &&
+                this.draftFindingMarker(handle, note) !== marker,
+            )
+          )
+            publishedMarkers.delete(marker);
         }
       }
       for (const [marker, ids] of candidates)
@@ -1058,14 +1110,12 @@ export class Broker {
       const key = this.draftFindingMarker(handle, draft);
       const publishedId =
         ref.provider !== 'github' && key ? recorded.publishedMarkers.get(key) : undefined;
-      const candidates = native.comments.filter(
-        (note) =>
-          (ref.provider !== 'gitlab' && note.id === draft.id) ||
-          publishedId === note.id ||
-          (ref.provider !== 'github' &&
-            key !== undefined &&
-            this.draftFindingMarker(handle, note) === key),
-      );
+      const exact = publishedId ?? (ref.provider !== 'gitlab' ? draft.id : undefined);
+      const exactMatches = native.comments.filter((note) => note.id === exact);
+      const candidates =
+        publishedId || exactMatches.length || ref.provider === 'github' || !key
+          ? exactMatches
+          : native.comments.filter((note) => this.draftFindingMarker(handle, note) === key);
       if (candidates.length !== 1 || matched.has(candidates[0].id)) hold();
       matched.add(candidates[0].id);
     }
