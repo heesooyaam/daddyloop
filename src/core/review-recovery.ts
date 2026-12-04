@@ -172,8 +172,10 @@ function legacyConflictFeedback(
   let pendingPin: { revision: ReviewFixAttempt['before']; generation: number } | undefined;
   let conflict = false;
   let needsCheckpoint = false;
-  let queuedRun: unknown;
+  const queuedFixes = new Set<string>();
+  let ordinaryRun: string | undefined;
   let admitted = false;
+  let pausedGeneration: number | undefined;
   const fingerprint = feedbackFingerprint(snapshot);
   for (const event of history) {
     const data = JSON.parse(String(event.data));
@@ -181,7 +183,8 @@ function legacyConflictFeedback(
       case 'revision.changed':
         if (pendingPin || data.revision?.head !== snapshot.revision.head) return;
         pendingPin = data;
-        queuedRun = undefined;
+        queuedFixes.clear();
+        ordinaryRun = undefined;
         break;
       case 'task.state':
         if (data.head && data.head !== snapshot.revision.head) return;
@@ -206,22 +209,41 @@ function legacyConflictFeedback(
             return;
         } else if (pendingPin || (data.state !== 'paused' && data.state !== 'needs_input')) return;
         state = data.state;
+        pausedGeneration = state === 'paused' ? data.generation : undefined;
         break;
-      case 'job.queued':
-        if (state !== 'fixing' || pendingPin || data.role !== 'author' || data.kind !== 'fix')
-          return;
-        queuedRun = event.run_id;
-        if (!conflict) admitted = false;
+      case 'job.queued': {
+        if (data.role !== 'author' || data.kind !== 'fix') break;
+        if (pendingPin || typeof event.run_id !== 'string') return;
+        if (state === 'paused') {
+          // Session resume queues a replacement before it journals the restored task state.
+          const restored = store.db
+            .prepare(
+              `SELECT json_extract(data,'$.firstAttemptId') AS firstAttemptId
+               FROM jobs WHERE task_id=? AND id=? AND json_extract(data,'$.generation')=?`,
+            )
+            .get(taskId, event.run_id, pausedGeneration ?? null);
+          if (
+            typeof restored?.firstAttemptId !== 'string' ||
+            !queuedFixes.has(restored.firstAttemptId)
+          )
+            return;
+        } else if (state !== 'fixing') return;
+        queuedFixes.add(event.run_id);
+        if (!conflict) {
+          ordinaryRun = event.run_id;
+          admitted = false;
+        }
         break;
+      }
       case 'author.feedback_snapshot':
-        if (!conflict && event.run_id === queuedRun)
+        if (!conflict && event.run_id === ordinaryRun)
           admitted =
             data.status === 'published' &&
             sameRevision(data.revision, snapshot.revision) &&
             feedbackFingerprint(data) === fingerprint;
         break;
       case 'author.conflict_checkpoint':
-        if (conflict && queuedRun && data.head && sameRevision(data.revision, pinned))
+        if (conflict && queuedFixes.size && data.head && sameRevision(data.revision, pinned))
           needsCheckpoint = false;
         break;
     }
@@ -231,7 +253,7 @@ function legacyConflictFeedback(
     conflict &&
     !needsCheckpoint &&
     !pendingPin &&
-    queuedRun === runId &&
+    queuedFixes.has(runId) &&
     sameRevision(pinned, revision)
   )
     return snapshot;

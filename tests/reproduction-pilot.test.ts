@@ -34,7 +34,15 @@ function queueVersions(directory: string) {
         'commit.gpgSign=false',
         ...args,
       ],
-      { encoding: 'utf8', input },
+      {
+        encoding: 'utf8',
+        input,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z',
+          GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
+        },
+      },
     ).trim();
   const good = readFileSync(resolve('src/core/store.ts'), 'utf8');
   // Seed a source regression that forgets queued retry positions when SQLite is reopened.
@@ -110,27 +118,31 @@ function queueVersions(directory: string) {
 }
 
 it.each([
-  { pilot: false, repair: undefined, alreadyPassing: false },
-  { pilot: true, repair: 'merge', alreadyPassing: false },
-  { pilot: true, repair: 'ci', alreadyPassing: false },
-  { pilot: true, repair: 'ci-unchanged', alreadyPassing: false },
-  { pilot: true, repair: 'ci-after-push', alreadyPassing: false },
-  { pilot: true, repair: 'merge-after-push', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-ci', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-ci-after-push', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-merge-after-push', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-direct-merge', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-standalone-merge', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-reprepared-merge', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-checkpoint-merge', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-partial-merge', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-partial-count-only', alreadyPassing: false },
-  { pilot: true, repair: 'legacy-partial-mismatch', alreadyPassing: false },
-  { pilot: true, repair: 'external', alreadyPassing: false },
-  { pilot: true, repair: undefined, alreadyPassing: true },
+  { pilot: false, repair: undefined, pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'merge', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'ci', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'ci-unchanged', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'ci-after-push', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'merge-after-push', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-ci', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-ci-after-push', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-merge-after-push', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-direct-merge', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-standalone-merge', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-reprepared-merge', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-checkpoint-merge', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-merge', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-count-only', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-mismatch', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'external', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: undefined, pause: 'task', alreadyPassing: true },
+  { pilot: true, repair: 'legacy-direct-merge', pause: 'session', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-direct-merge', pause: 'task-with-chat', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-merge', pause: 'session', alreadyPassing: false },
+  { pilot: true, repair: 'legacy-partial-merge', pause: 'task-with-chat', alreadyPassing: false },
 ] as const)(
-  'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, alreadyPassing=$alreadyPassing',
-  async ({ pilot, repair, alreadyPassing }) => {
+  'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
+  async ({ pilot, repair, pause, alreadyPassing }) => {
     const f = daddyFixture(true);
     let reopened: Store | undefined;
     let restarted: Worker | undefined;
@@ -264,6 +276,25 @@ it.each([
         status: partial ? 'incomplete' : 'completed',
       });
       f.store.saveJob({ ...review, status: 'completed' });
+      const pilotPrompt = instructions('en')
+        .split('\n')
+        .find((line) => line.startsWith('> For a selected published behavioral finding'))!
+        .slice(2);
+      const preset = new InstructionPresets(f.store).save({
+        name: 'Published finding reproduction pilot',
+        instructions: { daddy: {}, worker: { prompt: pilotPrompt } },
+      });
+      const selection = `Finding selected for the before/after comparison: ${selected.id}`;
+      const applyPilot = () =>
+        f.daddy.settings(group.id, {
+          instructions: {
+            daddy: { prompt: reviewerPrompt },
+            worker: { prompt: workerPrompt + '\n' + selection },
+            presets: [{ preset, enabled: true, omit: [] }],
+          },
+        });
+      // Session resume preserves the instructions on the original queue entry.
+      if (pause === 'session') await applyPilot();
       if (directMerge) {
         await f.daddy.settings(group.id, { autoMerge: true });
         if (standaloneMerge) {
@@ -291,26 +322,33 @@ it.each([
       await f.worker.tick();
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
 
-      await f.engine.action(task.id, 'pause');
-      const pilotPrompt = instructions('en')
-        .split('\n')
-        .find((line) => line.startsWith('> For a selected published behavioral finding'))!
-        .slice(2);
-      const preset = new InstructionPresets(f.store).save({
-        name: 'Published finding reproduction pilot',
-        instructions: { daddy: {}, worker: { prompt: pilotPrompt } },
-      });
-      const selection = `Finding selected for the before/after comparison: ${selected.id}`;
-      if (pilot)
-        await f.daddy.settings(group.id, {
-          instructions: {
-            daddy: { prompt: reviewerPrompt },
-            worker: { prompt: workerPrompt + '\n' + selection },
-            presets: [{ preset, enabled: true, omit: [] }],
-          },
-        });
-      await f.engine.action(task.id, 'resume');
-      expect(f.store.activeJobs(task.id)[0]?.id).not.toBe(firstFix.id);
+      if (pause === 'session') {
+        await f.daddy.pause(group.id);
+        await f.daddy.resume(group.id);
+      } else {
+        const chat = pause === 'task-with-chat' ? 'Unrelated queued message' : undefined;
+        if (chat) await f.engine.chat(task.id, 'author', chat);
+        await f.engine.action(task.id, 'pause');
+        if (chat)
+          expect(f.store.jobs(task.id)).toContainEqual(
+            expect.objectContaining({ kind: 'chat', input: chat, status: 'cancelled' }),
+          );
+        if (pilot) await applyPilot();
+        await f.engine.action(task.id, 'resume');
+      }
+      const resumed = f.store.activeJobs(task.id)[0]!;
+      expect(resumed.id).not.toBe(firstFix.id);
+      if (pause === 'session') {
+        expect(resumed.firstAttemptId).toBe(firstFix.id);
+        const events = f.store.events(task.id);
+        const queued = events.find(
+          (event) => event.type === 'job.queued' && event.runId === resumed.id,
+        )!;
+        const restored = events.find(
+          (event) => event.type === 'task.state' && event.id > queued.id,
+        );
+        expect(restored?.data).toMatchObject({ state: 'fixing', generation: resumed.generation });
+      }
       f.store.saveTask({ ...f.store.getTask(task.id), dependsOn: [] });
 
       const evidence = new Map<string, string>();
@@ -411,6 +449,7 @@ it.each([
           .filter((event) => event.type === 'author.fixes_saved');
         expect(saved).toHaveLength(directMerge || checkpointed ? 1 : 2);
         const lastSave = saved.at(-1)!;
+        if (pause !== 'task') expect(lastSave.runId).toBe(resumed.id);
         if (directMerge || checkpointed) expect(lastSave.data).toMatchObject({ conflict: true });
         expect(lastSave.data).not.toHaveProperty('reviewId');
         if (pushed) {
