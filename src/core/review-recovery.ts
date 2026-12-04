@@ -416,6 +416,12 @@ function confirmedPartialComments(
     if (exact) return exact;
     // A native edit can leave the published edition available only in the journal.
     const editionsById = new Map(candidates.map((versions) => [versions[0].id, versions]));
+    const historical = snapshot.comments.map((comment) => {
+      const known = editionsById.get(comment.id);
+      return known?.length === 1 ? known[0] : comment;
+    });
+    const combined = supplement(historical);
+    if (combined) return combined;
     for (const [index, comment] of snapshot.comments.entries()) {
       if (budget <= 0) break;
       for (const version of editionsById.get(comment.id) ?? []) {
@@ -544,7 +550,18 @@ export async function recordedRecheckPublication(
     AND coalesce(json_extract(data,'$.snapshot.revision.head'),json_extract(data,'$.revision.head'))=?
     ORDER BY id DESC`,
     )
-    .all(task.id, revision.id, snapshot.revision.head);
+    .all(task.id, revision.id, snapshot.revision.head)
+    .filter(
+      (event) =>
+        !historyMoved(
+          store,
+          task.id,
+          Number(event.id),
+          Number.MAX_SAFE_INTEGER,
+          snapshot.revision.head,
+          target,
+        ),
+    );
   const reviewOperation = store.db.prepare(
     `SELECT id FROM operations WHERE task_id=? AND status='done' AND json_extract(result,'$.id')=?
     AND json_extract(result,'$.revision.head')=? AND json_extract(result,'$.marker')=id`,
@@ -681,21 +698,24 @@ export async function recordedRecheckPublication(
   const markerMatches = new Set<string>();
   const sends = store.db
     .prepare(
-      `SELECT publish.id,publish.request,creation.result,min(event.id) AS firstEvent
-      FROM operations publish LEFT JOIN operations creation
-        ON creation.task_id=publish.task_id AND publish.id=creation.id || ':publish'
-        AND creation.status='done'
-      LEFT JOIN events event ON event.task_id=publish.task_id
-        AND json_extract(event.data,'$.operationId')=publish.id
-        AND event.type IN ('operation.started','operation.completed','operation.recovered')
-      WHERE publish.task_id=? AND publish.id GLOB ? AND publish.status='done'
-      GROUP BY publish.id HAVING firstEvent IS NULL OR firstEvent<?`,
+      `WITH evidence AS (
+        SELECT id,request,NULL AS eventId FROM operations
+        WHERE task_id=$task AND id GLOB $pattern AND status='done'
+        UNION ALL
+        SELECT json_extract(data,'$.operationId'),NULL,id FROM events
+        WHERE task_id=$task AND json_extract(data,'$.operationId') GLOB $pattern
+        AND type IN ('operation.started','operation.completed','operation.recovered')
+      )
+      SELECT evidence.id,max(evidence.request) AS request,creation.result,min(eventId) AS firstEvent
+      FROM evidence LEFT JOIN operations creation ON creation.task_id=$task
+        AND evidence.id=creation.id || ':publish' AND creation.status='done'
+      GROUP BY evidence.id HAVING firstEvent IS NULL OR firstEvent<$cutoff`,
     )
-    .all(task.id, 'daddyloop:' + task.id + ':*:publish', revision.id);
+    .all({ task: task.id, pattern: 'daddyloop:' + task.id + ':*:publish', cutoff: revision.id });
   const knownPublicationIds = new Set(
     publications.map((event) => JSON.parse(String(event.data)).reviewId),
   );
-  const recoveredPublications = new Map<string, ReviewHandle>();
+  const recoveredPublications = new Map<string, { review: ReviewHandle; cutoff: number }>();
   let unresolvedSend = false;
   for (const send of sends) {
     const marker = String(send.id).slice(0, -':publish'.length);
@@ -736,10 +756,11 @@ export async function recordedRecheckPublication(
     if (
       handle.marker !== marker ||
       !sameRevision(handle.revision, snapshot.revision) ||
-      send.request !==
-        createHash('sha256')
-          .update(JSON.stringify({ review: handle.id }))
-          .digest('hex')
+      (send.request !== null &&
+        send.request !==
+          createHash('sha256')
+            .update(JSON.stringify({ review: handle.id }))
+            .digest('hex'))
     )
       continue;
     if (!knownPublicationIds.has(handle.id)) {
@@ -747,7 +768,10 @@ export async function recordedRecheckPublication(
         unresolvedSend = true;
         continue;
       }
-      recoveredPublications.set(handle.id, handle);
+      recoveredPublications.set(handle.id, {
+        review: handle,
+        cutoff: Number(send.firstEvent ?? revision.id),
+      });
       publications.push({
         id: revision.id,
         type: 'review.findings_published',
@@ -761,19 +785,14 @@ export async function recordedRecheckPublication(
   const removedDraftIds = new Set<string>();
   const unresolvedOwners = new Set<string>();
   const commentOwners = new Map<string, Set<string>>();
+  const originalHandle =
+    !legacyWait &&
+    !priorReviewer &&
+    !proved &&
+    sameRevision(task.feedbackRecheckReview?.revision, snapshot.revision)
+      ? task.feedbackRecheckReview?.id
+      : undefined;
   for (const publication of publications) {
-    const publicationId = Number(publication.id);
-    if (
-      historyMoved(
-        store,
-        task.id,
-        publicationId,
-        Number.MAX_SAFE_INTEGER,
-        snapshot.revision.head,
-        target,
-      )
-    )
-      break;
     const evidence = JSON.parse(String(publication.data));
     const reviewId: unknown = evidence.reviewId;
     if (typeof reviewId !== 'string' || matches.has(reviewId)) continue;
@@ -781,8 +800,10 @@ export async function recordedRecheckPublication(
     const recorded = evidence.snapshot as ReviewSnapshot | undefined;
     if (!sameRevision(recorded?.revision ?? evidence.revision, snapshot.revision)) continue;
     const recovered = recoveredPublications.get(reviewId);
+    const publicationId = recovered?.cutoff ?? Number(publication.id);
     const marker =
-      recovered?.marker ?? reviewOperation.get(task.id, reviewId, snapshot.revision.head)?.id;
+      recovered?.review.marker ??
+      reviewOperation.get(task.id, reviewId, snapshot.revision.head)?.id;
     const ownMarker = typeof marker === 'string' && marker.startsWith('daddyloop:' + task.id + ':');
     const fingerprint =
       ownMarker && publication.type === 'review.findings_published'
@@ -814,11 +835,7 @@ export async function recordedRecheckPublication(
               )
               .get(task.id, marker + ':comment:*');
             const maximum = Number(recordedIds?.total ?? 0) + candidate.comments.length;
-            for (
-              let count = candidate.comments.length;
-              count <= Math.min(maximum, candidate.comments.length + 16);
-              count++
-            ) {
+            for (let count = candidate.comments.length; count <= maximum; count++) {
               const comments = confirmedPartialComments(
                 store,
                 task.id,
@@ -835,7 +852,7 @@ export async function recordedRecheckPublication(
     let comments =
       recorded?.status === 'published' ? recorded.comments : recoverComments?.(snapshot);
     const binding = recovered
-      ? { review: recovered }
+      ? { review: recovered.review }
       : conflictReviewHandle(store, task, {
           reviewId,
           snapshot,
@@ -845,16 +862,27 @@ export async function recordedRecheckPublication(
       if (ownMarker) {
         for (const removed of store.db
           .prepare(
-            `SELECT o.result,o.request FROM operations o JOIN events e ON e.task_id=o.task_id
+            `SELECT o.result,o.request,e.id AS eventId FROM operations o LEFT JOIN events e ON e.task_id=o.task_id
           AND json_extract(e.data,'$.operationId')=o.id
-          WHERE o.task_id=? AND o.id GLOB ? AND o.status='done' AND e.id<?
-          AND e.type IN ('operation.started','operation.completed','operation.recovered')`,
+          AND e.type IN ('operation.started','operation.completed','operation.recovered')
+          WHERE o.task_id=? AND o.id GLOB ? AND o.status='done' AND (e.id<? OR e.id IS NULL)`,
           )
           .all(task.id, marker + ':*:remove_comment:*', publicationId)) {
           const id =
             (JSON.parse(String(removed.result)) as { id?: string } | null)?.id ??
             legacyRemovalIds(store, task.id).get(String(removed.request));
-          if (id && !comments?.some((comment) => comment.id === id)) removedDraftIds.add(id);
+          if (
+            id &&
+            (removed.eventId !== null ||
+              (recorded?.status === 'published' &&
+                store
+                  .decisions(task.id)
+                  .some(
+                    (decision) => decision.commentId === id && decision.outcome === 'withdrawn',
+                  ))) &&
+            !comments?.some((comment) => comment.id === id)
+          )
+            removedDraftIds.add(id);
         }
       }
 
@@ -862,14 +890,25 @@ export async function recordedRecheckPublication(
         recoverComments &&
         (!comments || recovered) &&
         (!sourceReview || sourceReview.id === reviewId) &&
-        (!savedReviewId || savedReviewId === reviewId)
+        (!(savedReviewId ?? originalHandle) || (savedReviewId ?? originalHandle) === reviewId)
       ) {
         const native = await readReview(binding.review);
         if (
           native.status === 'published' &&
           sameRevision(native.revision, binding.review.revision)
         ) {
-          comments ??= recoverComments(native);
+          const visible = new Set(native.comments.map(({ id }) => id));
+          comments ??=
+            recoverComments(native) ??
+            recoverComments({
+              ...native,
+              comments: [
+                ...native.comments,
+                ...snapshot.comments.filter(
+                  ({ id }) => !visible.has(id) && !removedDraftIds.has(id),
+                ),
+              ],
+            });
           if (
             !comments &&
             snapshot.comments.some(
@@ -877,7 +916,8 @@ export async function recordedRecheckPublication(
                 !removedDraftIds.has(id) &&
                 (native.comments.some((comment) => comment.id === id) ||
                   recovered ||
-                  (ownMarker && commentWritten.get(task.id, marker + ':comment:*', id))),
+                  (ownMarker && commentWritten.get(task.id, marker + ':comment:*', id)) ||
+                  !recorded),
             )
           )
             unresolvedOwners.add(reviewId);
@@ -1044,7 +1084,8 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
       continue;
     }
     if (data.generation === generation) {
-      if (data.state !== 'needs_input') interruptedWhileWaiting = false;
+      if (data.state !== 'needs_input' || data.previousState !== undefined)
+        interruptedWhileWaiting = false;
       continue;
     }
     const next = transitions[index + 1];

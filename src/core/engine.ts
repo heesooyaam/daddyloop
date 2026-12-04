@@ -3943,6 +3943,14 @@ export class Engine {
           throw new AppError('cannot_resume', 'This task is not paused or waiting for input');
         if (this.store.busy(id))
           throw new AppError('task_busy', 'Wait for the active session to finish');
+        if (
+          task.state === 'needs_input' &&
+          task.inputRequest &&
+          task.reviewAfterChecks &&
+          task.feedbackRecheck &&
+          !reason?.trim()
+        )
+          return task;
         if (task.draftStart && !task.review) {
           this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
           return task;
@@ -4247,6 +4255,20 @@ export class Engine {
           job.finishedAt = now();
           this.store.saveJob(job);
           const task = this.store.getTask(job.taskId);
+          if (
+            job.kind === 'chat' &&
+            task.state === 'needs_input' &&
+            task.inputRequest &&
+            task.inputRequest.runId !== job.id
+          ) {
+            task.generation++;
+            task.inputRequest.generation = task.generation;
+            this.store.cancelJobs(task.id);
+            this.store.saveTask(task);
+            this.store.event(task.id, 'job.interrupted', {}, job.id);
+            return;
+          }
+
           task.resumeState =
             job.kind === 'chat' &&
             task.state === 'needs_input' &&
