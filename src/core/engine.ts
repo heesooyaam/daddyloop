@@ -351,6 +351,7 @@ export class Engine {
       )
         return this.store.getTask(task.id);
       let pr = observed;
+      if (this.conflictingObservedMerge(task, pr)) return task;
       await this.retireIncludedFix(task, pr);
       if (pr.state === 'merged' && (retry || heldMerge || pendingVerification))
         return this.queueMergeVerification(
@@ -514,14 +515,13 @@ export class Engine {
         await this.changeReviewRevision(task, pr, retry ? clarification : undefined);
         return task;
       }
-      const carryPublished =
-        changed &&
-        retry &&
-        task.review &&
-        this.broker.hasReviewObservation(task, task.review) &&
-        task.snapshot?.status === 'published' &&
-        (await this.publicationRevisionApplies(task, task.review.revision, pr));
-      if (changed && !carryPublished) this.invalidate(task, pr);
+      if (changed) {
+        if (await this.movePublishedReview(task, pr)) {
+          if (task.review) return task;
+          pr = task.pr!;
+          entryGeneration = task.generation;
+        } else this.invalidate(task, pr);
+      }
       if (retry && task.review) {
         const handle = task.review;
         const tracked = this.broker.hasReviewObservation(task, handle);
@@ -543,9 +543,7 @@ export class Engine {
           if (snapshot.status === 'published') {
             task.feedback = snapshot;
             if (tracked) {
-              this.store.setSetting('review.archive:' + task.id + ':' + handle.id, snapshot);
-              this.rememberPublishedSource(task, handle);
-              task.sourcePublishedFeedback = snapshot;
+              this.archivePublishedReview(task, handle, snapshot);
             }
           }
           if (snapshot.status === 'published' || snapshot.status === 'missing') {
@@ -2422,40 +2420,63 @@ export class Engine {
       nextOffset?: number | null;
     };
     const sourceKey = (read: SourceRead) => JSON.stringify([read.publication, read.commentId]);
-    const fullReads = new Set<string>();
-    const partialReads = new Set<string>();
-    const reads: SourceRead[] = [];
+    const pending = new Map<string, number>();
+    const ambiguous = new Set<string>();
+    const pages = new Map<string, Map<number, SourceRead>>();
     for (const row of rows) {
       const event = JSON.parse(String(row.data)) as { arguments?: SourceRead; result?: SourceRead };
       if (row.type === 'tool.started' && event.arguments && !event.arguments.list) {
-        const args = event.arguments;
-        // Legacy completion events omit the offset. Mixed offsets cannot attest a full read.
-        (args.offset ? partialReads : fullReads).add(sourceKey(args));
+        const key = sourceKey(event.arguments);
+        // Old tool results omit the offset and call ID. Pair only unambiguous calls.
+        if (pending.has(key)) ambiguous.add(key);
+        else pending.set(key, event.arguments.offset ?? 0);
+      } else if (row.type === 'tool.completed' && typeof event.result?.markdown === 'string') {
+        const key = sourceKey(event.result);
+        const offset = pending.get(key);
+        if (offset === undefined || ambiguous.has(key)) continue;
+        pending.delete(key);
+        const chunks = pages.get(key) ?? new Map<number, SourceRead>();
+        chunks.set(offset, event.result);
+        pages.set(key, chunks);
       }
-      if (row.type === 'tool.completed' && event.result) reads.push(event.result);
     }
-    const attested = reads.filter(
-      (read) => fullReads.has(sourceKey(read)) && !partialReads.has(sourceKey(read)),
-    );
+    const matches = (key: string, body: string, location?: unknown) => {
+      if (ambiguous.has(key)) return false;
+      const chunks = pages.get(key);
+      let offset = 0;
+      while (chunks) {
+        const chunk = chunks.get(offset);
+        if (
+          !chunk ||
+          typeof chunk.markdown !== 'string' ||
+          // Logs can contain masked values instead of the bytes delivered to the agent.
+          JSON.stringify(chunk).includes('[REDACTED]') ||
+          !isDeepStrictEqual(chunk.location ?? undefined, location)
+        )
+          return false;
+        const end = offset + chunk.markdown.length;
+        if (body.slice(offset, end) !== chunk.markdown) return false;
+        if (chunk.nextOffset === null) return end === body.length;
+        if (chunk.nextOffset !== end || end <= offset || end >= body.length) return false;
+        offset = end;
+      }
+      return false;
+    };
     return publications.every((snapshot, index) => {
-      const byId = new Map(
-        attested
-          .filter((read) => read.publication === index + 1 && typeof read.markdown === 'string')
-          .map((read) => [read.commentId ?? undefined, read]),
-      );
-      const summary = byId.get(undefined);
+      const publication = index + 1;
+      const observedIds = [...pages.keys()]
+        .map((key) => JSON.parse(key) as [number, string | null])
+        .filter(([ordinal, id]) => ordinal === publication && id !== null);
       return (
-        summary?.nextOffset === null &&
-        summary.markdown === snapshot.body &&
-        byId.size === snapshot.comments.length + 1 &&
-        snapshot.comments.every((comment) => {
-          const read = byId.get(comment.id);
-          return (
-            read?.nextOffset === null &&
-            read.markdown === comment.body &&
-            isDeepStrictEqual(read.location ?? undefined, comment.location)
-          );
-        })
+        matches(sourceKey({ publication }), snapshot.body) &&
+        observedIds.length === snapshot.comments.length &&
+        snapshot.comments.every((comment) =>
+          matches(
+            sourceKey({ publication, commentId: comment.id }),
+            comment.body,
+            comment.location,
+          ),
+        )
       );
     });
   }
@@ -2528,7 +2549,7 @@ export class Engine {
       task.state === 'awaiting_merge' &&
       task.pr?.state === 'merged' &&
       (pr.state !== 'merged' ||
-        pr.mergeCommit !== task.pr.mergeCommit ||
+        (!!task.pr.mergeCommit && pr.mergeCommit !== task.pr.mergeCommit) ||
         !sameRevision(task.pr, pr) ||
         !sameReviewTarget(task.pr, pr))
     );
@@ -3329,7 +3350,44 @@ export class Engine {
     });
   }
 
+  private archivePublishedReview(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+    this.store.setSetting('review.archive:' + task.id + ':' + handle.id, snapshot);
+    this.rememberPublishedSource(task, handle);
+    task.feedback = task.sourcePublishedFeedback = snapshot;
+  }
+
+  private async movePublishedReview(task: Task, pr: PullRequest) {
+    const handle = task.review;
+    if (
+      !handle ||
+      task.snapshot?.status !== 'published' ||
+      handle.revision.head !== pr.head ||
+      !this.broker.hasReviewObservation(task, handle)
+    )
+      return false;
+    if (!(await this.publicationRevisionApplies(task, handle.revision, pr))) {
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return true;
+    }
+    const groupGeneration = task.groupId && this.store.getGroup(task.groupId).generation;
+    const publication = await this.readOriginalPublication(task, pr, handle, task.snapshot);
+    const latest = this.store.getTask(task.id);
+    if (
+      latest.generation !== task.generation ||
+      !this.currentReviewStart(latest) ||
+      (task.groupId && this.store.getGroup(task.groupId).generation !== groupGeneration)
+    )
+      return true;
+    this.store.transaction(() => {
+      this.archivePublishedReview(task, handle, publication.snapshot);
+      this.invalidate(task, publication.pr);
+      this.state(task, 'queued', 'Preparing the next review with the published findings');
+    });
+    return true;
+  }
+
   private async changeReviewRevision(task: Task, pr: PullRequest, clarification?: string) {
+    if (await this.movePublishedReview(task, pr)) return;
     if (task.state === 'needs_input' && task.resumeState === 'reviewing') {
       if (await this.resumeReviewAfterResourcePause(task, pr, clarification)) return;
       if (this.store.getTask(task.id).generation !== task.generation) return;

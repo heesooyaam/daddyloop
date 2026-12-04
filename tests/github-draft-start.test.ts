@@ -3096,6 +3096,12 @@ it.each([
   ['findings', 'ready'],
   ['findings', 'wait'],
   ['clean', 'legacy unchanged'],
+  ['clean', 'legacy extra offset after 503'],
+  ['findings', 'legacy extra offset after 503'],
+  ['clean', 'legacy paginated after 503'],
+  ['clean', 'legacy incomplete pages after 503'],
+  ['clean', 'legacy masked after 503'],
+  ['findings', 'legacy masked after 503'],
   ['clean', 'legacy unchanged after 503'],
   ['findings', 'legacy unchanged after 503'],
   ['clean', 'legacy changed after 503'],
@@ -3112,6 +3118,9 @@ it.each([
       const legacy = timing.startsWith('legacy');
       const original = f.secondComments[0].body;
       if (legacy) f.secondComments[0].body = 'Checked second **version**';
+      if (timing.includes('paginated') || timing.includes('incomplete pages'))
+        f.secondComments[0].body = 'Checked second **version** '.repeat(610);
+      if (timing.includes('masked')) f.secondComments[0].body = 'Example api_key: DEMO_ONLY';
       const review = reviewer(f);
       review.run.mockImplementationOnce(async (input) => {
         if (legacy && timing !== 'legacy changed after 503' && timing !== 'legacy reverted') {
@@ -3119,7 +3128,15 @@ it.each([
             [1, '456'],
             [2, '700'],
           ] as const) {
-            for (const args of [{ publication }, { publication, commentId }]) {
+            const requests: { publication: number; commentId?: string; offset?: number }[] = [
+              { publication },
+              { publication, commentId },
+            ];
+            if (publication === 2 && timing.includes('extra offset'))
+              requests.push({ publication, commentId, offset: 7 });
+            if (publication === 2 && timing.includes('paginated'))
+              requests.push({ publication, commentId, offset: 16000 });
+            for (const args of requests) {
               input.onEvent('tool.started', { tool: 'read_source_review', arguments: args });
               const result = await input.onTool('read_source_review', args);
               input.onEvent('tool.completed', { tool: 'read_source_review', result });
@@ -3159,7 +3176,8 @@ it.each([
               'legacy unchanged',
               'legacy unchanged after 503',
               'legacy contaminated before upgrade',
-            ].includes(timing)
+            ].includes(timing) ||
+            /extra offset|paginated|incomplete pages|masked/.test(timing)
           )
             delete saved.sourcePublishedFeedback;
           delete saved.reviewedDraft;
@@ -3168,6 +3186,7 @@ it.each([
         }
         f.restart();
         if (timing === 'legacy reverted') f.secondComments[0].body = original;
+        if (timing.includes('masked')) f.secondComments[0].body = 'Example api_key: [REDACTED]';
         f.remote.mergeable = true;
         if (
           timing === 'legacy changed after 503' ||
@@ -3200,13 +3219,15 @@ it.each([
           'legacy reverted',
           'legacy changed after 503',
           'legacy contaminated before upgrade',
-        ].includes(timing)
+        ].includes(timing) || /incomplete pages|masked/.test(timing)
           ? 'needs_input'
           : result === 'clean'
             ? 'awaiting_merge'
             : 'fixing',
       );
-      if (result === 'findings') {
+      if (timing.includes('masked') || timing.includes('incomplete pages'))
+        expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+      if (result === 'findings' && !timing.includes('masked')) {
         expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'fix' }]);
         const author = reviewer(f);
         try {
@@ -3249,6 +3270,10 @@ it.each([
   ['CI passing', 'direct retry'],
   ['CI passing', 'direct retry advanced'],
   ['approve-plan', 'direct retry advanced'],
+  ['CI passing', 'direct retry after reconcile'],
+  ['approve-plan', 'direct retry after reconcile'],
+  ['CI passing', 'direct retry ordinary after reconcile'],
+  ['CI passing', 'direct retry rewritten'],
   ['CI passing', 'direct retry verified'],
   ['approve-plan', 'direct retry'],
   ['waive-checks', 'current'],
@@ -3314,6 +3339,9 @@ it.each([
           'current',
           'direct retry',
           'direct retry advanced',
+          'direct retry after reconcile',
+          'direct retry ordinary after reconcile',
+          'direct retry rewritten',
           'direct retry verified',
           'changed',
           'legacy after poll',
@@ -3401,7 +3429,11 @@ it.each([
         expect(saved.snapshot?.comments).toMatchObject([{ id: '789' }]);
       if (scope === 'current' || scope.startsWith('direct retry')) {
         f.remote.checks = 'passing';
-        if (scope === 'direct retry advanced') {
+        if (
+          scope === 'direct retry advanced' ||
+          scope.endsWith('after reconcile') ||
+          scope === 'direct retry rewritten'
+        ) {
           const plan = f.options.planDirectory;
           const base = plan
             ? await git(
@@ -3422,7 +3454,21 @@ it.each([
             : 'e'.repeat(40);
           f.remote.base = f.remote.start = base;
         }
-        await f.engine.review(f.task.id, true);
+        if (scope === 'direct retry rewritten')
+          vi.mocked(f.github.targetAdvanced).mockResolvedValue(false);
+        if (scope.endsWith('after reconcile')) {
+          await f.engine.reconcile(f.task.id);
+          f.restart();
+        }
+        await f.engine.review(f.task.id, scope !== 'direct retry ordinary after reconcile');
+        if (scope === 'direct retry rewritten') {
+          expect(f.store.getTask(f.task.id)).toMatchObject({
+            state: 'needs_input',
+            review: { id: '125' },
+          });
+          expect(f.posts).toHaveLength(3);
+          return;
+        }
         const next = reviewer(f);
         next.run.mockImplementationOnce(async (input) => {
           expect(input.prompt).toContain('Late **source note**');
@@ -3675,7 +3721,7 @@ it.each([
   },
 );
 
-it.each(['receipt', 'saved header', 'legacy receipt'] as const)(
+it.each(['receipt', 'saved header', 'legacy receipt', 'legacy owner edit'] as const)(
   'replays the confirmed A B A summary after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
@@ -3717,11 +3763,31 @@ it.each(['receipt', 'saved header', 'legacy receipt'] as const)(
         await worker.stop();
       }
       f.restart(file);
-      if (checkpoint === 'legacy receipt')
+      if (checkpoint === 'legacy owner edit') {
+        const saved = f.store.getTask(f.task.id);
+        const replayJob = { ...job!, generation: saved.generation };
+        f.reviews[0].body = 'Summary B' + '\n\n' + tag(saved.review!.marker);
+        const result = await f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read');
+        f.store.event(saved.id, 'tool.completed', { tool: 'read_review', result }, replayJob.id);
+      }
+      if (checkpoint.startsWith('legacy'))
         f.store.db.exec(
           "UPDATE settings SET value=json_remove(value,'$.observedAfter') WHERE key GLOB 'review.header:*'",
         );
       const task = f.store.getTask(f.task.id);
+      if (checkpoint === 'legacy owner edit') {
+        const replayJob = { ...job!, generation: task.generation };
+        f.options.directBody = 'Summary A' + '\n\n' + tag(task.review!.marker);
+        await expect(
+          f.engine.broker.call(replayJob, 'set_summary', { body: 'Summary A' }, 'third'),
+        ).rejects.toMatchObject({ code: 'github_read_unavailable' });
+        await expect(
+          f.engine.broker.call(replayJob, 'set_summary', { body: 'Summary C' }, 'fourth'),
+        ).rejects.toMatchObject({ code: 'github_read_unavailable' });
+        expect(f.reviews[0].body).toContain('Summary B');
+        expect(f.writeAttempts).toEqual(['POST', 'PUT', 'PUT', 'PUT']);
+        return;
+      }
       await expect(
         f.engine.broker.call(
           { ...job!, generation: task.generation },
@@ -3745,7 +3811,7 @@ it.each(['receipt', 'saved header', 'legacy receipt'] as const)(
   },
 );
 
-it.each(['receipt', 'saved comment', 'legacy receipt'] as const)(
+it.each(['receipt', 'saved comment', 'legacy receipt', 'legacy owner edit'] as const)(
   'replays the confirmed A B A comment edit after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
@@ -3794,11 +3860,40 @@ it.each(['receipt', 'saved comment', 'legacy receipt'] as const)(
         await worker.stop();
       }
       f.restart(file);
-      if (checkpoint === 'legacy receipt')
+      if (checkpoint === 'legacy owner edit') {
+        const saved = f.store.getTask(f.task.id);
+        const replayJob = { ...job!, generation: saved.generation };
+        f.comments[0].body = 'B';
+        const result = await f.engine.broker.call(replayJob, 'read_review', {}, 'owner-read');
+        f.store.event(saved.id, 'tool.completed', { tool: 'read_review', result }, replayJob.id);
+      }
+      if (checkpoint.startsWith('legacy'))
         f.store.db.exec(
           "UPDATE settings SET value=json_remove(value,'$[0][1].observedAfter') WHERE key GLOB 'review.comments:*'",
         );
       const task = f.store.getTask(f.task.id);
+      if (checkpoint === 'legacy owner edit') {
+        const replayJob = { ...job!, generation: task.generation };
+        const read = f.github.getReview.bind(f.github);
+        vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
+          f.comments[0].body = 'A';
+          try {
+            return await read(...args);
+          } finally {
+            f.comments[0].body = 'B';
+          }
+        });
+        await expect(
+          f.engine.broker.call(replayJob, 'edit_comment', { id: '456', body: 'A' }, 'third'),
+        ).rejects.toMatchObject({ code: 'draft_changed' });
+        await f.engine.broker.call(replayJob, 'read_review', {}, 'after');
+        await expect(
+          f.engine.broker.call(replayJob, 'edit_comment', { id: '456', body: 'C' }, 'fourth'),
+        ).rejects.toMatchObject({ code: 'draft_changed' });
+        expect(f.comments[0].body).toBe('B');
+        expect(update).toHaveBeenCalledTimes(3);
+        return;
+      }
       await expect(
         f.engine.broker.call(
           { ...job!, generation: task.generation },
@@ -3915,9 +4010,18 @@ it.each(['visible', 'missing after retry read'] as const)(
   },
 );
 
-it.each(['draft', 1, 2, 3] as const)(
-  'preserves the original CI draft and supplies any observed publication (%s)',
-  async (publishAt) => {
+it.each([
+  ['current', 'draft'],
+  ['current', 1],
+  ['current', 2],
+  ['current', 3],
+  ['legacy', 'draft'],
+  ['legacy', 1],
+  ['legacy', 2],
+  ['legacy', 3],
+] as const)(
+  'preserves the original CI draft and supplies any observed publication (%s, %s)',
+  async (storage, publishAt) => {
     const f = await reviewFixture();
     try {
       await f.engine.review(f.task.id);
@@ -3930,6 +4034,18 @@ it.each(['draft', 1, 2, 3] as const)(
         await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
       } finally {
         await review.worker.stop();
+      }
+      if (storage === 'legacy') {
+        const handle = f.store.getTask(f.task.id).review!;
+        expect(f.store.events(f.task.id)).toContainEqual(
+          expect.objectContaining({
+            type: 'operation.recovered',
+            data: { operationId: handle.marker },
+          }),
+        );
+        f.store.db.exec(
+          "DELETE FROM settings WHERE key GLOB 'review.observation:*' OR key GLOB 'review.header:*' OR key GLOB 'review.comments:*'",
+        );
       }
       f.restart();
       f.remote.checks = 'failing';
@@ -4173,6 +4289,9 @@ it.each([
   [503, 'summary', 'CI'],
   [200, 'comment', 'CI'],
   [200, 'undated change', 'review'],
+  [200, 'older unknown text', 'review'],
+  [200, 'older unknown text', 'CI'],
+  [200, 'older unknown text', 'merge'],
   [200, 'undated change', 'CI'],
   [200, 'undated change', 'merge'],
   [200, 'reverted', 'review'],
@@ -4196,7 +4315,8 @@ it.each([
       const previous = { ...f.comments[0] };
       const sibling = { id: 700, body: 'Other note', html_url: f.task.ref.url };
       if (field !== 'summary') {
-        previous.updated_at = '2026-01-01T00:00:00Z';
+        previous.updated_at =
+          field === 'older unknown text' ? '2026-01-05T00:00:00Z' : '2026-01-01T00:00:00Z';
         f.comments[0].updated_at = previous.updated_at;
         f.comments.push(sibling);
       }
@@ -4209,8 +4329,9 @@ it.each([
           f.comments[0].body = previous.body;
           await input.onTool('read_review', {}, 'complete');
           f.comments[0].body = 'Owner added **condition**';
-          f.comments[0].updated_at =
-            field === 'undated change' ? undefined : '2026-01-04T00:00:00Z';
+          f.comments[0].updated_at = ['undated change', 'older unknown text'].includes(field)
+            ? undefined
+            : '2026-01-04T00:00:00Z';
           if (response === 503) f.comments.pop();
         }
         const read = input.onTool('read_review', {}, 'observe');
@@ -4232,6 +4353,10 @@ it.each([
       else f.comments.splice(0, f.comments.length, previous, sibling);
       if (field === 'reverted') f.comments[0].updated_at = '2026-01-05T00:00:00Z';
       if (field === 'undated change') f.comments[0].updated_at = '2026-01-03T00:00:00Z';
+      if (field === 'older unknown text') {
+        f.comments[0].updated_at = '2026-01-03T00:00:00Z';
+        f.comments[0].body = 'Unseen old text';
+      }
       if (role === 'CI') f.remote.checks = 'failing';
       if (role === 'merge')
         Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
@@ -4240,7 +4365,7 @@ it.each([
       if (pending.length && field !== 'reverted')
         expect(pending).toMatchObject([{ kind: 'verify_merge', notBefore: expect.any(String) }]);
       f.options.directBody = undefined;
-      if (field === 'comment' || field === 'undated change')
+      if (field === 'comment' || field === 'undated change' || field === 'older unknown text')
         f.comments[0].body = 'Owner added **condition**';
       if (pending.length) f.store.saveJob({ ...pending[0], notBefore: undefined });
       else if (field !== 'reverted') f.due();
@@ -4352,6 +4477,7 @@ it.each([
   'advanced',
   'rewritten',
   'external CI',
+  'external CI unknown SHA',
   'missing note',
   'missing page',
 ] as const)(
@@ -4367,6 +4493,7 @@ it.each([
           'advanced',
           'rewritten',
           'external CI',
+          'external CI unknown SHA',
           'missing note',
           'missing page',
         ].includes(change)
@@ -4399,12 +4526,13 @@ it.each([
         f.comments.push({ id: 789, body: 'Later note', html_url: f.task.ref.url });
       if (change === 'external merge')
         Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
-      if (['advanced', 'rewritten', 'external CI'].includes(change))
+      if (['advanced', 'rewritten', 'external CI', 'external CI unknown SHA'].includes(change))
         Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
       if (change === 'advanced' || change === 'rewritten')
         f.remote.base = f.remote.start = 'e'.repeat(40);
       if (change === 'rewritten') vi.mocked(f.github.targetAdvanced).mockResolvedValue(false);
-      if (change === 'external CI') {
+      if (change === 'external CI unknown SHA') f.remote.mergeCommit = undefined;
+      if (change.startsWith('external CI')) {
         const read = f.github.getReview.bind(f.github);
         vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...args) => {
           const snapshot = await read(...args);
@@ -4468,6 +4596,11 @@ it.each([
           f.store.setSetting('autoMerge.result:' + f.task.id, null);
           await pollAutoMerge(f.engine, () => false);
           await f.engine.reconcile(f.task.id);
+          if (conflict.state === 'open') {
+            await f.engine.review(f.task.id, true);
+            expect(f.posts).toHaveLength(1);
+            expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+          }
           expect(f.store.getTask(f.task.id)).toMatchObject({
             state: 'awaiting_merge',
             pr: { state: 'merged', mergeCommit },
@@ -4478,8 +4611,15 @@ it.each([
         await pollAutoMerge(f.engine, () => false);
         expect(f.store.getTask(f.task.id).state).toBe('complete');
       }
+      if (change === 'external CI unknown SHA') {
+        expect(f.store.getTask(f.task.id).pr).toMatchObject({ state: 'merged', checks: 'pending' });
+        f.restart();
+        Object.assign(f.remote, { checks: 'passing', mergeCommit: 'f'.repeat(40) });
+        await f.engine.reconcile(f.task.id);
+        expect(f.store.getTask(f.task.id).pr?.mergeCommit).toBe(f.remote.mergeCommit);
+      }
       expect(send).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
-      if (change === 'unchanged' || change === 'external CI')
+      if (change === 'unchanged' || change.startsWith('external CI'))
         expect(f.store.getTask(f.task.id).state).toBe('complete');
       else expect(f.store.getTask(f.task.id).state).not.toBe('complete');
     } finally {
@@ -4853,7 +4993,7 @@ it.each([
   },
 );
 
-it.each(['placeholder', 'previous owner text', 'stale list'] as const)(
+it.each(['placeholder', 'previous owner text', 'stale list', 'multiple draft summaries'] as const)(
   'waits for the published summary found in the review list before launching the CI author (%s)',
   async (stale) => {
     const f = await reviewFixture();
@@ -4872,17 +5012,26 @@ it.each(['placeholder', 'previous owner text', 'stale list'] as const)(
         f.restart();
         f.options.failNextReviewPage = false;
       }
+      if (stale === 'multiple draft summaries') {
+        f.reviews[0].body =
+          'Second **owner summary**\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
+        f.options.failNextReviewPage = true;
+        f.due();
+        await f.engine.review(f.task.id);
+        f.restart();
+      }
       f.reviews[0].state = 'COMMENTED';
       const note = 'Owner **summary**';
       f.reviews[0].body = note + '\n\n' + tag(f.store.getTask(f.task.id).draftStart!.marker);
       f.comments.push({ id: 456, body: 'Original finding', html_url: f.task.ref.url });
       const latest = f.reviews[0].body;
       f.options.directBody = old;
-      if (stale === 'stale list') f.options.failNextReviewPage = true;
+      if (stale === 'stale list' || stale === 'multiple draft summaries')
+        f.options.failNextReviewPage = true;
       f.due();
       await f.engine.review(f.task.id);
       f.restart();
-      if (stale === 'stale list') {
+      if (stale === 'stale list' || stale === 'multiple draft summaries') {
         f.options.failNextReviewPage = false;
         f.reviews[0].body = old;
       }

@@ -98,6 +98,7 @@ type CommentEvidence = {
   superseded?: string[];
   observedAfter?: number;
   updatedAt?: number;
+  latestKnownUpdate?: number;
 };
 
 const draftFingerprint = (s: ReviewSnapshot) =>
@@ -167,9 +168,24 @@ export class Broker {
   }
 
   hasReviewObservation(task: Task, handle: ReviewHandle) {
+    if (prRef(task).provider !== 'github') return false;
+    if (this.store.setting(this.reviewObservationKey(task, handle))) return true;
+    if (!handle.authorId || !handle.marker.startsWith('daddyloop:' + task.id + ':')) return false;
+    // Before persisted observations, the original recovery was recorded by the outbox.
+    const receipt = this.store.db
+      .prepare(
+        `SELECT op.result FROM operations op WHERE op.task_id=? AND op.id=? AND op.status='done'
+       AND EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id AND type='operation.recovered'
+         AND json_extract(data, '$.operationId')=op.id)`,
+      )
+      .get(task.id, handle.marker);
+    if (!receipt) return false;
+    const original = JSON.parse(String(receipt.result)) as ReviewHandle | null;
     return (
-      prRef(task).provider === 'github' &&
-      !!this.store.setting(this.reviewObservationKey(task, handle))
+      original?.id === handle.id &&
+      original.marker === handle.marker &&
+      original.authorId === handle.authorId &&
+      sameRevision(original.revision, handle.revision)
     );
   }
 
@@ -354,11 +370,12 @@ export class Broker {
         const old = new Set(previous?.superseded);
         const timestamp = updatedAt?.get(comment.id);
         const previousTimestamp = previous?.updatedAt;
+        const latestKnownUpdate = previous?.latestKnownUpdate ?? previousTimestamp;
         const digest = reviewFindingDigest(comment);
         if (
-          previousTimestamp !== undefined &&
+          latestKnownUpdate !== undefined &&
           timestamp !== undefined &&
-          timestamp < previousTimestamp
+          timestamp < latestKnownUpdate
         )
           continue;
         if (
@@ -376,6 +393,7 @@ export class Broker {
         saved.set(comment.id, {
           comment,
           superseded: [...old],
+          latestKnownUpdate: timestamp ?? latestKnownUpdate,
           updatedAt:
             timestamp ??
             (previous && reviewFindingDigest(previous.comment) === digest
@@ -605,7 +623,10 @@ export class Broker {
       const headerKey = 'review.header:' + this.reviewObservationKey(task, { ...handle, revision });
       const evidence = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
       if (handle.observedState === 'published' && handle.observedBody !== undefined) {
-        const superseded = new Set(evidence.supersededPublished);
+        const superseded = new Set([
+          ...(evidence.supersededPublished ?? []),
+          ...(evidence.superseded ?? []),
+        ]);
         if (superseded.has(reviewCommentDigest(handle.observedBody))) return;
         for (const body of [discovered?.observedBody, evidence.draftBody, evidence.publishedBody]) {
           if (body !== undefined && body !== handle.observedBody)
@@ -613,6 +634,16 @@ export class Broker {
         }
         evidence.supersededPublished = [...superseded];
         evidence.publishedBody = handle.observedBody;
+      } else if (!handle.observedState && handle.observedBody !== undefined) {
+        const superseded = new Set(evidence.superseded);
+        if (superseded.has(reviewCommentDigest(handle.observedBody))) return;
+        const previous = evidence.draftBody ?? discovered?.observedBody;
+        if (previous !== undefined && previous !== handle.observedBody) {
+          superseded.add(reviewCommentDigest(previous));
+          evidence.observedAfter = this.observationSequence(task.id);
+        }
+        evidence.superseded = [...superseded];
+        evidence.draftBody = handle.observedBody;
       }
       discovered = handle;
       this.store.transaction(() => {
@@ -844,7 +875,7 @@ export class Broker {
       if (!receipt || !original || !Number(receipt.seq)) return false;
       const rows = this.store.db
         .prepare(
-          `SELECT op.id, op.request, op.result FROM operations op JOIN events e
+          `SELECT op.id, op.request, op.result, e.id AS sequence FROM operations op JOIN events e
            ON e.task_id=op.task_id AND json_extract(e.data,'$.operationId')=op.id
          WHERE op.task_id=? AND op.status='done' AND op.id GLOB ?
            AND e.type='operation.completed' ORDER BY e.id DESC`,
@@ -853,16 +884,36 @@ export class Broker {
       const relevant = commentId
         ? rows.filter((row) => JSON.parse(String(row.result))?.id === commentId)
         : rows;
-      return (
-        relevant[0]?.id === key &&
-        !!relevant[1] &&
-        (commentId
-          ? JSON.parse(String(relevant[1].result))?.body === previous
-          : relevant[1].request ===
+      if (relevant[0]?.id !== key || !relevant[1]) return false;
+      const laterReads = this.store.db
+        .prepare(
+          `SELECT json_extract(data,'$.result') AS snapshot FROM events
+         WHERE task_id=? AND id>? AND type='tool.completed'
+         AND json_extract(data,'$.tool')='read_review'`,
+        )
+        .all(task.id, relevant[0].sequence);
+      if (
+        laterReads.some((row) => {
+          const snapshot = JSON.parse(String(row.snapshot ?? 'null')) as ReviewSnapshot | null;
+          return (
+            snapshot?.status === 'draft' &&
+            snapshot.authorId === handle.authorId &&
+            sameRevision(snapshot.revision, handle.revision) &&
+            (commentId
+              ? snapshot.comments.some(
+                  (comment) => comment.id === commentId && comment.body === previous,
+                )
+              : snapshot.body === previous)
+          );
+        })
+      )
+        return false;
+      return commentId
+        ? JSON.parse(String(relevant[1].result))?.body === previous
+        : relevant[1].request ===
             createHash('sha256')
               .update(JSON.stringify({ body: previous.replace('\n\n' + tag(handle.marker), '') }))
-              .digest('hex'))
-      );
+              .digest('hex');
     };
     const legacySummaryReceipt =
       !!receipt &&
