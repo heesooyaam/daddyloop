@@ -5,7 +5,11 @@ import {
   type TelegramOperationResult,
 } from './telegram-receipts.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { repositorySelectionSchema, workspaceSchema } from '../core/workspace-registry.js';
+import {
+  repositorySelectionSchema,
+  workspaceSchema,
+  workspaceScope,
+} from '../core/workspace-registry.js';
 import { sessionInstructionsSchema, type SessionInstructions } from '../core/instructions.js';
 import { profileSchema } from '../core/agents.js';
 import { presetParts } from '../core/preset-parts.js';
@@ -2284,13 +2288,14 @@ export class TelegramWorkspace {
       const competingWizard = this.store.db
         .prepare(
           `SELECT key, json_extract(value,'$.destination.chatId') AS chatId,
-            json_extract(value,'$.destination.threadId') AS threadId
+            json_extract(value,'$.destination.threadId') AS threadId,
+            coalesce(json_extract(value,'$.input.path'),json_extract(value,'$.workspace.repoPath')) AS repoPath,
+            coalesce(json_extract(value,'$.input.scope'),
+              CASE WHEN json_extract(value,'$.input.path') IS NULL THEN json_extract(value,'$.workspace.scope') END,'') AS scope
             FROM settings
           WHERE key GLOB 'telegram.repo:*' AND key<>?
             AND json_extract(value,'$.creationExpiresAt') IS NOT NULL
             AND json_extract(value,'$.workspace.id')=?
-            AND coalesce(json_extract(value,'$.input.scope'),
-              CASE WHEN json_extract(value,'$.input.path') IS NULL THEN json_extract(value,'$.workspace.scope') END,'')=?
             AND (json_extract(value,'$.destination.chatId')<>? OR
                 coalesce(json_extract(value,'$.destination.threadId'),0)<>? OR
                 json_extract(value,'$.creationExpiresAt')<>?)
@@ -2301,30 +2306,49 @@ export class TelegramWorkspace {
         .all(
           key,
           choice.workspace.id,
-          selected.scope,
           choice.destination.chatId,
           choice.destination.threadId ?? 0,
           creationExpiresAt,
           group.createdAt,
           group.createdAt,
         )
-        .some(
-          (other) =>
-            !this.api.delivery?.hasCreationResetAfter(
-              String(other.key),
-              {
-                chatId: Number(other.chatId),
-                threadId: typeof other.threadId === 'number' ? other.threadId : undefined,
-              },
-              created,
-              group.id,
-            ),
-        );
+        .some((other) => {
+          if (typeof other.repoPath !== 'string' || typeof other.scope !== 'string') return true;
+          try {
+            const sourcePath = isGitAddress(other.repoPath)
+              ? parseGitSource(other.repoPath).url
+              : other.repoPath;
+            return (
+              sourcePath === selected.repoPath &&
+              workspaceScope(other.scope) === selected.scope &&
+              !this.api.delivery?.hasCreationResetAfter(
+                String(other.key),
+                {
+                  chatId: Number(other.chatId),
+                  threadId: typeof other.threadId === 'number' ? other.threadId : undefined,
+                },
+                created,
+                group.id,
+              )
+            );
+          } catch {
+            // An unaccepted legacy choice can contain an invalid repository selection.
+            return false;
+          }
+        });
       if (competingWizard && !pending)
         throw new Error(this.t('This selection expired. Start a new session again.'));
       const first = this.store.messages(group.id).find((message) => message.sender === 'user');
       if (!first) {
-        if (choice.expiresAt <= now()) return false;
+        if (
+          choice.expiresAt <= now() &&
+          !(
+            choice.destination.chatId === this.pair()?.chatId &&
+            this.update.getStore()?.legacyCreationSelection &&
+            group.id === this.store.setting<string>('telegram.currentDaddy')
+          )
+        )
+          return false;
         if (!group.requirements) {
           ambiguousEmptySession = true;
           return false;
@@ -2463,6 +2487,36 @@ export class TelegramWorkspace {
         return true;
       }
       const choice = this.store.setting<RepoChoice>(key);
+      const messageId = this.update.getStore()?.inputMessageId;
+      if (!choice && match[2] === 'use' && messageId !== undefined) {
+        const recovered = this.api.delivery?.legacyCommittedCreation(
+          destination,
+          match[1]!,
+          messageId,
+          this.update.getStore()?.legacyCreationSelection
+            ? this.store.setting<string>('telegram.currentDaddy')
+            : undefined,
+        );
+        if (recovered) {
+          const group = this.daddy.group(recovered);
+          const remember = () => this.store.setSetting(resultKey, recovered);
+          if (
+            group.requirements &&
+            !this.store.messages(recovered).some(({ sender }) => sender === 'user')
+          )
+            this.daddy.chat(
+              recovered,
+              group.requirements,
+              resultKey,
+              group.workspace,
+              { channel: 'telegram', ...destination },
+              remember,
+            );
+          else this.store.transaction(remember);
+          await this.showCreatedSession(group, destination, resultKey);
+          return true;
+        }
+      }
       if (
         !choice ||
         (choice.expiresAt <= now() &&
@@ -4433,6 +4487,7 @@ export class TelegramWorkspace {
           message.message_id,
           text,
           this.sessionCreationResultKey(destination, '').slice(0, -2),
+          this.botIdentity,
         )
       )
         return true;

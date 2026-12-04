@@ -1039,6 +1039,8 @@ it.each([
   'legacy interrupted then rename button',
   'legacy interrupted then navigation',
   'legacy interrupted then navigation from earlier menu',
+  'legacy interrupted then rename button interrupted before reply',
+  'legacy interrupted then refresh pause button from unused earlier menu pruned action',
   'legacy interrupted then rename button pruned before upgrade',
   'legacy interrupted then rename button delayed response',
   'legacy interrupted then rename button delayed event',
@@ -1078,9 +1080,9 @@ it.each([
       vi.spyOn(api.delivery! as unknown as { clock(): number }, 'clock').mockImplementation(() =>
         Date.now(),
       );
-    return { bot, sent };
+    return { bot, sent, api };
   };
-  let { bot, sent } = open();
+  let { bot, sent, api } = open();
   const message = (id: number, text: string) => {
     const value = update(id, text);
     value.message!.message_id = id;
@@ -1103,6 +1105,7 @@ it.each([
     );
     await bot.handle(message(10, '/session ' + a.id));
     const earlyMenu = scenario.includes('earlier menu');
+    const interruptedRename = scenario.endsWith('interrupted before reply');
     const unusedInvitation = scenario.endsWith('unused invitation');
     const resumeButton = scenario.includes('resume button');
     const refreshButton = scenario.includes('button from unused earlier menu');
@@ -1242,7 +1245,22 @@ it.each([
             vi.setSystemTime(invitedAt + 599_998);
           }
           try {
-            await bot.handle(choose);
+            if (interruptedRename) {
+              vi.spyOn(api, 'send').mockRejectedValueOnce(
+                Object.assign(new Error('Interrupted before queuing rename reply'), {
+                  code: 'ERR_SQLITE_ERROR',
+                }),
+              );
+              await expect(bot.handle(choose)).rejects.toThrow(
+                'Interrupted before queuing rename reply',
+              );
+              expect(f.daddy.group(c.id).title).toBe('Pick C');
+              expect(f.store.setting('telegram.operationResult:14')).toMatchObject({
+                chatId: 7,
+                ownerId: 7,
+              });
+              vi.mocked(api.send).mockRestore();
+            } else await bot.handle(choose);
           } finally {
             if (delayedRename) vi.useRealTimers();
           }
@@ -1282,6 +1300,19 @@ it.each([
         f.store.db
           .prepare("DELETE FROM bot_actions WHERE json_extract(data,'$.kind')='choose-session'")
           .run();
+      if (interruptedRename || scenario.endsWith('pruned action')) {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60000);
+        try {
+          await bot.handle(message(48, '/pool'));
+        } finally {
+          clock.mockRestore();
+        }
+        // b833c28a did not save a choice receipt when pruning bot_actions.
+        if (interruptedRename)
+          f.store.db
+            .prepare("DELETE FROM settings WHERE key GLOB 'telegram.sessionChoiceSelection:*'")
+            .run();
+      }
       if (scenario.endsWith('new locale')) await bot.handle(message(18, '/language en'));
       if (scenario.endsWith('new title')) f.daddy.rename(c.id, 'Another title');
       stripVersion();
@@ -1312,7 +1343,7 @@ it.each([
       (refresh || (legacyInterruption && !explicit)) && !ordinaryAfterEarlierMenu ? a.id : later.id,
     );
     await bot.stop();
-    ({ bot, sent } = open());
+    ({ bot, sent, api } = open());
     if (scenario.endsWith('after prune')) {
       const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60000);
       try {

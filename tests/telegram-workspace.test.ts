@@ -1392,7 +1392,11 @@ it.each(
               'workspace view before click',
               'workspace view after upgrade',
               'workspace view after registration cancel command',
+              'workspace view after registration error agent reply cancel command',
+              'workspace view after registration error agent reply cancel button',
               'workspace view after registration error cancel command',
+              'workspace view after registration error and reply cancel command',
+              'workspace view after registration error and reply cancel button',
               'workspace view after registration error cancel button',
               'workspace view after registration replace same deadline',
               'workspace view after registration cancel button',
@@ -1536,6 +1540,16 @@ it.each(
           await workspace.handle(click(15, 'dad:workspace-module:github'));
           if (later.includes('registration error'))
             await workspace.handle(message(16, 'relative-path'));
+          if (later.includes('and reply'))
+            await api.delivery!.send(
+              { chatId: chat.id, threadId: topic ? 19 : undefined },
+              { text: 'Agent update', entities: [] },
+            );
+          if (later.includes('agent reply'))
+            await api.delivery?.send(
+              { chatId: chat.id, threadId: topic ? 19 : undefined },
+              { text: 'Agent update', entities: [] },
+            );
           if (replaceDuringRegistration) {
             registrationReturn = true;
             await workspace.handle(message(17, '/new New goal'));
@@ -1734,6 +1748,15 @@ it.each(
       'legacy completed plain text dd52',
       'legacy completed plain text dd52 before result',
       'legacy completed plain text dd52 before message',
+      'legacy completed plain text dd52 before message after wait',
+      'legacy completed plain text dd52 before message after cleanup',
+      'legacy completed plain text dd52 before result after cleanup',
+      'legacy completed plain text dd52 before result after cleanup callback first',
+      'legacy completed plain text dd52 before result after wait',
+      'legacy completed plain text dd52 URL slash scope before result',
+      'legacy two plain goals burst first replay',
+      'legacy two plain goals burst notification first replay',
+      'legacy two plain goals burst notification fresh text',
       'legacy completed plain text dd52 URL scope before result',
       'legacy completed plain text dd52 URL scope',
       'legacy two plain goals dd52 both choices last replay',
@@ -1746,7 +1769,9 @@ it.each(
       'legacy two plain goals after one new',
       'legacy two plain goals with new button',
       'fresh workspace picker near expiry',
-    ].map((scenario) => ({ topic, scenario })),
+    ]
+      .filter((scenario) => !topic || !scenario.includes('before message after'))
+      .map((scenario) => ({ topic, scenario })),
   ),
 )(
   'keeps the repository button bound to its own new session request, $scenario topic=$topic',
@@ -1854,6 +1879,8 @@ it.each(
         const first = msg(10, 'Separate feature');
         const legacyNoId = scenario.includes('dd52');
         await workspace.handle(msg(1, '/new'));
+        const opening = sent.at(-1)!;
+        const openingId = f.store.setting<{ id: string }>(route)!.id;
         await workspace.handle(first);
         const picker = sent.at(-1)!;
         const oldRequest = f.store.setting<{ id: string }>(route)!.id;
@@ -1871,7 +1898,7 @@ it.each(
         });
         // The Bot API's message IDs interleave incoming texts and outgoing cards.
         const burst = scenario.includes('burst');
-        let outgoing = burst ? 20 : 11;
+        let outgoing = burst ? 9 : 11;
         const historicalDelivery = new TelegramDelivery(
           f.store,
           {
@@ -1880,6 +1907,14 @@ it.each(
           'fixture_bot',
         );
         try {
+          if (burst) {
+            await historicalDelivery.send(
+              { chatId: chat.id, threadId: meta.message_thread_id },
+              legacyPicker(opening, openingId) as never,
+              { key: 'session-creation-picker:' + openingId },
+            );
+            outgoing = 20;
+          }
           await historicalDelivery.send(
             { chatId: chat.id, threadId: meta.message_thread_id },
             legacyPicker(picker, oldRequest) as never,
@@ -1888,11 +1923,18 @@ it.each(
             await workspace.handle(cb(11, buttonFor('dad:new:' + f.workspace.id)!));
           const viaButton = scenario.endsWith('new button');
           if (viaButton) await workspace.handle(cb(12, 'dad:new'));
-          const goalMessageId = viaButton ? 14 : 12;
+          const goalMessageId = burst ? 11 : viaButton ? 14 : 12;
           const latest = msg(goalMessageId, 'New goal');
           await workspace.handle(latest);
           const pending = f.store.setting<Record<string, unknown>>(route)!;
-          outgoing = burst ? 21 : goalMessageId + 1;
+          if (scenario.includes('notification')) {
+            outgoing = 21;
+            await historicalDelivery.send(
+              { chatId: chat.id, threadId: meta.message_thread_id },
+              { text: 'Agent update', entities: [] },
+            );
+          }
+          outgoing = burst ? (scenario.includes('notification') ? 22 : 21) : goalMessageId + 1;
           await historicalDelivery.send(
             { chatId: chat.id, threadId: meta.message_thread_id },
             legacyPicker(sent.at(-1)!, String(pending.id)) as never,
@@ -2030,7 +2072,9 @@ it.each(
               msg(
                 13,
                 '/repo ' +
-                  (scenario.includes('scope') ? JSON.stringify({ path, scope: 'src' }) : path),
+                  (scenario.includes('scope')
+                    ? JSON.stringify({ path, scope: scenario.includes('slash') ? 'src/' : 'src' })
+                    : path),
               ),
             );
 
@@ -2038,15 +2082,17 @@ it.each(
           }
           const choiceKey = 'telegram.repo:' + /^dad:repo:([^:]+):use$/.exec(confirmation)![1];
           const choice = f.store.setting<object>(choiceKey);
-          await workspace.handle(cb(14, confirmation));
+          const accepted = cb(14, confirmation);
+          accepted.callback_query!.message!.message_id = 50;
+          await workspace.handle(accepted);
           const created = f.daddy.sessions().find(({ id }) => id !== original?.id)!;
           expect(f.store.messages(created.id).map(({ text }) => text)).toEqual([
             'Separate feature',
           ]);
           if (scenario.includes('scope')) expect(created.workspace?.scope).toBe('src');
-          if (scenario.endsWith('before message')) {
+          if (scenario.includes('before ')) {
             if (!topic) {
-              const callback = cb(14, confirmation).callback_query!;
+              const callback = accepted.callback_query!;
               f.store.setSetting(
                 'telegram.selectionCallback:' +
                   JSON.stringify([
@@ -2060,8 +2106,10 @@ it.each(
                 true,
               );
             }
-            f.store.db.prepare('DELETE FROM messages WHERE task_id=?').run(created.id);
-            f.store.db.prepare('DELETE FROM daddy_jobs WHERE group_id=?').run(created.id);
+            if (scenario.includes('before message')) {
+              f.store.db.prepare('DELETE FROM messages WHERE task_id=?').run(created.id);
+              f.store.db.prepare('DELETE FROM daddy_jobs WHERE group_id=?').run(created.id);
+            }
           }
           if (scenario.includes('dd52'))
             f.store.db
@@ -2073,23 +2121,39 @@ it.each(
               creationId: undefined,
               creationBot: undefined,
             });
+          if (scenario.includes('after cleanup'))
+            f.store.db.prepare('DELETE FROM settings WHERE key=?').run(choiceKey);
           const unrelated = f.daddy.create({ workspaceId: second.id, title: 'Unrelated' });
           const readHistories = vi.spyOn(f.store, 'messages');
           await workspace.stop();
           workspace = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
+          if (scenario.includes('after ')) vi.setSystemTime(started + 11 * 60000);
+          const retryConfirmation = () => workspace.handle({ ...accepted, update_id: 16 });
+          if (scenario.endsWith('callback first')) await retryConfirmation();
           await workspace.handle({ ...old, update_id: 15 });
-          if (scenario.endsWith('before message')) {
+          if (scenario.includes('before message')) {
             if (original) {
               expect(f.store.messages(original.id)).toHaveLength(0);
               expect(f.store.daddyJobs(original.id)).toHaveLength(0);
             }
-            await workspace.handle({ ...cb(14, confirmation), update_id: 16 });
+            await retryConfirmation();
           }
+          if (
+            scenario.includes('after ') &&
+            !scenario.endsWith('callback first') &&
+            !scenario.includes('before message')
+          )
+            await retryConfirmation();
           expect(f.store.messages(created.id).map(({ text }) => text)).toEqual([
             'Separate feature',
           ]);
           expect(f.store.daddyJobs(created.id)).toHaveLength(1);
+          if (scenario.includes('after '))
+            expect(sent.at(-1)).toMatchObject({
+              text: expect.stringContaining('Separate feature'),
+            });
           if (original) expect(f.store.messages(original.id)).toHaveLength(0);
+          if (scenario.includes('after ')) vi.useRealTimers();
           readHistories.mockClear();
           await workspace.handle(msg(51, 'Separate feature'));
           expect(readHistories).not.toHaveBeenCalledWith(unrelated.id);
@@ -2131,6 +2195,8 @@ it.each(
       await vi.waitFor(() => expect(f.runtime.runSession).toHaveBeenCalledOnce());
       expect(f.runtime.runSession.mock.calls[0]![0].prompt).toContain('New goal');
     } finally {
+      if (scenario.startsWith('legacy completed plain text') && scenario.includes('after '))
+        vi.useRealTimers();
       clock.mockRestore();
       await workspace.stop();
       await delivery.stop();
@@ -2173,6 +2239,10 @@ it.each(
                   'same goal both active URL',
                   'same goal both active URL with dot git',
                   'same goal both active URL with scope',
+                  'same goal both active URL with slash scope',
+                  'same goal both active URL after registration command',
+                  'same goal both active URL after registration button',
+                  'different foreign repository',
                   'same goal both active URL with different scopes',
                   'same goal both active URL with list same millisecond',
                   'same goal both active URL with list later millisecond',
@@ -2213,21 +2283,29 @@ it.each(
       () => Date.now(),
     );
     api.delivery = delivery;
+    let readOnlyWorkspaceView = false;
+    let registrationCancellation = false;
     if (sameTopic || oldCleanup || extra) {
       vi.mocked(api.send).mockImplementation(async (destination, card) => {
         if (
-          typeof destination !== 'number' &&
-          typeof card !== 'string' &&
-          card.buttons
-            ?.flat()
-            .some(({ callback_data }) =>
-              /^dad:(?:new(?::|$)|repo:.*:use$)/.test(callback_data ?? ''),
-            )
+          (typeof destination !== 'number' &&
+            typeof card !== 'string' &&
+            card.buttons
+              ?.flat()
+              .some(({ callback_data }) =>
+                /^dad:(?:new(?::|$)|repo:.*:use$|workspaces$)/.test(callback_data ?? ''),
+              )) ||
+          (typeof card !== 'string' && card.text.startsWith('⚠️'))
         )
-          await delivery.send(destination, card, {
+          await delivery.send(destination as { chatId: number; threadId?: number }, card as never, {
             requestedMenu:
-              !oldCleanup &&
-              card.buttons?.flat().some(({ callback_data }) => callback_data === 'dad:new'),
+              readOnlyWorkspaceView ||
+              (!registrationCancellation &&
+                (extra.endsWith('button') ||
+                  (!oldCleanup &&
+                    (typeof card === 'string' ? undefined : card.buttons)
+                      ?.flat()
+                      .some(({ callback_data }) => callback_data === 'dad:new')))),
           });
         sent.push(typeof card === 'string' ? {} : card);
         return { message_id: sent.length };
@@ -2293,21 +2371,42 @@ it.each(
       if (
         extra.startsWith('same goal both active') ||
         extra === 'cancelled foreign URL' ||
-        extra === 'replaced foreign URL'
+        extra === 'replaced foreign URL' ||
+        extra === 'different foreign repository'
       ) {
-        const remote = extra.includes('URL')
-          ? 'https://github.com/test/same' +
-            (extra.endsWith('dot git') ||
-            extra.startsWith('cancelled') ||
-            extra.includes('with list') ||
-            extra.startsWith('replaced')
-              ? '.git'
-              : '')
-          : undefined;
+        const remote =
+          extra.includes('URL') || extra === 'different foreign repository'
+            ? 'https://github.com/test/same' +
+              (extra.endsWith('dot git') ||
+              extra.includes('after registration') ||
+              extra.startsWith('cancelled') ||
+              extra.includes('with list') ||
+              extra.startsWith('replaced')
+                ? '.git'
+                : '')
+            : undefined;
         const cancelled = extra.startsWith('cancelled') || extra.startsWith('replaced');
         const differentScopes = extra.includes('different scopes');
+        const differentRepository = extra === 'different foreign repository';
         vi.setSystemTime(started);
-        await legacyWizard(20, 10, cancelled ? 'Other' : 'Independent', remote);
+        await legacyWizard(
+          20,
+          10,
+          cancelled ? 'Other' : 'Independent',
+          differentRepository ? 'https://github.com/test/other.git' : remote,
+        );
+        if (extra.includes('after registration')) {
+          readOnlyWorkspaceView = true;
+          await workspace.handle(msg(13, 20, '/workspaces'));
+          readOnlyWorkspaceView = false;
+          await workspace.handle(cb(14, 20, 'dad:add-workspace'));
+          await workspace.handle(cb(15, 20, 'dad:workspace-module:github'));
+          await workspace.handle(msg(16, 20, 'relative-path'));
+          registrationCancellation = extra.endsWith('command');
+          if (registrationCancellation) await workspace.handle(msg(17, 20, '/cancel'));
+          else await workspace.handle(cb(17, 20, 'dad:workspaces'));
+          registrationCancellation = false;
+        }
         if (cancelled)
           await workspace.handle(
             msg(13, 20, extra.startsWith('replaced') ? '/new Replacement' : '/sessions'),
@@ -2337,15 +2436,15 @@ it.each(
             chatId: chat.id,
             threadId: 20,
           });
-        vi.setSystemTime(started + 600_001);
-        if (!differentScopes)
+        vi.setSystemTime(started + (extra.includes('slash') ? 120_001 : 600_001));
+        if (!differentScopes && !differentRepository && !extra.includes('slash'))
           f.store.db
             .prepare(
               "DELETE FROM settings WHERE key GLOB 'telegram.repo:*' AND json_extract(value,'$.destination.threadId')=20",
             )
             .run();
         await workspace.handle(cb(18, 19, local));
-        if (cancelled || differentScopes) {
+        if (cancelled || differentScopes || differentRepository) {
           expect(f.daddy.sessions().map(({ id }) => id)).toEqual([group.id]);
           expect(f.store.messages(group.id)).toMatchObject([
             { text: 'Independent', origin: { channel: 'telegram', chatId: chat.id, threadId: 19 } },
