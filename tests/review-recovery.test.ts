@@ -529,6 +529,17 @@ it.each([
   'queued legacy conflict reprepared before upgrade',
   'legacy confirmation paused after push',
   'legacy confirmation with session pause',
+  'legacy confirmation during resume',
+  'queued legacy conflict reprepared after session pause',
+  'queued modern conflict reprepared after session pause',
+  'feedback recheck publishes partial findings',
+  'new head with failed CI after feedback recheck',
+  'partial review unchanged before conflict fix',
+  'partial review edited during preparation',
+  'draft before preparing accepted conflict',
+  'draft during preparing accepted conflict',
+  'auto-merge disabled before preparing accepted conflict',
+  'auto-merge disabled during preparing accepted conflict',
   'target moves before the conflict plan starts',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const f = daddyFixture(true);
@@ -583,10 +594,20 @@ it.each([
     });
     await f.daddy.settings(group.id, { autoMerge: true });
     const current = () => f.store.getTask(task.id);
-    const review = async (finding?: string, beforePublish?: () => void) => {
+    const setReviewOwner = async () => {
+      const t = current();
+      const handle = { ...t.review!, authorId: 'owner' };
+      f.store.saveTask({ ...t, review: handle });
+      f.store.setSetting('demo-review:' + handle.id, {
+        ...(await provider.getReview(ref, handle)),
+        authorId: 'owner',
+      });
+    };
+    const review = async (finding?: string, beforePublish?: () => void, incomplete = false) => {
       await f.engine.review(task.id);
       const job = f.store.claim()!;
       expect(job.kind).toBe('review');
+      if (incomplete) await setReviewOwner();
       await f.engine.broker.call(job, 'set_summary', { body: finding ?? 'Clean review' });
       if (finding)
         await f.engine.broker.call(job, 'add_comment', {
@@ -596,9 +617,9 @@ it.each([
           line: 1,
         });
       await f.engine.completeJob(job, {
-        status: 'completed',
+        status: incomplete ? 'incomplete' : 'completed',
         checkedHead: pr.head,
-        summary: 'Full review',
+        summary: incomplete ? 'Independent check incomplete' : 'Full review',
         verifiedCommentIds: finding ? [] : current().feedback?.comments.map((c) => c.id),
       });
       f.store.saveJob({ ...job, status: 'completed' });
@@ -613,7 +634,9 @@ it.each([
       await f.engine.publish(task.id);
     };
     const undocumented = variant === 'legacy confirmation with undocumented generation change';
-    const pausedAfterSend = variant === 'legacy confirmation paused after push';
+    const confirmedOnResume = variant === 'legacy confirmation during resume';
+    const pausedAfterSend =
+      variant === 'legacy confirmation paused after push' || confirmedOnResume;
     const sessionPause = variant === 'legacy confirmation with session pause';
     const confirmedBeforeUpgrade =
       variant === 'paused legacy merge confirmed before upgrade' ||
@@ -673,8 +696,9 @@ it.each([
       if (pausedAfterSend && value === 'merge resolution') {
         expect(current().state).toBe('awaiting_push');
         await f.engine.action(task.id, 'pause');
+        if (confirmedOnResume) update({ head: saved, mergeConflict: false, mergeable: true });
         await f.engine.action(task.id, 'resume');
-        update({ head: saved, mergeConflict: false, mergeable: true });
+        if (!confirmedOnResume) update({ head: saved, mergeConflict: false, mergeable: true });
         await f.engine.reconcile(task.id);
       }
       if (delayed) {
@@ -705,23 +729,42 @@ it.each([
 
     const queuedLegacy = variant.startsWith('queued legacy conflict');
     const checkpoint = variant === 'queued legacy checkpoint conflict';
-    const oldReprepare = variant === 'queued legacy conflict reprepared before upgrade';
+    const pauseBeforeReprepare = variant.endsWith('reprepared after session pause');
+    const oldReprepare =
+      variant === 'queued legacy conflict reprepared before upgrade' ||
+      variant === 'queued legacy conflict reprepared after session pause';
     const reprepare =
-      oldReprepare || variant === 'queued legacy conflict reprepared on a newer base';
+      oldReprepare ||
+      pauseBeforeReprepare ||
+      variant === 'queued legacy conflict reprepared on a newer base';
     const provenMixed =
-      variant === 'queued legacy conflict' || variant === 'mixed repair' || reprepare || checkpoint;
-    const mixed = queuedLegacy || provenMixed || variant === 'review count only';
+      variant === 'queued legacy conflict' ||
+      variant === 'mixed repair' ||
+      reprepare ||
+      checkpoint ||
+      variant === 'partial review unchanged before conflict fix';
+    const partialEdited = variant === 'partial review edited during preparation';
+    const partialMixed =
+      partialEdited || variant === 'partial review unchanged before conflict fix';
+    const mixed = queuedLegacy || provenMixed || partialMixed || variant === 'review count only';
     const movedAtPublication = variant === 'conflict with base advancing at publication';
     const thirdAlreadyQueued = variant === 'third review already queued as legacy conflict';
     const editedDuringPreparation = variant === 'accepted conflict plan edited during preparation';
+    const partialAfterRecheck = variant === 'feedback recheck publishes partial findings';
+    const failedNewHead = variant === 'new head with failed CI after feedback recheck';
     const editedFeedback =
-      variant === 'accepted conflict plan with edited feedback' || editedDuringPreparation;
+      variant === 'accepted conflict plan with edited feedback' ||
+      editedDuringPreparation ||
+      partialAfterRecheck ||
+      failedNewHead;
+    const blockConflict = variant.endsWith('preparing accepted conflict');
     const targetMovesDuringPlanning = variant === 'target moves before the conflict plan starts';
     const finalConflict =
       variant === 'conflict at third publication' ||
       movedAtPublication ||
       thirdAlreadyQueued ||
       editedFeedback ||
+      blockConflict ||
       targetMovesDuringPlanning;
     const pureAfterNoOp = variant === 'legacy pure merge after a no-op fix';
     const onlyMerges = variant === 'merges only';
@@ -749,6 +792,14 @@ it.each([
       await vi.waitFor(() => expect(current().fixingMergeConflict).toBe(true));
       a = current().conflictCheckpoint!;
       expect(a).toBeTruthy();
+    } else if (partialMixed) {
+      update({ base: advanced, start: advanced });
+      const complete = f.engine.completeJob.bind(f.engine);
+      vi.spyOn(f.engine, 'completeJob').mockImplementationOnce(async (...args) => {
+        advance();
+        return complete(...args);
+      });
+      await review('findings for the conflict worker', undefined, true);
     } else if (mixed) {
       await review('findings for the conflict worker', advance);
     } else {
@@ -791,6 +842,10 @@ it.each([
       await f.worker.tick();
       await vi.waitFor(() => expect(current().state, current().reason).toBe('needs_input'));
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      if (pauseBeforeReprepare) {
+        await f.daddy.pause(group.id);
+        await f.daddy.resume(group.id);
+      }
       await f.engine.reconcile(task.id);
     }
     if (oldReprepare) {
@@ -804,10 +859,32 @@ it.each([
         reopened.close();
       }
     }
+    if (partialEdited) {
+      const bound = current().conflictFeedback!;
+      const prepare = f.checkouts.prepareConflict.bind(f.checkouts);
+      vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
+        const preserved = await prepare(...args);
+        const snapshot = structuredClone(bound.snapshot);
+        snapshot.comments[0].body = 'Edited partial finding';
+        f.store.setSetting('demo-review:' + bound.reviewId, snapshot);
+        return preserved;
+      });
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalled());
+      const input = f.agentRuntime.run.mock.calls[0][0];
+      expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+      expect(input.prompt).toContain('Edited partial finding');
+      expect(
+        f.store.events(task.id).some((event) => event.type === 'author.conflict_feedback'),
+      ).toBe(false);
+      return;
+    }
     const merge = await fix(
       'merge resolution',
       variant === 'confirmed merge' || variant === 'saved legacy merge with lost push response',
-      provenMixed || variant === 'review count only'
+      provenMixed || partialMixed || variant === 'review count only'
         ? 'findings for the conflict worker'
         : undefined,
     );
@@ -1038,6 +1115,28 @@ it.each([
     } finally {
       restarted.close();
     }
+    if (blockConflict) {
+      const block = async () => {
+        if (variant.startsWith('draft')) update({ draft: true });
+        else await f.daddy.settings(group.id, { autoMerge: false });
+      };
+      if (variant.includes(' during ')) {
+        const prepare = f.checkouts.prepareConflict.bind(f.checkouts);
+        vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
+          const preserved = await prepare(...args);
+          await block();
+          return preserved;
+        });
+      } else {
+        await block();
+      }
+      const calls = f.agentRuntime.run.mock.calls.length;
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
+      expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('conflict_repair_unavailable');
+      return;
+    }
     if (editedFeedback) {
       const edit = async () => {
         const pinned = current();
@@ -1067,7 +1166,46 @@ it.each([
       } finally {
         reopened.close();
       }
+      if (failedNewHead) {
+        const tree = await git(['rev-parse', b + '^{tree}'], remotePath);
+        const next = await git(
+          [
+            '-c',
+            'user.name=External',
+            '-c',
+            'user.email=external@localhost',
+            'commit-tree',
+            tree,
+            '-p',
+            b,
+            '-m',
+            'external update',
+          ],
+          remotePath,
+        );
+        await command('fetch', '--no-tags', remotePath, next);
+        f.store.saveTask({ ...current(), policy: { ...current().policy, requireChecks: true } });
+        update({ head: next, mergeConflict: false, mergeable: true, checks: 'failing' });
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1));
+        const input = f.agentRuntime.run.mock.calls[calls][0];
+        expect(input.job).toMatchObject({ kind: 'fix', role: 'author' });
+        expect(input.task.ciRepairRevision?.head).toBe(next);
+        return;
+      }
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        if (partialAfterRecheck) {
+          await setReviewOwner();
+          await f.engine.broker.call(input.job, 'set_summary', {
+            body: 'Independent check incomplete',
+          });
+          await f.engine.broker.call(input.job, 'add_comment', {
+            key: 'criterion',
+            body: 'New partial finding',
+            path: 'feature',
+            line: 1,
+          });
+        }
         return {
           status: 'incomplete',
           summary: 'Observed the updated finding',
@@ -1081,6 +1219,25 @@ it.each([
       expect(input.prompt).toContain('Edited after the plan was accepted');
       expect(input.prompt).not.toContain('Revised plan for the same worker');
       expect(admissions()).toBe(previousAdmissions);
+      if (partialAfterRecheck) {
+        await vi.waitFor(() => expect(current().state).toBe('awaiting_publication'));
+        await f.engine.publish(task.id);
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          expect(await git(['rev-parse', 'MERGE_HEAD'], input.cwd)).toBe(lastBase);
+          return {
+            status: 'incomplete',
+            summary: 'Observed the prepared conflict',
+            checkedHead: b,
+          };
+        });
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2));
+        const next = f.agentRuntime.run.mock.calls[calls + 1][0];
+        expect(next.job).toMatchObject({ kind: 'fix', role: 'author' });
+        expect(next.task.fixingMergeConflict).toBe(true);
+        expect(next.prompt).toContain('New partial finding');
+        await vi.waitFor(() => expect(current().reason).toBe('Observed the prepared conflict'));
+      }
       return;
     }
     if (finalConflict) {

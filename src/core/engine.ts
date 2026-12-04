@@ -1,7 +1,7 @@
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
-  fullConflictReview,
+  conflictReviewHandle,
   legacyConflictFeedback,
   legacySavedFixReceipt,
   reviewTarget,
@@ -12,6 +12,7 @@ import { nativeReviewInstruction } from './instructions.js';
 import {
   nextPrAction,
   needsReviewChecks,
+  needsFeedbackRecheck,
   completionGate,
   hasReleasedReview,
   sameOpenTarget,
@@ -495,7 +496,7 @@ export class Engine {
       if (task.generation !== job.generation || task.state === 'paused') return true;
       if (!sameOpenTarget(task.pr, pr) || task.revision?.head !== pr.head) return false;
       if (
-        !task.feedbackRecheck &&
+        !needsFeedbackRecheck(task, pr) &&
         autoMergeEnabled(this.store, task) &&
         pr.draft === false &&
         pr.mergeConflict &&
@@ -555,7 +556,7 @@ export class Engine {
     task.pr = pr;
     if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
     if (
-      !task.feedbackRecheck &&
+      !needsFeedbackRecheck(task, pr) &&
       pr.checks === 'failing' &&
       !sameRevision(task.ciRepairRevision, pr)
     ) {
@@ -603,7 +604,7 @@ export class Engine {
     const reason =
       pr.checks === 'missing'
         ? 'Waiting for CI results before review'
-        : pr.checks === 'failing'
+        : pr.checks === 'failing' && !needsFeedbackRecheck(task, pr)
           ? 'Waiting for CI to pass after the worker investigated'
           : 'Waiting for CI to finish before review';
     if (task.state !== 'awaiting_review_checks' || task.reason !== reason)
@@ -1019,6 +1020,8 @@ export class Engine {
     return true;
   }
   private invalidate(task: Task, pr: Task['pr'], cancelRunning = true) {
+    if (!sameRevision(task.revision, pr) || !pr || !sameOpenTarget(task.pr, pr))
+      delete task.feedbackRecheck;
     task.generation++;
     this.store.cancelJobs(task.id);
     if (cancelRunning) this.onCancel(task.id);
@@ -2497,6 +2500,19 @@ export class Engine {
       return true;
     });
   }
+  requireConflictRepair(task: Task, pr?: PullRequest) {
+    if (
+      !pr ||
+      pr.draft !== false ||
+      !sameOpenTarget(task.pr, pr) ||
+      !autoMergeEnabled(this.store, task)
+    )
+      throw new AppError(
+        'conflict_repair_unavailable',
+        'Check the PR branches and auto-merge setting before resuming conflict resolution.',
+      );
+  }
+
   async admitConflictWork(job: Job, pr: PullRequest, prepared = false) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
@@ -2507,14 +2523,16 @@ export class Engine {
         !sameOpenTarget(task.pr, pr)
       )
         return false;
+      let current = pr;
       if (prepared) {
-        const current = await this.provider(prRef(task)).getPR(prRef(task));
+        current = await this.provider(prRef(task)).getPR(prRef(task));
         if (!sameOpenTarget(pr, current) || !sameRevision(pr, current))
           throw new AppError(
             'stale_revision',
             'The PR changed before the queued job started. Reconcile and review the new revision.',
           );
       }
+      this.requireConflictRepair(task, current);
       let feedback =
         task.conflictFeedback === undefined
           ? legacyConflictFeedback(this.store, task)
@@ -2522,11 +2540,12 @@ export class Engine {
       const recovery = task.reviewRecovery;
       if (feedback?.snapshot.revision.head !== pr.head) feedback = null;
       if (feedback) {
-        const review =
+        const binding =
           task.review?.id === feedback.reviewId
-            ? task.review
-            : fullConflictReview(this.store, task, feedback);
-        if (review) {
+            ? { review: task.review, complete: task.reviewFinished && !task.partialReview }
+            : conflictReviewHandle(this.store, task, feedback);
+        if (binding) {
+          const { review, complete } = binding;
           const native = await this.provider(prRef(task)).getReview(prRef(task), review);
           if (
             native.status !== 'published' ||
@@ -2540,11 +2559,16 @@ export class Engine {
             return false;
           }
           if (recovery?.reviewId === review.id && !recovery.plan) return false;
-          if (!prepared && this.scheduleReviewRecovery(task, native, job, { pr: task.pr!, review }))
+          if (
+            !prepared &&
+            complete &&
+            this.scheduleReviewRecovery(task, native, job, { pr: task.pr!, review })
+          )
             return false;
           feedback = { reviewId: review.id, snapshot: native };
         }
       }
+      if (prepared) this.requireConflictRepair(task, current);
       this.store.transaction(() => {
         task.conflictFeedback = feedback ?? null;
         this.store.saveTask(task);
@@ -2561,7 +2585,7 @@ export class Engine {
       this.invalidate(task, pr, false);
       if (snapshot.status === 'published' && snapshot.revision.head === pr.head)
         task.feedback = snapshot;
-      task.feedbackRecheck = true;
+      task.feedbackRecheck = revisionOf(pr);
       this.state(
         task,
         'queued',
@@ -2723,7 +2747,7 @@ export class Engine {
   }
   private async afterPublishedReview(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     delete task.publicationRetry;
-    if (task.reviewFinished && !task.partialReview) delete task.feedbackRecheck;
+    delete task.feedbackRecheck;
     const action = this.prAction(task, pr, { nativeReview: snapshot });
     if (action.kind === 'wait-mergeability') {
       if (task.partialReview) task.partialReview.retryAt = Date.now() + 5000;

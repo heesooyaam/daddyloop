@@ -198,52 +198,65 @@ function legacyRepairPublication(store: Store, task: Task): RepairEvent | undefi
 
     // Only a failed preparation of the same source can lead back to an earlier assignment.
     if (queued.previousState !== 'needs_input') return;
-    const failed = store.db
-      .prepare(
-        `SELECT data FROM events WHERE task_id=? AND id<?
-      AND type='task.state' ORDER BY id DESC LIMIT 1`,
-      )
-      .get(task.id, row.id);
-    if (typeof failed?.data !== 'string') return;
-    const previous = JSON.parse(failed.data);
-    if (
-      previous.state !== 'needs_input' ||
-      previous.previousState !== 'fixing' ||
-      previous.generation !== generation - 1 ||
-      previous.head !== revision.head ||
-      !staleConflictPreparationReason(previous.reason)
-    )
-      return;
+    const previous = legacyPreparationFailure(store, task, row.id, generation - 1);
+    if (!previous || previous.head !== revision.head) return;
     cursor = row.id;
   }
 }
 
-export function fullConflictReview(
+function legacyPreparationFailure(store: Store, task: Task, until: number, generation: number) {
+  const priorState = store.db.prepare(`SELECT id,data FROM events WHERE task_id=? AND id<?
+    AND type='task.state' ORDER BY id DESC LIMIT 1`);
+  let cursor = until;
+  for (;;) {
+    const row = priorState.get(task.id, cursor);
+    if (typeof row?.data !== 'string') return;
+    const state = JSON.parse(row.data);
+    if (
+      state.generation !== generation ||
+      state.state !== 'needs_input' ||
+      !staleConflictPreparationReason(state.reason)
+    )
+      return;
+    if (state.previousState === 'fixing') return state;
+    if (state.previousState !== undefined || state.head !== undefined || !task.groupId) return;
+
+    const pause = priorState.get(task.id, row.id);
+    if (typeof pause?.data !== 'string') return;
+    const paused = JSON.parse(pause.data);
+    if (
+      paused.state !== 'paused' ||
+      paused.reason !== 'Paused with the session' ||
+      paused.generation !== generation ||
+      !sessionPauseRestored(store, task.groupId, Number(pause.id), Number(row.id), cursor)
+    )
+      return;
+    cursor = Number(pause.id);
+    generation--;
+  }
+}
+
+export function conflictReviewHandle(
   store: Store,
   task: Task,
   feedback: NonNullable<Task['conflictFeedback']>,
-): ReviewHandle | undefined {
-  const marker = feedback.snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
+): { review: ReviewHandle; complete: boolean } | undefined {
+  const { snapshot, reviewId } = feedback;
+  const marker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   if (!marker?.startsWith('daddyloop:' + task.id + ':')) return;
   const published = store.db
     .prepare(
-      `SELECT json_extract(data,'$.snapshot') AS snapshot FROM events
-      WHERE task_id=? AND type='review.published' AND json_extract(data,'$.reviewId')=?
-      ORDER BY id DESC LIMIT 1`,
+      `SELECT type,data FROM events WHERE task_id=?
+    AND type IN ('review.published','review.findings_published')
+    AND json_extract(data,'$.reviewId')=? ORDER BY id DESC LIMIT 1`,
     )
-    .get(task.id, feedback.reviewId);
-  if (typeof published?.snapshot !== 'string') return;
-  const original: ReviewSnapshot | null = JSON.parse(published.snapshot);
-  if (
-    original?.status === 'published' &&
-    sameRevision(original.revision, feedback.snapshot.revision)
-  )
-    return {
-      id: feedback.reviewId,
-      marker,
-      revision: original.revision,
-      authorId: original.authorId,
-    };
+    .get(task.id, reviewId);
+  if (typeof published?.data !== 'string') return;
+  const evidence = JSON.parse(published.data);
+  const complete = published.type === 'review.published';
+  const revision = complete ? evidence.snapshot?.revision : evidence.revision;
+  if (snapshot.status === 'published' && sameRevision(snapshot.revision, revision))
+    return { review: { id: reviewId, marker, revision, authorId: snapshot.authorId }, complete };
 }
 
 // The live PR check has already succeeded. Recover the save that produced the pending head.
@@ -345,12 +358,36 @@ function confirmedFix(
     const resumed = states[index + 1];
     if (
       paused.state !== 'paused' ||
-      resumed?.state !== 'awaiting_push' ||
-      paused.generation !== resumed.generation ||
       paused.generation <= generation ||
       paused.generation >= legacy.generation
     )
       continue;
+    if (
+      !resumed &&
+      paused.previousState === 'awaiting_push' &&
+      paused.head === receipt.revision.head &&
+      paused.generation + 1 === legacy.generation &&
+      Number(legacy.sent) < paused.id
+    ) {
+      // Resume may confirm the saved head directly and log queued after revision.changed.
+      const nextState = store.db
+        .prepare(
+          `SELECT data FROM events WHERE task_id=? AND id>? AND id<?
+        AND type='task.state' ORDER BY id LIMIT 1`,
+        )
+        .get(task.id, legacy.id, cursor);
+      const confirmed = nextState && JSON.parse(String(nextState.data));
+      if (
+        confirmed?.previousState === 'paused' &&
+        confirmed.state === 'queued' &&
+        confirmed.generation === legacy.generation &&
+        confirmed.head === receipt.head &&
+        confirmed.reason === 'New revision is ready for review'
+      )
+        pauses.add(paused.generation);
+      continue;
+    }
+    if (resumed?.state !== 'awaiting_push' || paused.generation !== resumed.generation) continue;
     if (
       paused.previousState === 'awaiting_push' &&
       resumed.previousState === 'paused' &&

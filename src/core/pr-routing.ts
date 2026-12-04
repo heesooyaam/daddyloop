@@ -131,7 +131,7 @@ export function nextPrAction(
   )
     return { kind: 'confirm-fix' };
   const conflict =
-    !task.feedbackRecheck && enabled && pr.draft === false && pr.mergeConflict === true;
+    !needsFeedbackRecheck(task, pr) && enabled && pr.draft === false && pr.mergeConflict === true;
   const recovered = staleConflictPreparation(task);
   if (
     task.fixingMergeConflict &&
@@ -263,6 +263,11 @@ export function nextPrAction(
   if (task.state === 'queued' || task.state === 'awaiting_review_checks')
     return needsReviewChecks(task, pr) ? { kind: 'check-review-ci' } : { kind: 'review' };
   return { kind: 'continue' };
+}
+
+export function needsFeedbackRecheck(task: Task, pr: PullRequest) {
+  const revision = task.feedbackRecheck === true ? task.revision : task.feedbackRecheck;
+  return sameRevision(revision, pr);
 }
 
 export function needsReviewChecks(task: Task, pr: PullRequest) {

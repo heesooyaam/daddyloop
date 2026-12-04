@@ -654,17 +654,7 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
-      if (
-        repairingConflict &&
-        (!autoMergeEnabled(store, task) ||
-          !startingPR ||
-          !sameOpenTarget(task.pr, startingPR) ||
-          startingPR.draft !== false)
-      )
-        throw new AppError(
-          'conflict_repair_unavailable',
-          'Check the PR branches and auto-merge setting before resuming conflict resolution.',
-        );
+      if (repairingConflict) this.engine.requireConflictRepair(task, startingPR);
       const demo = task.ref.provider === 'demo';
       const cwd = demo
         ? this.workspaces.dataDir
