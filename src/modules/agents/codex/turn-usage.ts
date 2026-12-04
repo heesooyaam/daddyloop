@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { TurnUsage } from '../../../core/types.js';
+import type { RunTurnUsage, TurnUsage } from '../../../core/types.js';
 
 const count = z.number().int().nonnegative();
 const counts = z.object({
@@ -186,7 +186,40 @@ interface ResetEvidence {
   points: Map<string, Counts>;
   increments: UsageIncrements;
   forward: UsageInterval[];
+  afterMarker: Map<string, Counts>;
   end?: UsageSnapshot;
+}
+
+// A last-call edge proves membership in a series in either direction.
+function pointsBeforeReset(
+  evidence: ResetEvidence,
+  observed: Map<string, UsageSnapshot>,
+  after: Map<string, UsageSnapshot>,
+) {
+  const neighbors = new Map<string, Set<string>>();
+  const connect = (from: string, to: string) => {
+    const points = neighbors.get(from) ?? new Set<string>();
+    points.add(to);
+    neighbors.set(from, points);
+  };
+  for (const [from, targets] of evidence.increments) {
+    if ((!observed.has(from) && !evidence.points.has(from)) || after.has(from)) continue;
+    for (const to of targets.keys()) {
+      if (!observed.has(to) || after.has(to)) continue;
+      connect(from, to);
+      connect(to, from);
+    }
+  }
+  const pending = [...evidence.points.keys()].filter((key) => !after.has(key));
+  const before = new Set(pending);
+  for (const key of pending) {
+    for (const neighbor of neighbors.get(key) ?? []) {
+      if (before.has(neighbor)) continue;
+      before.add(neighbor);
+      pending.push(neighbor);
+    }
+  }
+  return before;
 }
 
 function measuredGrowth(
@@ -314,11 +347,12 @@ export function trackUsage(
   let beforeReset: ResetEvidence | undefined;
   const increments = startingUsage?.increments ?? new Map();
   const record = (counts: Counts): TurnUsage | undefined => {
-    if (snapshot && (counts.totalTokens < snapshot.totalTokens || sameCounts(counts, snapshot)))
-      return;
+    if (snapshot && sameCounts(counts, snapshot)) return;
     snapshot = { threadId, turnId, ...counts, coverage: 'partial' };
     return snapshot;
   };
+  const retain = (counts: Counts) =>
+    !snapshot || counts.totalTokens >= snapshot.totalTokens ? record(counts) : undefined;
   const observeLast = (key: string, received: UsageSnapshot) => {
     if (received.lastIsZero === false) nonzeroWorkPoints.add(key);
     if (received.lastIsZero === true) zeroWorkPoints.set(key, received);
@@ -358,8 +392,8 @@ export function trackUsage(
         if (point && (!provedEnd || !countsRegressed(point.total, provedEnd.total)))
           provedEnd = point;
       }
-      if (growth) return record(growth.counts);
-      if (zeroPoint) return record(zero);
+      if (growth) return retain(growth.counts);
+      if (zeroPoint) return retain(zero);
       return;
     }
     if (!baseline || countsRegressed(total, baseline)) return;
@@ -376,16 +410,11 @@ export function trackUsage(
     latest = zeroPoint ?? received;
     if (sameCounts(total, previousTotal) && (snapshot || !(fresh || measuredZero))) return;
     firstMeasured ??= received;
-    return record(subtractCounts(total, baseline));
+    return retain(subtractCounts(total, baseline));
   };
-  const observeAroundReset = (evidence: ResetEvidence, received: UsageSnapshot) => {
-    const key = countsKey(received.total);
-    const zeroPoint = observeLast(key, received);
-    workSamples.set(key, zeroPoint ?? received);
-    rememberIncrement(evidence.increments, received);
-    // A late link from the marker can move an already observed point to the new series.
-    const earlier = reachableUsage(evidence.increments, evidence.points.keys());
+  const recomputeAroundReset = (evidence: ResetEvidence): RunTurnUsage | undefined => {
     const later = reachableUsage(evidence.increments, [countsKey(evidence.marker)]);
+    const before = pointsBeforeReset(evidence, workSamples, later);
     const earlierPoints = new Map<string, Counts>();
     const laterPoints = new Map<string, Counts>();
     let end: UsageSnapshot | undefined;
@@ -393,21 +422,30 @@ export function trackUsage(
     const beforeWindow = evidence.forward.filter(
       ({ start, end }) => !later.has(countsKey(start)) && !later.has(countsKey(end)),
     );
+    let previous: Counts | undefined;
+    for (const point of evidence.afterMarker.values()) {
+      // Below the reset origin, two increasing observations can still measure
+      // growth even if an intermediate notification is missing.
+      if (
+        previous &&
+        point.totalTokens < evidence.marker.totalTokens &&
+        previous.totalTokens < point.totalTokens &&
+        !countsRegressed(point, previous)
+      )
+        beforeWindow.push({ start: previous, end: point });
+      previous = point;
+    }
     for (const [key, sample] of workSamples) {
       if (later.has(key)) {
         laterPoints.set(key, sample.total);
         if (!end || !countsRegressed(sample.total, end.total)) end = sample;
         continue;
       }
-
-      // An observed pair can prove its own increment while the series is unresolved.
       earlierPoints.set(key, sample.total);
-      const belongsBefore = evidence.points.has(key) || earlier.has(key);
-      unresolved ||= !belongsBefore;
-      if (belongsBefore && evidence.start && !countsRegressed(sample.total, evidence.start))
+      unresolved ||= !before.has(key);
+      if (before.has(key) && evidence.start && !countsRegressed(sample.total, evidence.start))
         beforeWindow.push({ start: evidence.start, end: sample.total });
     }
-    // A verified interval can end below a plausible terminal sample.
     const terminal = end;
     evidence.end =
       terminal &&
@@ -418,26 +456,60 @@ export function trackUsage(
 
     const earlierGrowth = measuredGrowth(earlierPoints, evidence.increments, beforeWindow);
     const laterGrowth = measuredGrowth(laterPoints, evidence.increments, []);
-    // Retain a lower bound while snapshots can still move between series.
-    const growth =
-      laterGrowth && (!earlierGrowth || !countsRegressed(laterGrowth.counts, earlierGrowth.counts))
-        ? laterGrowth
-        : earlierGrowth;
-    if (growth) return record(growth.counts);
-    if (zeroPoint) return record(zero);
+    if (laterGrowth) {
+      // Add only intervals whose series is known. An unclassified interval
+      // can still establish a lower bound without being charged a second time.
+      const provedEarlier = new Map([...earlierPoints].filter(([key]) => before.has(key)));
+      const provedIntervals = beforeWindow.filter(
+        ({ start, end }) => before.has(countsKey(start)) && before.has(countsKey(end)),
+      );
+      const provedGrowth = measuredGrowth(provedEarlier, evidence.increments, provedIntervals);
+      const old = provedGrowth?.counts ?? zero;
+      const next = laterGrowth.counts;
+      const combined = {
+        inputTokens: old.inputTokens + next.inputTokens,
+        cachedInputTokens: old.cachedInputTokens + next.cachedInputTokens,
+        outputTokens: old.outputTokens + next.outputTokens,
+        totalTokens: old.totalTokens + next.totalTokens,
+      };
+      return record(
+        earlierGrowth && earlierGrowth.counts.totalTokens > combined.totalTokens
+          ? earlierGrowth.counts
+          : combined,
+      );
+    }
+    if (earlierGrowth) return record(earlierGrowth.counts);
+    if ([...zeroWorkPoints.keys()].some((key) => nonzeroWorkPoints.has(key))) return record(zero);
+    if (snapshot && !sameCounts(snapshot, zero)) {
+      snapshot = undefined;
+      return { threadId, turnId, coverage: 'unknown' };
+    }
   };
   return {
-    observe(received: UsageSnapshot): TurnUsage | undefined {
+    observe(received: UsageSnapshot): RunTurnUsage | undefined {
       if (closed) return;
       const { total, contextFull } = received;
       if (!contextFull) {
         rememberIncrement(increments, received);
-        if (beforeReset) return observeAroundReset(beforeReset, received);
+        if (beforeReset) {
+          const key = countsKey(total);
+          const zeroPoint = observeLast(key, received);
+          workSamples.set(key, zeroPoint ?? received);
+          beforeReset.afterMarker.set(key, total);
+          rememberIncrement(beforeReset.increments, received);
+          return recomputeAroundReset(beforeReset);
+        }
         return observePoint(received);
       }
       if (inheritedReset && sameCounts(total, inheritedReset)) return;
       const linked = linkedUsage(increments, total);
-      if (!linked || !latest || !sameCounts(linked.total, latest.total)) {
+      const after = reachableUsage(increments, [countsKey(total)]);
+      if (
+        !linked ||
+        !latest ||
+        !sameCounts(linked.total, latest.total) ||
+        [...workSamples.keys()].some((key) => !after.has(key))
+      ) {
         const start = coveredFromStart ? baseline : undefined;
         const points = new Map(start ? coveredPoints : workPoints);
         if (start) points.set(countsKey(start), start);
@@ -448,6 +520,7 @@ export function trackUsage(
               points,
               increments: new Map(workIncrements),
               forward: [...forward],
+              afterMarker: new Map(),
             }
           : undefined;
         crossedReset ||= firstMeasured !== undefined;
@@ -468,6 +541,7 @@ export function trackUsage(
         coveredPoints.clear();
       }
       inheritedReset = total;
+      if (beforeReset) return recomputeAroundReset(beforeReset);
     },
     crossedReset: () => crossedReset,
     boundary(): UsageBoundary | undefined {
