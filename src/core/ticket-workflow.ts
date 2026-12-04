@@ -33,16 +33,18 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
   const candidates = text.matchAll(
     /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)[ \t]*$/gim,
   );
-  const code: { start: number; end: number }[] = [];
+  const literalRanges: { start: number; end: number }[] = [];
   const visit = (node: Nodes) => {
-    if (node.type === 'code' && node.position)
-      code.push({ start: node.position.start.offset!, end: node.position.end.offset! });
+    if (['code', 'inlineCode', 'html'].includes(node.type) && node.position)
+      literalRanges.push({ start: node.position.start.offset!, end: node.position.end.offset! });
     else if ('children' in node) node.children.forEach(visit);
   };
   visit(fromMarkdown(text));
   const declared = [...candidates].find(
     (match) =>
-      !code.some(({ start, end }) => match.index! < end && match.index! + match[0].length > start),
+      !literalRanges.some(
+        ({ start, end }) => match.index! < end && match.index! + match[0].length > start,
+      ),
   );
   const url = declared?.[1] ?? text.trim().match(/^['"]?(https:\/\/[^\s'"]+)['"]?$/)?.[1];
   if (!url) return;

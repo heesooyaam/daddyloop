@@ -1573,9 +1573,13 @@ it('restarts an active shared review while retaining its draft and draft publica
   }
 });
 
-it.each(['http', 'private', 'topic'] as const)(
-  'delivers the current issue brief and planning instruction to both roles via %s',
-  async (route) => {
+it.each(
+  ['http', 'private', 'topic'].flatMap((route) =>
+    ['indented', 'comment', 'inline'].map((format) => ({ route, format })),
+  ),
+)(
+  'delivers the current issue brief and planning instruction to both roles via $route, $format',
+  async ({ route, format }) => {
     const f = daddyFixture(true);
     const group = f.daddy.create({ workspaceId: f.workspace.id });
     const controls = confirmWorker(f, group.id, 'en', route === 'topic');
@@ -1593,10 +1597,16 @@ it.each(['http', 'private', 'topic'] as const)(
         discussedBrief,
       });
     try {
+      const other = 'GitHub issue: https://github.com/test/repo/issues/73';
+      const literal = {
+        indented: '    ' + other,
+        comment: '<!--\n' + other + '\n-->',
+        inline: 'Example `example starts\n' + other + '\nexample ends`',
+      }[format]!;
       const example =
         'Render this example verbatim:\n\n' +
-        '    GitHub issue: https://github.com/test/repo/issues/73\n' +
-        '    step_one()\n    step_two()\n\nPreserve the relative indentation.';
+        literal +
+        '\n\n    step_one()\n    step_two()\n\nPreserve the relative indentation.';
       const task = await local('GitHub issue: ' + issue.source.url + '\n' + example);
       const start = async (description: string) => {
         if (route === 'http') {
@@ -1758,6 +1768,9 @@ it.each(
             'target',
             'before target',
             'after start',
+            'question before',
+            'question during',
+            'checks changed',
           ].flatMap((change) =>
             ['github', 'gitlab'].map((provider) => ({
               when: 'during CI fix',
@@ -2023,7 +2036,34 @@ it.each(
           if (field !== 'pending') {
             expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', role: 'author' }]);
             const change = when === 'during CI fix' ? field.slice(0, field.lastIndexOf('-')) : '';
+            const previousFailure = field.endsWith('gitlab')
+              ? 'Pipeline #91'
+              : 'Earlier unit failure';
+            const currentFailure = field.endsWith('gitlab')
+              ? 'Pipeline #92'
+              : 'Current integration failure';
+            const staleDetails = [
+              { name: previousFailure, status: 'failure', url: 'https://fixture.local/91' },
+            ];
             const remote = { ...original, checks: 'failing' };
+            const asks = change.startsWith('question');
+            const ask = async () => {
+              f.runtime.runSession.mockResolvedValueOnce({
+                status: 'needs_input',
+                question: 'Which goal?',
+                summary: 'Which goal?',
+                checkedHead: '',
+              });
+              f.daddy.chat(group.id, 'Discuss another goal');
+              await f.daddy.tick();
+              await vi.waitFor(() =>
+                expect(f.daddy.group(group.id).daddyState).toBe('needs_input'),
+              );
+            };
+            if (change === 'checks changed')
+              remote.checkDetails = [
+                { name: currentFailure, status: 'failure', url: 'https://fixture.local/92' },
+              ];
             if (change === 'passing' || change === 'pending') remote.checks = change;
             if (['head', 'after start'].includes(change)) remote.head = 'e'.repeat(40);
             if (change === 'base/start') {
@@ -2041,17 +2081,44 @@ it.each(
                 summary: 'Investigated CI',
               };
             });
+            if (change === 'checks changed') {
+              const pinned = f.store.getTask(task.id);
+              f.store.saveTask({ ...pinned, pr: { ...pinned.pr!, checkDetails: staleDetails } });
+              f.store.setSetting('demo-pr:42', {
+                ...original,
+                checks: 'failing',
+                checkDetails: staleDetails,
+              });
+            }
+            if (change === 'question before') await ask();
             if (change === 'before target') move();
-            else if (change && change !== 'after start')
+            else if (change && change !== 'after start' && change !== 'question before')
               prepareWorkspace.mockImplementationOnce(async () => {
-                move();
+                if (change === 'question during') await ask();
+                else move();
                 return f.dir;
               });
             await f.worker.tick();
+            if (asks) {
+              await vi.waitFor(() =>
+                expect(f.store.activeJobs(task.id)).toMatchObject([
+                  { kind: 'fix', status: 'queued' },
+                ]),
+              );
+              expect(f.agentRuntime.run).not.toHaveBeenCalled();
+              expect(f.store.getTask(task.id)).toMatchObject({
+                state: 'fixing',
+                review: { id: handle.id },
+              });
+              f.daddy.chat(group.id, 'Continue with the original goal');
+              await f.worker.tick();
+            }
             await vi.waitFor(() => {
               const fix = f.store.jobs(task.id).find((job) => job.kind === 'fix');
               expect(fix?.status).toBe(
-                change && change !== 'after start' ? 'cancelled' : 'completed',
+                change && change !== 'after start' && !asks && change !== 'checks changed'
+                  ? 'cancelled'
+                  : 'completed',
               );
             });
             const calls = f.agentRuntime.run.mock.calls.map(([input]) => [
@@ -2059,9 +2126,23 @@ it.each(
               input.task.revision?.head,
             ]);
             expect(calls).toEqual(
-              !change || change === 'after start' ? [['author', original.head]] : [],
+              !change || change === 'after start' || asks || change === 'checks changed'
+                ? [['author', original.head]]
+                : [],
             );
-            if (change && change !== 'pending' && change !== 'passing') {
+            if (change === 'checks changed') {
+              const prompt = f.agentRuntime.run.mock.calls.at(-1)![0].prompt;
+              expect(prompt).toContain(currentFailure);
+              expect(prompt).toContain('https://fixture.local/92');
+              expect(prompt).not.toContain(previousFailure);
+            }
+            if (
+              change &&
+              change !== 'pending' &&
+              change !== 'passing' &&
+              !asks &&
+              change !== 'checks changed'
+            ) {
               expect(f.store.getTask(task.id)).toMatchObject({
                 state: 'needs_input',
                 round: 15,

@@ -283,15 +283,26 @@ it('uses the architect engine independently in a Telegram queue request', () => 
   ).toBeUndefined();
 });
 
-it.each([undefined, 'https://github.com/test/repo/issues/42'])(
-  'records the architecture plan on the declared issue outside the example, explicit source=%s',
-  async (source) => {
+it.each(
+  ['indented', 'fenced', 'comment', 'inline'].flatMap((format) =>
+    [undefined, 'https://github.com/test/repo/issues/42'].map((source) => ({ format, source })),
+  ),
+)(
+  'records the architecture plan on the declared issue outside the example, $format with explicit source=$source',
+  async ({ format, source }) => {
     const f = daddyFixture();
     const writes: string[] = [];
+    const other = 'GitHub issue: https://github.com/test/repo/issues/73';
+    const example = {
+      indented: '    ' + other,
+      fenced: '```\n' + other + '\n```',
+      comment: '<!--\n' + other + '\n-->',
+      inline: 'Example `example starts\n' + other + '\nexample ends`',
+    }[format]!;
     const requirements =
       'Render this example verbatim:\n\n' +
-      '    GitHub issue: https://github.com/test/repo/issues/73\n\n' +
-      'GitHub issue: https://github.com/test/repo/issues/42';
+      example +
+      '\n\nGitHub issue: https://github.com/test/repo/issues/42';
     const http = new ProviderHttp('https://api.github.com', {}, async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === '/user') return Response.json({ id: 7 });

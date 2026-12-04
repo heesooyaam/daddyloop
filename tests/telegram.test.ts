@@ -869,6 +869,8 @@ it.each([
   'pause empty',
   'rename selected',
   'pause selected',
+  'rename with newer invitation',
+  'pause with newer invitation',
   'session reply',
   'topic task empty',
   'topic rename empty',
@@ -903,6 +905,7 @@ it.each([
     const empty = scenario.endsWith('empty');
     if (topic) f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
     const selector = scenario.endsWith('session reply');
+    const newer = scenario.endsWith('newer invitation');
     const first = empty ? undefined : f.daddy.create({ workspaceId: f.workspace.id, title: 'A' });
     if (topic && first)
       f.store.db
@@ -929,15 +932,29 @@ it.each([
       await bot.handle(message(14, '/task --no-plan -- Second'));
     }
     const target = selector ? first! : f.daddy.create({ workspaceId: f.workspace.id, title: 'B' });
-    if (!selector) {
+    if (newer) {
+      f.store.setSetting('telegram.currentDaddy', null);
+      await bot.handle(message(15, '/task --no-plan -- Second'));
+    }
+    if (!selector && !newer) {
       if (topic) await bot.handle(message(15, '/attach ' + target.id));
-      else f.store.setSetting('telegram.currentDaddy', target.id);
+      else {
+        await bot.handle(message(15, '/session ' + target.id));
+        expect(f.store.setting('telegram.currentDaddy')).toBe(target.id);
+      }
     }
     const before = f.store.tasks().length;
     await bot.stop();
     ({ bot, sent } = open());
     await bot.handle({ ...original, update_id: 16 });
     expect(f.store.tasks()).toHaveLength(before);
+    if (newer) {
+      await bot.handle(message(17, '/session ' + target.id));
+      expect(f.store.tasks(target.id).map((task) => task.requirements)).toEqual(['Second']);
+      expect(f.daddy.group(target.id).title).toBe('B');
+      expect(f.daddy.group(target.id).daddyState).toBe('active');
+      return;
+    }
     if (!selector) {
       expect(f.daddy.group(target.id).title).toBe('B');
       expect(f.daddy.group(target.id).daddyState).toBe('active');
@@ -956,3 +973,56 @@ it.each([
     await f.close();
   }
 });
+
+it.each([false, true])(
+  'recovers a standalone session selection on either side of the write, committed=%s',
+  async (committed) => {
+    const f = daddyFixture(true);
+    const open = () => {
+      const { api } = transport();
+      const bot = new Telegram(f.engine, api, 'fixture_bot');
+      bot.configure({
+        daddy: f.daddy,
+        catalogue,
+        updates: new UpdateMonitor(f.store, { agents: [] }),
+      });
+      return bot;
+    };
+    let bot = open();
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      const first = f.daddy.create({ workspaceId: f.workspace.id });
+      const second = f.daddy.create({ workspaceId: f.workspace.id });
+      f.store.setSetting('telegram.currentDaddy', first.id);
+      const selection = update(50, '/session ' + second.id);
+      selection.message!.message_id = 50;
+      if (committed) await bot.handle(selection);
+      else {
+        const save = f.store.setSetting.bind(f.store);
+        const interrupt = vi.spyOn(f.store, 'setSetting').mockImplementation((key, value) => {
+          if (key === 'telegram.currentDaddy' && value === second.id)
+            throw new Error('Interrupted selection');
+          save(key, value);
+        });
+        try {
+          await bot.handle(selection);
+        } finally {
+          interrupt.mockRestore();
+        }
+      }
+      expect(f.store.setting('telegram.currentDaddy')).toBe(committed ? second.id : first.id);
+      await bot.stop();
+      bot = open();
+      await bot.handle({ ...selection, update_id: 51 });
+      expect(f.store.setting('telegram.currentDaddy')).toBe(second.id);
+      await bot.handle(update(52, '/task --no-plan -- Use B'));
+      expect(f.store.tasks(second.id).map(({ requirements }) => requirements)).toEqual(['Use B']);
+      await bot.handle(update(53, '/session ' + first.id));
+      await bot.handle({ ...selection, update_id: 54 });
+      expect(f.store.setting('telegram.currentDaddy')).toBe(first.id);
+    } finally {
+      await bot.stop();
+      await f.close();
+    }
+  },
+);

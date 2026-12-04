@@ -595,19 +595,24 @@ export class Engine {
       return true;
     });
   }
-  async skipObsoleteCIFix(job: Job, observed?: PullRequest) {
+  async admitCIFix(job: Job, observed?: PullRequest): Promise<'admit' | 'cancel' | 'defer'> {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
-      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-      if (
-        task.generation !== job.generation ||
-        task.state !== 'fixing' ||
-        (group && (group.generation !== job.groupGeneration || group.daddyState !== 'active')) ||
-        !task.ciRepairRevision
-      )
-        return true;
+      if (task.generation !== job.generation || task.state !== 'fixing' || !task.ciRepairRevision)
+        return 'cancel';
       const provider = this.provider(prRef(task));
       const pr = observed ?? (await provider.getPR(prRef(task)));
+      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        group &&
+        (group.generation !== job.groupGeneration ||
+          group.deletion ||
+          group.deletedAt ||
+          group.daddyState === 'paused' ||
+          group.daddyState === 'archived')
+      )
+        return 'cancel';
+      if (group?.daddyState === 'needs_input') return 'defer';
       if (!sameRevision(task.ciRepairRevision, pr) || !sameOpenTarget(task.pr, pr)) {
         if (task.reviewLimitResume) await this.holdMovedReviewLimit(task, pr, provider);
         else
@@ -616,15 +621,19 @@ export class Engine {
             'needs_input',
             'The PR changed before fixing CI. Check the current revision.',
           );
-        return true;
+        return 'cancel';
       }
-      if (pr.checks === 'failing' && needsReviewChecks(task, pr)) return false;
+      if (pr.checks === 'failing' && needsReviewChecks(task, pr)) {
+        task.pr = pr;
+        this.store.saveTask(task);
+        return 'admit';
+      }
       this.store.transaction(() => {
         delete task.ciRepairRevision;
         task.pr = pr;
         this.parkForCI(task, job);
       });
-      return true;
+      return 'cancel';
     });
   }
   private parkForCI(task: Task, job: Job) {

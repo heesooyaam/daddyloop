@@ -443,6 +443,13 @@ export class Worker {
                 if (candidate.role === 'reviewer') return !this.reservedGroups.has(group.id);
                 const task = store.getTask(candidate.taskId);
                 if (
+                  group.daddyState === 'needs_input' &&
+                  candidate.kind === 'fix' &&
+                  task.ciRepairRevision &&
+                  !candidate.deferredResult
+                )
+                  return false;
+                if (
                   group.orchestrated &&
                   !selectWorker(
                     workerSlots(store, group),
@@ -619,9 +626,12 @@ export class Worker {
         return;
       }
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
-      if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
-        job.status = 'cancelled';
-        return;
+      if (repairingCI && startingPR) {
+        const admission = await this.engine.admitCIFix(job, startingPR);
+        if (admission !== 'admit' || abort.signal.aborted) {
+          job.status = admission === 'defer' && !abort.signal.aborted ? 'queued' : 'cancelled';
+          return;
+        }
       }
       if (
         startingPR &&
@@ -781,8 +791,9 @@ export class Worker {
         );
       };
       if (repairingCI) {
-        if ((await this.engine.skipObsoleteCIFix(job)) || abort.signal.aborted) {
-          job.status = 'cancelled';
+        const admission = await this.engine.admitCIFix(job);
+        if (admission !== 'admit' || abort.signal.aborted) {
+          job.status = admission === 'defer' && !abort.signal.aborted ? 'queued' : 'cancelled';
           return;
         }
         task = store.getTask(job.taskId);
