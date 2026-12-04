@@ -558,6 +558,24 @@ it.each([
   'modern queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID',
   'modern queued partial recheck with unrelated base and legacy publication with direct native URL and copied marker',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot missing B row confirming earlier ID with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot lost publish event at first admission confirming earlier ID with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing removal completion with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event missing creation row with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event missing publish events with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission old selectionVerified with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with unique markerless legacy admission native summary without snapshot missing A start with verification',
+  'modern queued partial recheck with unrelated base and legacy publication with unique markerless legacy admission native summary without snapshot missing A completion with verification',
+  'modern queued partial recheck with unrelated base and legacy publication with unique markerless legacy admission native summary without snapshot missing A events with verification',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot missing A events with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof once ordinary resume without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof once ordinary resume without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice ordinary resume without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice task pause explicit retry without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice session pause explicit retry without verification',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft with changed visible text',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft with changed visible text',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503 repeated backwards time lost publish event retry event missing',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503 repeated backwards time lost publish event retry event present',
@@ -2988,6 +3006,7 @@ it.each([
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
             if (
               ambiguousIdentity ||
+              lostPublication ||
               (uniqueMarkerless && !nativeSummary) ||
               directHandle ||
               directUrl ||
@@ -3001,6 +3020,10 @@ it.each([
             else snapshot.comments[0].body = 'Edited after base divergence';
             if (twoMissing)
               snapshot.comments = snapshot.comments.filter(({ id }) => id !== secondDeletedId);
+            if (variant.endsWith('with changed visible text'))
+              snapshot.comments.find(
+                ({ id }) => id === originalPublication!.comments[50].id,
+              )!.body = 'Updated visible text';
             f.store.setSetting(key, snapshot);
           };
           if (
@@ -3071,6 +3094,15 @@ it.each([
                     ? [...old.feedback!.comments, draft]
                     : [draft];
                 }
+                if (variant.includes('missing removal completion')) {
+                  expect(
+                    reopen.db
+                      .prepare(
+                        "DELETE FROM events WHERE task_id=? AND type='operation.completed' AND json_extract(data,'$.operationId') GLOB '*:remove_comment:*'",
+                      )
+                      .run(task.id).changes,
+                  ).toBeGreaterThan(0);
+                }
                 if (variant.endsWith('missing only creation'))
                   reopen.db
                     .prepare(
@@ -3126,12 +3158,67 @@ it.each([
                   .run(task.id, task.id, b.id);
                 expect(removed.changes).toBeGreaterThan(0);
               }
-              if (lostPublication)
+              const originalOwnMarker = originalPublication!.body.match(
+                /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
+              )?.[1];
+              if (variant.includes('missing B row'))
+                expect(
+                  reopen.db
+                    .prepare(
+                      "DELETE FROM operations WHERE task_id=? AND id GLOB ? AND json_extract(result,'$.id')=?",
+                    )
+                    .run(
+                      task.id,
+                      originalOwnMarker + ':comment:*',
+                      originalPublication!.comments.at(-1)!.id,
+                    ).changes,
+                ).toBe(1);
+              if (variant.includes('lost publish event at first admission'))
+                expect(
+                  reopen.db
+                    .prepare(
+                      "DELETE FROM events WHERE task_id=? AND type='review.findings_published' AND json_extract(data,'$.reviewId')=?",
+                    )
+                    .run(task.id, reviewId!).changes,
+                ).toBe(1);
+              if (variant.includes('missing A ')) {
+                const addition = reopen.db
+                  .prepare(
+                    "SELECT id FROM operations WHERE task_id=? AND id GLOB ? AND json_extract(result,'$.id')=?",
+                  )
+                  .get(task.id, originalOwnMarker + ':comment:*', deletedId!)!;
+                expect(addition).toBeTruthy();
+                const type = variant.includes('missing A start')
+                  ? 'operation.started'
+                  : variant.includes('missing A completion')
+                    ? 'operation.completed'
+                    : 'operation.%';
+                expect(
+                  reopen.db
+                    .prepare(
+                      "DELETE FROM events WHERE task_id=? AND type LIKE ? AND json_extract(data,'$.operationId')=?",
+                    )
+                    .run(task.id, type, addition.id!).changes,
+                ).toBeGreaterThan(0);
+              }
+              if (lostPublication) {
                 reopen.db
                   .prepare(
                     "DELETE FROM events WHERE task_id=? AND type IN ('review.published','review.findings_published') AND json_extract(data,'$.reviewId')=?",
                   )
                   .run(task.id, directUrl ? '10006' : reviewId!);
+                const publishedRevision = originalPublication!.revision;
+                // Keep this control unprovable even if the native ID survives in the outbox.
+                reopen.setSetting(
+                  'review.publish-content:' +
+                    originalOwnMarker +
+                    ':publish:' +
+                    publishedRevision.head +
+                    ':' +
+                    publishedRevision.base,
+                  'unmatched',
+                );
+              }
               if (variant.endsWith('and creation') || variant.endsWith('missing only creation')) {
                 const deleted = reopen.db
                   .prepare(
@@ -3322,18 +3409,12 @@ it.each([
               });
             restoreReviewRead = () => mockedRead.mockRestore();
           }
-          if (bDisappears) {
-            const read = DemoProvider.prototype.getReview;
-            const disappearing = vi
-              .spyOn(DemoProvider.prototype, 'getReview')
-              .mockImplementation(async function (this: DemoProvider, ...args) {
-                const native = await read.call(this, ...args);
-                return args[1].id === reviewId
-                  ? { ...native, body: 'Changed native summary', comments: [] }
-                  : native;
-              });
-            restoreReviewRead = () => disappearing.mockRestore();
-          }
+          if (bDisappears)
+            f.store.setSetting('demo-review:' + reviewId, {
+              ...originalPublication!,
+              body: 'Changed native summary',
+              comments: [],
+            });
           if (earlyReadRetry || admittedRetry || retryOnFeedbackRead || legacyEarlyRetry) {
             await f.engine.review(task.id);
             const [job] = f.store.activeJobs(task.id);
@@ -3359,7 +3440,7 @@ it.each([
               if (legacyAdmission)
                 reopened.db
                   .prepare(
-                    "UPDATE events SET data=json_remove(data,'$.selectionVerified') WHERE task_id=? AND run_id=? AND type='review.feedback_admitted'",
+                    "UPDATE events SET data=json_remove(data,'$.selectionVerified','$.publicationEvidence') WHERE task_id=? AND run_id=? AND type='review.feedback_admitted'",
                   )
                   .run(task.id, job.id);
               if (legacyEarlyRetry) {
@@ -3487,6 +3568,7 @@ it.each([
                       target: reviewTarget(old),
                       review: old.feedbackRecheckReview,
                       comments: snapshot.comments,
+                      ...(variant.includes('old selectionVerified') && { selectionVerified: true }),
                     },
                     job.id,
                   );
@@ -3519,6 +3601,24 @@ it.each([
                     )
                     .run(task.id, reviewId!).changes,
                 ).toBe(1);
+              }
+              if (
+                variant.includes('missing creation row') ||
+                variant.includes('missing publish events')
+              ) {
+                const marker = originalPublication!.body.match(
+                  /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
+                )![1];
+                const removed = variant.includes('missing creation row')
+                  ? reopened.db
+                      .prepare('DELETE FROM operations WHERE task_id=? AND id=?')
+                      .run(task.id, marker)
+                  : reopened.db
+                      .prepare(
+                        "DELETE FROM events WHERE task_id=? AND json_extract(data,'$.operationId')=?",
+                      )
+                      .run(task.id, marker + ':publish');
+                expect(removed.changes).toBeGreaterThan(0);
               }
               if (variant.includes('repeated ')) {
                 const receipts = reopened
@@ -3690,7 +3790,7 @@ it.each([
                 .run(task.id);
               f.store.db
                 .prepare(
-                  "UPDATE events SET data=json_remove(data,'$.selectionVerified') WHERE task_id=? AND type='review.checks_after_feedback'",
+                  "UPDATE events SET data=json_remove(data,'$.selectionVerified','$.publicationEvidence') WHERE task_id=? AND type='review.checks_after_feedback'",
                 )
                 .run(task.id);
             }
@@ -3711,12 +3811,26 @@ it.each([
                 } finally {
                   opened.close();
                 }
+                if (i === 0 && variant.includes('pause explicit retry')) {
+                  if (variant.includes('session pause')) {
+                    await f.daddy.pause(group.id);
+                    await f.daddy.resume(group.id);
+                  } else {
+                    await f.engine.action(task.id, 'pause');
+                    await f.engine.action(task.id, 'resume');
+                  }
+                }
               }
               await f.engine.action(task.id, 'resume');
             }
             vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
             update({ checks: 'passing' });
-            await f.engine.review(task.id, variant.includes('after proof twice'));
+            if (variant.includes('ordinary resume')) {
+              expect(current().state, current().reason).toBe('awaiting_review_checks');
+              // Let the actual worker poll this passing CI revision.
+              (f.worker as unknown as { lastPoll: number }).lastPoll = 0;
+            } else await f.engine.review(task.id, variant.includes('after proof twice'));
+
             if (variant.includes('early CI twice')) {
               update({ checks: 'pending' });
               await runWorkerTurn();
@@ -3767,7 +3881,15 @@ it.each([
             if (publicationSize) {
               const contents = (comments: typeof restored) =>
                 comments.map(({ id, body }) => [id, body]).sort(([a], [b]) => a.localeCompare(b));
-              expect(contents(restored)).toEqual(contents(originalPublication!.comments));
+              expect(contents(restored)).toEqual(
+                contents(
+                  originalPublication!.comments.map((comment, index) =>
+                    variant.endsWith('with changed visible text') && index === 50
+                      ? { ...comment, body: 'Updated visible text' }
+                      : comment,
+                  ),
+                ),
+              );
             }
             if (publicationSize === 11)
               expect(restored.map(({ body }) => body.split('\n')[0]).sort()).toEqual(

@@ -4,6 +4,7 @@ import {
   conflictReviewHandle,
   legacyConflictFeedback,
   recordedRecheckPublication,
+  canResumeInterruptedReviewWait,
   legacyRemovalIds,
   legacySavedFixReceipt,
   restoreFeedbackRecheck,
@@ -557,6 +558,7 @@ export class Engine {
             generation: task.generation,
             target: reviewTarget(task),
             selectionVerified: true,
+            publicationEvidence: true,
             ...confirmed,
           },
           job.id,
@@ -2963,6 +2965,7 @@ export class Engine {
               review: recorded.review,
               comments: confirmedComments,
               selectionVerified: true,
+              publicationEvidence: true,
             },
             job.id,
           );
@@ -3927,7 +3930,10 @@ export class Engine {
         return this.queueMergeVerification(task, pr);
       }
       if (action === 'pause') {
-        task.resumeState = task.state;
+        task.resumeState =
+          task.state === 'needs_input' && canResumeInterruptedReviewWait(this.store, task)
+            ? 'awaiting_review_checks'
+            : task.state;
         task.generation++;
         this.store.cancelJobs(id);
         this.onCancel(id);
@@ -3984,6 +3990,8 @@ export class Engine {
         }
         if (
           task.resumeState === 'awaiting_review_checks' ||
+          ((task.state === 'needs_input' || task.state === 'paused') &&
+            canResumeInterruptedReviewWait(this.store, task)) ||
           (task.resumeState === 'fixing' && task.ciRepairRevision && !task.fixingMergeConflict)
         ) {
           if (task.resumeState === 'fixing') delete task.ciRepairRevision;
@@ -4239,7 +4247,12 @@ export class Engine {
           job.finishedAt = now();
           this.store.saveJob(job);
           const task = this.store.getTask(job.taskId);
-          task.resumeState = task.state;
+          task.resumeState =
+            job.kind === 'chat' &&
+            task.state === 'needs_input' &&
+            canResumeInterruptedReviewWait(this.store, task)
+              ? 'awaiting_review_checks'
+              : task.state;
           task.generation++;
           this.store.cancelJobs(task.id);
           this.state(task, 'needs_input', job.error);

@@ -321,10 +321,10 @@ function confirmedPartialComments(
     .prepare(
       `SELECT o.id,o.request,o.result,min(CASE WHEN e.type='operation.started' THEN e.id END) AS first,
       max(CASE WHEN e.type IN ('operation.completed','operation.recovered') THEN e.id END) AS finished
-      FROM operations o JOIN events e
+      FROM operations o LEFT JOIN events e
       ON e.task_id=o.task_id AND json_extract(e.data,'$.operationId')=o.id
-      WHERE o.task_id=? AND o.status='done' AND e.id<?
       AND e.type IN ('operation.started','operation.completed','operation.recovered')
+      WHERE o.task_id=? AND o.status='done' AND (e.id<? OR e.id IS NULL)
       AND (o.id GLOB ? OR o.id GLOB ? OR o.id GLOB ?)
       GROUP BY o.id
       ORDER BY coalesce(max(CASE WHEN e.type IN ('operation.completed','operation.recovered')
@@ -346,6 +346,7 @@ function confirmedPartialComments(
         .slice(marker.length + 1)
         .split(':');
       if (scope !== 'comment' && tool === 'remove_comment') {
+        if (write.first === null && write.finished === null) continue;
         removed ??= legacyRemovalIds(store, taskId);
         const id = comment?.id ?? removed.get(String(write.request));
         if (!id) return;
@@ -373,49 +374,24 @@ function confirmedPartialComments(
   const started = editions(startedOrder)?.map((choices) => choices.at(-1)!);
   const matches = (comments: ReviewComment[]) =>
     draftFingerprint({ ...snapshot, comments }) === fingerprint;
-  // Keep the surviving published texts fixed and search only the missing IDs.
+  // Recover the published fingerprint before the caller overlays fresh texts.
   const missingCount = expectedCount - snapshot.comments.length;
-  if (missingCount > 0) {
-    const visible = new Set(snapshot.comments.map(({ id }) => id));
-    const missing = candidates.filter((versions) => !visible.has(versions[0].id));
+  const visible = new Set(snapshot.comments.map(({ id }) => id));
+  const missing = candidates.filter((versions) => !visible.has(versions[0].id));
+  if (
+    missingCount >= 0 &&
+    missing.length >= missingCount &&
+    visible.size === snapshot.comments.length
+  ) {
     let budget = 2048;
-    if (missingCount === 1) {
-      for (const versions of missing) {
-        for (const version of versions) {
-          if (budget-- <= 0) break;
-          const restored = [...snapshot.comments, version];
-          if (matches(restored)) return restored;
-        }
-        if (budget <= 0) break;
-      }
-    } else if (missing.length === missingCount && visible.size === snapshot.comments.length) {
-      const fixed = missing.filter((versions) => versions.length === 1).map(([comment]) => comment);
-      const choices = missing.filter((versions) => versions.length > 1);
-      const indexes = choices.map(() => 0);
-      while (budget-- > 0) {
-        const restored = [
-          ...snapshot.comments,
-          ...fixed,
-          ...choices.map((versions, i) => versions[indexes[i]]),
-        ];
-        if (matches(restored)) return restored;
-        let place = 0;
-        while (place < choices.length) {
-          indexes[place] = (indexes[place] + 1) % choices[place].length;
-          if (indexes[place] > 0) break;
-          place++;
-        }
-        if (place === choices.length) break;
-      }
-    } else if (missing.length > missingCount && visible.size === snapshot.comments.length) {
-      // The journal can include a draft ID that never made it into the publication.
+    const supplement = (present: ReviewComment[]) => {
       const indices = Array.from({ length: missingCount }, (_, index) => index);
       while (budget > 0) {
         const choices = indices.map((index) => missing[index]);
         const versions = choices.map(() => 0);
         while (budget-- > 0) {
           const restored = [
-            ...snapshot.comments,
+            ...present,
             ...choices.map((editions, index) => editions[versions[index]]),
           ];
           if (matches(restored)) return restored;
@@ -434,6 +410,24 @@ function confirmedPartialComments(
         indices[position]++;
         for (let next = position + 1; next < indices.length; next++)
           indices[next] = indices[next - 1] + 1;
+      }
+    };
+    const exact = supplement(snapshot.comments);
+    if (exact) return exact;
+    // A native edit can leave the published edition available only in the journal.
+    const editionsById = new Map(candidates.map((versions) => [versions[0].id, versions]));
+    for (const [index, comment] of snapshot.comments.entries()) {
+      if (budget <= 0) break;
+      for (const version of editionsById.get(comment.id) ?? []) {
+        if (
+          version.body === comment.body &&
+          JSON.stringify(version.location) === JSON.stringify(comment.location)
+        )
+          continue;
+        const present = [...snapshot.comments];
+        present[index] = version;
+        const restored = supplement(present);
+        if (restored) return restored;
       }
     }
   }
@@ -665,6 +659,7 @@ export async function recordedRecheckPublication(
     (JSON.parse(String(receipt.data)) as {
       generation: number;
       selectionVerified?: boolean;
+      publicationEvidence?: boolean;
       review: ReviewHandle;
       comments: ReviewComment[];
     });
@@ -684,9 +679,84 @@ export async function recordedRecheckPublication(
     }
   >();
   const markerMatches = new Set<string>();
-  const candidateComment = store.db.prepare(
-    `SELECT 1 FROM operations WHERE task_id=? AND id GLOB ? AND status='done'
-      AND json_extract(result,'$.id')=? LIMIT 1`,
+  const sends = store.db
+    .prepare(
+      `SELECT publish.id,publish.request,creation.result,min(event.id) AS firstEvent
+      FROM operations publish LEFT JOIN operations creation
+        ON creation.task_id=publish.task_id AND publish.id=creation.id || ':publish'
+        AND creation.status='done'
+      LEFT JOIN events event ON event.task_id=publish.task_id
+        AND json_extract(event.data,'$.operationId')=publish.id
+        AND event.type IN ('operation.started','operation.completed','operation.recovered')
+      WHERE publish.task_id=? AND publish.id GLOB ? AND publish.status='done'
+      GROUP BY publish.id HAVING firstEvent IS NULL OR firstEvent<?`,
+    )
+    .all(task.id, 'daddyloop:' + task.id + ':*:publish', revision.id);
+  const knownPublicationIds = new Set(
+    publications.map((event) => JSON.parse(String(event.data)).reviewId),
+  );
+  const recoveredPublications = new Map<string, ReviewHandle>();
+  let unresolvedSend = false;
+  for (const send of sends) {
+    const marker = String(send.id).slice(0, -':publish'.length);
+    const fingerprint = store.setting<string>(
+      'review.publish-content:' +
+        send.id +
+        ':' +
+        snapshot.revision.head +
+        ':' +
+        snapshot.revision.base,
+    );
+    if (
+      send.firstEvent !== null &&
+      historyMoved(
+        store,
+        task.id,
+        Number(send.firstEvent),
+        Number.MAX_SAFE_INTEGER,
+        snapshot.revision.head,
+        target,
+      )
+    )
+      continue;
+    const handle =
+      typeof send.result === 'string' ? (JSON.parse(send.result) as ReviewHandle) : undefined;
+    if (!handle) {
+      // A digest for this revision still identifies a competing send when its create row was lost.
+      const linked = [...knownPublicationIds].some(
+        (id) =>
+          send.request ===
+          createHash('sha256')
+            .update(JSON.stringify({ review: id }))
+            .digest('hex'),
+      );
+      unresolvedSend ||= !!fingerprint && !linked;
+      continue;
+    }
+    if (
+      handle.marker !== marker ||
+      !sameRevision(handle.revision, snapshot.revision) ||
+      send.request !==
+        createHash('sha256')
+          .update(JSON.stringify({ review: handle.id }))
+          .digest('hex')
+    )
+      continue;
+    if (!knownPublicationIds.has(handle.id)) {
+      if (!fingerprint) {
+        unresolvedSend = true;
+        continue;
+      }
+      recoveredPublications.set(handle.id, handle);
+      publications.push({
+        id: revision.id,
+        type: 'review.findings_published',
+        data: JSON.stringify({ reviewId: handle.id, revision: handle.revision }),
+      });
+    }
+  }
+  const commentWritten = store.db.prepare(
+    "SELECT 1 FROM operations WHERE task_id=? AND id GLOB ? AND status='done' AND json_extract(result,'$.id')=?",
   );
   const removedDraftIds = new Set<string>();
   const unresolvedOwners = new Set<string>();
@@ -710,7 +780,9 @@ export async function recordedRecheckPublication(
 
     const recorded = evidence.snapshot as ReviewSnapshot | undefined;
     if (!sameRevision(recorded?.revision ?? evidence.revision, snapshot.revision)) continue;
-    const marker = reviewOperation.get(task.id, reviewId, snapshot.revision.head)?.id;
+    const recovered = recoveredPublications.get(reviewId);
+    const marker =
+      recovered?.marker ?? reviewOperation.get(task.id, reviewId, snapshot.revision.head)?.id;
     const ownMarker = typeof marker === 'string' && marker.startsWith('daddyloop:' + task.id + ':');
     const fingerprint =
       ownMarker && publication.type === 'review.findings_published'
@@ -725,24 +797,50 @@ export async function recordedRecheckPublication(
         : undefined;
     const recoverComments =
       ownMarker && publication.type === 'review.findings_published'
-        ? (candidate: ReviewSnapshot) =>
-            confirmedPartialComments(
-              store,
-              task.id,
-              marker,
-              publicationId,
-              evidence.comments,
-              candidate,
-              fingerprint,
-            )
+        ? (candidate: ReviewSnapshot) => {
+            if (!recovered)
+              return confirmedPartialComments(
+                store,
+                task.id,
+                marker,
+                publicationId,
+                evidence.comments,
+                candidate,
+                fingerprint,
+              );
+            const recordedIds = store.db
+              .prepare(
+                "SELECT count(*) AS total FROM operations WHERE task_id=? AND status='done' AND id GLOB ?",
+              )
+              .get(task.id, marker + ':comment:*');
+            const maximum = Number(recordedIds?.total ?? 0) + candidate.comments.length;
+            for (
+              let count = candidate.comments.length;
+              count <= Math.min(maximum, candidate.comments.length + 16);
+              count++
+            ) {
+              const comments = confirmedPartialComments(
+                store,
+                task.id,
+                marker,
+                publicationId,
+                count,
+                candidate,
+                fingerprint,
+              );
+              if (comments) return comments;
+            }
+          }
         : undefined;
     let comments =
       recorded?.status === 'published' ? recorded.comments : recoverComments?.(snapshot);
-    const binding = conflictReviewHandle(store, task, {
-      reviewId,
-      snapshot,
-      marker: ownMarker ? marker : undefined,
-    });
+    const binding = recovered
+      ? { review: recovered }
+      : conflictReviewHandle(store, task, {
+          reviewId,
+          snapshot,
+          marker: ownMarker ? marker : undefined,
+        });
     if (binding) {
       if (ownMarker) {
         for (const removed of store.db
@@ -750,7 +848,7 @@ export async function recordedRecheckPublication(
             `SELECT o.result,o.request FROM operations o JOIN events e ON e.task_id=o.task_id
           AND json_extract(e.data,'$.operationId')=o.id
           WHERE o.task_id=? AND o.id GLOB ? AND o.status='done' AND e.id<?
-          AND e.type IN ('operation.completed','operation.recovered')`,
+          AND e.type IN ('operation.started','operation.completed','operation.recovered')`,
           )
           .all(task.id, marker + ':*:remove_comment:*', publicationId)) {
           const id =
@@ -761,28 +859,36 @@ export async function recordedRecheckPublication(
       }
 
       if (
-        !comments &&
         recoverComments &&
-        ownMarker &&
-        !sourceReview &&
-        !proved &&
-        !savedReviewId &&
-        !task.feedbackRecheckReview &&
-        !legacyWait &&
-        !priorReviewer &&
-        snapshot.comments.some(
-          ({ id }) =>
-            !removedDraftIds.has(id) && candidateComment.get(task.id, marker + ':comment:*', id),
-        )
+        (!comments || recovered) &&
+        (!sourceReview || sourceReview.id === reviewId) &&
+        (!savedReviewId || savedReviewId === reviewId)
       ) {
         const native = await readReview(binding.review);
         if (
           native.status === 'published' &&
           sameRevision(native.revision, binding.review.revision)
         ) {
-          comments = recoverComments(native);
-          if (!comments) unresolvedOwners.add(reviewId);
-        } else unresolvedOwners.add(reviewId);
+          comments ??= recoverComments(native);
+          if (
+            !comments &&
+            snapshot.comments.some(
+              ({ id }) =>
+                !removedDraftIds.has(id) &&
+                (native.comments.some((comment) => comment.id === id) ||
+                  recovered ||
+                  (ownMarker && commentWritten.get(task.id, marker + ':comment:*', id))),
+            )
+          )
+            unresolvedOwners.add(reviewId);
+        } else if (recovered || snapshot.comments.length) {
+          unresolvedOwners.add(reviewId);
+          if (recovered) comments = undefined;
+        }
+      }
+      if (recovered && !comments) {
+        unresolvedSend = true;
+        continue;
       }
       if (
         savedMarker &&
@@ -816,46 +922,9 @@ export async function recordedRecheckPublication(
       ? remembered.id
       : undefined);
   const independent = matches.size === 1 ? matches.values().next().value : undefined;
-  // Publication events can be missing while the confirmed provider operation survives.
-  const competingPublication =
-    independent &&
-    (unknownLegacyRetry || (proved && !proved.selectionVerified)) &&
-    store.db
-      .prepare(
-        `SELECT creation.result,publish.request,min(event.id) AS eventId
-      FROM operations creation JOIN operations publish
-        ON publish.task_id=creation.task_id AND publish.id=creation.id || ':publish'
-      JOIN events event ON event.task_id=publish.task_id
-        AND json_extract(event.data,'$.operationId')=publish.id
-      WHERE creation.task_id=? AND creation.status='done' AND publish.status='done'
-        AND json_extract(creation.result,'$.marker')=creation.id
-        AND json_extract(creation.result,'$.revision.head')=?
-        AND event.id<? AND event.type IN ('operation.started','operation.completed','operation.recovered')
-      GROUP BY publish.id`,
-      )
-      .all(task.id, snapshot.revision.head, revision.id)
-      .some((row) => {
-        const review = JSON.parse(String(row.result)) as ReviewHandle;
-        return (
-          review.id !== independent.review.id &&
-          sameRevision(review.revision, snapshot.revision) &&
-          row.request ===
-            createHash('sha256')
-              .update(JSON.stringify({ review: review.id }))
-              .digest('hex') &&
-          !historyMoved(
-            store,
-            task.id,
-            Number(row.eventId),
-            Number.MAX_SAFE_INTEGER,
-            snapshot.revision.head,
-            target,
-          )
-        );
-      });
   const soleSource =
     independent &&
-    !competingPublication &&
+    !unresolvedSend &&
     (!directId || directId === independent.review.id) &&
     (!savedMarker?.startsWith('daddyloop:' + task.id + ':') ||
       markerMatches.has(independent.review.id))
@@ -876,9 +945,14 @@ export async function recordedRecheckPublication(
     if (native.status === 'published' && sameRevision(native.revision, soleSource.review.revision))
       soleSource.comments = soleSource.recoverComments(native);
   }
+  // An original native link identifies its publication even when another send is unresolved.
+  if (savedReviewId && !sourceReview && !proved && !legacyWait && !priorReviewer)
+    return matches.get(savedReviewId) ?? ({ ambiguous: true } as const);
+  if (unresolvedSend && !sourceReview && !proved?.publicationEvidence)
+    return { ambiguous: true } as const;
   if (
     proved &&
-    !proved.selectionVerified &&
+    !proved.publicationEvidence &&
     !sourceReview &&
     (!soleSource?.comments ||
       soleSource.review.id !== proved.review.id ||
@@ -886,7 +960,7 @@ export async function recordedRecheckPublication(
   )
     return { ambiguous: true } as const;
   const pinned =
-    sourceReview ?? (proved && (proved.selectionVerified ? proved.review : soleSource?.review));
+    sourceReview ?? (proved && (proved.publicationEvidence ? proved.review : soleSource?.review));
   if (pinned) {
     const confirmed = sameRevision(pinned.revision, snapshot.revision)
       ? matches.get(pinned.id)
@@ -898,7 +972,7 @@ export async function recordedRecheckPublication(
       comments:
         proved?.review.id === pinned.id &&
         sameRevision(proved.review.revision, pinned.revision) &&
-        (proved.selectionVerified || sourceReview)
+        (proved.publicationEvidence || sourceReview)
           ? proved.comments
           : confirmed.comments,
     };
@@ -991,6 +1065,7 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
       data.state === 'paused' &&
       (data.previousState === 'awaiting_review_checks' ||
         data.previousState === 'reviewing' ||
+        (interruptedWhileWaiting && data.previousState === 'needs_input') ||
         (data.reason === 'Paused with the session' &&
           restored !== undefined &&
           restored.data.generation === data.generation &&
@@ -1004,10 +1079,28 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
             Number.MAX_SAFE_INTEGER,
           )));
     if (!restarted && !resumed) return false;
-    interruptedWhileWaiting = restarted && waitingChat;
+    if (restarted) interruptedWhileWaiting = waitingChat;
     generation++;
   }
   return generation === task.generation;
+}
+
+// A restart can leave an older database with needs_input in both state fields.
+export function canResumeInterruptedReviewWait(store: Store, task: Task) {
+  const target = reviewTarget(task);
+  if (!target || !task.reviewAfterChecks || !task.feedbackRecheck || task.inputRequest)
+    return false;
+  const held = store.db
+    .prepare(
+      `SELECT held.id, json_extract(held.data,'$.generation') AS generation
+      FROM events held WHERE held.task_id=? AND held.type='review.checks_after_feedback'
+      AND json_extract(held.data,'$.target')=?
+      AND NOT EXISTS (SELECT 1 FROM events later WHERE later.task_id=held.task_id
+        AND later.id>held.id AND later.type IN ('revision.changed','review.published','review.findings_published','ticket.pr_connected'))
+      ORDER BY held.id DESC LIMIT 1`,
+    )
+    .get(task.id, target);
+  return !!held && feedbackReceiptContinues(store, task, Number(held.id), Number(held.generation));
 }
 
 // The live PR check has already succeeded. Recover the save that produced the pending head.
