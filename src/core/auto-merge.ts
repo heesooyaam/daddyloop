@@ -208,11 +208,11 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         const pr = await provider.getPR(ref);
         if (await engine.conflictingObservedMerge(task, pr)) return;
         await engine.retireIncludedFix(task, pr);
-        if (pr.state === 'merged') {
-          if (pr.head !== revision.head)
+        const acceptMerge = async (merged: typeof pr) => {
+          if (merged.head !== revision.head)
             return record('waiting', 'GitHub merged a different revision');
-          if (!(await engine.acceptObservedMerge(task, pr))) return;
-          const commit = task.pr.mergeCommit;
+          if (!(await engine.acceptObservedMerge(task, merged))) return;
+          const commit = task.pr?.mergeCommit;
           if (commit && store.db.prepare('SELECT 1 FROM operations WHERE id=?').get(key)) {
             await engine.broker.outbox.perform(
               task.id,
@@ -227,7 +227,8 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             engine.finishReviewedTask(task, 'Merged on GitHub');
           });
           return;
-        }
+        };
+        if (pr.state === 'merged') return await acceptMerge(pr);
         if (pending)
           return record('uncertain', 'Waiting for GitHub to confirm the previous merge request');
         // The last observation uses fresh GitHub state after the provider has prepared the
@@ -271,10 +272,15 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         if (!provider.prepareMerge)
           return record('waiting', 'Auto-merge is unavailable for this provider');
         const send = await provider.prepareMerge(ref);
-        const [fresh, review] = await Promise.all([
-          provider.getPR(ref),
-          engine.broker.readCurrentReview(task, task.review!, task.snapshot, provider),
-        ]);
+        const fresh = await provider.getPR(ref);
+        if (await engine.conflictingObservedMerge(task, fresh)) return;
+        if (fresh.state === 'merged') return await acceptMerge(fresh);
+        const review = await engine.broker.readCurrentReview(
+          task,
+          task.review!,
+          task.snapshot,
+          provider,
+        );
         const checked = await engine.recheckReviewedMerge(task, fresh);
         if (!checked) return;
         const final = await observe(checked, review);

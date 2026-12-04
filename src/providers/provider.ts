@@ -25,6 +25,7 @@ export interface ReviewProvider {
     owner: string,
     observeMatch?: (handle: ReviewHandle) => void,
     knownId?: string,
+    observeCandidate?: (handle: ReviewHandle) => void,
   ): Promise<{
     match?: ReviewHandle;
     occupied: boolean;

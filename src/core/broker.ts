@@ -13,7 +13,7 @@ import {
   type PullRequest,
 } from './types.js';
 import type { Store } from './store.js';
-import { redact, minimumRememberedSecretLength } from './security.js';
+import { redactCredentialPatterns, minimumRememberedSecretLength } from './security.js';
 import { readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
 import {
@@ -103,8 +103,9 @@ type CommentEvidence = {
 };
 
 function couldMaskReviewBody(recorded: string, actual: string) {
-  actual = redact(actual);
   if (recorded === actual) return true;
+  if (!recorded.includes('[REDACTED]')) return false;
+  if (recorded === redactCredentialPatterns(actual)) return true;
   const [prefix, ...rest] = recorded.split('[REDACTED]');
   const suffix = rest.pop();
   if (suffix === undefined || !actual.startsWith(prefix) || !actual.endsWith(suffix)) return false;
@@ -633,7 +634,24 @@ export class Broker {
       );
     const discoveryKey = 'review.discovery:' + marker;
     let discovered = this.store.setting<ReviewHandle>(discoveryKey);
-    const observeMatch = (handle: ReviewHandle) => {
+    const candidatePrefix =
+      'review.candidates:' + JSON.stringify([marker, ref, owner, revision.head]) + ':';
+    const candidateKey = (id: string) => candidatePrefix + id;
+    const rememberCandidate = (handle: ReviewHandle) => {
+      if (handle.authorId !== owner || handle.revision.head !== revision.head) return;
+      const key = candidateKey(handle.id);
+      const candidates = this.store.setting<ReviewHandle[]>(key) ?? [];
+      if (
+        candidates.some(
+          (item) =>
+            item.observedState === handle.observedState &&
+            item.observedBody === handle.observedBody,
+        )
+      )
+        return;
+      this.store.setSetting(key, [...candidates, handle]);
+    };
+    const persistObservation = (handle: ReviewHandle) => {
       if (
         handle.revision.head !== revision.head ||
         handle.authorId !== owner ||
@@ -684,9 +702,27 @@ export class Broker {
         this.store.setSetting(discoveryKey, handle);
       });
     };
+    const observeMatch = (handle: ReviewHandle) => {
+      if (
+        (!discovered || discovered.id === handle.id) &&
+        handle.authorId === owner &&
+        handle.revision.head === revision.head
+      ) {
+        for (const candidate of this.store.setting<ReviewHandle[]>(candidateKey(handle.id)) ?? [])
+          persistObservation(candidate);
+      }
+      persistObservation(handle);
+    };
     const observed = confirmed
       ? undefined
-      : await provider.inspectReviewStart(ref, marker, owner, observeMatch, discovered?.id);
+      : await provider.inspectReviewStart(
+          ref,
+          marker,
+          owner,
+          observeMatch,
+          discovered?.id,
+          uncertain && !discovered ? rememberCandidate : undefined,
+        );
     if (observed?.match) observeMatch(observed.match);
     const match = confirmed ?? discovered;
     if (!match) {
@@ -733,6 +769,9 @@ export class Broker {
       !sameRevision(handle.revision, revision)
     )
       throw new AppError('draft_changed', 'The original GitHub review changed identity.');
+    this.store.db
+      .prepare('DELETE FROM settings WHERE substr(key, 1, ?) = ?')
+      .run(candidatePrefix.length, candidatePrefix);
     task.snapshot = await this.readReviewObservation(
       task,
       handle,
@@ -960,13 +999,11 @@ export class Broker {
         addMarkers.delete(readKey);
         if (row.type === 'tool.failed') {
           if (!error?.startsWith('AppError: ' + reviewGet)) return false;
-          if (name === 'read_review' || name === 'record_decision') continue;
-          // A pending add can GET the same review again during recovery. Its
-          // old failure event cannot distinguish that lookup from the first GET.
+          // Of these legacy tools, only a resumed add can issue another review
+          // GET after the initial header was observed.
           if (
-            name !== 'add_comment' ||
-            !addMarker ||
-            this.outbox.writeEvidence(task.id, addMarker) === 'unknown'
+            name === 'add_comment' &&
+            (!addMarker || this.outbox.writeEvidence(task.id, addMarker) === 'unknown')
           )
             return false;
           continue;

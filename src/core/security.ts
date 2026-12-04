@@ -13,7 +13,10 @@ export function rememberSecret(value: string) {
 export function redact(value: unknown): string {
   let result = typeof value === 'string' ? value : JSON.stringify(value);
   for (const secret of knownSecrets) result = result.split(secret).join('[REDACTED]');
-  return result
+  return redactCredentialPatterns(result);
+}
+export function redactCredentialPatterns(value: string) {
+  return value
     .replace(
       /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,})\b/g,
       '[REDACTED]',

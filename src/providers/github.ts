@@ -264,19 +264,18 @@ export class GitHubProvider implements ReviewProvider {
     owner: string,
     observeMatch?: (handle: ReviewHandle) => void,
     knownId?: string,
+    observeCandidate?: (handle: ReviewHandle) => void,
   ) {
     let match: ReviewHandle | undefined;
     let occupied = false;
-    const unmarkedTerminal = new Map<string, GHReview>();
-    const observe = (review: GHReview) => {
+    const observed = (review: GHReview): ReviewHandle => {
       const observedState =
         review.state === 'PENDING'
           ? undefined
           : review.state === 'DISMISSED'
             ? 'dismissed'
             : 'published';
-      match = { ...this.handle(review, marker), observedState, observedBody: review.body };
-      observeMatch?.(match);
+      return { ...this.handle(review, marker), observedState, observedBody: review.body };
     };
     await this.http.pages<GHReview>(`${path(ref)}/reviews`, (page) => {
       for (const review of page) {
@@ -284,11 +283,7 @@ export class GitHubProvider implements ReviewProvider {
         occupied ||= review.state === 'PENDING';
         const id = String(review.id);
         if (id !== (knownId ?? match?.id) && !(review.body ?? '').trimEnd().endsWith(tag(marker))) {
-          if (
-            review.state === 'DISMISSED' ||
-            (review.state !== 'PENDING' && !unmarkedTerminal.has(id))
-          )
-            unmarkedTerminal.set(id, review);
+          observeCandidate?.(observed(review));
           continue;
         }
         if (match && match.id !== id)
@@ -296,12 +291,8 @@ export class GitHubProvider implements ReviewProvider {
             'draft_changed',
             'Multiple GitHub reviews carry the same draft marker.',
           );
-        const earlier = unmarkedTerminal.get(id);
-        if (earlier) {
-          unmarkedTerminal.delete(id);
-          observe(earlier);
-        }
-        observe(review);
+        match = observed(review);
+        observeMatch?.(match);
       }
     });
     return { match, occupied };

@@ -9,6 +9,10 @@ import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { fixture } from './helpers.js';
 import { Engine } from '../src/core/engine.js';
+import { Daddy } from '../src/core/daddy.js';
+import { WorkspaceRegistry } from '../src/core/workspace-registry.js';
+import { TicketWorkflow } from '../src/core/ticket-workflow.js';
+import { catalogue } from './planning-fixture.js';
 import { GitHubProvider } from '../src/providers/github.js';
 import { GitLabProvider } from '../src/providers/gitlab.js';
 import { ArcadiaProvider } from '../src/providers/arcadia.js';
@@ -69,6 +73,8 @@ async function reviewFixture() {
     failNextReviewPage: false,
     nextPageReview: undefined as Native | undefined,
     failThirdReviewPage: false,
+    failBeforeMarkedPage: false,
+    intermediatePageReview: undefined as Native | undefined,
     terminalFirstPage: false,
     directState: undefined as string | undefined,
     directBody: undefined as string | undefined,
@@ -129,7 +135,14 @@ async function reviewFixture() {
           id: 1000 + index,
           body: 'Other review',
         }));
-        if (page === '3') return new Response(null, { status: 503 });
+        if (page === '3') {
+          if (options.intermediatePageReview) return Response.json([reviews[0]]);
+          return new Response(null, { status: 503 });
+        }
+        if (page === '2' && options.failBeforeMarkedPage)
+          return new Response(null, { status: 503 });
+        if (page === '2' && options.intermediatePageReview)
+          return Response.json([options.intermediatePageReview, ...filler]);
         const first = options.terminalFirstPage ? options.nextPageReview : reviews[0];
         const second = options.terminalFirstPage ? reviews[0] : options.nextPageReview;
         if (page === '2')
@@ -3124,6 +3137,10 @@ it.each([
   ['clean', 'legacy concurrent success first after 503'],
   ['findings', 'legacy concurrent success first after 503'],
   ['findings', 'legacy failed offset after 503'],
+  ['clean', 'legacy parallel range error first after 503'],
+  ['findings', 'legacy parallel range error first after 503'],
+  ['clean', 'legacy parallel range success first after 503'],
+  ['findings', 'legacy parallel range success first after 503'],
   ['clean', 'legacy parallel full and suffix after 503'],
   ['findings', 'legacy parallel full and suffix after 503'],
   ['clean', 'legacy parallel suffix only after 503'],
@@ -3206,7 +3223,7 @@ it.each([
             }
             if (
               publication === 2 &&
-              /parallel (same offset|full and suffix|suffix only)/.test(timing)
+              /parallel (same offset|full and suffix|suffix only|range)/.test(timing)
             )
               requests.pop();
             for (const args of requests) {
@@ -3214,7 +3231,27 @@ it.each([
               const result = await input.onTool('read_source_review', args);
               input.onEvent('tool.completed', { tool: 'read_source_review', result });
             }
-            if (publication === 2 && timing.includes('parallel')) {
+            if (publication === 2 && timing.includes('parallel range')) {
+              const args = { publication, commentId, offset: 0 };
+              const invalid = { ...args, offset: 999999 };
+              for (const request of [args, invalid])
+                input.onEvent('tool.started', { tool: 'read_source_review', arguments: request });
+              const result = await input.onTool('read_source_review', args);
+              const success = () =>
+                input.onEvent('tool.completed', { tool: 'read_source_review', result });
+              if (timing.includes('success first')) success();
+              await input.onTool('read_source_review', invalid).then(
+                () => expect.unreachable('The range is invalid'),
+                (error) => {
+                  expect(error).toMatchObject({ code: 'review_source_missing' });
+                  input.onEvent('tool.failed', {
+                    tool: 'read_source_review',
+                    error: String(error),
+                  });
+                },
+              );
+              if (timing.includes('error first')) success();
+            } else if (publication === 2 && timing.includes('parallel')) {
               await Promise.all(
                 (timing.includes('same offset')
                   ? [0, 0]
@@ -3736,6 +3773,10 @@ it.each([
   async (state, engine) => {
     const f = await reviewFixture();
     try {
+      f.enableAutoMerge();
+      const session = f.store.getGroup('auto-merge');
+      f.store.saveGroup({ ...session, orchestrated: true, daddyState: 'active' });
+      f.store.setSetting('autoMerge.session:' + session.id, false);
       await f.engine.review(f.task.id);
       f.options.hidden = false;
       f.due();
@@ -3806,7 +3847,44 @@ it.each([
         if (!publish && engine === 'claude') expect(completed.reason).toBe(currentQuestion);
         else expect(f.engine.coordinationBlocker(completed)?.question).toBe(currentQuestion);
         f.restart();
-        await f.engine.review(f.task.id, true, answer);
+        if (currentQuestion === question) {
+          const local = reviewer(f);
+          const daddy = new Daddy(
+            f.engine,
+            new WorkspaceRegistry(f.store, ['/tmp']),
+            new TicketWorkflow(f.engine, local.workspaces),
+            local.worker,
+            { runSession: vi.fn() },
+            () => local.resources,
+            catalogue,
+          );
+          const job = {
+            id: 'coordinator',
+            groupId: session.id,
+            generation: session.generation,
+            trigger: 'user' as const,
+            input: 'Check the review',
+            status: 'running' as const,
+            profile: session.daddy,
+            createdAt: session.createdAt,
+          };
+          const signal = new AbortController().signal;
+          const taskId = f.task.id;
+          expect(await daddy.call(job, 'read_task', { taskId }, 'read', signal)).toMatchObject({
+            task: { blocker: { question } },
+          });
+          await expect(
+            daddy.call(job, 'retry_review', { taskId }, 'without-answer', signal),
+          ).rejects.toMatchObject({ code: 'review_clarification_required' });
+          expect(f.store.activeJobs(taskId)).toHaveLength(0);
+          await daddy.call(
+            job,
+            'retry_review',
+            { taskId, clarification: answer },
+            'with-answer',
+            signal,
+          );
+        } else await f.engine.review(f.task.id, true, answer);
       }
       const next = reviewer(f);
       try {
@@ -4050,14 +4128,19 @@ it.each([
   'legacy owner edit second lookup fails',
   'legacy failure before GET header',
   'legacy fresh add failure before GET header',
+  'legacy cross tool failure before GET header',
+  'legacy rotated owner edit',
   'legacy failed masked owner edit',
 ] as const)(
   'replays the confirmed A B A summary after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
-    const textB = checkpoint.includes('masked owner edit')
-      ? 'Example api_key: DEMO_ONLY'
-      : 'Summary B';
+    const textB =
+      checkpoint === 'legacy rotated owner edit'
+        ? 'Historical SAMPLE_ROTATED_HEADER'
+        : checkpoint.includes('masked owner edit')
+          ? 'Example api_key: DEMO_ONLY'
+          : 'Summary B';
     const textA = 'Summary A';
     try {
       await f.engine.review(f.task.id);
@@ -4223,11 +4306,17 @@ it.each([
       if (checkpoint.endsWith('failure before GET header')) {
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
-        const tool = checkpoint.includes('fresh add') ? 'add_comment' : 'read_review';
+        const tool = checkpoint.includes('cross tool')
+          ? 'edit_comment'
+          : checkpoint.includes('fresh add')
+            ? 'add_comment'
+            : 'read_review';
         const args =
           tool === 'add_comment'
             ? { key: 'fresh-finding', body: 'Finding', path: 'app.ts', line: 1 }
-            : {};
+            : tool === 'edit_comment'
+              ? { body: 'Would write', id: '456' }
+              : {};
         f.store.event(saved.id, 'tool.started', { tool, arguments: args }, replayJob.id);
         f.options.directReadFailure = true;
         await f.engine.broker.call(replayJob, tool, args, 'no-header').catch((error) => {
@@ -4235,6 +4324,10 @@ it.each([
           f.store.event(saved.id, 'tool.failed', { tool, error: String(error) }, replayJob.id);
         });
         f.options.directReadFailure = false;
+      }
+      if (checkpoint === 'legacy rotated owner edit') {
+        f.restart();
+        rememberSecret('SAMPLE_ROTATED_HEADER');
       }
       if (checkpoint.startsWith('legacy'))
         f.store.db.exec(
@@ -4291,6 +4384,8 @@ it.each([
   'legacy owner edit second lookup fails',
   'legacy failure before GET header',
   'legacy fresh add failure before GET header',
+  'legacy cross tool failure before GET header',
+  'legacy rotated owner edit',
   'legacy failed masked owner edit',
   'legacy masked replay',
   'legacy masked replay with empty previous value',
@@ -4300,15 +4395,18 @@ it.each([
   'replays the confirmed A B A comment edit after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
-    const textB = checkpoint.endsWith('both plausible')
-      ? 'Archive (OWNER_SAMPLE)'
-      : checkpoint.includes('masked owner edit')
-        ? 'Example api_key: DEMO_ONLY'
-        : checkpoint.includes('empty previous')
-          ? 'Archive ()'
-          : checkpoint.includes('short previous')
-            ? 'Archive (x)'
-            : 'B';
+    const textB =
+      checkpoint === 'legacy rotated owner edit'
+        ? 'Historical SAMPLE_ROTATED_COMMENT'
+        : checkpoint.endsWith('both plausible')
+          ? 'Archive (OWNER_SAMPLE)'
+          : checkpoint.includes('masked owner edit')
+            ? 'Example api_key: DEMO_ONLY'
+            : checkpoint.includes('empty previous')
+              ? 'Archive ()'
+              : checkpoint.includes('short previous')
+                ? 'Archive (x)'
+                : 'B';
     const textA =
       checkpoint.startsWith('legacy masked replay') || checkpoint.endsWith('both plausible')
         ? 'Archive (DEMO_ONLY)'
@@ -4491,11 +4589,17 @@ it.each([
       if (checkpoint.endsWith('failure before GET header')) {
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
-        const tool = checkpoint.includes('fresh add') ? 'add_comment' : 'read_review';
+        const tool = checkpoint.includes('cross tool')
+          ? 'set_summary'
+          : checkpoint.includes('fresh add')
+            ? 'add_comment'
+            : 'read_review';
         const args =
           tool === 'add_comment'
             ? { key: 'fresh-finding', body: 'Finding', path: 'app.ts', line: 1 }
-            : {};
+            : tool === 'set_summary'
+              ? { body: 'Would write' }
+              : {};
         f.store.event(saved.id, 'tool.started', { tool, arguments: args }, replayJob.id);
         f.options.directReadFailure = true;
         await f.engine.broker.call(replayJob, tool, args, 'no-header').catch((error) => {
@@ -4503,6 +4607,10 @@ it.each([
           f.store.event(saved.id, 'tool.failed', { tool, error: String(error) }, replayJob.id);
         });
         f.options.directReadFailure = false;
+      }
+      if (checkpoint === 'legacy rotated owner edit') {
+        f.restart();
+        rememberSecret('SAMPLE_ROTATED_COMMENT');
       }
       if (checkpoint.startsWith('legacy'))
         f.store.db.exec(
@@ -5171,6 +5279,11 @@ it.each([
   'external CI',
   'external CI unknown SHA',
   'external CI SHA within poll',
+  'external CI merged after prepare with comments',
+  'external CI merged after prepare with 503',
+  'external CI merged after prepare at source recheck',
+  'external CI SHA before earlier 503 poll',
+  'external CI SHA before earlier 503 reconcile',
   'external CI comments fail poll',
   'external CI comments fail reconcile',
   'external CI SHA within advanced retry',
@@ -5203,7 +5316,7 @@ it.each([
           'missing note',
           'missing page',
         ].includes(change) ||
-        change.startsWith('external CI')
+        (change.startsWith('external CI') && !change.includes('SHA before earlier'))
       ) {
         await f.engine.review(f.task.id);
         f.options.hidden = false;
@@ -5240,7 +5353,7 @@ it.each([
       if (change === 'rewritten') vi.mocked(f.github.targetAdvanced).mockResolvedValue(false);
       if (change.includes('unknown SHA') || change.includes('SHA within'))
         f.remote.mergeCommit = undefined;
-      if (change.startsWith('external CI')) {
+      if (change.startsWith('external CI') && !/after prepare|SHA before earlier/.test(change)) {
         const read = f.github.getReview.bind(f.github);
         vi.spyOn(f.github, 'getReview').mockImplementationOnce(async (...args) => {
           const snapshot = await read(...args);
@@ -5290,6 +5403,68 @@ it.each([
         Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
         await f.engine.reconcile(f.task.id);
         expect(f.store.getTask(f.task.id).state).toBe('complete');
+        return;
+      }
+      if (change.includes('after prepare')) {
+        Object.assign(f.remote, { state: 'open', mergeCommit: undefined });
+        vi.mocked(f.github.prepareMerge).mockImplementationOnce(async () => {
+          const pr = vi.mocked(f.github.getPR);
+          if (change.endsWith('source recheck')) pr.mockResolvedValueOnce({ ...f.remote });
+          pr.mockResolvedValueOnce({
+            ...f.remote,
+            state: 'merged',
+            checks: 'pending',
+            mergeCommit: 'f'.repeat(40),
+          });
+          if (change.endsWith('503')) f.options.commentsStatus = 503;
+          return send;
+        });
+        await pollAutoMerge(f.engine, () => false);
+        f.restart();
+        f.options.commentsStatus = 200;
+        f.store.setSetting('autoMerge.result:' + f.task.id, null);
+        await pollAutoMerge(f.engine, () => false);
+        expect(send).not.toHaveBeenCalled();
+        expect(f.store.getTask(f.task.id).pr).toMatchObject({
+          state: 'merged',
+          mergeCommit: 'f'.repeat(40),
+        });
+        Object.assign(f.remote, {
+          state: 'merged',
+          mergeCommit: 'f'.repeat(40),
+          checks: 'passing',
+        });
+        await f.engine.reconcile(f.task.id);
+        expect(f.store.getTask(f.task.id).state).toBe('complete');
+        return;
+      }
+      if (change.includes('SHA before earlier')) {
+        f.remote.mergeCommit = undefined;
+        const read = f.github.getReview.bind(f.github);
+        const failure = vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
+          if (args[1].id === '123')
+            throw new AppError('provider_503', 'Earlier comments unavailable');
+          const snapshot = await read(...args);
+          if (args[1].id === '124') f.remote.mergeCommit = 'f'.repeat(40);
+          return snapshot;
+        });
+        if (change.endsWith('reconcile'))
+          await expect(f.engine.reconcile(f.task.id)).rejects.toMatchObject({
+            code: 'provider_503',
+          });
+        else await pollAutoMerge(f.engine, () => false);
+        failure.mockRestore();
+        f.restart();
+        f.remote.mergeCommit = 'd'.repeat(40);
+        await f.engine.reconcile(f.task.id);
+        expect(f.store.getTask(f.task.id)).toMatchObject({
+          state: 'awaiting_merge',
+          pr: { state: 'merged', mergeCommit: 'f'.repeat(40) },
+        });
+        f.remote.mergeCommit = 'f'.repeat(40);
+        await f.engine.reconcile(f.task.id);
+        expect(f.store.getTask(f.task.id).state).toBe('complete');
+        expect(send).not.toHaveBeenCalled();
         return;
       }
       if (change.includes('SHA within advanced')) {
@@ -5883,6 +6058,9 @@ it.each([
 it.each([
   ['COMMENTED', 'complete list'],
   ['COMMENTED', 'terminal first'],
+  ['COMMENTED', 'terminal first before restart'],
+  ['DISMISSED', 'terminal first before restart'],
+  ['COMMENTED', 'two published summaries'],
   ['DISMISSED', 'terminal first'],
   ['COMMENTED', 'terminal first third page fails'],
   ['DISMISSED', 'terminal first third page fails'],
@@ -5903,11 +6081,25 @@ it.each([
         state,
         body: state === 'PENDING' ? f.posts[0] : published,
       };
-      f.options.terminalFirstPage = timing.startsWith('terminal first');
+      f.options.terminalFirstPage =
+        timing.startsWith('terminal first') || timing === 'two published summaries';
+      f.options.failBeforeMarkedPage = timing.endsWith('before restart');
+      if (timing === 'two published summaries') {
+        f.options.nextPageReview.body = 'Earlier owner summary';
+        f.options.intermediatePageReview = { ...f.options.nextPageReview, body: published };
+        f.options.directState = 'COMMENTED';
+        f.options.directBody = 'Earlier owner summary';
+      }
       f.options.failThirdReviewPage = timing.endsWith('third page fails');
       f.due();
       await f.engine.review(f.task.id);
       f.restart();
+      if (timing.endsWith('before restart')) {
+        f.options.nextPageReview = undefined;
+        f.options.failBeforeMarkedPage = false;
+        f.due();
+        await f.engine.review(f.task.id, true);
+      }
       if (timing.endsWith('third page fails')) {
         f.options.nextPageReview = undefined;
         f.reviews[0].state = 'COMMENTED';
@@ -5931,16 +6123,34 @@ it.each([
       } finally {
         await reviewerCheck.worker.stop();
       }
+      if (timing === 'two published summaries') {
+        f.remote.checks = 'failing';
+        f.comments.push({ id: 456, body: 'CI finding', html_url: f.task.ref.url });
+        f.due();
+        await f.engine.review(f.task.id, true);
+        if (!f.store.activeJobs(f.task.id).length) await f.engine.review(f.task.id, true);
+        const stale = reviewer(f);
+        try {
+          await stale.worker.tick();
+          await stale.worker.stop();
+          expect(stale.run).not.toHaveBeenCalled();
+        } finally {
+          await stale.worker.stop();
+        }
+      }
       f.options.nextPageReview = undefined;
       f.reviews[0].state = state;
       f.reviews[0].body = published;
+      f.options.directState = undefined;
+      f.options.directBody = undefined;
       if (state === 'DISMISSED') {
         if (f.store.getTask(f.task.id).state === 'queued') f.due();
         await f.engine.review(f.task.id, true);
         expect(f.store.getTask(f.task.id).state).toBe('needs_input');
         expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
       } else {
-        f.comments.push({ id: 456, body: 'CI finding', html_url: f.task.ref.url });
+        if (timing !== 'two published summaries')
+          f.comments.push({ id: 456, body: 'CI finding', html_url: f.task.ref.url });
         f.remote.checks = 'failing';
         if (f.store.getTask(f.task.id).state === 'queued') f.due();
         await f.engine.review(f.task.id, true);
@@ -5967,6 +6177,30 @@ it.each([
     }
   },
 );
+
+it('holds a draft edited before the page carrying its marker', async () => {
+  const f = await reviewFixture();
+  try {
+    await f.engine.review(f.task.id);
+    f.options.hidden = false;
+    f.options.terminalFirstPage = true;
+    f.options.nextPageReview = { ...f.reviews[0], body: 'Owner **edited** the draft' };
+    f.due();
+    await f.engine.review(f.task.id);
+    f.restart();
+    const next = reviewer(f);
+    try {
+      await next.worker.tick();
+      expect(next.run).not.toHaveBeenCalled();
+      expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+    } finally {
+      await next.worker.stop();
+    }
+    expect(f.posts).toHaveLength(1);
+  } finally {
+    f.close();
+  }
+});
 
 it.each(['COMMENTED', 'DISMISSED', 'edited', 'unchanged'] as const)(
   'preserves a matching review from the first search page across a later failure (%s)',

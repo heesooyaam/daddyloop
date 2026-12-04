@@ -1579,6 +1579,15 @@ export class Engine {
       return { question: redact(task.partialReview.question), head: task.review?.revision.head };
     if (task.openReviewQuestion && task.state !== 'needs_input' && task.state !== 'complete')
       return { question: task.openReviewQuestion.text, head: task.openReviewQuestion.head };
+    if (
+      task.state === 'needs_input' &&
+      task.inputRequest?.role === 'reviewer' &&
+      task.inputRequest.generation === task.generation &&
+      task.revision &&
+      task.openReviewQuestion?.head === task.revision.head &&
+      task.openReviewQuestion.text === redact(task.reason.trim())
+    )
+      return { question: task.openReviewQuestion.text, head: task.revision.head };
     if (task.state !== 'needs_input') return;
     const job = this.store.jobs(task.id).at(-1);
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
@@ -2266,6 +2275,7 @@ export class Engine {
     )
       throw new AppError('draft_changed', draftInspectionRequired);
     const pr = await provider.getPR(ref);
+    this.retainObservedMerge(task, observed, pr);
     const merged =
       allowMerge && observed.state === 'open' && pr.state === 'merged' && !!pr.mergeCommit;
     if (
@@ -2378,6 +2388,7 @@ export class Engine {
 
   private async recheckReviewPR(task: Task, observed: PullRequest) {
     const latest = await this.provider(prRef(task)).getPR(prRef(task));
+    this.retainObservedMerge(task, observed, latest);
     if (
       !sameReviewTarget(observed, latest) ||
       !sameRevision(observed, latest) ||
@@ -2419,25 +2430,68 @@ export class Engine {
     };
     const sourceKey = (read: SourceRead) =>
       JSON.stringify([read.publication, read.commentId, !!read.list]);
-    const pending = new Map<string, { offsets: number[]; count: number; replies: SourceRead[] }>();
+    type PendingRead = {
+      offsets: number[];
+      count: number;
+      replies: SourceRead[];
+      rangeFailures: number;
+    };
+    const pending = new Map<string, PendingRead>();
     let unassignedFailures = 0;
     const pages = new Map<string, Map<number, SourceRead>>();
+    const accountForRanges = (key: string, call: PendingRead) => {
+      if (!call.replies.length || call.replies.length + call.rangeFailures !== call.offsets.length)
+        return;
+      const { publication, commentId } = call.replies[0];
+      const snapshot = publications[publication - 1];
+      const body = commentId
+        ? snapshot?.comments.find((comment) => comment.id === commentId)?.body
+        : snapshot?.body;
+      if (body === undefined) return;
+      const offsets = [...call.offsets];
+      const paired = new Map<number, SourceRead>();
+      for (const reply of call.replies) {
+        const part = reply.markdown!;
+        const end = reply.nextOffset ?? body.length;
+        const offset = end - part.length;
+        const requested = offsets.indexOf(offset);
+        if (requested === -1 || part.includes('[REDACTED]') || body.slice(offset, end) !== part)
+          return;
+        offsets.splice(requested, 1);
+        paired.set(offset, reply);
+      }
+      // A range failure at an otherwise valid offset cannot explain this set of replies.
+      if (offsets.some((offset) => offset <= body.length)) return;
+      const chunks = pages.get(key) ?? new Map<number, SourceRead>();
+      for (const [offset, reply] of paired) chunks.set(offset, reply);
+      pages.set(key, chunks);
+    };
     for (const row of rows) {
-      const event = JSON.parse(String(row.data)) as { arguments?: SourceRead; result?: SourceRead };
+      const event = JSON.parse(String(row.data)) as {
+        arguments?: SourceRead;
+        result?: SourceRead;
+        error?: string;
+      };
       if (row.type === 'tool.started' && event.arguments) {
         const key = sourceKey(event.arguments);
-        // Old tool results omit the offset and call ID. Pair only unambiguous calls.
         const offset = event.arguments.offset ?? 0;
         const call = pending.get(key);
         if (call) {
           call.count++;
           call.offsets.push(offset);
-        } else pending.set(key, { offsets: [offset], count: 1, replies: [] });
+        } else pending.set(key, { offsets: [offset], count: 1, replies: [], rangeFailures: 0 });
       } else if (row.type === 'tool.failed') {
-        // Old failure events omit the source and offset. A lone pending call
-        // has ended. Concurrent failures cannot safely be assigned to a source.
         if (pending.size === 1) {
-          for (const [key, call] of pending) if (--call.count === 0) pending.delete(key);
+          for (const [key, call] of pending) {
+            if (
+              event.error === 'AppError: Choose a publication, comment and offset from this review.'
+            )
+              call.rangeFailures++;
+            if (--call.count === 0) {
+              pending.delete(key);
+              accountForRanges(key, call);
+            }
+          }
         } else if (pending.size > 1) unassignedFailures++;
       } else if (row.type === 'tool.completed' && event.result) {
         const markdown = typeof event.result.markdown === 'string';
@@ -2446,41 +2500,14 @@ export class Engine {
         if (!call) continue;
         if (--call.count === 0) pending.delete(key);
         if (markdown) {
-          const chunks = pages.get(key) ?? new Map<number, SourceRead>();
           if (call.offsets.every((offset) => offset === call.offsets[0])) {
+            const chunks = pages.get(key) ?? new Map<number, SourceRead>();
             chunks.set(call.offsets[0], event.result);
+            pages.set(key, chunks);
           } else {
             call.replies.push(event.result);
-            // Legacy results omit call IDs. Use all replies and the exact byte ranges
-            // to account for every offset before accepting evidence from this group.
-            if (call.count === 0 && call.replies.length === call.offsets.length) {
-              const snapshot = publications[event.result.publication - 1];
-              const body = event.result.commentId
-                ? snapshot?.comments.find((comment) => comment.id === event.result!.commentId)?.body
-                : snapshot?.body;
-              if (body !== undefined) {
-                const offsets = [...call.offsets];
-                const paired = new Map<number, SourceRead>();
-                for (const reply of call.replies) {
-                  const part = reply.markdown!;
-                  const end = reply.nextOffset ?? body.length;
-                  const offset = end - part.length;
-                  const requested = offsets.indexOf(offset);
-                  if (
-                    requested === -1 ||
-                    part.includes('[REDACTED]') ||
-                    body.slice(offset, end) !== part
-                  )
-                    break;
-                  offsets.splice(requested, 1);
-                  paired.set(offset, reply);
-                }
-                if (!offsets.length)
-                  for (const [offset, reply] of paired) chunks.set(offset, reply);
-              }
-            }
+            if (call.count === 0) accountForRanges(key, call);
           }
-          if (chunks.size) pages.set(key, chunks);
         }
       }
       if (
@@ -2604,6 +2631,20 @@ export class Engine {
       return true;
     if (sameRevision(saved, pr)) return false;
     return !pr.mergeCommit || !(await this.publicationRevisionApplies(task, saved, pr));
+  }
+
+  private retainObservedMerge(task: Task, observed: PullRequest, pr: PullRequest) {
+    if (
+      task.state !== 'awaiting_merge' ||
+      pr.state !== 'merged' ||
+      pr.draft ||
+      !sameReviewTarget(observed, pr) ||
+      !sameRevision(observed, pr) ||
+      (task.pr?.state === 'merged' && task.pr.mergeCommit && task.pr.mergeCommit !== pr.mergeCommit)
+    )
+      return;
+    task.pr = pr;
+    this.store.saveTask(task);
   }
 
   async acceptObservedMerge(task: Task, pr: PullRequest) {
