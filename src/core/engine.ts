@@ -4,6 +4,7 @@ import {
   conflictReviewHandle,
   legacyConflictFeedback,
   legacySavedFixReceipt,
+  restoreFeedbackRecheck,
   reviewTarget,
   repeatedReviewFindings,
   completedArchitectPlan,
@@ -13,6 +14,8 @@ import {
   nextPrAction,
   needsReviewChecks,
   needsFeedbackRecheck,
+  feedbackRecheckReason,
+  unconfirmedFix,
   completionGate,
   hasReleasedReview,
   sameOpenTarget,
@@ -89,10 +92,6 @@ const noFixChanges =
 function confirmationDeadline() {
   // Allow several scheduler polls for the host's PR API to catch up with Git.
   return new Date(Date.now() + 120_000).toISOString();
-}
-
-function unconfirmedFix(head: string, remote: string) {
-  return `Submission of saved fix ${head} is unconfirmed; the PR still shows ${remote}. Inspect the outcome and resume to retry this exact commit.`;
 }
 
 const interruptedByRestart =
@@ -495,6 +494,7 @@ export class Engine {
       const task = this.store.getTask(job.taskId);
       if (task.generation !== job.generation || task.state === 'paused') return true;
       if (!sameOpenTarget(task.pr, pr) || task.revision?.head !== pr.head) return false;
+      restoreFeedbackRecheck(this.store, task);
       if (
         !needsFeedbackRecheck(task, pr) &&
         autoMergeEnabled(this.store, task) &&
@@ -553,6 +553,7 @@ export class Engine {
     this.state(task, 'awaiting_review_checks', 'Waiting for CI results before review');
   }
   private async holdReviewForChecks(task: Task, pr: PullRequest) {
+    restoreFeedbackRecheck(this.store, task);
     task.pr = pr;
     if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
     if (
@@ -1020,8 +1021,8 @@ export class Engine {
     return true;
   }
   private invalidate(task: Task, pr: Task['pr'], cancelRunning = true) {
-    if (!sameRevision(task.revision, pr) || !pr || !sameOpenTarget(task.pr, pr))
-      delete task.feedbackRecheck;
+    restoreFeedbackRecheck(this.store, task);
+    if (!pr || !needsFeedbackRecheck(task, pr)) delete task.feedbackRecheck;
     task.generation++;
     this.store.cancelJobs(task.id);
     if (cancelRunning) this.onCancel(task.id);
@@ -1572,6 +1573,7 @@ export class Engine {
     return task;
   }
   prAction(task: Task, pr: PullRequest, evidence: PrEvidence = {}) {
+    restoreFeedbackRecheck(this.store, task);
     return nextPrAction(task, pr, {
       ...evidence,
       autoMerge: autoMergeEnabled(this.store, task),
@@ -2523,52 +2525,54 @@ export class Engine {
         !sameOpenTarget(task.pr, pr)
       )
         return false;
-      let current = pr;
-      if (prepared) {
-        current = await this.provider(prRef(task)).getPR(prRef(task));
-        if (!sameOpenTarget(pr, current) || !sameRevision(pr, current))
-          throw new AppError(
-            'stale_revision',
-            'The PR changed before the queued job started. Reconcile and review the new revision.',
-          );
-      }
-      this.requireConflictRepair(task, current);
+      this.requireConflictRepair(task, pr);
       let feedback =
         task.conflictFeedback === undefined
           ? legacyConflictFeedback(this.store, task)
           : task.conflictFeedback;
       const recovery = task.reviewRecovery;
       if (feedback?.snapshot.revision.head !== pr.head) feedback = null;
-      if (feedback) {
-        const binding =
-          task.review?.id === feedback.reviewId
-            ? { review: task.review, complete: task.reviewFinished && !task.partialReview }
-            : conflictReviewHandle(this.store, task, feedback);
-        if (binding) {
-          const { review, complete } = binding;
-          const native = await this.provider(prRef(task)).getReview(prRef(task), review);
-          if (
-            native.status !== 'published' ||
-            !sameRevision(native.revision, feedback.snapshot.revision) ||
-            (prepared && feedbackFingerprint(native) !== feedbackFingerprint(feedback.snapshot)) ||
-            (recovery?.reviewId === review.id &&
-              (!sameRevision(native.revision, recovery.revision) ||
-                feedbackFingerprint(native) !== recovery.fingerprint))
-          ) {
-            this.recheckChangedFeedback(task, pr, native);
-            return false;
-          }
-          if (recovery?.reviewId === review.id && !recovery.plan) return false;
-          if (
-            !prepared &&
-            complete &&
-            this.scheduleReviewRecovery(task, native, job, { pr: task.pr!, review })
-          )
-            return false;
-          feedback = { reviewId: review.id, snapshot: native };
-        }
+      const binding =
+        feedback &&
+        (task.review?.id === feedback.reviewId
+          ? { review: task.review, complete: task.reviewFinished && !task.partialReview }
+          : conflictReviewHandle(this.store, task, feedback));
+      const provider = this.provider(prRef(task));
+      const native = binding && (await provider.getReview(prRef(task), binding.review));
+
+      if (prepared) {
+        const current = await provider.getPR(prRef(task));
+        if (!sameOpenTarget(pr, current) || !sameRevision(pr, current))
+          throw new AppError(
+            'stale_revision',
+            'The PR changed before the queued job started. Reconcile and review the new revision.',
+          );
+        this.requireConflictRepair(task, current);
       }
-      if (prepared) this.requireConflictRepair(task, current);
+
+      if (feedback && binding && native) {
+        const { review, complete } = binding;
+        if (
+          native.status !== 'published' ||
+          !sameRevision(native.revision, feedback.snapshot.revision) ||
+          feedbackFingerprint(native, prepared) !==
+            feedbackFingerprint(feedback.snapshot, prepared) ||
+          (recovery?.reviewId === review.id &&
+            (!sameRevision(native.revision, recovery.revision) ||
+              feedbackFingerprint(native) !== recovery.fingerprint))
+        ) {
+          this.recheckChangedFeedback(task, pr, native);
+          return false;
+        }
+        if (recovery?.reviewId === review.id && !recovery.plan) return false;
+        if (
+          !prepared &&
+          complete &&
+          this.scheduleReviewRecovery(task, native, job, { pr: task.pr!, review })
+        )
+          return false;
+        feedback = { reviewId: review.id, snapshot: native, marker: review.marker };
+      }
       this.store.transaction(() => {
         task.conflictFeedback = feedback ?? null;
         this.store.saveTask(task);
@@ -2586,11 +2590,7 @@ export class Engine {
       if (snapshot.status === 'published' && snapshot.revision.head === pr.head)
         task.feedback = snapshot;
       task.feedbackRecheck = revisionOf(pr);
-      this.state(
-        task,
-        'queued',
-        'Published findings changed. Independent review will check the current evidence.',
-      );
+      this.state(task, 'queued', feedbackRecheckReason);
     });
   }
 

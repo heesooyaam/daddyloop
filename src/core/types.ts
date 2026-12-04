@@ -321,7 +321,7 @@ export interface Task {
   };
   fixingMergeConflict?: boolean;
   conflictCheckpoint?: string;
-  conflictFeedback?: { reviewId: string; snapshot: ReviewSnapshot } | null;
+  conflictFeedback?: { reviewId: string; snapshot: ReviewSnapshot; marker?: string } | null;
   deferredWorkerInstructions?: { id: string; text: string }[];
   pendingFix?: {
     revision: Revision;

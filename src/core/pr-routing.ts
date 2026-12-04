@@ -265,9 +265,16 @@ export function nextPrAction(
   return { kind: 'continue' };
 }
 
+export const feedbackRecheckReason =
+  'Published findings changed. Independent review will check the current evidence.';
+
+export function unconfirmedFix(head: string, remote: string) {
+  return `Submission of saved fix ${head} is unconfirmed; the PR still shows ${remote}. Inspect the outcome and resume to retry this exact commit.`;
+}
+
 export function needsFeedbackRecheck(task: Task, pr: PullRequest) {
   const revision = task.feedbackRecheck === true ? task.revision : task.feedbackRecheck;
-  return sameRevision(revision, pr);
+  return revision?.head === pr.head && sameOpenTarget(task.pr, pr);
 }
 
 export function needsReviewChecks(task: Task, pr: PullRequest) {

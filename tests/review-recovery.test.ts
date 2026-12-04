@@ -530,6 +530,15 @@ it.each([
   'legacy confirmation paused after push',
   'legacy confirmation with session pause',
   'legacy confirmation during resume',
+  'legacy timeout confirmed during resume',
+  'legacy timeout confirmed after resume',
+  'legacy timeout with unrelated reason',
+  'accepted conflict recheck after target advance',
+  'legacy recheck with failed CI on a replaced head',
+  'partial finding edited before preparation',
+  'partial summary marker removed before finding edit during preparation',
+  'draft while reading final review',
+  'head changes while reading final review',
   'queued legacy conflict reprepared after session pause',
   'queued modern conflict reprepared after session pause',
   'feedback recheck publishes partial findings',
@@ -634,9 +643,14 @@ it.each([
       await f.engine.publish(task.id);
     };
     const undocumented = variant === 'legacy confirmation with undocumented generation change';
-    const confirmedOnResume = variant === 'legacy confirmation during resume';
+    const unrelatedTimeout = variant === 'legacy timeout with unrelated reason';
+    const timedOut = variant.startsWith('legacy timeout ');
+    const confirmedOnResume =
+      variant === 'legacy confirmation during resume' ||
+      variant === 'legacy timeout confirmed during resume' ||
+      unrelatedTimeout;
     const pausedAfterSend =
-      variant === 'legacy confirmation paused after push' || confirmedOnResume;
+      variant === 'legacy confirmation paused after push' || confirmedOnResume || timedOut;
     const sessionPause = variant === 'legacy confirmation with session pause';
     const confirmedBeforeUpgrade =
       variant === 'paused legacy merge confirmed before upgrade' ||
@@ -695,6 +709,23 @@ it.each([
       });
       if (pausedAfterSend && value === 'merge resolution') {
         expect(current().state).toBe('awaiting_push');
+        if (timedOut) {
+          const waiting = current();
+          waiting.pendingFix!.confirmUntil = new Date(0).toISOString();
+          f.store.saveTask(waiting);
+          await f.engine.reconcile(task.id);
+          expect(current()).toMatchObject({
+            state: 'needs_input',
+            reason: expect.stringContaining(saved),
+          });
+          if (unrelatedTimeout) {
+            f.store.db
+              .prepare(
+                "UPDATE events SET data=json_set(data,'$.reason',replace(json_extract(data,'$.reason'),?,?)) WHERE id=(SELECT max(id) FROM events WHERE task_id=? AND type='task.state')",
+              )
+              .run(saved, 'f'.repeat(40), task.id);
+          }
+        }
         await f.engine.action(task.id, 'pause');
         if (confirmedOnResume) update({ head: saved, mergeConflict: false, mergeable: true });
         await f.engine.action(task.id, 'resume');
@@ -743,7 +774,13 @@ it.each([
       reprepare ||
       checkpoint ||
       variant === 'partial review unchanged before conflict fix';
-    const partialEdited = variant === 'partial review edited during preparation';
+    const partialEditEarly = variant === 'partial finding edited before preparation';
+    const partialMarkerRemoved =
+      variant === 'partial summary marker removed before finding edit during preparation';
+    const partialEdited =
+      variant === 'partial review edited during preparation' ||
+      partialEditEarly ||
+      partialMarkerRemoved;
     const partialMixed =
       partialEdited || variant === 'partial review unchanged before conflict fix';
     const mixed = queuedLegacy || provenMixed || partialMixed || variant === 'review count only';
@@ -751,13 +788,18 @@ it.each([
     const thirdAlreadyQueued = variant === 'third review already queued as legacy conflict';
     const editedDuringPreparation = variant === 'accepted conflict plan edited during preparation';
     const partialAfterRecheck = variant === 'feedback recheck publishes partial findings';
-    const failedNewHead = variant === 'new head with failed CI after feedback recheck';
+    const legacyRecheck = variant === 'legacy recheck with failed CI on a replaced head';
+    const failedNewHead =
+      variant === 'new head with failed CI after feedback recheck' || legacyRecheck;
+    const advancesAfterRecheck = variant === 'accepted conflict recheck after target advance';
     const editedFeedback =
       variant === 'accepted conflict plan with edited feedback' ||
       editedDuringPreparation ||
       partialAfterRecheck ||
-      failedNewHead;
-    const blockConflict = variant.endsWith('preparing accepted conflict');
+      failedNewHead ||
+      advancesAfterRecheck;
+    const blockDuringRead = variant.endsWith('while reading final review');
+    const blockConflict = variant.endsWith('preparing accepted conflict') || blockDuringRead;
     const targetMovesDuringPlanning = variant === 'target moves before the conflict plan starts';
     const finalConflict =
       variant === 'conflict at third publication' ||
@@ -862,13 +904,20 @@ it.each([
     if (partialEdited) {
       const bound = current().conflictFeedback!;
       const prepare = f.checkouts.prepareConflict.bind(f.checkouts);
-      vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
-        const preserved = await prepare(...args);
-        const snapshot = structuredClone(bound.snapshot);
-        snapshot.comments[0].body = 'Edited partial finding';
+      const edit = (body: { summary?: string; finding?: string }) => {
+        const snapshot = f.store.setting<typeof bound.snapshot>('demo-review:' + bound.reviewId)!;
+        if (body.summary) snapshot.body = body.summary;
+        if (body.finding) snapshot.comments[0].body = body.finding;
         f.store.setSetting('demo-review:' + bound.reviewId, snapshot);
-        return preserved;
-      });
+      };
+      if (partialMarkerRemoved) edit({ summary: 'Plain external summary' });
+      if (partialEditEarly) edit({ finding: 'Edited partial finding' });
+      else
+        vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
+          const preserved = await prepare(...args);
+          edit({ finding: 'Edited partial finding' });
+          return preserved;
+        });
       await f.worker.tick();
       await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
       await f.worker.tick();
@@ -1029,7 +1078,7 @@ it.each([
     if (
       !provenMixed &&
       !finalConflict &&
-      (!savedLegacy || undocumented) &&
+      (!savedLegacy || undocumented || unrelatedTimeout) &&
       !['confirmed merge', 'legacy merge'].includes(variant)
     ) {
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
@@ -1116,6 +1165,39 @@ it.each([
       restarted.close();
     }
     if (blockConflict) {
+      if (blockDuringRead) {
+        const read = DemoProvider.prototype.getReview;
+        let prepared = false;
+        const prepare = f.checkouts.prepareConflict.bind(f.checkouts);
+        vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
+          const result = await prepare(...args);
+          prepared = true;
+          return result;
+        });
+        const reads = vi
+          .spyOn(DemoProvider.prototype, 'getReview')
+          .mockImplementation(async function (this: DemoProvider, ...args) {
+            const result = await read.apply(this, args);
+            if (prepared) {
+              prepared = false;
+              if (variant.startsWith('draft')) update({ draft: true });
+              else update({ head: lastBase });
+            }
+            return result;
+          });
+        try {
+          const calls = f.agentRuntime.run.mock.calls.length;
+          await f.worker.tick();
+          await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
+          expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe(
+            variant.startsWith('draft') ? 'conflict_repair_unavailable' : 'stale_revision',
+          );
+        } finally {
+          reads.mockRestore();
+        }
+        return;
+      }
       const block = async () => {
         if (variant.startsWith('draft')) update({ draft: true });
         else await f.daddy.settings(group.id, { autoMerge: false });
@@ -1185,13 +1267,34 @@ it.each([
         );
         await command('fetch', '--no-tags', remotePath, next);
         f.store.saveTask({ ...current(), policy: { ...current().policy, requireChecks: true } });
+        if (legacyRecheck) {
+          const stale = current();
+          stale.feedbackRecheck = true;
+          stale.revision = { ...stale.revision!, head: next };
+          stale.pr = { ...stale.pr!, head: next };
+          stale.state = 'awaiting_review_checks';
+          stale.generation++;
+          f.store.saveTask(stale);
+          f.store.event(task.id, 'revision.changed', {
+            revision: stale.revision,
+            generation: stale.generation,
+          });
+        }
         update({ head: next, mergeConflict: false, mergeable: true, checks: 'failing' });
+        await f.engine.review(task.id);
         await f.worker.tick();
         await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1));
         const input = f.agentRuntime.run.mock.calls[calls][0];
         expect(input.job).toMatchObject({ kind: 'fix', role: 'author' });
         expect(input.task.ciRepairRevision?.head).toBe(next);
         return;
+      }
+      let recheckBase = lastBase;
+      if (advancesAfterRecheck) {
+        writeFileSync(join(source, 'feature'), 'target advanced before the reviewer starts\n');
+        await command('commit', '-am', 'advance before the reviewer starts');
+        recheckBase = await command('rev-parse', 'HEAD');
+        update({ base: recheckBase, start: recheckBase });
       }
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
         if (partialAfterRecheck) {
@@ -1216,6 +1319,7 @@ it.each([
       await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1));
       const input = f.agentRuntime.run.mock.calls[calls][0];
       expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+      expect(input.task.revision?.base).toBe(recheckBase);
       expect(input.prompt).toContain('Edited after the plan was accepted');
       expect(input.prompt).not.toContain('Revised plan for the same worker');
       expect(admissions()).toBe(previousAdmissions);

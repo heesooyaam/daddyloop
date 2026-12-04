@@ -1,4 +1,8 @@
-import { staleConflictPreparationReason } from './pr-routing.js';
+import {
+  feedbackRecheckReason,
+  staleConflictPreparationReason,
+  unconfirmedFix,
+} from './pr-routing.js';
 import { createHash } from 'node:crypto';
 import type { Store } from './store.js';
 import {
@@ -19,11 +23,11 @@ export function findingKey(taskId: string, finding: ReviewComment) {
   return match?.[1] === taskId ? match[2] : undefined;
 }
 
-export function feedbackFingerprint(snapshot: ReviewSnapshot) {
+export function feedbackFingerprint(snapshot: ReviewSnapshot, includeSummary = true) {
   return createHash('sha256')
     .update(
       JSON.stringify([
-        snapshot.body,
+        includeSummary ? snapshot.body : undefined,
         snapshot.authorId,
         snapshot.comments
           .map((c) => [c.id, c.body, c.location, c.resolved])
@@ -242,7 +246,7 @@ export function conflictReviewHandle(
   feedback: NonNullable<Task['conflictFeedback']>,
 ): { review: ReviewHandle; complete: boolean } | undefined {
   const { snapshot, reviewId } = feedback;
-  const marker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
+  const marker = feedback.marker ?? snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   if (!marker?.startsWith('daddyloop:' + task.id + ':')) return;
   const published = store.db
     .prepare(
@@ -308,6 +312,42 @@ function historyMoved(
     .get(taskId, after, before, head, target, target);
 }
 
+// A legacy boolean has no pin. Recover the one written with the recheck request.
+export function restoreFeedbackRecheck(store: Store, task: Task) {
+  if (task.feedbackRecheck !== true) return;
+  const target = reviewTarget(task);
+  const request = store.db
+    .prepare(
+      `SELECT id, data FROM events WHERE task_id=?
+    AND type='task.state' AND json_extract(data,'$.state')='queued'
+    AND json_extract(data,'$.reason')=? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id, feedbackRecheckReason);
+  if (!request || !target) {
+    delete task.feedbackRecheck;
+    return;
+  }
+  const { head, generation } = JSON.parse(String(request.data));
+  const pin = store.db
+    .prepare(
+      `SELECT id, data FROM events WHERE task_id=? AND id<?
+    AND type='revision.changed' AND json_extract(data,'$.generation')=?
+    ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id, request.id, generation);
+  const recorded: { revision?: Revision; target?: string } | undefined =
+    pin && JSON.parse(String(pin.data));
+  const revision = recorded?.revision;
+  task.feedbackRecheck =
+    revision &&
+    (recorded?.target === undefined || recorded.target === target) &&
+    revision.head === head &&
+    head === task.revision?.head &&
+    !historyMoved(store, task.id, Number(pin?.id), Number.MAX_SAFE_INTEGER, head, target)
+      ? revision
+      : undefined;
+}
+
 function confirmedFix(
   store: Store,
   task: Task,
@@ -362,9 +402,18 @@ function confirmedFix(
       paused.generation >= legacy.generation
     )
       continue;
+    const previous = states[index - 1];
+    const waitingForThisFix =
+      paused.previousState === 'awaiting_push' ||
+      (paused.previousState === 'needs_input' &&
+        previous?.state === 'needs_input' &&
+        previous.head === receipt.revision.head &&
+        previous.generation === paused.generation - 1 &&
+        previous.id > Number(legacy.sent) &&
+        previous.reason === unconfirmedFix(receipt.head, receipt.revision.head));
     if (
       !resumed &&
-      paused.previousState === 'awaiting_push' &&
+      waitingForThisFix &&
       paused.head === receipt.revision.head &&
       paused.generation + 1 === legacy.generation &&
       Number(legacy.sent) < paused.id
@@ -389,7 +438,7 @@ function confirmedFix(
     }
     if (resumed?.state !== 'awaiting_push' || paused.generation !== resumed.generation) continue;
     if (
-      paused.previousState === 'awaiting_push' &&
+      waitingForThisFix &&
       resumed.previousState === 'paused' &&
       paused.head === receipt.revision.head &&
       resumed.head === receipt.revision.head
