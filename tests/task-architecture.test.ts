@@ -294,6 +294,7 @@ it.each(
     'reference',
     'quote',
     'list',
+    'bom',
     'heading',
     'emphasis',
     'strikethrough',
@@ -314,6 +315,7 @@ it.each(
     const writes: string[] = [];
     const other = 'GitHub issue: https://github.com/test/repo/issues/73';
     const example = {
+      bom: 'Overview',
       indented: '    ' + other,
       fenced: '```\n' + other + '\n```',
       comment: '<!--\n' + other + '\n-->',
@@ -336,6 +338,7 @@ it.each(
       'br blank': '<br>',
     }[format]!;
     const requirements =
+      (format === 'bom' ? '\uFEFF' : '') +
       'Render this example verbatim:\n\n' +
       example +
       (/^(br|hr)/.test(format) && format !== 'br blank' ? '\n' : '\n\n') +

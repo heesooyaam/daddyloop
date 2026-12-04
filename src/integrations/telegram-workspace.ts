@@ -132,12 +132,15 @@ type SessionCreation = {
   bot?: string | number;
 };
 
+type DisplacedCreation = SessionCreation & { existingGroups: string[] };
+
 type CreationPicker = {
   kind: 'creation-picker';
   bot: string | number;
   request: string | null;
   latest: string | null;
   workspaceIds: string[];
+  opening?: string | number;
 };
 function telegramReply(message: Update['message']): TelegramReply | undefined {
   if (!message) return;
@@ -674,11 +677,7 @@ export class TelegramWorkspace {
     if (selection && destination.chatId === this.pair()?.chatId) {
       this.store.transaction(() => {
         this.selectCurrentSession(group.id, true);
-        const key = this.creationKey(destination);
-        const pending = this.store.setting<SessionCreation>(key);
-        if (pending && !pending.id)
-          this.store.setSetting(this.displacedCreationKey(destination, pending.expiresAt), pending);
-        this.store.setSetting(key, null);
+        this.clearCreation(destination);
         selection.onCommit?.();
       });
       deliveryKey ??= this.update.getStore()?.selectionCallback;
@@ -1718,9 +1717,16 @@ export class TelegramWorkspace {
     )
       return true;
 
-    return !!this.api.delivery?.hasSessionBoardAfter(key, source, groupId, {
-      fromSessionMenu: true,
-    });
+    const delivery = this.api.delivery;
+    return !!(
+      delivery?.hasSessionBoardAfter(key, source, groupId, { fromSessionMenu: true }) ||
+      delivery?.hasRenameChoiceAfter(
+        key,
+        source,
+        groupId,
+        this.t('Session renamed: {title}', { title: this.daddy.group(groupId).title }),
+      )
+    );
   }
 
   private async runSelected(
@@ -1827,7 +1833,7 @@ export class TelegramWorkspace {
   private async home(destination: Destination) {
     const creation = this.creationKey(destination);
     this.store.transaction(() => {
-      this.store.setSetting(creation, null);
+      this.clearCreation(destination);
       this.store.setSetting(creation + ':latest', randomUUID());
     });
     const groups = this.daddy.sessions();
@@ -2047,13 +2053,12 @@ export class TelegramWorkspace {
           value='null' OR (
             json_extract(value,'$.expiresAt') <= ?
             AND (json_extract(value,'$.creationExpiresAt') IS NULL
-              OR json_extract(value,'$.creationId') IS NOT NULL
-              OR json_extract(value,'$.expiresAt') <= ?)
+              OR json_extract(value,'$.creationId') IS NOT NULL)
           )
         )`,
       )
-      // Old wizard choices identify competing sessions until every overlapping card expires.
-      .run(now(), new Date(Date.now() - taskChoiceLifetime).toISOString());
+      // A legacy descriptor can still substantiate a completed action after the card expires.
+      .run(now());
     const button = (
       text: string,
       next: RepoChoice,
@@ -2173,8 +2178,54 @@ export class TelegramWorkspace {
       deliveryKey ? { key: deliveryKey } : undefined,
     );
   }
-  private displacedCreationKey(destination: Destination, expiresAt: string) {
-    return this.creationKey(destination) + ':displaced:' + expiresAt;
+  private clearCreation(destination: Destination) {
+    const key = this.creationKey(destination);
+    const pending = this.store.setting<SessionCreation>(key);
+    if (pending && !pending.id && pending.workspaceId) {
+      const ownerId = this.pair()?.userId ?? 0;
+      const choices = this.store.db
+        .prepare(
+          `SELECT key FROM settings
+        WHERE key GLOB 'telegram.repo:*'
+          AND json_extract(value,'$.creationId') IS NULL
+          AND json_extract(value,'$.creationExpiresAt')=?
+          AND json_extract(value,'$.workspace.id')=?
+          AND json_extract(value,'$.ownerId')=?
+          AND json_extract(value,'$.destination.chatId')=?
+          AND coalesce(json_extract(value,'$.destination.threadId'),0)=?
+      `,
+        )
+        .all(
+          pending.expiresAt,
+          pending.workspaceId,
+          ownerId,
+          destination.chatId,
+          destination.threadId ?? 0,
+        );
+      const existingGroups = this.daddy
+        .sessions()
+        .filter(
+          (group) =>
+            group.workspaceId === pending.workspaceId &&
+            group.requirements === (pending.text?.trim() ?? ''),
+        )
+        .map(({ id }) => id);
+      for (const row of choices) {
+        const choiceKey = String(row.key);
+        if (this.api.delivery?.hasCreationResetAfter(choiceKey, destination)) continue;
+        const displaced = this.displacedCreationKey(destination, choiceKey);
+        if (!this.store.setting(displaced))
+          this.store.setSetting(displaced, {
+            ...pending,
+            existingGroups,
+          } satisfies DisplacedCreation);
+      }
+    }
+    this.store.setSetting(key, null);
+  }
+
+  private displacedCreationKey(destination: Destination, choiceKey: string) {
+    return this.creationKey(destination) + ':displaced:' + choiceKey;
   }
 
   private matchesSessionCreation(pending: SessionCreation | null | undefined, choice: RepoChoice) {
@@ -2191,7 +2242,7 @@ export class TelegramWorkspace {
   private legacyCreatedSession(
     choice: RepoChoice,
     selected: Workspace,
-    pending: SessionCreation | null,
+    pending: (SessionCreation & Partial<DisplacedCreation>) | null,
     key: string,
   ) {
     const creationExpiresAt = choice.creationExpiresAt;
@@ -2226,7 +2277,11 @@ export class TelegramWorkspace {
         alreadyRecorded.get(group.id, JSON.stringify(group.id))
       )
         return false;
-      if (this.api.delivery?.hasCreationResetAfter(key, choice.destination, created)) return false;
+      if (pending?.existingGroups) {
+        if (!pending.existingGroups.includes(group.id)) return false;
+      } else if (this.api.delivery?.hasCreationResetAfter(key, choice.destination, created)) {
+        return false;
+      }
       const competingWizard = this.store.db
         .prepare(
           `SELECT 1 FROM settings
@@ -2252,7 +2307,12 @@ export class TelegramWorkspace {
       if (competingWizard && !pending)
         throw new Error(this.t('This selection expired. Start a new session again.'));
       const first = this.store.messages(group.id).find((message) => message.sender === 'user');
-      if (!first) return !!(pending || group.requirements) && !competingWizard;
+      if (!first) {
+        if (choice.expiresAt <= now()) return false;
+        if (!group.requirements)
+          throw new Error(this.t('This selection expired. Start a new session again.'));
+        return !competingWizard;
+      }
       return (
         first.text === group.requirements &&
         first.origin?.channel === 'telegram' &&
@@ -2277,9 +2337,7 @@ export class TelegramWorkspace {
     const matches = this.matchesSessionCreation(pending, choice);
     const displaced =
       !choice.creationId && choice.creationExpiresAt
-        ? this.store.setting<SessionCreation>(
-            this.displacedCreationKey(destination, choice.creationExpiresAt),
-          )
+        ? this.store.setting<DisplacedCreation>(this.displacedCreationKey(destination, key))
         : undefined;
     if (choice.ownerId !== this.pair()?.userId || (!matches && pending !== null && !displaced))
       throw new Error(this.t('This selection expired. Start a new session again.'));
@@ -2323,7 +2381,11 @@ export class TelegramWorkspace {
       await this.showCreatedSession(recovered, destination, resultKey);
       return;
     }
-    if (!matches || this.update.getStore()?.callbackExpired)
+    if (
+      !matches ||
+      this.update.getStore()?.callbackExpired ||
+      (!choice.creationId && this.api.delivery?.hasCreationResetAfter(key, destination))
+    )
       throw new Error(this.t('This selection expired. Start a new session again.'));
     const group = this.daddy.create(
       {
@@ -2368,7 +2430,8 @@ export class TelegramWorkspace {
       const choice = this.store.setting<RepoChoice>(key);
       if (
         !choice ||
-        choice.expiresAt <= now() ||
+        (choice.expiresAt <= now() &&
+          (choice.groupId || choice.creationId || match[2] !== 'use')) ||
         choice.ownerId !== this.pair()?.userId ||
         (choice.creationBot && choice.creationBot !== this.botIdentity) ||
         choice.destination.chatId !== destination.chatId ||
@@ -2380,7 +2443,13 @@ export class TelegramWorkspace {
         const pending = this.store.setting<SessionCreation | null>(this.creationKey(destination));
         if (
           !this.matchesSessionCreation(pending, choice) &&
-          !(pending === null && !choice.creationId && match[2] === 'use')
+          !(
+            !choice.creationId &&
+            match[2] === 'use' &&
+            (pending === null ||
+              (choice.creationExpiresAt &&
+                this.store.setting(this.displacedCreationKey(destination, key))))
+          )
         )
           throw new Error(this.t('This selection expired. Start a new session again.'));
       }
@@ -2590,6 +2659,11 @@ export class TelegramWorkspace {
         request: pending ? (pending.id ?? pending.expiresAt) : null,
         latest: this.store.setting<string>(this.creationKey(destination) + ':latest') ?? null,
         workspaceIds: workspaces.slice(0, 20).map(({ id }) => id),
+        opening:
+          deliveryKey ??
+          this.update.getStore()?.inputCallbackId ??
+          this.update.getStore()?.inputMessageId ??
+          this.update.getStore()?.id,
       },
       true,
     );
@@ -2616,9 +2690,36 @@ export class TelegramWorkspace {
         '',
       ].join(':');
     const receipt = this.store.db
-      .prepare('SELECT key FROM settings WHERE substr(key,1,?)=? AND value=json_quote(?) LIMIT 1')
+      .prepare(
+        `SELECT key FROM settings WHERE substr(key,1,?)=?
+        ORDER BY value=json_quote(?) DESC, rowid DESC LIMIT 1`,
+      )
       .get(prefix.length, prefix, pending.id);
+    // Previous plain-text input replaced the wizard ID. The originating /new
+    // receipt still provides a lower bound for messages belonging to that wizard.
     return receipt ? Number(String(receipt.key).slice(prefix.length)) : undefined;
+  }
+
+  private alreadyCreatedFromLegacyText(destination: Destination, messageId: number, text: string) {
+    const delivery = this.api.delivery;
+    if (!delivery) return false;
+    const prefix = this.sessionCreationResultKey(destination, '').slice(0, -2);
+    const rows = this.store.db
+      .prepare('SELECT key,value FROM settings WHERE substr(key,1,?)=?')
+      .all(prefix.length, prefix);
+    return rows.some(({ key, value }) => {
+      const groupId = JSON.parse(String(value)) as string;
+      const first = this.store.messages(groupId).find(({ sender }) => sender === 'user');
+      if (
+        first?.text !== text ||
+        first.origin?.channel !== 'telegram' ||
+        first.origin.chatId !== destination.chatId ||
+        first.origin.threadId !== destination.threadId
+      )
+        return false;
+      const choiceId = JSON.parse(String(key).slice('telegram.sessionCreate:'.length)).at(-1);
+      return delivery.creationConfirmationAfter(destination, choiceId, messageId);
+    });
   }
 
   private async beginSessionCreation(destination: Destination, key: string, text?: string) {
@@ -2639,6 +2740,7 @@ export class TelegramWorkspace {
       if (!previous)
         this.store.transaction(() => {
           const route = this.creationKey(destination);
+          this.clearCreation(destination);
           this.store.setSetting(route, {
             id,
             text,
@@ -3344,6 +3446,7 @@ export class TelegramWorkspace {
     legacyCreationSelection?: boolean;
     callbackExpired?: boolean;
     inputMessageId?: number;
+    inputCallbackId?: string;
   }>();
 
   private receipt = () => {
@@ -3382,6 +3485,7 @@ export class TelegramWorkspace {
         id: update.update_id,
         destination: operationDestination(update),
         inputMessageId: update.message?.message_id ?? update.callback_query?.message?.message_id,
+        inputCallbackId: update.callback_query?.id,
       },
       () => this.handleMessage(update),
     );
@@ -4300,6 +4404,11 @@ export class TelegramWorkspace {
       if (text.startsWith('/')) return !privateChat;
       const pending = this.store.setting<SessionCreation>(this.creationKey(destination));
       const creationInput = 'telegram.newSessionInput:' + this.taskQueueKey(update);
+      if (
+        message?.message_id &&
+        this.alreadyCreatedFromLegacyText(destination, message.message_id, text)
+      )
+        return true;
       if (
         this.store.setting(creationInput) ||
         (!groupId && privateChat) ||

@@ -1585,6 +1585,7 @@ it.each(
       'reference',
       'quote',
       'list',
+      'bom',
       'heading',
       'emphasis',
       'strikethrough',
@@ -1619,6 +1620,7 @@ it.each(
     try {
       const other = 'GitHub issue: https://github.com/test/repo/issues/73';
       const literal = {
+        bom: 'Overview',
         indented: '    ' + other,
         comment: '<!--\n' + other + '\n-->',
         inline: 'Example `example starts\n' + other + '\nexample ends`',
@@ -1653,6 +1655,8 @@ it.each(
       const originalExample = example + (before ? '\n\n' + before : '');
       const task = await local('GitHub issue: ' + issue.source.url + '\n' + originalExample);
       const start = async (description: string) => {
+        if (format === 'bom' && description !== issue.source.url)
+          description = '\uFEFF' + description;
         if (route === 'http') {
           const response = await controls.post('/tasks', {
             requestId: randomUUID(),
@@ -1759,7 +1763,9 @@ it.each(
           );
           const input = f.agentRuntime.run.mock.calls.at(-1)![0];
           expect(input.job.kind).toBe(role);
-          expect(input.task.requirements).toBe(changed);
+          expect(input.task.requirements).toBe(
+            format === 'bom' && !savedDuringDiscussion ? '\uFEFF' + changed : changed,
+          );
           expect(input.prompt).toContain(JSON.stringify(requirement).slice(1, -1));
           expect(input.job.input).not.toContain(oldInstruction);
           expect(input.prompt).not.toContain('"latestTaskClarification"');

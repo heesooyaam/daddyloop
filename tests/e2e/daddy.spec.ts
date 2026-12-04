@@ -2326,7 +2326,7 @@ test('queues the visible issue declaration from the browser even after a standal
   await page.goto('/#session/' + group.id);
   const issue = 'https://github.com/fixture/planning/issues/42';
   const requirements =
-    '1. Render this example verbatim:\n   GitHub issue: https://github.com/fixture/planning/issues/73' +
+    '\uFEFF1. Render this example verbatim:\n   GitHub issue: https://github.com/fixture/planning/issues/73' +
     '\n\nExample heading\nGitHub issue: https://github.com/fixture/planning/issues/73\n---' +
     '\n\n*Example start\nGitHub issue: https://github.com/fixture/planning/issues/73\nexample end*' +
     '\n\n<hr class="rule"\n title="separator">\nGitHub issue: ' +

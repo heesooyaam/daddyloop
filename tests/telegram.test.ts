@@ -1037,6 +1037,8 @@ it.each([
   'legacy interrupted then task text after prune',
   'legacy interrupted then rename button',
   'legacy interrupted then navigation',
+  'legacy interrupted then navigation from earlier menu',
+  'legacy interrupted then rename button pruned before upgrade',
   'legacy interrupted then refresh resume',
   'legacy interrupted then refresh pause',
   'legacy interrupted 12157',
@@ -1082,6 +1084,15 @@ it.each([
       f.daddy.create({ workspaceId: f.workspace.id, title }),
     );
     await bot.handle(message(10, '/session ' + a.id));
+    const earlyMenu = scenario.endsWith('earlier menu');
+    if (earlyMenu) {
+      await bot.handle(message(11, '/sessions'));
+      await vi.waitFor(() =>
+        expect(
+          sent.some(({ body }) => JSON.stringify(body.reply_markup)?.includes('dad:open:' + c.id)),
+        ).toBe(true),
+      );
+    }
     let first = message(12, '/session ' + b.id);
     if (scenario === 'sessions button' || scenario === 'models back') {
       await bot.handle(message(11, scenario === 'models back' ? '/models' : '/sessions'));
@@ -1130,7 +1141,7 @@ it.each([
     const later = same ? a : c;
     const taskChoice = scenario.includes('then task');
     const renameChoice = scenario.includes('then rename');
-    const navigation = scenario.endsWith('navigation');
+    const navigation = scenario.includes('then navigation');
     const explicit = taskChoice || renameChoice || navigation;
     if (legacyInterruption) {
       f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:12', {
@@ -1138,19 +1149,24 @@ it.each([
       });
       if (explicit) {
         f.store.setSetting('telegram.currentDaddy', null);
-        await bot.handle(
-          message(
-            13,
-            navigation
-              ? '/sessions'
-              : renameChoice
-                ? '/rename Pick C'
-                : '/task --no-plan -- Pick C',
-          ),
-        );
+        if (!earlyMenu)
+          await bot.handle(
+            message(
+              13,
+              navigation
+                ? '/sessions'
+                : renameChoice
+                  ? '/rename Pick C'
+                  : '/task --no-plan -- Pick C',
+            ),
+          );
         if (navigation || scenario.includes('button')) {
-          const menu = sent.filter(({ method }) => method === 'sendMessage').at(-1)?.body
-            .reply_markup as {
+          const menu = sent
+            .filter(
+              ({ method, body }) =>
+                method === 'sendMessage' && JSON.stringify(body.reply_markup)?.includes(c.title),
+            )
+            .at(-1)?.body.reply_markup as {
             inline_keyboard: { text: string; callback_data: string }[][];
           };
           const choose = button(14, c.id);
@@ -1163,6 +1179,10 @@ it.each([
         if (scenario.endsWith('resume')) await f.daddy.pause(a.id);
         await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
       }
+      if (scenario.endsWith('pruned before upgrade'))
+        f.store.db
+          .prepare("DELETE FROM bot_actions WHERE json_extract(data,'$.kind')='choose-session'")
+          .run();
       stripVersion();
       if (navigation)
         f.store.db

@@ -31,7 +31,10 @@ import { taskReference } from './task-activity.js';
 // Links in acceptance criteria can refer to parent issues or unrelated examples.
 function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'provider' | 'repo'>) {
   if (workspace.provider !== 'github') return;
-  const candidates = text.matchAll(
+  // The Markdown tokenizer consumes an initial BOM before assigning positions.
+  const inputOffset = text.startsWith('\uFEFF') ? 1 : 0;
+  const input = text.slice(inputOffset);
+  const candidates = input.matchAll(
     /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)[ \t]*$/gim,
   );
   const plainText: { start: number; end: number }[] = [];
@@ -75,7 +78,7 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
       }
     }
   };
-  visit(text, 0);
+  visit(input, 0);
   const declared = [...candidates].find((match) => {
     // The parser positions exclude indentation and may omit trailing spaces.
     const start = match.index! + match[0].length - match[0].trimStart().length;
@@ -91,7 +94,7 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
       address.host === workspace.host &&
       address.repo.toLowerCase() === workspace.repo.toLowerCase()
     ) {
-      const before = declared?.index ?? 0;
+      const before = inputOffset + (declared?.index ?? 0);
       const body = declared
         ? text.slice(0, before) + text.slice(before + declared[0].length).replace(/^\r?\n|^\r/, '')
         : '';
@@ -111,7 +114,7 @@ export function githubTaskIssue(
 
 export function sameTicketRequirements(task: Task, requirements: string) {
   const content = (text: string) => {
-    const normalized = text.replace(/\r\n?/g, '\n');
+    const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
     const source = githubTaskSource(normalized, task.ref);
     const body = source && source.url === task.source?.url ? source.body : normalized;
     return body.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
