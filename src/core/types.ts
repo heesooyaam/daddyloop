@@ -389,6 +389,7 @@ export interface Task {
   earlierPublishedReviews?: ReviewHandle[];
   earlierPublishedFeedback?: ReviewSnapshot[];
   sourcePublishedFeedback?: ReviewSnapshot;
+  reviewedDraft?: ReviewSnapshot;
   createdAt: string;
   updatedAt: string;
 }

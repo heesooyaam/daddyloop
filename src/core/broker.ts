@@ -19,6 +19,7 @@ import {
   assertConsistentReview,
   assertReviewNotDismissed,
   reviewCommentDigest,
+  reviewFindingDigest,
 } from './review-evidence.js';
 import { sameOpenTarget, sameReviewTarget } from './pr-routing.js';
 import { GitHubRetryError } from '../providers/github-quota.js';
@@ -85,6 +86,8 @@ type ReviewObservation = {
 
 type ReviewHeaderEvidence = {
   draftBody?: string;
+  publishedBody?: string;
+  supersededPublished?: string[];
   superseded?: string[];
   terminalState?: 'published' | 'dismissed';
 };
@@ -162,6 +165,10 @@ export class Broker {
     );
   }
 
+  savedReviewObservation(task: Task, handle: ReviewHandle) {
+    return this.store.setting<ReviewObservation>(this.reviewObservationKey(task, handle))?.snapshot;
+  }
+
   async readCurrentReview(
     task: Task,
     handle: ReviewHandle,
@@ -221,6 +228,7 @@ export class Broker {
     handle: ReviewHandle,
     previous?: ReviewSnapshot,
     provider = this.provider(prRef(task)),
+    replaySummary?: string,
   ) {
     const ref = prRef(task);
     const key = this.reviewObservationKey(task, handle);
@@ -268,6 +276,21 @@ export class Broker {
       const current = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
       if (header.dismissed) current.terminalState = 'dismissed';
       else if (header.status === 'published') current.terminalState ??= 'published';
+      if (header.status === 'published') {
+        const last =
+          current.publishedBody ??
+          (observed?.snapshot.status === 'published' ? observed.snapshot.body : undefined) ??
+          (previous?.status === 'published' ? previous.body : undefined);
+        const old = new Set(current.supersededPublished);
+        if (
+          !old.has(reviewCommentDigest(header.body)) &&
+          !(last && last !== placeholder && header.body === placeholder)
+        ) {
+          if (last !== undefined && last !== header.body) old.add(reviewCommentDigest(last));
+          current.publishedBody = header.body;
+          current.supersededPublished = [...old];
+        }
+      }
       if (header.status === 'draft') {
         const lastBody =
           current.draftBody ??
@@ -278,10 +301,11 @@ export class Broker {
         if (
           header.body !== lastBody &&
           (current.draftBody === initialHeader?.draftBody || !current.draftBody) &&
-          !old.has(reviewCommentDigest(header.body)) &&
+          (!old.has(reviewCommentDigest(header.body)) || header.body === replaySummary) &&
           !(lastBody && lastBody !== placeholder && header.body === placeholder)
         ) {
           if (lastBody !== undefined) old.add(reviewCommentDigest(lastBody));
+          old.delete(reviewCommentDigest(header.body));
           current.draftBody = header.body;
           current.superseded = [...old];
         } else current.draftBody = lastBody;
@@ -299,12 +323,33 @@ export class Broker {
       });
       initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
     }
+    const commentsKey = 'review.comments:' + key;
+    type CommentEvidence = { comment: ReviewComment; superseded?: string[] };
+    const recordComments = (comments: ReviewComment[]) => {
+      ensureCurrent();
+      const saved = new Map(this.store.setting<[string, CommentEvidence][]>(commentsKey));
+      for (const comment of comments) {
+        const previous = saved.get(comment.id);
+        const old = new Set(previous?.superseded);
+        if (old.has(reviewFindingDigest(comment))) continue;
+        if (previous && reviewFindingDigest(previous.comment) !== reviewFindingDigest(comment))
+          old.add(reviewFindingDigest(previous.comment));
+        saved.set(comment.id, { comment, superseded: [...old] });
+      }
+      this.store.setSetting(commentsKey, [...saved]);
+    };
     let headerObserved = false;
-    const snapshot = await provider.getReview(ref, handle, (header) => {
-      recordHeader(header);
-      headerObserved = true;
-    });
+    const snapshot = await provider.getReview(
+      ref,
+      handle,
+      (header) => {
+        recordHeader(header);
+        headerObserved = true;
+      },
+      recordComments,
+    );
     if (!headerObserved && snapshot.authorId) recordHeader(snapshot);
+    if (snapshot.authorId) recordComments(snapshot.comments);
     const observation = this.store.transaction(() => {
       const latest = ensureCurrent();
       const current = this.store.setting<typeof observed>(key);
@@ -351,6 +396,9 @@ export class Broker {
           if (comment?.id && typeof comment.body === 'string') required.set(comment.id, comment);
         }
       }
+      for (const [id, evidence] of this.store.setting<[string, CommentEvidence][]>(commentsKey) ??
+        [])
+        required.set(id, evidence.comment);
       for (const id of removed) required.delete(id);
       // A partial response still confirms the IDs it contains. Retain the last
       // complete snapshot while requiring the union to be visible next time.
@@ -362,6 +410,9 @@ export class Broker {
           (snapshot.status === 'draft' &&
             header?.draftBody !== undefined &&
             snapshot.body !== header.draftBody) ||
+          (snapshot.status === 'published' &&
+            header?.publishedBody !== undefined &&
+            snapshot.body !== header.publishedBody) ||
           (terminalState === 'dismissed' && !snapshot.dismissed) ||
           (terminalState === 'published' &&
             snapshot.status !== 'published' &&
@@ -674,6 +725,29 @@ export class Broker {
           'The review changed since you read it. Read it again before editing.',
         );
     };
+    const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
+    const key = `${handle.marker}:${job.id}:${tool}:${callId}:${hash}`;
+    const receipt =
+      tool === 'set_summary' &&
+      this.store.db
+        .prepare("SELECT 1 FROM operations WHERE task_id=? AND id=? AND status='done'")
+        .get(task.id, key);
+    const replaySummary = receipt
+      ? schemas.set_summary.parse(input).body + '\n\n' + tag(handle.marker)
+      : undefined;
+    const requireCurrentComment = (comment: ReviewComment) => {
+      if (!original) return;
+      const evidence = new Map(
+        this.store.setting<[string, { comment: ReviewComment }][]>(
+          'review.comments:' + this.reviewObservationKey(task, handle),
+        ),
+      ).get(comment.id);
+      if (evidence && reviewFindingDigest(comment) !== reviewFindingDigest(evidence.comment))
+        throw new AppError(
+          'draft_changed',
+          'GitHub returned an earlier version of this comment. Read it again before editing.',
+        );
+    };
     let snapshot: ReviewSnapshot;
     if (original) {
       const pr = await provider.getPR(ref);
@@ -699,6 +773,7 @@ export class Broker {
         handle,
         task.review?.id === handle.id ? task.snapshot : task.feedback,
         provider,
+        replaySummary,
       );
       assertReviewNotDismissed(snapshot);
       const latest = await provider.getPR(ref);
@@ -777,12 +852,10 @@ export class Broker {
       return this.store.decision(task, {
         ...data,
         ...(data.outcome === 'verified' &&
-          witnessed && { commentDigest: reviewCommentDigest(witnessed.body) }),
+          witnessed && { commentDigest: reviewFindingDigest(witnessed) }),
       });
     }
     assertDraft(snapshot);
-    const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
-    const key = `${handle.marker}:${job.id}:${tool}:${callId}:${hash}`;
     const refresh = () => provider.getReview(prRef(task), handle);
     if (tool === 'add_comment') {
       const data = schemas.add_comment.parse(input),
@@ -853,6 +926,7 @@ export class Broker {
       const data = schemas.edit_comment.parse(input),
         old = snapshot.comments.find((c) => c.id === data.id);
       if (!old) throw new AppError('comment_not_owned', 'Comment is not part of this review', 404);
+      requireCurrentComment(old);
       const previous = seen?.comments.find((comment) => comment.id === data.id)?.body;
       const marker = (previous ?? old.body).match(/<!-- daddyloop:[^>]+ -->/)?.[0];
       const next = data.body + (marker ? `\n\n${marker}` : '');
@@ -875,11 +949,27 @@ export class Broker {
           return found ? { found: true, value: found } : { found: false };
         },
       );
-      if (original && seen)
-        this.store.setSetting(seenKey, {
-          ...seen,
-          comments: seen.comments.map((comment) => (comment.id === updated.id ? updated : comment)),
-        });
+      if (original) {
+        const current = { ...old, ...updated };
+        const commentsKey = 'review.comments:' + this.reviewObservationKey(task, handle);
+        const evidence = new Map(
+          this.store.setting<[string, { comment: ReviewComment; superseded?: string[] }][]>(
+            commentsKey,
+          ),
+        );
+        const oldVersions = new Set(evidence.get(old.id)?.superseded);
+        oldVersions.add(reviewFindingDigest(old));
+        oldVersions.delete(reviewFindingDigest(current));
+        evidence.set(old.id, { comment: current, superseded: [...oldVersions] });
+        this.store.setSetting(commentsKey, [...evidence]);
+        if (seen)
+          this.store.setSetting(seenKey, {
+            ...seen,
+            comments: seen.comments.map((comment) =>
+              comment.id === current.id ? current : comment,
+            ),
+          });
+      }
       return updated;
     }
     if (tool === 'remove_comment') {
@@ -887,6 +977,7 @@ export class Broker {
       const old = snapshot.comments.find((c) => c.id === data.id);
       if (!old)
         throw new AppError('comment_not_owned', 'Comment is not part of this draft review', 404);
+      requireCurrentComment(old);
       requireSeen(seen?.comments.find((comment) => comment.id === data.id)?.body, old.body);
       await this.outbox.perform(
         task.id,

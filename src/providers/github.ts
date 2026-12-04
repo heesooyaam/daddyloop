@@ -31,6 +31,8 @@ type GHComment = {
   path?: string;
   line?: number;
   original_line?: number;
+  start_line?: number;
+  original_start_line?: number;
   side?: 'LEFT' | 'RIGHT';
   user?: { login: string };
 };
@@ -47,6 +49,9 @@ const comment = (c: GHComment): ReviewComment => ({
           path: c.path,
           line: c.line ?? c.original_line!,
           side: c.side ?? 'RIGHT',
+          ...((c.start_line ?? c.original_start_line) && {
+            startLine: c.start_line ?? c.original_start_line,
+          }),
         },
       }
     : {}),
@@ -333,6 +338,7 @@ export class GitHubProvider implements ReviewProvider {
     ref: PRRef,
     review: ReviewHandle,
     observeHeader?: (snapshot: ReviewSnapshot) => void,
+    observeComments?: (comments: ReviewComment[]) => void,
   ): Promise<ReviewSnapshot> {
     try {
       const url = `${path(ref)}/reviews/${review.id}`;
@@ -354,7 +360,10 @@ export class GitHubProvider implements ReviewProvider {
         revision: { ...review.revision, head: value.commit_id },
       };
       observeHeader?.(header);
-      const comments = await this.http.pages<GHComment>(url + '/comments');
+      const comments = await this.http.pages<GHComment>(
+        url + '/comments',
+        observeComments && ((page) => observeComments(page.map(comment))),
+      );
       return { ...header, comments: comments.map(comment) };
     } catch (error) {
       if (error instanceof AppError && error.code === 'provider_404')

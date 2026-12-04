@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { GitHubRetryError } from '../providers/github-quota.js';
-import { AppError, type ReviewSnapshot } from './types.js';
+import { AppError, type ReviewComment, type ReviewSnapshot } from './types.js';
 
 /** GitHub can temporarily return an incomplete snapshot on a successful read. */
 export function assertConsistentReview(
@@ -39,3 +39,21 @@ export function assertReviewNotDismissed(current: ReviewSnapshot) {
 
 export const reviewCommentDigest = (body: string) =>
   createHash('sha256').update(body).digest('hex');
+
+export function reviewFindingDigest(comment: ReviewComment) {
+  const location = comment.location;
+  return (
+    'v2:' +
+    reviewCommentDigest(
+      JSON.stringify([
+        comment.id,
+        comment.body,
+        location?.path,
+        location?.oldPath,
+        location?.side,
+        location?.line,
+        location?.startLine,
+      ]),
+    )
+  );
+}

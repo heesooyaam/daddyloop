@@ -930,12 +930,17 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
-      if (job.kind === 'review' && task.previousPublishedReview) {
+      if (
+        job.kind === 'review' &&
+        (task.previousPublishedReview ||
+          (task.review && this.engine.broker.hasReviewObservation(task, task.review)))
+      ) {
         if (!task.reviewAdmission && !(await this.engine.refreshOpenReviewSources(job))) {
           job.status = 'cancelled';
           return;
         }
         const current = store.getTask(task.id);
+        task.snapshot = current.snapshot;
         task.feedback = current.feedback;
         task.sourcePublishedFeedback = current.sourcePublishedFeedback;
         task.earlierPublishedFeedback = current.earlierPublishedFeedback;
