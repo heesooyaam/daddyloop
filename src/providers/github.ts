@@ -267,28 +267,41 @@ export class GitHubProvider implements ReviewProvider {
   ) {
     let match: ReviewHandle | undefined;
     let occupied = false;
+    const unmarkedTerminal = new Map<string, GHReview>();
+    const observe = (review: GHReview) => {
+      const observedState =
+        review.state === 'PENDING'
+          ? undefined
+          : review.state === 'DISMISSED'
+            ? 'dismissed'
+            : 'published';
+      match = { ...this.handle(review, marker), observedState, observedBody: review.body };
+      observeMatch?.(match);
+    };
     await this.http.pages<GHReview>(`${path(ref)}/reviews`, (page) => {
       for (const review of page) {
         if (String(review.user?.id) !== owner) continue;
         occupied ||= review.state === 'PENDING';
-        if (
-          String(review.id) !== (knownId ?? match?.id) &&
-          !(review.body ?? '').trimEnd().endsWith(tag(marker))
-        )
+        const id = String(review.id);
+        if (id !== (knownId ?? match?.id) && !(review.body ?? '').trimEnd().endsWith(tag(marker))) {
+          if (
+            review.state === 'DISMISSED' ||
+            (review.state !== 'PENDING' && !unmarkedTerminal.has(id))
+          )
+            unmarkedTerminal.set(id, review);
           continue;
-        if (match && match.id !== String(review.id))
+        }
+        if (match && match.id !== id)
           throw new AppError(
             'draft_changed',
             'Multiple GitHub reviews carry the same draft marker.',
           );
-        const observedState =
-          review.state === 'PENDING'
-            ? undefined
-            : review.state === 'DISMISSED'
-              ? 'dismissed'
-              : 'published';
-        match = { ...this.handle(review, marker), observedState, observedBody: review.body };
-        observeMatch?.(match);
+        const earlier = unmarkedTerminal.get(id);
+        if (earlier) {
+          unmarkedTerminal.delete(id);
+          observe(earlier);
+        }
+        observe(review);
       }
     });
     return { match, occupied };

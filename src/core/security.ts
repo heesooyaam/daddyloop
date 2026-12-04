@@ -5,8 +5,9 @@ import { homedir } from 'node:os';
 import { AppError, type ProviderName } from './types.js';
 
 const knownSecrets = new Set<string>();
+export const minimumRememberedSecretLength = 8;
 export function rememberSecret(value: string) {
-  if (value.length >= 8) knownSecrets.add(value);
+  if (value.length >= minimumRememberedSecretLength) knownSecrets.add(value);
   return value;
 }
 export function redact(value: unknown): string {

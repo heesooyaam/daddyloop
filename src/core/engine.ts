@@ -2419,7 +2419,7 @@ export class Engine {
     };
     const sourceKey = (read: SourceRead) =>
       JSON.stringify([read.publication, read.commentId, !!read.list]);
-    const pending = new Map<string, { offset: number; count: number; ambiguous: boolean }>();
+    const pending = new Map<string, { offsets: number[]; count: number; replies: SourceRead[] }>();
     let unassignedFailures = 0;
     const pages = new Map<string, Map<number, SourceRead>>();
     for (const row of rows) {
@@ -2431,8 +2431,8 @@ export class Engine {
         const call = pending.get(key);
         if (call) {
           call.count++;
-          call.ambiguous ||= call.offset !== offset;
-        } else pending.set(key, { offset, count: 1, ambiguous: false });
+          call.offsets.push(offset);
+        } else pending.set(key, { offsets: [offset], count: 1, replies: [] });
       } else if (row.type === 'tool.failed') {
         // Old failure events omit the source and offset. A lone pending call
         // has ended. Concurrent failures cannot safely be assigned to a source.
@@ -2445,10 +2445,42 @@ export class Engine {
         const call = pending.get(key);
         if (!call) continue;
         if (--call.count === 0) pending.delete(key);
-        if (markdown && !call.ambiguous) {
+        if (markdown) {
           const chunks = pages.get(key) ?? new Map<number, SourceRead>();
-          chunks.set(call.offset, event.result);
-          pages.set(key, chunks);
+          if (call.offsets.every((offset) => offset === call.offsets[0])) {
+            chunks.set(call.offsets[0], event.result);
+          } else {
+            call.replies.push(event.result);
+            // Legacy results omit call IDs. Use all replies and the exact byte ranges
+            // to account for every offset before accepting evidence from this group.
+            if (call.count === 0 && call.replies.length === call.offsets.length) {
+              const snapshot = publications[event.result.publication - 1];
+              const body = event.result.commentId
+                ? snapshot?.comments.find((comment) => comment.id === event.result!.commentId)?.body
+                : snapshot?.body;
+              if (body !== undefined) {
+                const offsets = [...call.offsets];
+                const paired = new Map<number, SourceRead>();
+                for (const reply of call.replies) {
+                  const part = reply.markdown!;
+                  const end = reply.nextOffset ?? body.length;
+                  const offset = end - part.length;
+                  const requested = offsets.indexOf(offset);
+                  if (
+                    requested === -1 ||
+                    part.includes('[REDACTED]') ||
+                    body.slice(offset, end) !== part
+                  )
+                    break;
+                  offsets.splice(requested, 1);
+                  paired.set(offset, reply);
+                }
+                if (!offsets.length)
+                  for (const [offset, reply] of paired) chunks.set(offset, reply);
+              }
+            }
+          }
+          if (chunks.size) pages.set(key, chunks);
         }
       }
       if (
@@ -2575,13 +2607,18 @@ export class Engine {
   }
 
   async acceptObservedMerge(task: Task, pr: PullRequest) {
-    if (
+    if (!sameReviewTarget(task.pr, pr))
+      throw new AppError('draft_changed', draftInspectionRequired);
+    const reverify =
       task.review &&
       this.broker.hasReviewObservation(task, task.review) &&
-      !sameRevision(task.revision, pr)
-    ) {
-      if (!(await this.publicationRevisionApplies(task, task.revision!, pr)))
-        throw new AppError('draft_changed', draftInspectionRequired);
+      !sameRevision(task.revision, pr);
+    if (reverify && !(await this.publicationRevisionApplies(task, task.revision!, pr)))
+      throw new AppError('draft_changed', draftInspectionRequired);
+    // Keep confirmed terminal state even if the following publication read is interrupted.
+    task.pr = pr;
+    this.store.saveTask(task);
+    if (reverify) {
       await this.queueMergeVerification(task, pr);
       return false;
     }
@@ -4574,13 +4611,16 @@ export class Engine {
   private rememberClarification(task: Task, text: string) {
     const answer = text.trim();
     const previous = task.latestClarification;
+    const request = task.inputRequest;
     const blocker = this.coordinationBlocker(task);
     task.latestClarification = {
       text: answer,
       question:
         task.openReviewQuestion?.text ??
         (blocker?.head === task.revision?.head ? blocker?.question : undefined) ??
-        (task.inputRequest?.role === 'author' ? task.reason : undefined) ??
+        (request?.generation === task.generation && task.state === 'needs_input'
+          ? redact(task.reason)
+          : undefined) ??
         (previous?.text === answer ? previous.question : undefined),
     };
     delete task.openReviewQuestion;
@@ -4953,6 +4993,15 @@ export class Engine {
       if (result.status !== 'completed') {
         task.resumeState = task.state;
         if (job.role === 'reviewer') task.reviewFinished = false;
+        if (
+          job.kind === 'review' &&
+          result.question?.trim() &&
+          result.checkedHead === task.revision?.head
+        )
+          task.openReviewQuestion = {
+            head: result.checkedHead,
+            text: redact(result.question.trim()),
+          };
         this.state(
           task,
           'needs_input',

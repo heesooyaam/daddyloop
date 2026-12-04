@@ -13,6 +13,7 @@ import {
   type PullRequest,
 } from './types.js';
 import type { Store } from './store.js';
+import { redact, minimumRememberedSecretLength } from './security.js';
 import { readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
 import {
@@ -102,6 +103,7 @@ type CommentEvidence = {
 };
 
 function couldMaskReviewBody(recorded: string, actual: string) {
+  actual = redact(actual);
   if (recorded === actual) return true;
   const [prefix, ...rest] = recorded.split('[REDACTED]');
   const suffix = rest.pop();
@@ -109,11 +111,11 @@ function couldMaskReviewBody(recorded: string, actual: string) {
   const end = actual.length - suffix.length;
   let offset = prefix.length;
   for (const fragment of rest) {
-    const found = actual.indexOf(fragment, offset + 1);
+    const found = actual.indexOf(fragment, offset + minimumRememberedSecretLength);
     if (found < 0 || found + fragment.length > end) return false;
     offset = found + fragment.length;
   }
-  return offset < end;
+  return offset + minimumRememberedSecretLength <= end;
 }
 
 const draftFingerprint = (s: ReviewSnapshot) =>
@@ -920,20 +922,23 @@ export class Broker {
         .prepare(
           `SELECT run_id,type,data FROM events WHERE task_id=? AND id>?
            AND type IN ('tool.started','tool.completed','tool.failed')
-           AND json_extract(data,'$.tool') IN ('read_review','add_comment','edit_comment','remove_comment','set_summary')
+           AND json_extract(data,'$.tool') IN ('read_review','record_decision','add_comment','edit_comment','remove_comment','set_summary')
            ORDER BY id`,
         )
         .all(task.id, relevant[0].sequence);
       const reviewGet =
         'GET /repos/' + ref.repo + '/pulls/' + ref.number + '/reviews/' + handle.id + ': HTTP ';
       const pendingReads = new Map<string, number>();
+      const addMarkers = new Map<string, string>();
       for (const row of laterReads) {
         const {
           tool: name,
           result,
           error,
+          arguments: args,
         } = JSON.parse(String(row.data)) as {
           tool: string;
+          arguments?: { key?: string };
           result?: ReviewSnapshot;
           error?: string;
         };
@@ -943,13 +948,27 @@ export class Broker {
         if (name === tool && row.type !== 'tool.started' && !pending) continue;
         if (row.type === 'tool.started') {
           pendingReads.set(readKey, pending + 1);
+          if (name === 'add_comment' && args?.key && !pending)
+            addMarkers.set(readKey, handle.marker + ':comment:' + args.key);
+          else addMarkers.delete(readKey);
           continue;
         }
         if (pending === 1) pendingReads.delete(readKey);
         else if (pending > 1) pendingReads.set(readKey, pending - 1);
         // A failure on the review GET itself occurs before header or comment callbacks.
+        const addMarker = addMarkers.get(readKey);
+        addMarkers.delete(readKey);
         if (row.type === 'tool.failed') {
           if (!error?.startsWith('AppError: ' + reviewGet)) return false;
+          if (name === 'read_review' || name === 'record_decision') continue;
+          // A pending add can GET the same review again during recovery. Its
+          // old failure event cannot distinguish that lookup from the first GET.
+          if (
+            name !== 'add_comment' ||
+            !addMarker ||
+            this.outbox.writeEvidence(task.id, addMarker) === 'unknown'
+          )
+            return false;
           continue;
         }
         // Older write tools did not return the draft they read before writing.

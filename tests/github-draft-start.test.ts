@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Store } from '../src/core/store.js';
 import { Worker } from '../src/runtime/worker.js';
+import { taskSession } from '../src/runtime/agent.js';
 import { Workspaces, git } from '../src/runtime/workspaces.js';
 import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
@@ -17,7 +18,9 @@ import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { pollAutoMerge } from '../src/core/auto-merge.js';
 import { AppError, prRef } from '../src/core/types.js';
 import { activityStatus } from '../src/core/task-activity.js';
-import { redactEvent } from '../src/core/security.js';
+import { redactEvent, rememberSecret } from '../src/core/security.js';
+import { ClaudeRuntime } from '../src/modules/agents/claude/runtime.js';
+import type { ClaudeQuery } from '../src/modules/agents/claude/connection.js';
 
 async function reviewFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-draft-'));
@@ -66,6 +69,7 @@ async function reviewFixture() {
     failNextReviewPage: false,
     nextPageReview: undefined as Native | undefined,
     failThirdReviewPage: false,
+    terminalFirstPage: false,
     directState: undefined as string | undefined,
     directBody: undefined as string | undefined,
     commentsStatus: 200,
@@ -126,13 +130,11 @@ async function reviewFixture() {
           body: 'Other review',
         }));
         if (page === '3') return new Response(null, { status: 503 });
+        const first = options.terminalFirstPage ? options.nextPageReview : reviews[0];
+        const second = options.terminalFirstPage ? reviews[0] : options.nextPageReview;
         if (page === '2')
-          return Response.json(
-            options.failThirdReviewPage
-              ? [options.nextPageReview, ...filler]
-              : [options.nextPageReview],
-          );
-        return Response.json([...filler, reviews[0]]);
+          return Response.json(options.failThirdReviewPage ? [second, ...filler] : [second]);
+        return Response.json([...filler, first]);
       }
       if (options.failNextReviewPage) {
         if (endpoint.searchParams.get('page') === '2') return new Response(null, { status: 503 });
@@ -3122,6 +3124,9 @@ it.each([
   ['clean', 'legacy concurrent success first after 503'],
   ['findings', 'legacy concurrent success first after 503'],
   ['findings', 'legacy failed offset after 503'],
+  ['clean', 'legacy parallel full and suffix after 503'],
+  ['findings', 'legacy parallel full and suffix after 503'],
+  ['clean', 'legacy parallel suffix only after 503'],
   ['clean', 'legacy parallel same offset after 503'],
   ['findings', 'legacy parallel same offset after 503'],
   ['clean', 'legacy parallel offsets after 503'],
@@ -3199,7 +3204,11 @@ it.each([
                 error: 'Offset unavailable',
               });
             }
-            if (publication === 2 && timing.includes('parallel same offset')) requests.pop();
+            if (
+              publication === 2 &&
+              /parallel (same offset|full and suffix|suffix only)/.test(timing)
+            )
+              requests.pop();
             for (const args of requests) {
               input.onEvent('tool.started', { tool: 'read_source_review', arguments: args });
               const result = await input.onTool('read_source_review', args);
@@ -3207,7 +3216,14 @@ it.each([
             }
             if (publication === 2 && timing.includes('parallel')) {
               await Promise.all(
-                (timing.includes('same offset') ? [0, 0] : [1, 2]).map(async (offset) => {
+                (timing.includes('same offset')
+                  ? [0, 0]
+                  : timing.includes('full and suffix')
+                    ? [0, 1]
+                    : timing.includes('suffix only')
+                      ? [1]
+                      : [1, 2]
+                ).map(async (offset) => {
                   const args = { publication, commentId, offset };
                   input.onEvent('tool.started', { tool: 'read_source_review', arguments: args });
                   const result = await input.onTool('read_source_review', args);
@@ -3295,7 +3311,7 @@ it.each([
           'legacy reverted',
           'legacy changed after 503',
           'legacy contaminated before upgrade',
-        ].includes(timing) || /incomplete pages|masked/.test(timing)
+        ].includes(timing) || /incomplete pages|masked|suffix only/.test(timing)
           ? 'needs_input'
           : result === 'clean'
             ? 'awaiting_merge'
@@ -3710,9 +3726,14 @@ it.each([
   },
 );
 
-it.each(['empty draft', 'published summary'] as const)(
-  'binds identical retry answers to the question of the current reviewer (%s)',
-  async (state) => {
+it.each([
+  ['empty draft', 'codex'],
+  ['published summary', 'codex'],
+  ['empty draft', 'claude'],
+  ['published summary', 'claude'],
+] as const)(
+  'binds identical retry answers to the question of the current reviewer (%s, %s)',
+  async (state, engine) => {
     const f = await reviewFixture();
     try {
       await f.engine.review(f.task.id);
@@ -3738,6 +3759,31 @@ it.each(['empty draft', 'published summary'] as const)(
             summary: 'Need clarification',
             question: currentQuestion,
           };
+          if (engine === 'claude') {
+            const connect: ClaudeQuery = () => {
+              const messages = (async function* () {
+                yield {
+                  type: 'result',
+                  subtype: 'success',
+                  is_error: false,
+                  session_id: 'fixture-review',
+                  structured_output: { ...result, verifiedCommentIds: [], disputedCommentIds: [] },
+                  modelUsage: {},
+                };
+              })();
+              return Object.assign(messages, { close() {} }) as unknown as ReturnType<ClaudeQuery>;
+            };
+            return new ClaudeRuntime({ connect }).runSession({
+              ...taskSession(input),
+              readPaths: [],
+              workspaceRoot: input.cwd,
+              processScope: {
+                cacheDir: input.processScope?.cacheDir ?? input.cwd,
+                env: { ...input.processScope?.env, ANTHROPIC_API_KEY: 'synthetic-local-sdk' },
+              },
+              profile: { engine: 'claude', model: 'sonnet', effort: 'medium' },
+            });
+          }
           input.onEvent('runtime.item', {
             type: 'agentMessage',
             phase: 'final_answer',
@@ -3748,7 +3794,7 @@ it.each(['empty draft', 'published summary'] as const)(
         try {
           await current.worker.tick();
           await vi.waitFor(() =>
-            expect(f.store.getTask(f.task.id).state).toBe(
+            expect(f.store.getTask(f.task.id).state, f.store.getTask(f.task.id).reason).toBe(
               publish ? 'awaiting_publication' : 'needs_input',
             ),
           );
@@ -3756,9 +3802,9 @@ it.each(['empty draft', 'published summary'] as const)(
           await current.worker.stop();
         }
         if (publish) await f.engine.publish(f.task.id);
-        expect(f.engine.coordinationBlocker(f.store.getTask(f.task.id))?.question).toBe(
-          currentQuestion,
-        );
+        const completed = f.store.getTask(f.task.id);
+        if (!publish && engine === 'claude') expect(completed.reason).toBe(currentQuestion);
+        else expect(f.engine.coordinationBlocker(completed)?.question).toBe(currentQuestion);
         f.restart();
         await f.engine.review(f.task.id, true, answer);
       }
@@ -4000,7 +4046,10 @@ it.each([
   'legacy interrupted owner edit',
   'legacy interrupted failed owner edit',
   'legacy owner edit other tool',
+  'legacy owner edit decision',
+  'legacy owner edit second lookup fails',
   'legacy failure before GET header',
+  'legacy fresh add failure before GET header',
   'legacy failed masked owner edit',
 ] as const)(
   'replays the confirmed A B A summary after restarting at the %s',
@@ -4052,7 +4101,66 @@ it.each([
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
         f.reviews[0].body = textB + '\n\n' + tag(saved.review!.marker);
-        if (checkpoint.endsWith('other tool')) {
+        if (checkpoint.endsWith('decision')) {
+          const args = { outcome: 'accepted', reason: 'Reviewed the finding' };
+          f.store.event(
+            saved.id,
+            'tool.started',
+            { tool: 'record_decision', arguments: args },
+            replayJob.id,
+          );
+          const result = await f.engine.broker.call(replayJob, 'record_decision', args, 'decision');
+          f.store.event(
+            saved.id,
+            'tool.completed',
+            { tool: 'record_decision', result },
+            replayJob.id,
+          );
+        } else if (checkpoint.endsWith('second lookup fails')) {
+          const args = {
+            key: 'other-note',
+            body: 'Other finding',
+            path: 'app.ts',
+            line: 1,
+            side: 'RIGHT',
+          };
+          f.store.db
+            .prepare('INSERT INTO operations VALUES (?,?,?,?,NULL)')
+            .run(
+              saved.review!.marker + ':comment:' + args.key,
+              saved.id,
+              'pending',
+              createHash('sha256').update(JSON.stringify(args)).digest('hex'),
+            );
+          f.store.event(
+            saved.id,
+            'tool.started',
+            { tool: 'add_comment', arguments: args },
+            replayJob.id,
+          );
+          const read = f.github.getReview.bind(f.github);
+          const firstRead = vi
+            .spyOn(f.github, 'getReview')
+            .mockImplementationOnce(async (...params) => {
+              const snapshot = await read(...params);
+              f.options.directReadFailure = true;
+              return snapshot;
+            });
+          await f.engine.broker.call(replayJob, 'add_comment', args, 'other-write').then(
+            () => expect.unreachable('The second GET should fail'),
+            (error) => {
+              expect(error).toMatchObject({ code: 'provider_503' });
+              f.store.event(
+                saved.id,
+                'tool.failed',
+                { tool: 'add_comment', error: String(error) },
+                replayJob.id,
+              );
+            },
+          );
+          f.options.directReadFailure = false;
+          firstRead.mockRestore();
+        } else if (checkpoint.endsWith('other tool')) {
           f.store.event(
             saved.id,
             'tool.started',
@@ -4112,24 +4220,19 @@ it.each([
           }
         }
       }
-      if (checkpoint === 'legacy failure before GET header') {
+      if (checkpoint.endsWith('failure before GET header')) {
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
-        f.store.event(
-          saved.id,
-          'tool.started',
-          { tool: 'read_review', arguments: {} },
-          replayJob.id,
-        );
+        const tool = checkpoint.includes('fresh add') ? 'add_comment' : 'read_review';
+        const args =
+          tool === 'add_comment'
+            ? { key: 'fresh-finding', body: 'Finding', path: 'app.ts', line: 1 }
+            : {};
+        f.store.event(saved.id, 'tool.started', { tool, arguments: args }, replayJob.id);
         f.options.directReadFailure = true;
-        await f.engine.broker.call(replayJob, 'read_review', {}, 'no-header').catch((error) => {
+        await f.engine.broker.call(replayJob, tool, args, 'no-header').catch((error) => {
           expect(error).toMatchObject({ code: 'provider_503' });
-          f.store.event(
-            saved.id,
-            'tool.failed',
-            { tool: 'read_review', error: String(error) },
-            replayJob.id,
-          );
+          f.store.event(saved.id, 'tool.failed', { tool, error: String(error) }, replayJob.id);
         });
         f.options.directReadFailure = false;
       }
@@ -4184,20 +4287,33 @@ it.each([
   'legacy interrupted owner edit',
   'legacy interrupted failed owner edit',
   'legacy owner edit other tool',
+  'legacy owner edit decision',
+  'legacy owner edit second lookup fails',
   'legacy failure before GET header',
+  'legacy fresh add failure before GET header',
   'legacy failed masked owner edit',
   'legacy masked replay',
   'legacy masked replay with empty previous value',
+  'legacy masked replay with short previous value',
+  'legacy masked owner edit both plausible',
 ] as const)(
   'replays the confirmed A B A comment edit after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
-    const textB = checkpoint.includes('masked owner edit')
-      ? 'Example api_key: DEMO_ONLY'
-      : checkpoint.includes('empty previous')
-        ? 'Archive ()'
-        : 'B';
-    const textA = checkpoint.startsWith('legacy masked replay') ? 'Archive (DEMO_ONLY)' : 'A';
+    const textB = checkpoint.endsWith('both plausible')
+      ? 'Archive (OWNER_SAMPLE)'
+      : checkpoint.includes('masked owner edit')
+        ? 'Example api_key: DEMO_ONLY'
+        : checkpoint.includes('empty previous')
+          ? 'Archive ()'
+          : checkpoint.includes('short previous')
+            ? 'Archive (x)'
+            : 'B';
+    const textA =
+      checkpoint.startsWith('legacy masked replay') || checkpoint.endsWith('both plausible')
+        ? 'Archive (DEMO_ONLY)'
+        : 'A';
+    if (textA.startsWith('Archive')) rememberSecret('DEMO_ONLY');
     try {
       await f.engine.review(f.task.id);
       f.options.hidden = false;
@@ -4247,7 +4363,66 @@ it.each([
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
         f.comments[0].body = checkpoint.includes('owner edit') ? textB : textA;
-        if (checkpoint.endsWith('other tool')) {
+        if (checkpoint.endsWith('decision')) {
+          const args = { outcome: 'accepted', reason: 'Reviewed the finding', commentId: '456' };
+          f.store.event(
+            saved.id,
+            'tool.started',
+            { tool: 'record_decision', arguments: args },
+            replayJob.id,
+          );
+          const result = await f.engine.broker.call(replayJob, 'record_decision', args, 'decision');
+          f.store.event(
+            saved.id,
+            'tool.completed',
+            { tool: 'record_decision', result },
+            replayJob.id,
+          );
+        } else if (checkpoint.endsWith('second lookup fails')) {
+          const args = {
+            key: 'other-note',
+            body: 'Other finding',
+            path: 'app.ts',
+            line: 1,
+            side: 'RIGHT',
+          };
+          f.store.db
+            .prepare('INSERT INTO operations VALUES (?,?,?,?,NULL)')
+            .run(
+              saved.review!.marker + ':comment:' + args.key,
+              saved.id,
+              'pending',
+              createHash('sha256').update(JSON.stringify(args)).digest('hex'),
+            );
+          f.store.event(
+            saved.id,
+            'tool.started',
+            { tool: 'add_comment', arguments: args },
+            replayJob.id,
+          );
+          const read = f.github.getReview.bind(f.github);
+          const firstRead = vi
+            .spyOn(f.github, 'getReview')
+            .mockImplementationOnce(async (...params) => {
+              const snapshot = await read(...params);
+              f.options.directReadFailure = true;
+              return snapshot;
+            });
+          await f.engine.broker.call(replayJob, 'add_comment', args, 'other-write').then(
+            () => expect.unreachable('The second GET should fail'),
+            (error) => {
+              expect(error).toMatchObject({ code: 'provider_503' });
+              f.store.event(
+                saved.id,
+                'tool.failed',
+                { tool: 'add_comment', error: String(error) },
+                replayJob.id,
+              );
+            },
+          );
+          f.options.directReadFailure = false;
+          firstRead.mockRestore();
+        } else if (checkpoint.endsWith('other tool')) {
           f.store.event(
             saved.id,
             'tool.started',
@@ -4299,7 +4474,7 @@ it.each([
               f.store.event(
                 saved.id,
                 'tool.completed',
-                checkpoint.includes('empty previous')
+                checkpoint.endsWith('both plausible')
                   ? {
                       tool: 'read_review',
                       result: {
@@ -4313,24 +4488,19 @@ it.each([
           }
         }
       }
-      if (checkpoint === 'legacy failure before GET header') {
+      if (checkpoint.endsWith('failure before GET header')) {
         const saved = f.store.getTask(f.task.id);
         const replayJob = { ...job!, generation: saved.generation };
-        f.store.event(
-          saved.id,
-          'tool.started',
-          { tool: 'read_review', arguments: {} },
-          replayJob.id,
-        );
+        const tool = checkpoint.includes('fresh add') ? 'add_comment' : 'read_review';
+        const args =
+          tool === 'add_comment'
+            ? { key: 'fresh-finding', body: 'Finding', path: 'app.ts', line: 1 }
+            : {};
+        f.store.event(saved.id, 'tool.started', { tool, arguments: args }, replayJob.id);
         f.options.directReadFailure = true;
-        await f.engine.broker.call(replayJob, 'read_review', {}, 'no-header').catch((error) => {
+        await f.engine.broker.call(replayJob, tool, args, 'no-header').catch((error) => {
           expect(error).toMatchObject({ code: 'provider_503' });
-          f.store.event(
-            saved.id,
-            'tool.failed',
-            { tool: 'read_review', error: String(error) },
-            replayJob.id,
-          );
+          f.store.event(saved.id, 'tool.failed', { tool, error: String(error) }, replayJob.id);
         });
         f.options.directReadFailure = false;
       }
@@ -5001,6 +5171,8 @@ it.each([
   'external CI',
   'external CI unknown SHA',
   'external CI SHA within poll',
+  'external CI comments fail poll',
+  'external CI comments fail reconcile',
   'external CI SHA within advanced retry',
   'external CI SHA within advanced verify',
   'external CI SHA within reconcile',
@@ -5098,6 +5270,28 @@ it.each([
       }
       const send = vi.fn(async () => 'f'.repeat(40));
       vi.spyOn(f.github, 'prepareMerge').mockResolvedValue(send);
+      if (change.includes('comments fail')) {
+        f.options.commentsStatus = 503;
+        if (change.endsWith('reconcile'))
+          await expect(f.engine.reconcile(f.task.id)).rejects.toMatchObject({
+            code: 'provider_503',
+          });
+        else await pollAutoMerge(f.engine, () => false);
+        f.restart();
+        f.options.commentsStatus = 200;
+        Object.assign(f.remote, { state: 'open', mergeCommit: undefined, checks: 'passing' });
+        f.store.setSetting('autoMerge.result:' + f.task.id, null);
+        await pollAutoMerge(f.engine, () => false);
+        expect(send).not.toHaveBeenCalled();
+        expect(f.store.getTask(f.task.id)).toMatchObject({
+          state: 'awaiting_merge',
+          pr: { state: 'merged', mergeCommit: 'f'.repeat(40) },
+        });
+        Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+        await f.engine.reconcile(f.task.id);
+        expect(f.store.getTask(f.task.id).state).toBe('complete');
+        return;
+      }
       if (change.includes('SHA within advanced')) {
         f.remote.base = f.remote.start = 'e'.repeat(40);
         if (change.endsWith('retry')) await f.engine.review(f.task.id, true);
@@ -5688,6 +5882,10 @@ it.each([
 
 it.each([
   ['COMMENTED', 'complete list'],
+  ['COMMENTED', 'terminal first'],
+  ['DISMISSED', 'terminal first'],
+  ['COMMENTED', 'terminal first third page fails'],
+  ['DISMISSED', 'terminal first third page fails'],
   ['DISMISSED', 'complete list'],
   ['COMMENTED', 'third page fails'],
   ['DISMISSED', 'third page fails'],
@@ -5705,11 +5903,12 @@ it.each([
         state,
         body: state === 'PENDING' ? f.posts[0] : published,
       };
-      f.options.failThirdReviewPage = timing === 'third page fails';
+      f.options.terminalFirstPage = timing.startsWith('terminal first');
+      f.options.failThirdReviewPage = timing.endsWith('third page fails');
       f.due();
       await f.engine.review(f.task.id);
       f.restart();
-      if (timing === 'third page fails') {
+      if (timing.endsWith('third page fails')) {
         f.options.nextPageReview = undefined;
         f.reviews[0].state = 'COMMENTED';
         f.remote.checks = 'failing';
