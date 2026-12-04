@@ -407,6 +407,34 @@ function confirmedPartialComments(
         }
         if (place === choices.length) break;
       }
+    } else if (missing.length > missingCount && visible.size === snapshot.comments.length) {
+      // The journal can include a draft ID that never made it into the publication.
+      const indices = Array.from({ length: missingCount }, (_, index) => index);
+      while (budget > 0) {
+        const choices = indices.map((index) => missing[index]);
+        const versions = choices.map(() => 0);
+        while (budget-- > 0) {
+          const restored = [
+            ...snapshot.comments,
+            ...choices.map((editions, index) => editions[versions[index]]),
+          ];
+          if (matches(restored)) return restored;
+          let edition = 0;
+          while (edition < choices.length) {
+            versions[edition] = (versions[edition] + 1) % choices[edition].length;
+            if (versions[edition] > 0) break;
+            edition++;
+          }
+          if (edition === choices.length) break;
+        }
+        let position = indices.length - 1;
+        while (position >= 0 && indices[position] === missing.length - indices.length + position)
+          position--;
+        if (position < 0) break;
+        indices[position]++;
+        for (let next = position + 1; next < indices.length; next++)
+          indices[next] = indices[next - 1] + 1;
+      }
     }
   }
   if (completed.length === expectedCount && matches(completed)) return completed;
@@ -585,7 +613,7 @@ export async function recordedRecheckPublication(
             AND json_extract(claim.data,'$.tracksFeedbackAdmission')=1
             AND NOT EXISTS (
               SELECT 1 FROM events admission WHERE admission.task_id=claim.task_id AND admission.run_id=claim.run_id
-              AND admission.type='review.feedback_admission_started'
+              AND admission.type='review.feedback_cache_written'
               AND json_extract(admission.data,'$.reviewClaimId')=claim.id
             )
           )
@@ -597,19 +625,29 @@ export async function recordedRecheckPublication(
       ) LIMIT 1`,
     )
     .get(task.id, queued.id, jobId);
-  const unknownLegacyRetry =
+  const legacyRetry =
     priorReviewer &&
     store.db
       .prepare(
-        `SELECT 1 FROM events event WHERE task_id=? AND run_id=? AND id>?
-      AND type='review.retry_without_receipt' AND json_extract(data,'$.legacy')=1
-      AND NOT EXISTS (
-        SELECT 1 FROM events retry WHERE retry.task_id=event.task_id AND retry.id>?
+        `SELECT e.id,e.data,j.data AS job FROM events e JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
+        WHERE e.task_id=? AND e.id>? AND e.type='review.retry_without_receipt'
+        AND json_extract(e.data,'$.legacy')=1
+        AND NOT EXISTS (
+          SELECT 1 FROM events retry WHERE retry.task_id=e.task_id AND retry.id>?
           AND retry.type='job.queued' AND json_extract(retry.data,'$.error') IS NOT NULL
           AND coalesce(json_extract(retry.data,'$.beforeFeedbackAdmission'),0)=0
-      )`,
+        ) ORDER BY e.id DESC LIMIT 1`,
       )
-      .get(task.id, jobId, queued.id, queued.id);
+      .get(task.id, queued.id, queued.id);
+  const unknownLegacyRetry =
+    legacyRetry &&
+    (JSON.parse(String(legacyRetry.job)).id === jobId ||
+      feedbackReceiptContinues(
+        store,
+        task,
+        Number(legacyRetry.id),
+        JSON.parse(String(legacyRetry.data)).generation,
+      ));
   const receipt = store.db
     .prepare(
       `SELECT e.id,e.data FROM events e WHERE e.task_id=?
@@ -647,12 +685,10 @@ export async function recordedRecheckPublication(
   >();
   const markerMatches = new Set<string>();
   const candidateComment = store.db.prepare(
-    `SELECT 1 FROM operations o JOIN events e ON e.task_id=o.task_id
-      AND json_extract(e.data,'$.operationId')=o.id
-      WHERE o.task_id=? AND o.id GLOB ? AND o.status='done'
-      AND json_extract(o.result,'$.id')=? AND e.id<?
-      AND e.type IN ('operation.started','operation.completed','operation.recovered') LIMIT 1`,
+    `SELECT 1 FROM operations WHERE task_id=? AND id GLOB ? AND status='done'
+      AND json_extract(result,'$.id')=? LIMIT 1`,
   );
+  const removedDraftIds = new Set<string>();
   const unresolvedOwners = new Set<string>();
   const commentOwners = new Map<string, Set<string>>();
   for (const publication of publications) {
@@ -708,6 +744,22 @@ export async function recordedRecheckPublication(
       marker: ownMarker ? marker : undefined,
     });
     if (binding) {
+      if (ownMarker) {
+        for (const removed of store.db
+          .prepare(
+            `SELECT o.result,o.request FROM operations o JOIN events e ON e.task_id=o.task_id
+          AND json_extract(e.data,'$.operationId')=o.id
+          WHERE o.task_id=? AND o.id GLOB ? AND o.status='done' AND e.id<?
+          AND e.type IN ('operation.completed','operation.recovered')`,
+          )
+          .all(task.id, marker + ':*:remove_comment:*', publicationId)) {
+          const id =
+            (JSON.parse(String(removed.result)) as { id?: string } | null)?.id ??
+            legacyRemovalIds(store, task.id).get(String(removed.request));
+          if (id && !comments?.some((comment) => comment.id === id)) removedDraftIds.add(id);
+        }
+      }
+
       if (
         !comments &&
         recoverComments &&
@@ -718,8 +770,9 @@ export async function recordedRecheckPublication(
         !task.feedbackRecheckReview &&
         !legacyWait &&
         !priorReviewer &&
-        snapshot.comments.some(({ id }) =>
-          candidateComment.get(task.id, marker + ':comment:*', id, publicationId),
+        snapshot.comments.some(
+          ({ id }) =>
+            !removedDraftIds.has(id) && candidateComment.get(task.id, marker + ':comment:*', id),
         )
       ) {
         const native = await readReview(binding.review);
@@ -728,11 +781,7 @@ export async function recordedRecheckPublication(
           sameRevision(native.revision, binding.review.revision)
         ) {
           comments = recoverComments(native);
-          if (
-            !comments &&
-            native.comments.some(({ id }) => snapshot.comments.some((comment) => comment.id === id))
-          )
-            unresolvedOwners.add(reviewId);
+          if (!comments) unresolvedOwners.add(reviewId);
         } else unresolvedOwners.add(reviewId);
       }
       if (
@@ -767,13 +816,66 @@ export async function recordedRecheckPublication(
       ? remembered.id
       : undefined);
   const independent = matches.size === 1 ? matches.values().next().value : undefined;
+  // Publication events can be missing while the confirmed provider operation survives.
+  const competingPublication =
+    independent &&
+    (unknownLegacyRetry || (proved && !proved.selectionVerified)) &&
+    store.db
+      .prepare(
+        `SELECT creation.result,publish.request,min(event.id) AS eventId
+      FROM operations creation JOIN operations publish
+        ON publish.task_id=creation.task_id AND publish.id=creation.id || ':publish'
+      JOIN events event ON event.task_id=publish.task_id
+        AND json_extract(event.data,'$.operationId')=publish.id
+      WHERE creation.task_id=? AND creation.status='done' AND publish.status='done'
+        AND json_extract(creation.result,'$.marker')=creation.id
+        AND json_extract(creation.result,'$.revision.head')=?
+        AND event.id<? AND event.type IN ('operation.started','operation.completed','operation.recovered')
+      GROUP BY publish.id`,
+      )
+      .all(task.id, snapshot.revision.head, revision.id)
+      .some((row) => {
+        const review = JSON.parse(String(row.result)) as ReviewHandle;
+        return (
+          review.id !== independent.review.id &&
+          sameRevision(review.revision, snapshot.revision) &&
+          row.request ===
+            createHash('sha256')
+              .update(JSON.stringify({ review: review.id }))
+              .digest('hex') &&
+          !historyMoved(
+            store,
+            task.id,
+            Number(row.eventId),
+            Number.MAX_SAFE_INTEGER,
+            snapshot.revision.head,
+            target,
+          )
+        );
+      });
   const soleSource =
     independent &&
+    !competingPublication &&
     (!directId || directId === independent.review.id) &&
     (!savedMarker?.startsWith('daddyloop:' + task.id + ':') ||
       markerMatches.has(independent.review.id))
       ? independent
       : undefined;
+  if (
+    soleSource &&
+    !soleSource.comments &&
+    soleSource.recoverComments &&
+    (unknownLegacyRetry ||
+      (proved &&
+        !proved.selectionVerified &&
+        !sourceReview &&
+        proved.review.id === soleSource.review.id &&
+        sameRevision(proved.review.revision, soleSource.review.revision)))
+  ) {
+    const native = await readReview(soleSource.review);
+    if (native.status === 'published' && sameRevision(native.revision, soleSource.review.revision))
+      soleSource.comments = soleSource.recoverComments(native);
+  }
   if (
     proved &&
     !proved.selectionVerified &&
@@ -809,7 +911,9 @@ export async function recordedRecheckPublication(
       [...commentOwners.values()].every((owners) => owners.has(id));
     const owners = [...matches.keys()].filter(
       (id) =>
-        commentOwners.size === snapshot.comments.length && commentOwners.size > 0 && compatible(id),
+        commentOwners.size > 0 &&
+        compatible(id) &&
+        snapshot.comments.every(({ id }) => commentOwners.has(id) || removedDraftIds.has(id)),
     );
     if (unresolvedOwners.size) return { ambiguous: true } as const;
     if (owners.length === 1) return matches.get(owners[0]);
@@ -850,6 +954,7 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
       data: JSON.parse(String(row.data)),
       job: typeof row.job === 'string' ? (JSON.parse(row.job) as Job) : undefined,
     }));
+  let interruptedWhileWaiting = false;
   for (const [index, event] of transitions.entries()) {
     const { data } = event;
     if (event.type !== 'task.state') {
@@ -864,15 +969,22 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
         generation++;
       continue;
     }
-    if (data.generation === generation) continue;
+    if (data.generation === generation) {
+      if (data.state !== 'needs_input') interruptedWhileWaiting = false;
+      continue;
+    }
     const next = transitions[index + 1];
     if (data.generation !== generation + 1 || !next) return false;
-    const restarted =
+    const waitingChat: boolean =
+      next.type === 'job.interrupted' &&
+      next.job?.kind === 'chat' &&
+      (data.previousState === 'awaiting_review_checks' ||
+        (interruptedWhileWaiting && data.previousState === 'needs_input'));
+    const restarted: boolean =
       data.state === 'needs_input' &&
       next.type === 'job.interrupted' &&
-      ((data.previousState === 'reviewing' && next.job?.kind === 'review') ||
-        (data.previousState === 'awaiting_review_checks' && next.job?.kind === 'chat')) &&
-      next.job.generation === generation &&
+      ((data.previousState === 'reviewing' && next.job?.kind === 'review') || waitingChat) &&
+      next.job?.generation === generation &&
       next.job.errorCode === 'server_restarted';
     const restored = transitions.slice(index + 1).find((event) => event.type === 'task.state');
     const resumed =
@@ -892,6 +1004,7 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
             Number.MAX_SAFE_INTEGER,
           )));
     if (!restarted && !resumed) return false;
+    interruptedWhileWaiting = restarted && waitingChat;
     generation++;
   }
   return generation === task.generation;

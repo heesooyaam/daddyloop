@@ -558,6 +558,22 @@ it.each([
   'modern queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID',
   'modern queued partial recheck with unrelated base and legacy publication with direct native URL and copied marker',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary through saved wrong admission lost publish event with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503 repeated backwards time lost publish event retry event missing',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker wrong handle after 503 repeated backwards time lost publish event retry event present',
+  'modern queued partial recheck with unrelated base and legacy publication with unique markerless legacy admission native summary without snapshot with verification',
+  'modern queued partial recheck with unrelated base and legacy publication with unique markerless legacy first 503 equal time then reclaimed before restart with verification',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot missing B operation events with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot B disappears during read with another finding',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker after admission start claim restart',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID after admission start claim restart',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL after admission start claim restart',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice without verification',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice without verification',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft with mismatched fingerprint',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot confirming earlier ID with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with original summary without snapshot with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with unique markerless legacy admission with verification',
@@ -1202,6 +1218,8 @@ it.each([
     const collision = variant.includes('old active copy collision');
     const upgradeBeforeAdmission = variant.includes('through first admission');
     const legacyAdmission = variant.includes('unique markerless legacy admission');
+    const nativeSummary = variant.includes('legacy admission native summary');
+    const bDisappears = variant.includes('B disappears during read');
     const admittedRetry =
       variant.endsWith('after admitted 503') || upgradeBeforeAdmission || legacyAdmission;
     const mixedEditOrdering = variant.endsWith('mixed ordering');
@@ -1228,7 +1246,8 @@ it.each([
       (variant.includes('ambiguous identity') && !variant.endsWith('saved marker')) ||
       wrongHandleAfterCI ||
       wrongHandleAfterRetry ||
-      oldAdmission;
+      oldAdmission ||
+      bDisappears;
     const staleDraftDuringCI = variant.endsWith('stale draft during CI');
     const freshTextAfterCI = variant.endsWith('fresh text after CI');
     const staleTextDuringCI = variant.endsWith('stale text during CI') || freshTextAfterCI;
@@ -2665,6 +2684,13 @@ it.each([
             }
           }
           if (publicationSize) {
+            if (variant.includes('native removed extra draft')) {
+              const draft = (await f.engine.broker.call(input.job, 'add_comment', {
+                key: 'extra-unpublished',
+                body: 'Removed before publication',
+              })) as { id: string };
+              await provider.deleteComment(ref, current().review!, draft.id);
+            }
             const findings = [finding as { id: string }];
             for (let i = 1; i < publicationSize; i++)
               findings.push(
@@ -2946,7 +2972,7 @@ it.each([
           if (legacyEmptyFeedback) expect(deletedId).toBeTruthy();
           if (
             oldPublication &&
-            !uniqueMarkerless &&
+            (!uniqueMarkerless || nativeSummary) &&
             (!directIdentity || variant.includes('without snapshot')) &&
             !variant.endsWith('with stored snapshot')
           ) {
@@ -2962,7 +2988,7 @@ it.each([
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
             if (
               ambiguousIdentity ||
-              uniqueMarkerless ||
+              (uniqueMarkerless && !nativeSummary) ||
               directHandle ||
               directUrl ||
               exactFresh ||
@@ -3032,13 +3058,18 @@ it.each([
                 const earlierSnapshot = (
                   earlier.data as { snapshot: NonNullable<typeof old.feedback> }
                 ).snapshot;
-                if (variant.endsWith('withdrawn draft in cache')) {
+                if (
+                  variant.endsWith('withdrawn draft in cache') ||
+                  variant.includes('withdrawn draft beside B')
+                ) {
                   const draft = withdrawnDrafts.get(
                     String((earlier.data as { reviewId: string }).reviewId),
                   )!;
                   expect(draft).toBeTruthy();
                   expect(earlierSnapshot.comments.map(({ id }) => id)).not.toContain(draft.id);
-                  old.feedback!.comments = [draft];
+                  old.feedback!.comments = variant.includes('beside B')
+                    ? [...old.feedback!.comments, draft]
+                    : [draft];
                 }
                 if (variant.endsWith('missing only creation'))
                   reopen.db
@@ -3085,6 +3116,16 @@ it.each([
                   )
                   .run(task.id, old.generation);
               }
+              if (variant.includes('missing B operation events')) {
+                const b = originalPublication!.comments.at(-1)!;
+                const removed = reopen.db
+                  .prepare(
+                    `DELETE FROM events WHERE task_id=? AND json_extract(data,'$.operationId') IN
+                    (SELECT id FROM operations WHERE task_id=? AND status='done' AND json_extract(result,'$.id')=?)`,
+                  )
+                  .run(task.id, task.id, b.id);
+                expect(removed.changes).toBeGreaterThan(0);
+              }
               if (lostPublication)
                 reopen.db
                   .prepare(
@@ -3104,6 +3145,14 @@ it.each([
                 reopen.db
                   .prepare('DELETE FROM operations WHERE task_id=? AND id=?')
                   .run(task.id, old.feedbackRecheckReview!.marker + ':comment:criterion');
+              }
+              if (nativeSummary) {
+                old.feedback = originalPublication;
+                reopen.setSetting('demo-review:' + reviewId, {
+                  ...originalPublication!,
+                  body: 'Externally edited summary',
+                  comments: [],
+                });
               }
               reopen.saveTask(old);
             }
@@ -3273,6 +3322,18 @@ it.each([
               });
             restoreReviewRead = () => mockedRead.mockRestore();
           }
+          if (bDisappears) {
+            const read = DemoProvider.prototype.getReview;
+            const disappearing = vi
+              .spyOn(DemoProvider.prototype, 'getReview')
+              .mockImplementation(async function (this: DemoProvider, ...args) {
+                const native = await read.call(this, ...args);
+                return args[1].id === reviewId
+                  ? { ...native, body: 'Changed native summary', comments: [] }
+                  : native;
+              });
+            restoreReviewRead = () => disappearing.mockRestore();
+          }
           if (earlyReadRetry || admittedRetry || retryOnFeedbackRead || legacyEarlyRetry) {
             await f.engine.review(task.id);
             const [job] = f.store.activeJobs(task.id);
@@ -3318,6 +3379,19 @@ it.each([
                   );
               }
               expect(reopened.activeJobs(task.id)[0].id).toBe(job.id);
+              if (nativeSummary)
+                reopened.setSetting('demo-review:' + reviewId, {
+                  ...originalPublication!,
+                  comments: [],
+                });
+              if (variant.includes('then reclaimed before restart')) {
+                expect(
+                  reopened.claim((job) => job.taskId === task.id && job.kind === 'review'),
+                ).toBeTruthy();
+                const engine = new Engine(reopened, () => new DemoProvider(reopened));
+                engine.recoverInterruptedJobs();
+                await engine.review(task.id, true);
+              }
             } finally {
               reopened.close();
             }
@@ -3328,10 +3402,22 @@ it.each([
           }
           if (claimRestart) {
             await f.engine.review(task.id);
-            if (variant.endsWith('after claim restart'))
-              expect(
-                f.store.claim((job) => job.taskId === task.id && job.kind === 'review'),
-              ).toBeTruthy();
+            if (
+              variant.includes('after claim restart') ||
+              variant.includes('after admission start')
+            ) {
+              const claimed = f.store.claim(
+                (job) => job.taskId === task.id && job.kind === 'review',
+              )!;
+              expect(claimed).toBeTruthy();
+              if (variant.includes('after admission start'))
+                f.store.event(
+                  task.id,
+                  'review.feedback_admission_started',
+                  { reviewClaimId: claimed.reviewClaimId },
+                  claimed.id,
+                );
+            }
             const reopened = new Store(join(f.dir, 'state.sqlite'));
             try {
               const engine = new Engine(reopened, () => new DemoProvider(reopened));
@@ -3417,6 +3503,23 @@ it.each([
             expect(f.store.activeJobs(task.id)).toMatchObject([{ id: job.id, status: 'queued' }]);
             const reopened = new Store(join(f.dir, 'state.sqlite'));
             try {
+              if (variant.includes('lost publish event')) {
+                const marker = originalPublication!.body.match(
+                  /<!-- (daddyloop:[^\s<>]+) -->\s*$/,
+                )![1];
+                expect(
+                  reopened.db
+                    .prepare('SELECT status FROM operations WHERE task_id=? AND id=?')
+                    .get(task.id, marker + ':publish'),
+                ).toMatchObject({ status: 'done' });
+                expect(
+                  reopened.db
+                    .prepare(
+                      "DELETE FROM events WHERE task_id=? AND type='review.findings_published' AND json_extract(data,'$.reviewId')=?",
+                    )
+                    .run(task.id, reviewId!).changes,
+                ).toBe(1);
+              }
               if (variant.includes('repeated ')) {
                 const receipts = reopened
                   .events(task.id)
@@ -3592,25 +3695,28 @@ it.each([
                 .run(task.id);
             }
             if (variant.includes('chat interrupted after proof')) {
-              await f.engine.chat(
-                task.id,
-                variant.includes('reviewer chat') ? 'reviewer' : 'author',
-                'Explain the saved work',
-              );
-              expect(
-                f.store.claim((job) => job.taskId === task.id && job.kind === 'chat'),
-              ).toBeTruthy();
-              const opened = new Store(join(f.dir, 'state.sqlite'));
-              try {
-                new Engine(opened, () => new DemoProvider(opened)).recoverInterruptedJobs();
-              } finally {
-                opened.close();
+              const interruptions = variant.includes('after proof twice') ? 2 : 1;
+              for (let i = 0; i < interruptions; i++) {
+                await f.engine.chat(
+                  task.id,
+                  variant.includes('reviewer chat') ? 'reviewer' : 'author',
+                  'Explain the saved work',
+                );
+                expect(
+                  f.store.claim((job) => job.taskId === task.id && job.kind === 'chat'),
+                ).toBeTruthy();
+                const opened = new Store(join(f.dir, 'state.sqlite'));
+                try {
+                  new Engine(opened, () => new DemoProvider(opened)).recoverInterruptedJobs();
+                } finally {
+                  opened.close();
+                }
               }
               await f.engine.action(task.id, 'resume');
             }
             vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
             update({ checks: 'passing' });
-            await f.engine.review(task.id);
+            await f.engine.review(task.id, variant.includes('after proof twice'));
             if (variant.includes('early CI twice')) {
               update({ checks: 'pending' });
               await runWorkerTurn();

@@ -528,9 +528,11 @@ export class Engine {
     pr: PullRequest,
     beforeFeedback = false,
     confirmed?: { review: ReviewHandle; comments: ReviewComment[] },
+    onCacheWrite?: () => void,
   ) {
     if (!needsReviewChecks(task, pr)) return false;
     this.store.transaction(() => {
+      onCacheWrite?.();
       if (sameRevision(task.revision, pr)) task.pr = pr;
       task.reviewAfterChecks = {
         input: job.input,
@@ -2900,10 +2902,23 @@ export class Engine {
         job.errorCode = 'review_admission_changed';
         return;
       }
-      if (snapshot?.status === 'published' && sameRevision(snapshot.revision, review?.revision)) {
-        this.updateRecheckFeedback(task, snapshot);
+      const refreshed =
+        snapshot?.status === 'published' && sameRevision(snapshot.revision, review?.revision)
+          ? snapshot
+          : undefined;
+      if (refreshed) {
+        this.updateRecheckFeedback(task, refreshed);
         task.feedbackRecheckReview = review;
       }
+      const recordCacheWrite = () => {
+        if (job.reviewClaimId && (refreshed || confirmedComments))
+          this.store.event(
+            task.id,
+            'review.feedback_cache_written',
+            { reviewClaimId: job.reviewClaimId },
+            job.id,
+          );
+      };
       if (
         this.deferReviewForChecks(
           task,
@@ -2913,6 +2928,7 @@ export class Engine {
           recorded && confirmedComments
             ? { review: recorded.review, comments: confirmedComments }
             : undefined,
+          recordCacheWrite,
         )
       )
         return;
@@ -2921,6 +2937,7 @@ export class Engine {
         (recorded?.count !== undefined && recorded.count > 0 && !confirmedComments)
       ) {
         this.store.transaction(() => {
+          recordCacheWrite();
           task.resumeState = 'reviewing';
           job.status = 'cancelled';
           job.errorCode = 'review_admission_changed';
@@ -2935,6 +2952,7 @@ export class Engine {
         return;
       }
       this.store.transaction(() => {
+        recordCacheWrite();
         if (recorded && confirmedComments)
           this.store.event(
             task.id,
