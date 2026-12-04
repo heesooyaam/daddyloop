@@ -34,6 +34,47 @@ const runtime = (mode: string, usageStore?: Store) =>
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
+it.each(['pair', 'maximum', 'maximum:repeat'])(
+  'retains a directly measured interval when cancelled (%s)',
+  async (order) => {
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
+    const path = join(dir, 'daddyloop.sqlite');
+    const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
+    const agent = registry(f.store, runtime('direct-usage:' + order));
+    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+    try {
+      await worker.tick();
+      const { id } = f.store.jobs(f.task.id)[0];
+      await vi.waitFor(() =>
+        expect(f.store.events(f.task.id).some((event) => event.type === 'runtime.text')).toBe(true),
+      );
+      const expected = {
+        turn_id: 'turn-fixture',
+        input_tokens: 200,
+        cached_input_tokens: 50,
+        output_tokens: 60,
+        total_tokens: 262,
+        coverage: 'partial',
+      };
+      expect(f.store.db.prepare(query).get(id)).toMatchObject({ ...expected, status: 'running' });
+      await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
+      await worker.stop();
+      const copyPath = join(dir, 'copy.sqlite');
+      await backup(f.store.db, copyPath);
+      const copy = new DatabaseSync(copyPath, { readOnly: true });
+      try {
+        expect(copy.prepare(query).get(id)).toMatchObject({ ...expected, status: 'cancelled' });
+      } finally {
+        copy.close();
+      }
+    } finally {
+      await worker.stop();
+      f.store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 const windowOrders = ['012', '210', '201', '102', '120', '021'];
 
 it.each([
@@ -292,6 +333,11 @@ it.each([
   'compact-usage-window-handoff:shared-window-point:control',
   'compact-usage-window-handoff:shared-window-point:first-point',
   'compact-usage-window-handoff:shared-window-point:late-point',
+  ...['control', 'early', 'late-copy', 'transition', 'echo'].map(
+    (order) => `compact-usage-window-handoff:zero-proof:${order}`,
+  ),
+  'compact-usage-overflow:marker-last',
+  'compact-usage-overflow:marker-middle',
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
   const f = await fixture();
   const agent = registry(f.store, runtime(mode));
@@ -322,23 +368,29 @@ it.each([
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
-        ...(mode.includes('shared-window-point')
-          ? partialWindowMeasurement(mode)
-          : mode.includes('reversed-window')
-            ? {
-                input_tokens: 300,
-                cached_input_tokens: 75,
-                output_tokens: 90,
-                total_tokens: 393,
-                coverage: 'complete',
-              }
-            : mode === 'compact-usage-only-first'
-              ? unknown
-              : continuation),
+        ...(mode.includes(':zero-proof:')
+          ? zeroWindowMeasurement(mode)
+          : mode.includes('shared-window-point')
+            ? partialWindowMeasurement(mode)
+            : mode.includes('reversed-window')
+              ? {
+                  input_tokens: 300,
+                  cached_input_tokens: 75,
+                  output_tokens: 90,
+                  total_tokens: 393,
+                  coverage: 'complete',
+                }
+              : mode === 'compact-usage-only-first'
+                ? unknown
+                : continuation),
       }),
       expect.objectContaining({
         turn_id: 'turn-fixture',
-        ...(mode === 'compact-usage-only-second' ? unknown : { ...measured, coverage: 'partial' }),
+        ...(mode === 'compact-usage-only-second'
+          ? unknown
+          : mode.startsWith('compact-usage-overflow:')
+            ? partialWindowMeasurement(':first-point')
+            : { ...measured, coverage: 'partial' }),
       }),
     ]);
   } finally {
@@ -359,6 +411,19 @@ function partialWindowMeasurement(mode: string) {
   };
 }
 
+function zeroWindowMeasurement(mode: string) {
+  if (mode.endsWith(':early')) return partialWindowMeasurement(':first-point');
+  if (mode.endsWith(':transition'))
+    return {
+      input_tokens: 0,
+      cached_input_tokens: 0,
+      output_tokens: 0,
+      total_tokens: 0,
+      coverage: 'partial',
+    };
+  return unknown;
+}
+
 it.each([
   'before',
   'late',
@@ -375,6 +440,11 @@ it.each([
   ...['control', 'first-point', 'late-point'].map(
     (order) => `crash-before:shared-window-point:${order}`,
   ),
+  ...['control', 'early', 'late-copy', 'transition', 'echo'].map(
+    (order) => `crash-before:zero-proof:${order}`,
+  ),
+  'crash-before:forward-boundary:control',
+  'crash-before:forward-boundary:replay',
 ])('retains the window chain after reopening SQLite (%s)', async (mode) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-usage-chain-'));
   const path = join(dir, 'daddyloop.sqlite');
@@ -416,6 +486,7 @@ it.each([
     const engine = new Engine(store, () => new DemoProvider(store));
     const b = registry(store, runtime('window-checkpoint-b:' + mode, store));
     const second = new Worker(engine, new Workspaces('/tmp'), b, b, healthy, 0);
+    let successorThread: string | undefined;
     try {
       if (mode.startsWith('crash-'))
         expect(store.db.prepare(query).get(store.jobs(f.task.id)[0].id)).toMatchObject({
@@ -434,33 +505,68 @@ it.each([
       await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
       expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
         turn_id: 'turn-second',
-        ...(mode.startsWith('legacy:') ||
-        (mode.startsWith('crash-before') && !mode.includes(':equal-total:'))
-          ? partialWindowMeasurement(mode)
-          : mode.startsWith('reversed-window')
-            ? {
-                input_tokens: 300,
-                cached_input_tokens: 75,
-                output_tokens: 90,
-                total_tokens: 393,
-                coverage: 'complete',
-              }
-            : {
-                input_tokens: 200,
-                cached_input_tokens: 50,
-                output_tokens: 60,
-                total_tokens: 262,
-                coverage: 'complete',
-              }),
+        ...(mode.includes(':zero-proof:')
+          ? zeroWindowMeasurement(mode)
+          : mode.startsWith('legacy:') ||
+              (mode.startsWith('crash-before') && !mode.includes(':equal-total:'))
+            ? partialWindowMeasurement(mode)
+            : mode.startsWith('reversed-window')
+              ? {
+                  input_tokens: 300,
+                  cached_input_tokens: 75,
+                  output_tokens: 90,
+                  total_tokens: 393,
+                  coverage: 'complete',
+                }
+              : {
+                  input_tokens: 200,
+                  cached_input_tokens: 50,
+                  output_tokens: 60,
+                  total_tokens: 262,
+                  coverage: 'complete',
+                }),
       });
+      if (mode.includes(':forward-boundary:')) {
+        successorThread = store.getTask(task.id).reviewerThreadId;
+        expect(successorThread).toBe('codex:thread-fixture');
+      }
     } finally {
       await second.stop();
       store.close();
     }
+    if (successorThread) await verifySuccessorUsage(path, successorThread, f.task);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+async function verifySuccessorUsage(
+  path: string,
+  thread: string | undefined,
+  previous: Awaited<ReturnType<typeof fixture>>['task'],
+) {
+  const store = new Store(path);
+  const engine = new Engine(store, () => new DemoProvider(store));
+  const agent = registry(store, runtime('window-checkpoint-c', store));
+  const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+  try {
+    const task = await engine.create({
+      ...previous,
+      ref: { ...previous.ref, number: 3, url: 'https://demo.local/pull/3' },
+    });
+    store.saveTask({ ...task, reviewerThreadId: thread });
+    await worker.tick();
+    await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
+    expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
+      ...partialWindowMeasurement(':first-point'),
+      turn_id: 'turn-third',
+      coverage: 'complete',
+    });
+  } finally {
+    await worker.stop();
+    store.close();
+  }
+}
 
 it.each(['forward', 'reverse', ...windowOrders.map((order) => `chain:${order}`)])(
   'reports the same spend for a resumed window (%s)',
