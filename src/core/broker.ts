@@ -376,7 +376,11 @@ export class Broker {
         saved.set(comment.id, {
           comment,
           superseded: [...old],
-          updatedAt: timestamp ?? previousTimestamp,
+          updatedAt:
+            timestamp ??
+            (previous && reviewFindingDigest(previous.comment) === digest
+              ? previousTimestamp
+              : undefined),
           observedAfter:
             previous && reviewFindingDigest(previous.comment) === reviewFindingDigest(comment)
               ? previous.observedAfter
@@ -602,11 +606,11 @@ export class Broker {
       const evidence = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
       if (handle.observedState === 'published' && handle.observedBody !== undefined) {
         const superseded = new Set(evidence.supersededPublished);
+        if (superseded.has(reviewCommentDigest(handle.observedBody))) return;
         for (const body of [discovered?.observedBody, evidence.draftBody, evidence.publishedBody]) {
           if (body !== undefined && body !== handle.observedBody)
             superseded.add(reviewCommentDigest(body));
         }
-        superseded.delete(reviewCommentDigest(handle.observedBody));
         evidence.supersededPublished = [...superseded];
         evidence.publishedBody = handle.observedBody;
       }
@@ -1085,7 +1089,6 @@ export class Broker {
           : followsLegacyWrite(evidence.comment.body, old.id)) &&
         reviewFindingDigest({ ...old, ...recorded }) === reviewFindingDigest(old)
       );
-      if (confirmedReplay && evidence?.observedAfter === undefined && recorded) return recorded;
       requireCurrentComment(old, confirmedReplay);
       const previous = seen?.comments.find((comment) => comment.id === data.id)?.body;
       const marker = (previous ?? old.body).match(/<!-- daddyloop:[^>]+ -->/)?.[0];
@@ -1201,7 +1204,6 @@ export class Broker {
         .get(task.id, key);
     if (original && receipt && snapshot.body !== next)
       throw new AppError('draft_changed', 'The summary changed after the recorded edit.');
-    if (legacySummaryReceipt && replay) return { summaryUpdated: true };
     if (!replay) requireSeen(seen?.body, snapshot.body);
     await this.outbox.perform(
       task.id,

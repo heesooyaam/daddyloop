@@ -514,13 +514,20 @@ export class Engine {
         await this.changeReviewRevision(task, pr, retry ? clarification : undefined);
         return task;
       }
-      if (changed) this.invalidate(task, pr);
+      const carryPublished =
+        changed &&
+        retry &&
+        task.review &&
+        this.broker.hasReviewObservation(task, task.review) &&
+        task.snapshot?.status === 'published' &&
+        (await this.publicationRevisionApplies(task, task.review.revision, pr));
+      if (changed && !carryPublished) this.invalidate(task, pr);
       if (retry && task.review) {
         const handle = task.review;
         const tracked = this.broker.hasReviewObservation(task, handle);
         const snapshot = await this.broker.readCurrentReview(task, handle, task.snapshot, provider);
         if (tracked && snapshot.status === 'published') {
-          if (!sameReviewTarget(task.pr, pr) || !sameRevision(handle.revision, pr))
+          if (!(await this.publicationRevisionApplies(task, handle.revision, pr)))
             throw new AppError('draft_changed', draftInspectionRequired);
           pr = await this.recheckReviewPR(task, pr);
           const latest = this.store.getTask(id);
@@ -766,6 +773,7 @@ export class Engine {
       (!task.draftStart || refused) &&
       !sameRevision(task.ciRepairRevision, pr)
     ) {
+      let source: { handle: ReviewHandle; snapshot: ReviewSnapshot } | undefined;
       // Release recorded findings through the normal publication path before changing their head.
       if (task.review && !task.reviewAdmission && task.ref.provider === 'github') {
         const snapshot = await this.broker.readCurrentReview(task, task.review, task.snapshot);
@@ -774,6 +782,7 @@ export class Engine {
           .filter((j) => j.kind === 'review')
           .at(-1);
         if (
+          snapshot.status === 'draft' &&
           reviewer &&
           (snapshot.comments.length ||
             (pr.mergeConflict && !this.draftHasWork(task.review, snapshot))) &&
@@ -789,12 +798,38 @@ export class Engine {
           ))
         )
           return;
-        if (!(await this.retireSupersededDraft(task, this.provider(prRef(task))))) return;
+        const retired =
+          snapshot.status === 'published'
+            ? snapshot
+            : await this.retireSupersededDraft(task, this.provider(prRef(task)));
+        if (!retired) return;
+        if (retired !== true) {
+          const handle = task.review;
+          if (this.broker.hasReviewObservation(task, handle)) {
+            const publication = await this.readOriginalPublication(
+              task,
+              pr,
+              handle,
+              undefined,
+              retired,
+            );
+            task.pr = publication.pr;
+            source = { handle, snapshot: publication.snapshot };
+          } else task.feedback = retired;
+        }
         task.review = undefined;
         task.snapshot = undefined;
         task.draftRecheck = undefined;
       }
       this.store.transaction(() => {
+        if (source) {
+          task.feedback = task.sourcePublishedFeedback = source.snapshot;
+          this.store.setSetting(
+            'review.archive:' + task.id + ':' + source.handle.id,
+            source.snapshot,
+          );
+          this.rememberPublishedSource(task, source.handle);
+        }
         if (refused && task.draftStart?.clarification?.trim())
           this.rememberClarification(task, task.draftStart.clarification);
         task.ciRepairRevision = revisionOf(pr);
@@ -1573,11 +1608,18 @@ export class Engine {
     };
   }
 
-  private async retireSupersededDraft(task: Task, provider: ReviewProvider) {
+  private async retireSupersededDraft(
+    task: Task,
+    provider: ReviewProvider,
+  ): Promise<boolean | ReviewSnapshot> {
     const handle = task.review!,
       ref = prRef(task);
     const snapshot = await this.broker.readCurrentReview(task, handle, task.snapshot, provider);
-    if (snapshot.status === 'published') return true;
+    if (snapshot.status === 'published') return snapshot;
+    if (this.broker.hasReviewObservation(task, handle)) {
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return false;
+    }
     const archiveKey = 'review.archive:' + task.id + ':' + handle.id;
     const archived = this.store.setting<typeof snapshot>(archiveKey);
     const key = handle.marker + ':retire:' + handle.id;
@@ -2352,6 +2394,72 @@ export class Engine {
     return latest;
   }
 
+  private reviewedLegacySources(task: Task, publications: ReviewSnapshot[]) {
+    const accepted = this.store
+      .jobs(task.id)
+      .findLast(
+        (job) =>
+          job.kind === 'review' &&
+          job.status === 'completed' &&
+          job.generation === task.generation &&
+          job.nativeReviewMarker === task.review?.marker,
+      );
+    if (!task.reviewFinished || !accepted?.startedAt) return false;
+    const rows = this.store.db
+      .prepare(
+        `SELECT type,data FROM events WHERE task_id=? AND run_id=? AND at>=?
+         AND type IN ('tool.started','tool.completed')
+         AND json_extract(data, '$.tool')='read_source_review' ORDER BY id`,
+      )
+      .all(task.id, accepted.id, accepted.startedAt);
+    type SourceRead = {
+      publication: number;
+      commentId?: string;
+      offset?: number;
+      list?: boolean;
+      location?: unknown;
+      markdown?: string;
+      nextOffset?: number | null;
+    };
+    const sourceKey = (read: SourceRead) => JSON.stringify([read.publication, read.commentId]);
+    const fullReads = new Set<string>();
+    const partialReads = new Set<string>();
+    const reads: SourceRead[] = [];
+    for (const row of rows) {
+      const event = JSON.parse(String(row.data)) as { arguments?: SourceRead; result?: SourceRead };
+      if (row.type === 'tool.started' && event.arguments && !event.arguments.list) {
+        const args = event.arguments;
+        // Legacy completion events omit the offset. Mixed offsets cannot attest a full read.
+        (args.offset ? partialReads : fullReads).add(sourceKey(args));
+      }
+      if (row.type === 'tool.completed' && event.result) reads.push(event.result);
+    }
+    const attested = reads.filter(
+      (read) => fullReads.has(sourceKey(read)) && !partialReads.has(sourceKey(read)),
+    );
+    return publications.every((snapshot, index) => {
+      const byId = new Map(
+        attested
+          .filter((read) => read.publication === index + 1 && typeof read.markdown === 'string')
+          .map((read) => [read.commentId ?? undefined, read]),
+      );
+      const summary = byId.get(undefined);
+      return (
+        summary?.nextOffset === null &&
+        summary.markdown === snapshot.body &&
+        byId.size === snapshot.comments.length + 1 &&
+        snapshot.comments.every((comment) => {
+          const read = byId.get(comment.id);
+          return (
+            read?.nextOffset === null &&
+            read.markdown === comment.body &&
+            isDeepStrictEqual(read.location ?? undefined, comment.location)
+          );
+        })
+      );
+    });
+  }
+
   private async confirmOpenReviewSources(task: Task, pr: PullRequest) {
     const handle = task.review;
     const tracked = handle && this.broker.hasReviewObservation(task, handle);
@@ -2359,23 +2467,13 @@ export class Engine {
       tracked && (pr.draft || !sameReviewTarget(task.pr, pr) || !sameRevision(task.revision, pr));
     if (stale) throw new AppError('draft_changed', draftInspectionRequired);
     const source = task.previousPublishedReview;
-    // A mutable observation cannot establish what an earlier reviewer saw.
-    if (
+    const missingReviewedSource =
       !task.sourcePublishedFeedback &&
       source &&
       sameRevision(task.revision, pr) &&
       handle &&
       task.feedback?.status === 'published' &&
-      task.feedback.body.includes(tag(handle.marker))
-    ) {
-      task.reviewFinished = false;
-      this.state(
-        task,
-        'needs_input',
-        'The reviewed source version could not be recovered. Retry with the current findings.',
-      );
-      return false;
-    }
+      task.feedback.body.includes(tag(handle.marker));
     const baseline = task.sourcePublishedFeedback ?? task.feedback;
     const current =
       tracked && task.reviewFinished
@@ -2394,15 +2492,25 @@ export class Engine {
     const previous = await this.readPreviousPublication(task, pr);
     const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
     const checked = tracked ? await this.recheckReviewPR(task, pr) : pr;
-    if (
-      sameCurrent &&
-      (!previous || isDeepStrictEqual(baseline, JSON.parse(JSON.stringify(previous.snapshot)))) &&
-      isDeepStrictEqual(
-        task.earlierPublishedFeedback ?? [],
-        JSON.parse(JSON.stringify(earlier.snapshots)),
-      )
-    )
+    const sameSources = missingReviewedSource
+      ? !!previous && this.reviewedLegacySources(task, [...earlier.snapshots, previous.snapshot])
+      : (!previous || isDeepStrictEqual(baseline, JSON.parse(JSON.stringify(previous.snapshot)))) &&
+        isDeepStrictEqual(
+          task.earlierPublishedFeedback ?? [],
+          JSON.parse(JSON.stringify(earlier.snapshots)),
+        );
+    if (sameCurrent && sameSources) {
+      if (missingReviewedSource && previous) {
+        task.sourcePublishedFeedback = JSON.parse(
+          JSON.stringify(previous.snapshot),
+        ) as ReviewSnapshot;
+        task.earlierPublishedFeedback = JSON.parse(
+          JSON.stringify(earlier.snapshots),
+        ) as ReviewSnapshot[];
+        this.store.saveTask(task);
+      }
       return checked;
+    }
     if (current) task.snapshot = current;
     if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
     task.earlierPublishedFeedback = earlier.snapshots;
@@ -2413,6 +2521,17 @@ export class Engine {
       'The published review changed during verification. Retry with the current findings.',
     );
     return false;
+  }
+
+  conflictingObservedMerge(task: Task, pr: PullRequest) {
+    return (
+      task.state === 'awaiting_merge' &&
+      task.pr?.state === 'merged' &&
+      (pr.state !== 'merged' ||
+        pr.mergeCommit !== task.pr.mergeCommit ||
+        !sameRevision(task.pr, pr) ||
+        !sameReviewTarget(task.pr, pr))
+    );
   }
 
   async acceptObservedMerge(task: Task, pr: PullRequest) {
@@ -2890,6 +3009,7 @@ export class Engine {
       clarification?: string;
     } = {},
   ) {
+    let retiredPublication: ReviewSnapshot | undefined;
     if (action.preparation === 'retire-draft') {
       if (
         !task.review?.authorId ||
@@ -2897,7 +3017,9 @@ export class Engine {
         this.store.pendingReviewWrites(task.id, task.review.marker).length
       )
         return false;
-      if (!(await this.retireSupersededDraft(task, this.provider(prRef(task))))) return true;
+      const retired = await this.retireSupersededDraft(task, this.provider(prRef(task)));
+      if (!retired) return true;
+      if (retired !== true) retiredPublication = retired;
     }
     let checkpoint =
       action.preparation === 'preserve-checkpoint' ? task.conflictCheckpoint : undefined;
@@ -2906,7 +3028,7 @@ export class Engine {
         throw new Error('Conflict repair requires a checkpoint of the author changes');
       checkpoint = await options.checkpoint(task);
     }
-    const feedback = options.snapshot ?? task.snapshot ?? task.feedback;
+    const feedback = retiredPublication ?? options.snapshot ?? task.snapshot ?? task.feedback;
     const feedbackReview = task.review ?? task.conflictFeedbackReview;
     const applicableFeedback =
       feedback?.status === 'published' &&
@@ -3287,6 +3409,7 @@ export class Engine {
     const provider = this.provider(prRef(task)),
       pr = await provider.getPR(prRef(task));
     task = this.store.getTask(id);
+    if (this.conflictingObservedMerge(task, pr)) return task;
     await this.retireIncludedFix(task, pr);
     if (
       task.pendingFix ||

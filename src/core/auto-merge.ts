@@ -206,6 +206,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
       try {
         const provider = engine.provider(ref);
         const pr = await provider.getPR(ref);
+        if (engine.conflictingObservedMerge(task, pr)) return;
         await engine.retireIncludedFix(task, pr);
         if (pr.state === 'merged') {
           if (pr.head !== revision.head)
@@ -240,6 +241,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             !sameRevision(latest.revision, revision)
           )
             return;
+          if (engine.conflictingObservedMerge(latest, current)) return;
           const action = engine.prAction(latest, current, { nativeReview });
           switch (action.kind) {
             case 'repair':
