@@ -53,47 +53,63 @@ it('initializes an empty database and rejects earlier schemas before changing us
   }
 });
 
-it('exposes the current CLI and rejects retired commands and model flags', () => {
+function runCli(args: string[]) {
   const dir = mkdtempSync(join(tmpdir(), 'daddy-cli-contract-'));
-  const config = join(dir, 'config.json');
-  writeFileSync(config, JSON.stringify({ version: 3, dataDir: dir }));
-  const cli = (args: string[]) =>
-    spawnSync(process.execPath, ['--import', 'tsx', resolve('src/cli.ts'), ...args], {
-      encoding: 'utf8',
-      timeout: 15000,
-      env: {
-        ...process.env,
-        DADDYLOOP_CONFIG: config,
-        DADDYLOOP_DATA_DIR: dir,
-        DADDYLOOP_LANG: 'en',
-      },
-    });
   try {
-    const help = cli(['--help']);
-    expect(help.status).toBe(0);
-    expect(help.stdout).toContain('workspaces');
-    expect(help.stdout).toContain('sessions');
-    for (const args of [
-      ['projects'],
-      ['start', 'ticket'],
-      ['child', 'parent', 'ticket'],
-      ['attach', 'url'],
-      ['chat', 'id', 'text'],
-      ['groups'],
-      ['new', '--project', 'Work'],
-      ['console', '--role', 'reviewer'],
-      ['agents', 'defaults', '--author-model', 'old'],
-      ['agents', 'defaults', '--writer-model', 'old'],
-      ['new', '--writers', '2'],
-    ]) {
-      const result = cli(args);
-      expect(result.status, args.join(' ')).not.toBe(0);
-      expect(result.stderr, args.join(' ')).toMatch(/unknown (command|option)|too many arguments/i);
-    }
-    const profiles = cli(['agents', 'defaults', '--help']);
-    expect(profiles.stdout).toContain('--worker-model');
-    expect(profiles.stdout).toContain('--daddy-model');
+    const config = join(dir, 'config.json');
+    writeFileSync(config, JSON.stringify({ version: 3, dataDir: dir }));
+    const result = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', resolve('src/cli.ts'), ...args],
+      {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: {
+          ...process.env,
+          DADDYLOOP_CONFIG: config,
+          DADDYLOOP_DATA_DIR: dir,
+          DADDYLOOP_LANG: 'en',
+        },
+      },
+    );
+    if (result.error) throw result.error;
+    expect(result.signal).toBeNull();
+    return result;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}, 20000);
+}
+
+it('lists workspaces and sessions in CLI help', () => {
+  const help = runCli(['--help']);
+  expect(help.status).toBe(0);
+  expect(help.stdout).toContain('workspaces');
+  expect(help.stdout).toContain('sessions');
+});
+
+it.each(
+  [
+    ['projects'],
+    ['start', 'ticket'],
+    ['child', 'parent', 'ticket'],
+    ['attach', 'url'],
+    ['chat', 'id', 'text'],
+    ['groups'],
+    ['new', '--project', 'Work'],
+    ['console', '--role', 'reviewer'],
+    ['agents', 'defaults', '--author-model', 'old'],
+    ['agents', 'defaults', '--writer-model', 'old'],
+    ['new', '--writers', '2'],
+  ].map((args) => ({ invocation: args.join(' '), args })),
+)('rejects retired CLI invocation $invocation', ({ args }) => {
+  const result = runCli(args);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/unknown (command|option)|too many arguments/i);
+});
+
+it('lists current model options in CLI help', () => {
+  const profiles = runCli(['agents', 'defaults', '--help']);
+  expect(profiles.status).toBe(0);
+  expect(profiles.stdout).toContain('--worker-model');
+  expect(profiles.stdout).toContain('--daddy-model');
+});
