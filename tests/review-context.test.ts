@@ -106,6 +106,20 @@ it.each([
       const savedHead = 'f'.repeat(40);
       const result = f.result({ summary: evidence.join('\n') });
       if (interrupted) {
+        store.db.exec(`
+          CREATE TEMP TRIGGER stop_fix_save BEFORE INSERT ON events
+          WHEN NEW.type = 'author.fixes_saved'
+          BEGIN SELECT RAISE(ABORT, 'Stopped before COMMIT'); END;
+        `);
+        await expect(f.engine.completeJob(fix, result, async () => savedHead)).rejects.toThrow(
+          'Stopped before COMMIT',
+        );
+        store.db.exec('DROP TRIGGER stop_fix_save');
+        expect(store.messageById(f.task.id, fix.id)).toBeUndefined();
+        expect(store.getTask(f.task.id).pendingAuthorHead).toBeUndefined();
+        expect(store.events(f.task.id)).not.toContainEqual(
+          expect.objectContaining({ type: 'author.fixes_saved', runId: fix.id }),
+        );
         const providerRead = new Error('Stopped before reading the PR');
         vi.spyOn(f.provider, 'getPR').mockRejectedValueOnce(providerRead);
         await expect(f.engine.completeJob(fix, result, async () => savedHead)).rejects.toBe(

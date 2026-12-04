@@ -50,6 +50,10 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
     return message.text.trim().slice(0, 2400) || undefined;
 }
 
+export function publishedFixFeedback(task: Task, job: Job) {
+  if (job.kind === 'fix' && task.feedback?.status === 'published') return task.feedback;
+}
+
 export function buildContext(
   store: Store,
   task: Task,
@@ -168,13 +172,7 @@ export function buildContext(
           previousPublishedFeedback: task.feedback,
         }
       : {
-          publishedFeedback:
-            job.kind === 'fix' &&
-            (!task.fixingMergeConflict ||
-              task.conflictCheckpoint ||
-              task.feedback?.status === 'published')
-              ? task.feedback
-              : undefined,
+          publishedFeedback: publishedFixFeedback(task, job),
         }),
   };
   const role = revisingPlan

@@ -3,7 +3,6 @@ import {
   feedbackFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
-  savedCorrectionRun,
 } from './review-recovery.js';
 import { nativeReviewInstruction } from './instructions.js';
 import {
@@ -2996,7 +2995,12 @@ export class Engine {
       this.store.enqueue(task, 'author', 'chat', next.text, next.id);
     });
   }
-  async completeJob(job: Job, result: AgentResult, saveFix?: (task: Task) => Promise<string>) {
+  async completeJob(
+    job: Job,
+    result: AgentResult,
+    saveFix?: (task: Task) => Promise<string>,
+    fixFeedback?: ReviewSnapshot | null,
+  ) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
       if (task.generation !== job.generation || task.state === 'paused') {
@@ -3012,17 +3016,7 @@ export class Engine {
         !result.disputedCommentIds?.length
       ) {
         const head = await saveFix(task);
-        const feedback = task.feedback;
-        // Bind each report to the publication the fix started from. A follow-up
-        // repair can carry that publication through a previously recorded correction.
-        const reportFeedback =
-          feedback?.status === 'published' &&
-          (feedback.revision.head === task.revision.head || savedCorrectionRun(this.store, task))
-            ? {
-                feedbackHead: feedback.revision.head,
-                feedbackFingerprint: feedbackFingerprint(feedback),
-              }
-            : undefined;
+        const feedback = fixFeedback === undefined ? task.feedback : fixFeedback;
         this.store.transaction(() => {
           // Recovery can submit this commit even if the following PR read never finishes.
           this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
@@ -3039,7 +3033,9 @@ export class Engine {
               branch: task.pr?.branch,
               targetBranch: task.pr?.targetBranch,
               conflict: task.fixingMergeConflict,
-              ...reportFeedback,
+              feedbackHead: feedback?.status === 'published' ? feedback.revision.head : null,
+              feedbackFingerprint:
+                feedback?.status === 'published' ? feedbackFingerprint(feedback) : undefined,
             },
             job.id,
           );

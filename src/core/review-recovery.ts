@@ -33,50 +33,65 @@ export function savedCorrectionRun(store: Store, task: Task) {
   const { feedback, revision, pr } = task;
   if (feedback?.status !== 'published' || !revision || !pr) return;
   const fingerprint = feedbackFingerprint(feedback);
-  const receipts = store.db
-    .prepare(
-      `SELECT id,run_id,data FROM events WHERE task_id=? AND type='author.fixes_saved'
-       AND json_extract(data,'$.head')=?
-       AND (json_extract(data,'$.branch') IS NULL OR json_extract(data,'$.branch')=?)
-       AND (json_extract(data,'$.targetBranch') IS NULL OR json_extract(data,'$.targetBranch')=?)
-       AND ((
-         json_extract(data,'$.feedbackHead')=?
-         AND json_extract(data,'$.feedbackFingerprint')=?
-       ) OR (
-         json_extract(data,'$.feedbackHead') IS NULL AND json_extract(data,'$.revision.head')=?
-       ))
-       ORDER BY id DESC`,
-    )
-    .iterate(
-      task.id,
-      revision.head,
-      pr.branch,
-      pr.targetBranch,
-      feedback.revision.head,
-      fingerprint,
-      feedback.revision.head,
-    );
-  for (const receipt of receipts) {
-    if (typeof receipt.run_id !== 'string') continue;
-    const saved = JSON.parse(String(receipt.data)) as {
-      revision: ReviewFixAttempt['before'];
-      reviewId?: string;
-      feedbackHead?: string;
-    };
-    if (saved.feedbackHead) return receipt.run_id;
-    // Older direct saves can prove their publication from the preceding journal.
-    const published = releasedFeedback(
-      store,
-      task.id,
-      { runId: receipt.run_id, before: saved.revision, reviewId: saved.reviewId },
-      Number(receipt.id),
-    );
-    if (
-      published &&
-      sameRevision(published.revision, feedback.revision) &&
-      feedbackFingerprint(published) === fingerprint
-    )
-      return receipt.run_id;
+  const reviewed = feedback.revision;
+  const { branch, targetBranch } = pr;
+  const saves = store.db.prepare(
+    `SELECT id,run_id,data FROM events WHERE task_id=? AND type='author.fixes_saved'
+     AND json_extract(data,'$.head')=? AND json_extract(data,'$.revision.head')!=?
+     AND (json_extract(data,'$.branch') IS NULL OR json_extract(data,'$.branch')=?)
+     AND (json_extract(data,'$.targetBranch') IS NULL OR json_extract(data,'$.targetBranch')=?)
+     AND id>? AND id<?
+     ORDER BY id DESC`,
+  );
+  const priorPublication = store.db.prepare(
+    `SELECT id FROM events WHERE task_id=? AND id<?
+     AND type IN ('review.published','review.findings_published')
+     ORDER BY id DESC LIMIT 1`,
+  );
+  const candidates = (head: string, after = 0, before = Number.MAX_SAFE_INTEGER) =>
+    saves.all(task.id, head, head, branch, targetBranch, after, before);
+  type SavedReceipt = ReturnType<typeof candidates>[number];
+  function matchesPublication(receipt: SavedReceipt): boolean {
+    let edge = receipt;
+    while (typeof edge.run_id === 'string') {
+      const saved = JSON.parse(String(edge.data)) as {
+        revision: ReviewFixAttempt['before'];
+        reviewId?: string;
+        feedbackHead?: string | null;
+        feedbackFingerprint?: string;
+        branch?: string;
+        targetBranch?: string;
+      };
+      if (saved.feedbackHead !== undefined)
+        return saved.feedbackHead === reviewed.head && saved.feedbackFingerprint === fingerprint;
+
+      const eventId = Number(edge.id);
+      if (saved.revision.head === reviewed.head) {
+        const published = releasedFeedback(
+          store,
+          task.id,
+          { runId: edge.run_id, before: saved.revision, reviewId: saved.reviewId },
+          eventId,
+        );
+        return (
+          !!published &&
+          sameRevision(published.revision, reviewed) &&
+          feedbackFingerprint(published) === fingerprint
+        );
+      }
+      // Old CI repairs did not record the feedback they inherited. Follow a
+      // saved predecessor only within the same branch and publication interval.
+      if (saved.reviewId || saved.branch !== branch || saved.targetBranch !== targetBranch)
+        return false;
+      const publication = priorPublication.get(task.id, eventId);
+      const [predecessor] = candidates(saved.revision.head, Number(publication?.id ?? 0), eventId);
+      if (!predecessor) return false;
+      edge = predecessor;
+    }
+    return false;
+  }
+  for (const receipt of candidates(revision.head)) {
+    if (typeof receipt.run_id === 'string' && matchesPublication(receipt)) return receipt.run_id;
   }
 }
 
