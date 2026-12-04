@@ -827,6 +827,17 @@ it.each([
       'session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-format-same-valid',
       'session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-format-paused-valid',
       'session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-format-same-altered',
+      ...['before-queue', 'after-queue', 'confirmed', 'fresh'].map(
+        (side) =>
+          `session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-same-legacy-same-id-deferred-delivery-${side}` as const,
+      ),
+      ...['before', 'after'].flatMap((side) =>
+        ['original', 'exchanged'].flatMap((ids) => [
+          `session-profile-reviewer-chat-error-tied-retry-cut-${side}-legacy-stale-silent-old-tool-${ids}` as const,
+          `session-profile-reviewer-chat-error-tied-deferred-once-tool-retry-cut-${side}-tool-then-attach-${ids}` as const,
+          `session-profile-reviewer-chat-error-tied-deferred-once-tool-retry-cut-${side}-attach-then-tool-${ids}` as const,
+        ]),
+      ),
       ...(['same', 'paused'] as const).flatMap(
         (path) =>
           [
@@ -936,6 +947,8 @@ it.each([
         (pause.includes('-round20-') && /-(tampered|missing)$/.test(pause)) ||
         (pause.includes('-round21-') && /-(tampered|altered)(-no-receipt)?$/.test(pause)) ||
         pause.includes('-legacy-stale-silent-') ||
+        /legacy-same-id-deferred-delivery-(before|after)-queue$/.test(pause) ||
+        /(?:tool-then-attach|attach-then-tool)-exchanged$/.test(pause) ||
         /-round17-.*-missing$/.test(pause) ||
         pause.includes('-neighbor-late-') ||
         pause.endsWith('-completion-unfinished') ||
@@ -1221,6 +1234,7 @@ it.each([
       const round17 = pause.includes('-round17-') || pause.includes('-round19-') || round20;
       const round19 = pause.includes('-round19-');
       const cutRetry = pause.includes('-retry-cut-');
+      const legacyDelivery = pause.includes('-legacy-same-id-deferred-delivery-');
       const staleAttachment = pause.includes('-legacy-stale-');
       const toolOrDiagnostic = /-deferred-once-(tool|diagnostic)-/.test(pause);
       let deferReply = false;
@@ -1264,7 +1278,11 @@ it.each([
                 : pause.includes('-tool-failed-')
                   ? 'tool.failed'
                   : 'tool.started';
+              if (pause.includes('-attach-then-tool-'))
+                input.onSession('pilot-thread', 'turn-' + id);
               input.onEvent(type, { tool: 'read_review' });
+              if (pause.includes('-tool-then-attach-'))
+                input.onSession('pilot-thread', 'turn-' + id);
             } else input.onEvent('runtime.diagnostic', { text: 'Started' });
           } else if (
             pause.includes('-chat-error-tied-') &&
@@ -1445,7 +1463,7 @@ it.each([
             });
             const accepted = await runtime.run({ ...input, tools: [] });
             expect(accepted).toMatchObject(answer);
-            if ((!round20 && !reminder) || pause.includes('-carry-format-'))
+            if ((!round20 && !reminder) || pause.includes('-carry-format-') || legacyDelivery)
               f.store.db
                 .prepare("DELETE FROM events WHERE run_id=? AND type='runtime.result'")
                 .run(id);
@@ -1525,6 +1543,8 @@ it.each([
             f.agentRuntime.run.mockImplementationOnce(async (input) => {
               expect(input.job.id).toBe(second.id);
               input.onSession('pilot-thread', 'initial-' + second.id);
+              if (pause.includes('-silent-old-tool-'))
+                input.onEvent('tool.started', { tool: 'read_review' });
               const error = new GitHubRetryError(
                 'github_read_unavailable',
                 'GitHub read failed (HTTP 503)',
@@ -1561,6 +1581,7 @@ it.each([
                 retryStore.activeJobs(task.id).find(({ id }) => id === second.id)?.status,
               ).toBe('queued');
             }
+            if (pause.includes('-silent-old-tool-')) vi.setSystemTime(Date.now() + 10);
             f.store.saveJob({ ...first, notBefore: undefined });
           }
           await finishChat(replacementChatId, outcome);
@@ -2035,25 +2056,79 @@ it.each([
                   deferredResult: { checkedHead: reviewedHead },
                 });
               }
-              const deliveredHead = pause.includes('-tampered') ? versions.base : reviewedHead;
-              const deliver = vi.spyOn(f.engine, 'completeJob');
+              const unconfirmedLegacy = legacyDelivery && /-(before|after)-queue$/.test(pause);
+              const fresh = legacyDelivery && pause.endsWith('-fresh');
+              const deliveredHead =
+                pause.includes('-tampered') || unconfirmedLegacy ? versions.base : reviewedHead;
+              if (legacyDelivery) {
+                const old = f.store
+                  .events(task.id)
+                  .findLast(({ runId, type }) => runId === deferred.id && type === 'runtime.item')!;
+                await vi.waitFor(() => expect(new Date().toISOString() > old.at).toBe(true));
+                if (pause.endsWith('-before-queue')) {
+                  f.store.db
+                    .prepare(
+                      "DELETE FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND id>?",
+                    )
+                    .run(task.id, deferred.id, old.id);
+                }
+                if (fresh) {
+                  f.agentRuntime.run.mockImplementationOnce(async (input) => {
+                    input.onEvent(
+                      'runtime.result',
+                      result('Explained the published findings after the restart', reviewedHead),
+                    );
+                    return result(
+                      'Explained the published findings after the restart',
+                      reviewedHead,
+                    );
+                  });
+                }
+              }
               f.store.saveJob({
                 ...deferred,
                 ...(pause.endsWith('-detached') ? { firstAttemptId: 'unrelated' } : {}),
-                deferredResult: { ...deferred.deferredResult!, checkedHead: deliveredHead },
+                deferredResult: fresh
+                  ? undefined
+                  : { ...deferred.deferredResult!, checkedHead: deliveredHead },
                 notBefore: undefined,
               });
+              let deliveryEngine = f.engine;
+              if (legacyDelivery) {
+                retryStore = new Store(join(f.dir, 'state.sqlite'));
+                deliveryEngine = new Engine(retryStore, () => provider);
+                retryWorker = new Worker(
+                  deliveryEngine,
+                  f.checkouts,
+                  f.agentRuntime,
+                  f.agentRuntime,
+                  healthy,
+                );
+                expect(retryStore.activeJobs(task.id)).toContainEqual(
+                  expect.objectContaining({ id: deferred.id, status: 'queued' }),
+                );
+              }
+              const worker = retryWorker ?? f.worker;
+              const deliver = vi.spyOn(deliveryEngine, 'completeJob');
               const calls = f.agentRuntime.run.mock.calls.length;
-              await f.worker.tick();
-              await f.worker.waitForGroup(group.id);
-              expect(f.agentRuntime.run.mock.calls).toHaveLength(calls);
+              await worker.tick();
+              await worker.waitForGroup(group.id);
+              expect(f.agentRuntime.run.mock.calls).toHaveLength(calls + Number(fresh));
               expect(
                 deliver.mock.calls.findLast(([job]) => job.id === deferred.id)?.[1].checkedHead,
               ).toBe(deliveredHead);
               deliver.mockRestore();
               chat = f.store.jobs(task.id).find(({ id }) => id === deferred.id)!;
               expect(chat.status).toBe('completed');
-              if (pause.endsWith('-no-receipt'))
+              if (unconfirmedLegacy) {
+                expect(chat.firstStartedAt! < chat.startedAt!).toBe(true);
+                const accepted = f.store
+                  .events(task.id)
+                  .findLast(({ runId, type }) => runId === chat.id && type === 'runtime.item')!;
+                expect(accepted.id).toBeGreaterThan(0);
+                expect(accepted.at < chat.startedAt!).toBe(true);
+              }
+              if (unconfirmedLegacy || pause.endsWith('-no-receipt'))
                 f.store.db
                   .prepare("DELETE FROM events WHERE run_id=? AND type='chat.deferred_delivered'")
                   .run(chat.id);
@@ -2063,7 +2138,7 @@ it.each([
                     "UPDATE events SET data=json_set(data,'$.result.summary',?) WHERE run_id=? AND type='chat.deferred_delivered'",
                   )
                   .run('Check authorization: [REDACTED]\nbefore waiting', chat.id);
-              if (pause.endsWith('-after')) await pauseAgain();
+              if (!legacyDelivery && pause.endsWith('-after')) await pauseAgain();
             }
             if (pause.includes('-quote-')) {
               expect(f.store.jobs(task.id).find(({ id }) => id === chat.id)?.status).toBe(
@@ -2506,7 +2581,12 @@ it.each([
               )
               .run(chat.id, lateChat.neighbor, chat.id, task.id, chat.id, lateChat.neighbor);
         }
-        if (!cutRetry || pause.includes('-legacy-stale-') || pause.includes('-cut-before-legacy-'))
+        if (
+          !cutRetry ||
+          pause.includes('-legacy-stale-') ||
+          /-cut-(before|after)-(tool-then-attach|attach-then-tool)-/.test(pause) ||
+          pause.includes('-cut-before-legacy-')
+        )
           f.store.db
             .prepare("DELETE FROM events WHERE type='job.chat_claimed' AND task_id=?")
             .run(task.id);

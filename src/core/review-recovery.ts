@@ -194,11 +194,11 @@ function legacyConflictFeedback(
      AND json_extract(data,'$.generation')=? ORDER BY id DESC LIMIT 1`,
   );
   const chatActivity = store.db.prepare(
-    `SELECT id,type FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
+    `SELECT id,at,type FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
      AND type IN ('session.attached','runtime.item','runtime.text','runtime.diagnostic',
        'runtime.error','runtime.usage','runtime.result','runtime.permission_requested',
        'tool.started','tool.completed','tool.failed')
-     ORDER BY id DESC LIMIT 1`,
+     ORDER BY id DESC`,
   );
   const chatMessage = store.db.prepare(
     `SELECT id,at FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
@@ -277,12 +277,18 @@ function legacyConflictFeedback(
     // Older rows can retain a turn ID from before a lost requeue event.
     // Activity after the transition (even beyond its alleged terminal event)
     // rules out that candidate instead of lending it an earlier turn's start.
-    const activity = chatActivity.get(taskId, job.id, Number(attempt.id), saveEventId);
-    if (activity && Number(activity.id) >= stateEvent) return;
+    const activity = chatActivity.all(taskId, job.id, Number(attempt.id), saveEventId);
+    if (activity.some(({ id }) => Number(id) >= stateEvent)) return;
+    const queuedAgain = lastQueue.get(taskId, job.id, publishedAt, Number(attempt.id));
+    const missingBoundary =
+      !queuedAgain && job.firstStartedAt && job.startedAt && job.firstStartedAt < job.startedAt;
+    const currentActivity = missingBoundary
+      ? activity.filter(({ at }) => String(at) > job.startedAt!)
+      : activity;
     return {
       terminalId: terminal.id,
-      observedStart: !!activity && activity.type !== 'session.attached',
-      attachmentOnly: activity?.type === 'session.attached',
+      observedStart: currentActivity.some(({ type }) => type !== 'session.attached'),
+      attachmentOnly: currentActivity.some(({ type }) => type === 'session.attached'),
     };
   };
   const failedChatAt = (at: string, reason: string, stateEvent: number) => {
@@ -329,10 +335,10 @@ function legacyConflictFeedback(
     const carried = carriedReplies.get(id);
     const row = deferredDelivery.get(taskId, id, publishedAt, before, queuedChats.get(id) ?? -1);
     if (!row) {
-      const retried =
-        lastQueue.get(taskId, id, source.eventId, before) ||
-        lastClaim.get(taskId, id, source.eventId, before, queuedChats.get(id) ?? -1);
-      return carried || retried ? undefined : source;
+      const job = readJob(id);
+      return carried || !job || store.chatReplyPredatesAttempt(job, source, before)
+        ? undefined
+        : source;
     }
     const delivered = {
       result: (JSON.parse(String(row.data)) as { result: AgentResult }).result,
