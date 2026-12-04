@@ -19,10 +19,11 @@ import { type Executable } from '../../../runtime/executable.js';
 import type { Store } from '../../../core/store.js';
 import {
   advanceUsageBaseline,
-  ambiguousWindowBoundary,
+  boundarySaw,
   countsRegressed,
   parseUsage,
   restoreUsageBoundary,
+  selectUsageBoundary,
   serializeUsageBoundary,
   tightenUsageLimit,
   sameCounts,
@@ -184,15 +185,18 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     let usage: ReturnType<typeof trackUsage> | undefined;
     const precedingSamples = () =>
       confirmedBoundary ? [confirmedBoundary.latest, ...candidates] : candidates;
-    const foldBoundary = (samples: UsageSnapshot[]) =>
-      samples.reduce(
+    const foldBoundary = (samples: UsageSnapshot[], limit?: UsageSnapshot['total']) => {
+      const baseline = samples.reduce(
         advanceUsageBaseline,
         confirmedBoundary && restoreUsageBoundary(confirmedBoundary),
       );
+      return baseline && selectUsageBoundary(baseline, confirmedBoundary, samples, limit);
+    };
     const startUsage = (id: string, activeThread: string) => {
       // The preceding turn may already have reported this reset. Its totals
       // still need a limit from a work sample.
-      const preceding = foldBoundary(candidates);
+      const selected = foldBoundary(candidates);
+      const preceding = selected?.baseline;
       const reset = preceding?.reset;
       const savedReset = confirmedBoundary?.reset;
       const useSaved =
@@ -202,20 +206,22 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         id,
         preceding && serializeUsageBoundary(preceding),
         !input.threadId,
-        !!useSaved,
+        !!useSaved && !selected?.uncertain,
       );
     };
     const reconcileUsage = (id: string, activeThread: string, limit?: UsageSnapshot['total']) => {
       if (limit) {
-        let baseline = foldBoundary(candidates);
-        if (baseline && countsRegressed(limit, baseline.latest.total))
-          baseline = foldBoundary(
+        let selected = foldBoundary(candidates, limit);
+        if (selected && countsRegressed(limit, selected.baseline.latest.total))
+          selected = foldBoundary(
             candidates.filter((candidate) => !countsRegressed(limit, candidate.total)),
+            limit,
           );
+        const baseline = selected?.baseline;
         const uncertainStart =
           baseline &&
           (countsRegressed(limit, baseline.latest.total) ||
-            ambiguousWindowBoundary(baseline, confirmedBoundary, candidates, limit) ||
+            selected?.uncertain ||
             (confirmedBoundary &&
               !countsRegressed(limit, confirmedBoundary.latest.total) &&
               countsRegressed(baseline.latest.total, confirmedBoundary.latest.total)));
@@ -238,9 +244,12 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       crossedReset: boolean,
       preceding: UsageSnapshot[],
     ) => {
-      if (preceding.some((prior) => sameCounts(prior.total, snapshot.total))) {
+      if (
+        boundarySaw(confirmedBoundary, snapshot.total) ||
+        preceding.some((prior) => sameCounts(prior.total, snapshot.total))
+      ) {
         if (crossedReset) return;
-        const latest = foldBoundary(candidates)?.latest.total;
+        const latest = foldBoundary(candidates)?.baseline.latest.total;
         if (
           latest &&
           !sameCounts(latest, snapshot.total) &&

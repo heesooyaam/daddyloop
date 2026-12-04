@@ -50,6 +50,7 @@ it.each([
   ...['control', 'before', 'after'].map((order) => `repeat-point:${order}`),
   'disjoint-breakdown:high',
   'disjoint-breakdown:low',
+  ...['touch', 'shift', 'cross'].map((order) => `disjoint-breakdown:${order}`),
 ])('retains a directly measured interval when cancelled (%s)', async (order) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
   const path = join(dir, 'daddyloop.sqlite');
@@ -72,7 +73,9 @@ it.each([
       turn_id: 'turn-fixture',
       ...measurement(calls),
     };
-    expect(f.store.db.prepare(query).get(id)).toMatchObject({ ...expected, status: 'running' });
+    expect
+      .soft(f.store.db.prepare(query).get(id))
+      .toMatchObject({ ...expected, status: 'running' });
     await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
     await worker.stop();
     const copyPath = join(dir, 'copy.sqlite');
@@ -429,8 +432,11 @@ it.each([
   ...['control', 'before', 'after'].map(
     (order) => `compact-usage-window-handoff:repeat-point:${order}`,
   ),
-  ...['control', 'with-old'].map(
+  ...['control', 'with-old', 'late-old', 'after-start'].map(
     (order) => `compact-usage-window-handoff:predecessor-window:${order}`,
+  ),
+  ...['marker', 'plain', 'own', 'zero'].map(
+    (order) => `compact-usage-window-handoff:live-copies:${order}`,
   ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
@@ -535,7 +541,16 @@ function measurement(calls: number, coverage = 'partial') {
 function windowEvidenceMeasurement(mode: string) {
   if (mode.includes(':repeat-point:')) return measurement(1);
   if (mode.includes('predecessor-window:')) return measurement(3, 'complete');
-  if (mode.includes(':terminal-path:')) return measurement(3);
+  if (mode.includes('terminal-path:saved:'))
+    return mode.endsWith(':fork') ? measurement(1) : measurement(2, 'complete');
+  if (mode.includes(':terminal-path:')) return measurement(mode.includes(':rejoin:') ? 4 : 3);
+  if (mode.includes('history-copy:'))
+    return mode.includes(':cancel-') ? measurement(1) : measurement(1, 'complete');
+  if (mode.includes(':live-copies:')) {
+    if (mode.endsWith(':own')) return measurement(1);
+    if (mode.endsWith(':zero')) return measurement(0);
+    return unknown;
+  }
   if (mode.includes(':refined-boundary:')) {
     if (mode.endsWith(':copies')) return unknown;
     if (mode.endsWith(':zero')) return measurement(0);
@@ -627,8 +642,17 @@ it.each([
   ...['own', 'echo', 'before-marker', 'after-marker', 'zero', 'copies'].map(
     (order) => `known-zero:refine-reset:double:before:refined-boundary:${order}`,
   ),
-  ...['control', 'with-old'].map((order) => `predecessor-window:${order}`),
+  ...['control', 'with-old', 'late-old', 'after-start'].map(
+    (order) => `predecessor-window:${order}`,
+  ),
   ...['chain', 'fork'].map((order) => `crash-before:terminal-path:${order}`),
+  ...['chain', 'fork'].map((order) => `crash-before:terminal-path:late:${order}`),
+  ...['chain', 'fork'].map((order) => `terminal-path:saved:${order}`),
+  ...['forward', 'reverse'].map((order) => `crash-before:terminal-path:rejoin:${order}`),
+  ...['control', 'early', 'late', 'live', 'cancel-control', 'cancel-late'].map(
+    (order) => `known-zero:history-copy:${order}`,
+  ),
+  ...['marker', 'plain', 'own', 'zero'].map((order) => `crash-before:live-copies:${order}`),
   ...['shared-total', 'exact-boundary'].flatMap((kind) =>
     ['early', 'late'].map((order) => `crash-before:old-window-tail:${kind}:${order}`),
   ),
@@ -701,7 +725,26 @@ it.each([
       });
       store.saveTask({ ...task, reviewerThreadId: store.getTask(f.task.id).reviewerThreadId });
       await second.tick();
-      await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
+      if (mode.includes(':cancel-')) {
+        const { id } = store.jobs(task.id)[0];
+        await vi.waitFor(() =>
+          expect(store.events(task.id).some((event) => event.type === 'runtime.text')).toBe(true),
+        );
+        await engine.interruptTask(task.id, 'Review interrupted', 'test.interrupted');
+        await second.stop();
+        const copyPath = join(dir, 'copy.sqlite');
+        await backup(store.db, copyPath);
+        const copy = new DatabaseSync(copyPath, { readOnly: true });
+        try {
+          expect(copy.prepare(query).get(id)).toMatchObject({
+            turn_id: 'turn-second',
+            status: 'cancelled',
+            ...measurement(1),
+          });
+        } finally {
+          copy.close();
+        }
+      } else await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
       expect.soft(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
         turn_id: 'turn-second',
         ...(windowEvidenceMeasurement(mode) ??
@@ -718,7 +761,7 @@ it.each([
         mode.includes(':forward-boundary:') ||
         mode.includes(':boundary-reclassify:') ||
         mode.includes(':old-window-tail:') ||
-        mode.includes(':terminal-path:') ||
+        (mode.includes(':terminal-path:') && !mode.includes(':saved:')) ||
         mode.endsWith(':window-gap:middle') ||
         (mode.includes(':zero-proof:') && mode.endsWith('transition'))
       ) {
@@ -748,16 +791,18 @@ async function verifySuccessorUsage(
     mode.endsWith('high-replay') ||
     mode.endsWith(':window-gap:middle') ||
     unprovenReset ||
-    mode.endsWith(':terminal-path:fork');
-  const suffix = unprovenReset
-    ? ':unproven-reset'
-    : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
-      ? ':zero'
-      : mode.includes('high-') || mode.includes(':window-gap:')
-        ? ':high'
-        : mode.includes(':zero-proof:')
-          ? ':zero'
-          : '';
+    (mode.includes(':terminal-path:') && mode.endsWith(':fork'));
+  const suffix = mode.includes(':rejoin:')
+    ? ':rejoined'
+    : unprovenReset
+      ? ':unproven-reset'
+      : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
+        ? ':zero'
+        : mode.includes('high-') || mode.includes(':window-gap:')
+          ? ':high'
+          : mode.includes(':zero-proof:')
+            ? ':zero'
+            : '';
   const agent = registry(store, runtime('window-checkpoint-c' + suffix, store));
   const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
@@ -779,7 +824,16 @@ async function verifySuccessorUsage(
         turnId: 'turn-second',
         baseline: {
           latest: {
-            total: { totalTokens: suffix === ':high' ? 8978 : suffix === ':zero' ? 8585 : 8716 },
+            total: {
+              totalTokens:
+                suffix === ':rejoined'
+                  ? 8847
+                  : suffix === ':high'
+                    ? 8978
+                    : suffix === ':zero'
+                      ? 8585
+                      : 8716,
+            },
           },
         },
       });

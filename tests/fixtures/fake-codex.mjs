@@ -102,6 +102,7 @@ const predecessorWindow = (id) => {
   if (mode.endsWith(':with-old')) insidePair(id);
   refineWindow(id);
   windowUsage(id, 3);
+  if (mode.endsWith(':late-old')) insidePair(id);
 };
 const repeatWorkPoint = (id) => {
   for (const n of [12, 8, 7]) usage(id, n);
@@ -182,7 +183,15 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
     }
     if (m.method === 'thread/resume' && checkpointConsumer) {
-      if (mode.includes(':predecessor-window:')) predecessorWindow('turn-fixture');
+      if (mode.includes(':terminal-path:saved:')) {
+        windowUsage('turn-fixture', 2);
+        windowUsage('turn-fixture', 3);
+        windowUsage('turn-fixture', 4, mode.endsWith(':fork') ? 3 : 1);
+      } else if (mode.includes(':history-copy:live')) usage('turn-fixture', 1);
+      else if (mode.includes(':live-copies:')) {
+        usage('turn-fixture', 3);
+        usage('turn-fixture', 4);
+      } else if (mode.includes(':predecessor-window:')) predecessorWindow('turn-fixture');
       else if (refineReset && mode.includes(':saved-repeat:')) refineWindow('turn-fixture');
       else if (refineReset && mode.includes(':before:')) {
         usage('turn-fixture', 3);
@@ -194,7 +203,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowGap ||
         oldWindowTail ||
         splitWindow ||
-        mode.includes(':predecessor-window:')
+        mode.includes(':predecessor-window:') ||
+        mode.includes(':history-copy:') ||
+        mode.includes(':live-copies:') ||
+        mode.includes(':terminal-path:')
       )
         return;
       if (equalWindowTotals) windowUsage('turn-fixture', 1);
@@ -241,7 +253,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
       if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
-      if (compactHandoff && mode.includes(':predecessor-window:')) {
+      if (compactHandoff && mode.includes(':live-copies:')) {
+        usage(id, 3);
+        usage(id, 4);
+      } else if (compactHandoff && mode.includes(':predecessor-window:')) {
         predecessorWindow(id);
       } else if (compactHandoff && refineReset) {
         if (!repeatRefinement) usage(id, 3);
@@ -299,15 +314,22 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       } else if (mode.includes(':repeat-point:')) {
         repeatWorkPoint(turnId);
       } else if (mode.includes(':disjoint-breakdown:')) {
-        const input = mode.endsWith(':low') ? 400 : 1400;
+        const input = mode.endsWith(':high') ? 1400 : 400;
+        const start = mode.endsWith(':touch')
+          ? 9764
+          : mode.endsWith(':shift')
+            ? 9765
+            : mode.endsWith(':cross')
+              ? 9700
+              : 10000;
         windowUsage(turnId, 10);
         windowUsage(turnId, 12, 2);
         fullWindow(turnId);
         sendUsage(turnId, {
-          total: { ...counts(15, 10131), inputTokens: input + 100 },
+          total: { ...counts(15, start + 131), inputTokens: input + 100 },
           last: counts(1),
         });
-        sendUsage(turnId, { total: { ...counts(14, 10000), inputTokens: input }, last: counts(1) });
+        sendUsage(turnId, { total: { ...counts(14, start), inputTokens: input }, last: counts(1) });
         windowUsage(turnId, 1);
         windowUsage(turnId, 2);
       } else if (mode.includes(':overlap:')) {
@@ -551,7 +573,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       // Notifications may be delivered before the turn/start response.
       const id = reviewCompaction ? 'turn-after-compact' : turnId;
       if (checkpointProducer) {
-        if (knownZero) {
+        if (mode.includes(':terminal-path:saved:')) {
+          fullWindow(id);
+          windowUsage(id, 1);
+        } else if (knownZero) {
           usage(id, 1);
           sendUsage(id, {
             total: counts(2),
@@ -570,24 +595,66 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         }
       }
       if (checkpointSuccessor) {
-        const first = mode.endsWith(':unproven-reset')
-          ? 10
-          : mode.endsWith(':high')
-            ? 7
-            : mode.endsWith(':zero')
-              ? 4
-              : 5;
+        const first = mode.endsWith(':rejoined')
+          ? 6
+          : mode.endsWith(':unproven-reset')
+            ? 10
+            : mode.endsWith(':high')
+              ? 7
+              : mode.endsWith(':zero')
+                ? 4
+                : 5;
         windowUsage(id, first);
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
-        if (mode.includes(':terminal-path:')) {
-          refineWindow(id);
-          windowUsage(id, 3);
-          windowUsage(id, 4, mode.endsWith(':fork') ? 3 : 1);
+        if (mode.includes(':terminal-path:saved:')) {
+          fullWindow(id);
+          windowUsage(id, 5);
+          windowUsage(id, 6);
+        } else if (mode.includes(':terminal-path:')) {
+          if (!mode.includes(':late:')) fullWindow(id);
+          for (const n of [1, 2, 3]) windowUsage(id, n);
+          windowUsage(id, 4, mode.endsWith(':chain') ? 1 : 3);
+          if (mode.includes(':rejoin:')) {
+            for (const last of mode.endsWith(':reverse') ? [1, 2] : [2, 1])
+              windowUsage(id, 5, last);
+          }
+          if (mode.includes(':late:')) fullWindow(id);
         } else if (mode.includes(':predecessor-window:')) {
           fullWindow(id);
           windowUsage(id, 5);
           windowUsage(id, 6);
+          if (mode.endsWith(':after-start')) {
+            send({ id: m.id, result: { turn: { id } } });
+            setTimeout(() => {
+              insidePair(checkpointConsumer ? 'turn-fixture' : 'compact-turn');
+              complete(id);
+            }, 25);
+            return;
+          }
+        } else if (mode.includes(':history-copy:')) {
+          if (mode.endsWith(':early')) usage(id, 1);
+          usage(id, 3);
+          if (mode.endsWith(':late') || mode.endsWith(':cancel-late') || mode.endsWith(':live'))
+            usage(id, 1);
+          if (mode.includes(':cancel-')) {
+            send({ id: m.id, result: { turn: { id } } });
+            send({
+              method: 'item/agentMessage/delta',
+              params: { threadId, turnId: id, delta: 'samples sent' },
+            });
+            return;
+          }
+        } else if (mode.includes(':live-copies:')) {
+          if (!mode.endsWith(':plain')) fullWindow(id);
+          if (mode.endsWith(':zero')) {
+            usage(id, 4);
+            usage(id, 4, 0);
+          } else {
+            usage(id, 3);
+            usage(id, 4);
+            if (mode.endsWith(':own')) usage(id, 5);
+          }
         } else if (mode.includes(':repeat-point:')) {
           repeatWorkPoint(id);
         } else if (refineReset) {
