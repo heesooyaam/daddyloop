@@ -68,7 +68,7 @@ export const dynamicTools = Object.entries(schemas).map(([name, schema]) => ({
   inputSchema: z.toJSONSchema(schema, { target: 'draft-7' }),
 }));
 
-const draftFingerprint = (s: ReviewSnapshot) =>
+export const draftFingerprint = (s: ReviewSnapshot) =>
   createHash('sha256')
     .update(
       JSON.stringify([

@@ -4,6 +4,7 @@ import {
   conflictReviewHandle,
   legacyConflictFeedback,
   recordedRecheckPublication,
+  legacyRemovalIds,
   legacySavedFixReceipt,
   restoreFeedbackRecheck,
   reviewTarget,
@@ -776,20 +777,7 @@ export class Engine {
       const result = JSON.parse(String(write.result)) as { id: string; body?: string } | null;
       if (scope !== 'comment' && tool === 'remove_comment') {
         // Older removal receipts only stored null. Match the confirmed request to its decision.
-        legacyRemovals ??= new Map(
-          this.store.decisions(task.id).flatMap(({ commentId, reason, outcome }) =>
-            commentId && ['withdrawn', 'deferred', 'rejected'].includes(outcome)
-              ? [
-                  [
-                    createHash('sha256')
-                      .update(JSON.stringify({ id: commentId, reason, outcome }))
-                      .digest('hex'),
-                    commentId,
-                  ],
-                ]
-              : [],
-          ),
-        );
+        legacyRemovals ??= legacyRemovalIds(this.store, task.id);
         const id = result?.id ?? legacyRemovals.get(String(write.request));
         if (!id || !comments.delete(id)) return false;
       } else {
@@ -2853,6 +2841,21 @@ export class Engine {
         task.feedbackRecheckReview = review;
       }
       if (this.deferReviewForChecks(task, job, current)) return;
+      if (recorded?.count !== undefined && (task.feedback?.comments.length ?? 0) < recorded.count) {
+        this.store.transaction(() => {
+          task.resumeState = 'reviewing';
+          job.status = 'cancelled';
+          job.errorCode = 'review_admission_changed';
+          job.finishedAt = now();
+          this.store.saveJob(job);
+          this.state(
+            task,
+            'needs_input',
+            'The previous publication has unconfirmed findings. Inspect its saved review before continuing.',
+          );
+        });
+        return;
+      }
       this.store.saveTask(task);
       return task;
     });
@@ -3028,6 +3031,7 @@ export class Engine {
             reviewId: task.review!.id,
             revision: snapshot.revision,
             comments: snapshot.comments.length,
+            snapshot,
           }
         : { reviewId: task.review!.id, snapshot },
     );
@@ -4312,6 +4316,7 @@ export class Engine {
         canInterrupt(job.id) &&
         !sameAgentProfile(job.profile, profile),
     );
+    const previousGeneration = task.generation;
     if (previous) task.generation++;
     if (role === 'author') {
       this.applyAuthorProfile(task, profile);
@@ -4352,6 +4357,9 @@ export class Engine {
         role: resumed.role,
         kind: resumed.kind,
         replaces: previous.id,
+        previousGeneration,
+        generation: task.generation,
+        carried: jobs.filter((job) => job.status === 'queued').map(({ id }) => id),
       },
       resumed.id,
     );

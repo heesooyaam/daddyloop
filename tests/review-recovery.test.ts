@@ -555,6 +555,29 @@ it.each([
   'legacy queued partial recheck with unrelated base',
   'legacy queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and edited finding',
+  'legacy checkpoint carried with profile change before fix from checkpoint',
+  'legacy checkpoint carried with profile change during fix from checkpoint',
+  'legacy checkpoint carried with profile change during author chat from checkpoint',
+  'legacy checkpoint carried with profile change during reviewer chat from checkpoint',
+  'legacy checkpoint carried with profile change during fix without replaces from checkpoint',
+  'legacy checkpoint carried with profile change during author chat without replaces from checkpoint',
+  'legacy checkpoint carried with profile change during author chat with generation receipt from checkpoint',
+  'edited partial finding with unchanged base after local merge and child from checkpoint',
+  'edited partial finding with unchanged base after local merge and child after creating replacement from checkpoint',
+  'edited partial finding with unchanged base after local merge and child after archiving from checkpoint',
+  'edited partial finding with unchanged base after local merge and child auto merge disabled from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with wrong parent from checkpoint',
+  'legacy queued partial recheck with unrelated base and legacy publication with removed draft without completion',
+  'modern queued partial recheck with unrelated base and legacy publication with removed draft without completion',
+  'modern queued partial recheck with unrelated base and legacy publication with removed draft with completion',
+  'legacy queued partial recheck with unrelated base and legacy publication with restored text',
+  'modern queued partial recheck with unrelated base and legacy publication with restored text',
+  'modern queued partial recheck with unrelated base and legacy publication with restored text and edited receipt',
+  'legacy queued partial recheck with unrelated base and legacy publication with null removal',
+  'modern queued partial recheck with unrelated base and legacy publication with null removal',
+  'legacy queued partial recheck with unrelated base and legacy publication with missing completion',
+  'modern queued partial recheck with unrelated base and legacy publication with missing completion',
+  'modern queued partial recheck with unrelated base and legacy publication with removal receipt',
   'legacy checkpoint carried after repeated provider read from checkpoint',
   'legacy checkpoint carried after repeated provider read without the original queue from checkpoint',
   'legacy checkpoint carried with session pause before stale failure after repeated provider read from checkpoint',
@@ -942,6 +965,10 @@ it.each([
     const preservePreparationRecord = variant.includes('with preparation record');
     const missingTimeoutLink = variant.includes('timeout missing link');
     const localMergeChild = variant.includes('local merge and child');
+    const wrongMergeParent = variant.includes('with wrong parent');
+    const profileChange = variant.includes('with profile change');
+    const profileWithoutReplaces = variant.includes('without replaces');
+
     const interruptedRecheck = variant.includes('unchanged base interrupted');
     const missingTaskPause = variant.includes('with missing task pause');
     const brokenCheckpointHistory =
@@ -950,7 +977,9 @@ it.each([
       withoutPins ||
       missingTaskPause ||
       missingFirstEnqueue ||
-      missingTimeoutLink;
+      missingTimeoutLink ||
+      wrongMergeParent ||
+      profileWithoutReplaces;
     const legacySameBaseRecheck = variant.includes('old recheck');
     const sameBasePolicyCase = variant.startsWith('edited partial finding with unchanged base');
     const autoMergeDisabled = variant.includes('auto merge disabled');
@@ -975,9 +1004,19 @@ it.each([
     const legacyReconcile = variant.endsWith('after legacy reconcile');
     const editAfterReconcile = legacyReconcile || variant.endsWith('after reconcile');
     const deletedFinding = variant.includes('and deleted finding');
-    const checkAccountability = variant.endsWith('available review') || deletedFinding;
-    const legacyEmptyFeedback = variant.includes('deleted finding before legacy reconcile');
-    const verifyLegacyFinding = variant.endsWith('with verification');
+    const oldPublication = variant.includes('legacy publication');
+    const discardedDraft = variant.includes('with removed draft');
+    const restoredPublishedText = variant.includes('with restored text');
+    const oldRemoval = variant.includes('null removal');
+    const missingPublicationCompletion =
+      variant.includes('without completion') || variant.includes('missing completion');
+    const legacyEmptyFeedback =
+      variant.includes('deleted finding before legacy reconcile') ||
+      (oldPublication && !discardedDraft);
+    const checkAccountability =
+      variant.endsWith('available review') || deletedFinding || oldPublication;
+    const verifyLegacyFinding = variant.endsWith('with verification') || discardedDraft;
+
     const anotherFinding = variant.endsWith('with another finding');
     const advanceBeforeRead = variant.endsWith('advancing before final read');
     const advanceDuringRead = variant.endsWith('advancing during final read');
@@ -1193,6 +1232,54 @@ it.each([
       let originalRepairId: string | undefined;
       if (carriedCheckpoint) {
         originalRepairId = f.store.activeJobs(task.id)[0]?.id;
+        if (profileChange) {
+          const chatRole = variant.includes('reviewer chat') ? 'reviewer' : 'author';
+          const chat = variant.includes(' chat');
+          const running = variant.includes(' during ');
+          if (chat) await f.engine.chat(task.id, chatRole, 'Continue the queued repair.');
+          const active = running
+            ? f.store.claim((job) => job.taskId === task.id && job.kind === (chat ? 'chat' : 'fix'))
+            : undefined;
+          if (running) expect(active).toBeTruthy();
+          const profile = { engine: 'claude', model: 'sonnet', effort: 'high' };
+          if (chatRole === 'reviewer')
+            await f.daddy.settings(group.id, { profiles: { daddy: profile }, forceDaddy: true });
+          else
+            expect(
+              await f.daddy.configureWorker(group.id, 1, profile, {
+                force: true,
+                expectedTaskId: task.id,
+              }),
+            ).toEqual({ restarted: running });
+          if (active) {
+            const replaced = f.store
+              .events(task.id)
+              .find(
+                (event) =>
+                  event.type === 'job.queued' &&
+                  (event.data as { replaces?: string }).replaces === active.id,
+              );
+            expect(replaced).toBeTruthy();
+            if (chat) {
+              const continuation = f.store
+                .activeJobs(task.id)
+                .find((job) => job.id === replaced!.runId)!;
+              f.store.saveJob({ ...continuation, status: 'completed' });
+              expect(f.store.activeJobs(task.id)[0]?.id).toBe(originalRepairId);
+            }
+            if (!variant.includes('with generation receipt')) {
+              const legacy = {
+                role: active.role,
+                kind: active.kind,
+                ...(!profileWithoutReplaces && { replaces: active.id }),
+              };
+              f.store.db
+                .prepare('UPDATE events SET data=? WHERE id=?')
+                .run(JSON.stringify(legacy), replaced!.id);
+            }
+          }
+        }
+
         if (repeatedProviderRead) {
           const nativeRead = DemoProvider.prototype.getReview;
           let refused = false;
@@ -1318,6 +1405,28 @@ it.each([
             await expect(prepare(...args)).resolves.toBeUndefined();
             if (localMergeChild) {
               const ordinary = { ...args[0], fixingMergeConflict: false };
+              if (wrongMergeParent) {
+                const cwd = ordinary.authorWorktree!;
+                const tree = await git(['rev-parse', 'HEAD^{tree}'], cwd);
+                const wrong = await git(
+                  [
+                    '-c',
+                    'user.name=Worker',
+                    '-c',
+                    'user.email=worker@localhost',
+                    'commit-tree',
+                    tree,
+                    '-p',
+                    pr.head,
+                    '-p',
+                    pr.base,
+                    '-m',
+                    'Unproven merge',
+                  ],
+                  cwd,
+                );
+                await git(['update-ref', '--no-deref', 'HEAD', wrong], cwd);
+              }
               writeFileSync(join(ordinary.authorWorktree!, 'later-local-file'), 'local work\n');
               await f.checkouts.commitFix(ordinary, 'Local change after the merge');
             }
@@ -1464,7 +1573,7 @@ it.each([
         if (sameBasePolicyCase && !autoMergeDisabled && !legacySameBaseRecheck)
           expect(current().conflictCheckpoint).toBe(savedCheckpoint);
         if (
-          !sameBasePolicyCase &&
+          (!sameBasePolicyCase || variant.includes('after creating replacement')) &&
           !variant.includes('without restart') &&
           savedCheckpoint &&
           !foreignCheckpoint &&
@@ -1477,6 +1586,18 @@ it.each([
             await prepareWorker(structuredClone(task), ...args);
             return prepareWorker(task, ...args);
           });
+        }
+        if (variant.includes('after archiving')) {
+          const cwd = current().authorWorktree!;
+          const before = cwd + '-before-base-' + reviewedBase;
+          const common = await git(['rev-parse', '--git-common-dir'], cwd);
+          await git(['--git-dir', common, 'worktree', 'move', cwd, before], cwd);
+          const reopen = new Store(join(f.dir, 'state.sqlite'));
+          try {
+            new Engine(reopen, () => new DemoProvider(reopen)).recoverInterruptedJobs();
+          } finally {
+            reopen.close();
+          }
         }
         const originalHead = pr.head;
         if (interruptedRecheck) {
@@ -1519,7 +1640,7 @@ it.each([
             () => undefined,
           );
           expect(mergeHead).toBe(
-            targetClearsConflict || (sameBasePolicyCase && committedOldMerge)
+            targetClearsConflict || (sameBasePolicyCase && committedOldMerge && !localMergeChild)
               ? undefined
               : reviewedBase,
           );
@@ -1615,7 +1736,9 @@ it.each([
           interruptedRecheck ||
           repeatedProviderRead ||
           variant.includes('pause before stale failure') ||
-          (carriedCheckpoint && !targetClearsConflict && localMergeChild)
+          (carriedCheckpoint && !targetClearsConflict && localMergeChild) ||
+          profileChange ||
+          (sameBasePolicyCase && localMergeChild)
         ) {
           const saved = current().pendingAuthorHead!;
           const cwd = current().authorWorktree!;
@@ -2032,12 +2155,66 @@ it.each([
           await f.engine.broker.call(input.job, 'set_summary', {
             body: 'Independent check incomplete',
           });
-          await f.engine.broker.call(input.job, 'add_comment', {
+          const finding = await f.engine.broker.call(input.job, 'add_comment', {
             key: 'criterion',
             body: 'New partial finding',
             path: 'feature',
             line: 1,
           });
+          if (oldPublication) {
+            const handle = current().review!;
+            if (missingPublicationCompletion) {
+              const removed = f.store.db
+                .prepare(
+                  "DELETE FROM events WHERE task_id=? AND type='operation.completed' AND json_extract(data,'$.operationId')=?",
+                )
+                .run(task.id, handle.marker + ':comment:criterion');
+              expect(removed.changes).toBe(1);
+              const repeated = await f.engine.broker.call(input.job, 'add_comment', {
+                key: 'criterion',
+                body: 'New partial finding',
+                path: 'feature',
+                line: 1,
+              });
+              expect(repeated).toEqual(finding);
+            }
+            if (restoredPublishedText) {
+              const before = f.store.setting<NonNullable<typeof input.task.feedback>>(
+                'demo-review:' + handle.id,
+              )!;
+              const id = (finding as { id: string }).id;
+              await f.engine.broker.call(input.job, 'edit_comment', {
+                id,
+                body: 'Working draft only',
+              });
+              if (variant.endsWith('edited receipt'))
+                await f.engine.broker.call(input.job, 'edit_comment', {
+                  id,
+                  body: 'New partial finding',
+                });
+              else f.store.setSetting('demo-review:' + handle.id, before);
+            }
+            if (!restoredPublishedText) {
+              const scratch = (await f.engine.broker.call(input.job, 'add_comment', {
+                key: 'draft-only',
+                body: 'Disproved draft finding',
+                path: 'feature',
+                line: 1,
+              })) as { id: string };
+              if (discardedDraft) await provider.deleteComment(ref, handle, scratch.id);
+              else {
+                await f.engine.broker.call(input.job, 'remove_comment', {
+                  id: scratch.id,
+                  outcome: 'withdrawn',
+                  reason: 'Draft observation was disproved',
+                });
+                if (oldRemoval)
+                  f.store.db
+                    .prepare("UPDATE operations SET result='null' WHERE task_id=? AND id GLOB ?")
+                    .run(task.id, handle.marker + ':*:remove_comment:*');
+              }
+            }
+          }
           if (anotherFinding)
             await f.engine.broker.call(input.job, 'add_comment', {
               key: 'another-finding',
@@ -2045,7 +2222,7 @@ it.each([
               path: 'feature',
               line: 1,
             });
-          if (verifyLegacyFinding) {
+          if (verifyLegacyFinding && !oldPublication) {
             const scratch = (await f.engine.broker.call(input.job, 'add_comment', {
               key: 'only-a-draft',
               body: 'Removed before publication',
@@ -2167,19 +2344,29 @@ it.each([
           if (!targetBranchChanged)
             expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
           const reviewId = current().conflictFeedback?.reviewId ?? current().review?.id;
-          const deletedId = legacyEmptyFeedback
-            ? f.store.setting<NonNullable<typeof input.task.feedback>>('demo-review:' + reviewId)
-                ?.comments[0].id
-            : undefined;
+          const deletedId =
+            legacyEmptyFeedback || discardedDraft
+              ? f.store.setting<NonNullable<typeof input.task.feedback>>('demo-review:' + reviewId)
+                  ?.comments[0].id
+              : undefined;
           if (legacyEmptyFeedback) expect(deletedId).toBeTruthy();
+          if (oldPublication) {
+            expect(reviewId).toBeTruthy();
+            f.store.db
+              .prepare(
+                "UPDATE events SET data=json_remove(data,'$.snapshot') WHERE task_id=? AND type='review.findings_published' AND json_extract(data,'$.reviewId')=?",
+              )
+              .run(task.id, reviewId!);
+          }
           const editDivergedFinding = () => {
             const key = 'demo-review:' + reviewId;
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
-            if (deletedFinding) snapshot.comments.shift();
+            if (deletedFinding || legacyEmptyFeedback) snapshot.comments.shift();
             else snapshot.comments[0].body = 'Edited after base divergence';
             f.store.setSetting(key, snapshot);
           };
-          if ((editedDivergence || deletedFinding) && !editAfterReconcile) editDivergedFinding();
+          if ((editedDivergence || deletedFinding || legacyEmptyFeedback) && !editAfterReconcile)
+            editDivergedFinding();
           const reopen = new Store(join(f.dir, 'state.sqlite'));
           try {
             const engine = new Engine(reopen, () => f.engine.provider(ref));
@@ -2297,11 +2484,13 @@ it.each([
             }
           }
           const next = f.agentRuntime.run.mock.calls[calls + 1]?.[0];
-          if (legacyEmptyFeedback) {
+          if (legacyEmptyFeedback || discardedDraft) {
             const restored = next?.task.feedback?.comments ?? [];
             expect(restored).toHaveLength(anotherFinding ? 2 : 1);
             expect(restored.map(({ id }) => id)).toContain(deletedId);
             expect(next?.prompt).not.toContain('Removed before publication');
+            expect(next?.prompt).not.toContain('Working draft only');
+            expect(next?.prompt).not.toContain('Disproved draft finding');
           }
           if (untrustedBase || replacedHeadBeforeAdmission) {
             expect(next?.job).toMatchObject({ role: 'reviewer', kind: 'review' });

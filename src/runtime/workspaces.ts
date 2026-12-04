@@ -165,7 +165,6 @@ export class Workspaces {
     if (
       task.ref.provider !== 'github' ||
       obsolete.revision.head !== task.revision?.head ||
-      (task.fixingMergeConflict && obsolete.revision.base === task.revision.base) ||
       !/^[a-f0-9]{40,64}$/.test(obsolete.revision.base) ||
       !/^[a-f0-9]{40,64}$/.test(obsolete.checkpoint ?? obsolete.revision.head)
     )
@@ -309,13 +308,6 @@ export class Workspaces {
     let archived: (typeof previous)[number] | undefined;
     if (role === 'author' && (ordinaryFix || pins.length) && existsSync(target)) {
       const signature = await this.conflictSignature(target, signal);
-      if (task.fixingMergeConflict && !task.conflictCheckpoint) {
-        const currentPin = pins.find(
-          (pin) =>
-            pin.checkpoint && sameRevision(pin.revision, task.revision) && signature.matches(pin),
-        );
-        if (currentPin) task.conflictCheckpoint = currentPin.checkpoint;
-      }
       const localMerge = await this.localFixMerge(
         target,
         task.revision.head,
@@ -323,7 +315,27 @@ export class Workspaces {
         signature,
         signal,
       );
-      const old = localMerge && previous.find(({ pin }) => localMerge.matches(pin));
+      if (task.fixingMergeConflict && !task.conflictCheckpoint) {
+        const currentPin = pins.find(
+          (pin) =>
+            pin.checkpoint &&
+            sameRevision(pin.revision, task.revision) &&
+            (signature.matches(pin) || localMerge?.matches(pin)),
+        );
+        if (currentPin) task.conflictCheckpoint = currentPin.checkpoint;
+      }
+      const expectedParent = task.conflictCheckpoint ?? task.revision.head;
+      const old =
+        localMerge &&
+        previous.find(
+          ({ pin }) =>
+            localMerge.matches(pin) &&
+            (!task.fixingMergeConflict ||
+              pin.revision.base !== task.revision!.base ||
+              (!signature.merging &&
+                signature.head !== localMerge.head &&
+                (pin.checkpoint ?? pin.revision.head) === expectedParent)),
+        );
       if (old) {
         await run(
           [
