@@ -140,6 +140,42 @@ it.each([
   { pilot: true, repair: 'legacy-direct-merge', pause: 'task-with-chat', alreadyPassing: false },
   { pilot: true, repair: 'legacy-partial-merge', pause: 'session', alreadyPassing: false },
   { pilot: true, repair: 'legacy-partial-merge', pause: 'task-with-chat', alreadyPassing: false },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-before',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-during',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-before',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-during',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-unproved',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-detached',
+    alreadyPassing: false,
+  },
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -200,7 +236,10 @@ it.each([
         : reprepared
           ? versions.repreparedMerge
           : versions.mergedDirect;
+      const sessionPause = pause.startsWith('session');
       const noReport =
+        pause === 'session-profile-unproved' ||
+        pause === 'session-profile-detached' ||
         standaloneMerge ||
         repair === 'external' ||
         repair === 'legacy-partial-count-only' ||
@@ -294,7 +333,7 @@ it.each([
           },
         });
       // Session resume preserves the instructions on the original queue entry.
-      if (pause === 'session') await applyPilot();
+      if (sessionPause) await applyPilot();
       if (directMerge) {
         await f.daddy.settings(group.id, { autoMerge: true });
         if (standaloneMerge) {
@@ -322,7 +361,7 @@ it.each([
       await f.worker.tick();
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
 
-      if (pause === 'session') {
+      if (sessionPause) {
         await f.daddy.pause(group.id);
         await f.daddy.resume(group.id);
       } else {
@@ -338,7 +377,7 @@ it.each([
       }
       const resumed = f.store.activeJobs(task.id)[0]!;
       expect(resumed.id).not.toBe(firstFix.id);
-      if (pause === 'session') {
+      if (sessionPause) {
         expect(resumed.firstAttemptId).toBe(firstFix.id);
         const events = f.store.events(task.id);
         const queued = events.find(
@@ -348,6 +387,71 @@ it.each([
           (event) => event.type === 'task.state' && event.id > queued.id,
         );
         expect(restored?.data).toMatchObject({ state: 'fixing', generation: resumed.generation });
+      }
+      let replacementChatId: string | undefined;
+      if (pause.startsWith('session-profile-')) {
+        const profile = { engine: 'claude', model: 'sonnet', effort: 'high' };
+        const beforeChat = pause === 'session-profile-before';
+        const changeProfile = () =>
+          f.daddy.settings(group.id, {
+            profiles: { daddy: profile },
+            forceDaddy: true,
+          });
+
+        await f.engine.chat(task.id, 'reviewer', 'Explain the published findings');
+        const chat = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+        if (beforeChat) await changeProfile();
+        let finishChat!: () => void;
+        const held = new Promise<void>((resolve) => {
+          finishChat = resolve;
+        });
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          expect(input.job.id).toBe(chat.id);
+          expect(input.job.role).toBe('reviewer');
+          await held;
+          return result('Explained the published findings');
+        });
+        try {
+          await f.worker.tick();
+          await vi.waitFor(() =>
+            expect(f.agentRuntime.run.mock.calls.at(-1)?.[0].job.id).toBe(chat.id),
+          );
+          if (!beforeChat) {
+            await changeProfile();
+            const replacement = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+            expect(replacement).toMatchObject({
+              firstAttemptId: chat.id,
+              generation: resumed.generation + 1,
+            });
+            replacementChatId = replacement.id;
+            expect(f.store.events(task.id)).toContainEqual(
+              expect.objectContaining({
+                type: 'job.queued',
+                runId: replacement.id,
+                data: expect.objectContaining({ replaces: chat.id }),
+              }),
+            );
+          }
+          expect(f.store.activeJobs(task.id)).toContainEqual(
+            expect.objectContaining({
+              id: resumed.id,
+              firstAttemptId: firstFix.id,
+              generation: resumed.generation + Number(!beforeChat),
+              status: 'queued',
+            }),
+          );
+        } finally {
+          finishChat();
+        }
+        await f.worker.waitForGroup(group.id);
+        if (!beforeChat) {
+          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            expect(input.job.id).toBe(replacementChatId);
+            return result('Explained the published findings after the restart');
+          });
+          await f.worker.tick();
+          await f.worker.waitForGroup(group.id);
+        }
       }
       f.store.saveTask({ ...f.store.getTask(task.id), dependsOn: [] });
 
@@ -478,6 +582,17 @@ it.each([
           if (repair === 'legacy-partial-mismatch')
             f.store.setSetting(key, 'different fingerprint');
         }
+        if (pause === 'session-profile-unproved')
+          f.store.db
+            .prepare(
+              "UPDATE events SET data=json_remove(data,'$.replaces') WHERE task_id=? AND run_id=? AND type='job.queued'",
+            )
+            .run(task.id, replacementChatId!);
+        if (pause === 'session-profile-detached')
+          f.store.saveJob({
+            ...f.store.jobs(task.id).find(({ id }) => id === resumed.id)!,
+            firstAttemptId: 'unrelated-fix',
+          });
         reopened = new Store(join(f.dir, 'state.sqlite'));
         reviewEngine = new Engine(reopened, () => new DemoProvider(reopened!));
         restarted = new Worker(reviewEngine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy);
