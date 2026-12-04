@@ -380,6 +380,7 @@ export interface TelegramReply {
 }
 export interface Message {
   needsReply?: boolean;
+  questionStartedEvent?: number;
   phase?: 'progress' | 'final';
   /** Used to mirror a conversation without echoing a Telegram message back into its own topic. */
   origin?: {

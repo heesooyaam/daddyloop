@@ -38,7 +38,7 @@ export function waitingForDaddy(task: Task) {
   );
 }
 
-const statusLabels: Record<State, string> = {
+export const statusLabels: Record<State, string> = {
   discussing: 'Waiting for assignment',
   implementing: 'Implementing the task',
   ready_for_review: 'Ready for review',

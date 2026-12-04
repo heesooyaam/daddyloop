@@ -1,5 +1,5 @@
 import type { Store } from '../core/store.js';
-import type { Task } from '../core/types.js';
+import type { Message, ReviewGroup, Task } from '../core/types.js';
 import {
   draftInspectionRequired,
   heldAtReviewLimit,
@@ -30,6 +30,87 @@ export function taskRequestKey(store: Store, task: Task) {
     request.reviewDispute !== 'daddy'
   )
     return request.reviewDispute === 'owner' ? 'dispute:' + request.runId : request.runId;
+}
+
+function questionEvent(store: Store, message: Message) {
+  if (message.questionStartedEvent !== undefined) return message.questionStartedEvent;
+  const row = store.db
+    .prepare(
+      `SELECT MIN(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
+       AND json_extract(data,'$.messageId')=?`,
+    )
+    .get(message.taskId, message.id);
+  return row?.id == null ? undefined : Number(row.id);
+}
+
+export function latestDialogQuestionId(store: Store, groupId: string) {
+  const questions = store.db
+    .prepare(
+      `SELECT id, json_extract(data,'$.questionStartedEvent') AS started FROM messages
+       WHERE task_id=? AND json_extract(data,'$.sender')='agent'
+         AND json_extract(data,'$.phase')='final' AND json_extract(data,'$.needsReply')=1
+       ORDER BY rowid DESC`,
+    )
+    .all(groupId);
+  if (questions.length <= 1) return questions[0]?.id as string | undefined;
+  const firstEvents = new Map(
+    store.db
+      .prepare(
+        `SELECT json_extract(data,'$.messageId') AS messageId, MIN(id) AS id
+       FROM events WHERE task_id=? AND type='daddy.message' GROUP BY json_extract(data,'$.messageId')`,
+      )
+      .all(groupId)
+      .map(({ messageId, id }) => [messageId, Number(id)]),
+  );
+  let latest = questions[0];
+  let latestEvent = -Infinity;
+  for (const question of questions) {
+    const event = question.started ?? firstEvents.get(question.id);
+    if (event != null && Number(event) > latestEvent) {
+      latest = question;
+      latestEvent = Number(event);
+    }
+  }
+  return String(latest.id);
+}
+
+export function hasReplyAfterQuestion(store: Store, message: Message) {
+  const started = questionEvent(store, message);
+  if (started !== undefined)
+    return !!store.db
+      .prepare(
+        `SELECT 1 FROM events e CROSS JOIN messages m
+         WHERE e.task_id=? AND e.id>? AND e.type='daddy.message'
+           AND m.id=json_extract(e.data,'$.messageId') AND m.task_id=e.task_id AND m.id<>?
+           AND (
+             json_extract(m.data,'$.sender')='user'
+             OR json_extract(m.data,'$.questionStartedEvent')>?
+             OR CASE json_extract(m.data,'$.phase') WHEN 'final' THEN
+                 COALESCE(json_extract(e.data,'$.finalized'), e.id=COALESCE(
+                   (SELECT older.id FROM events older WHERE older.task_id=e.task_id
+                    AND older.type='daddy.message' AND json_extract(older.data,'$.messageId')=m.id
+                    AND EXISTS (
+                      SELECT 1 FROM notifications final
+                      JOIN notifications progress ON progress.id=substr(final.id,1,length(final.id)-5)||'progress'
+                      WHERE final.id GLOB 'telegram:dialog:*:'||m.id||':final'
+                      AND final.status IN ('queued','sent','superseded')
+                      AND progress.status IN ('queued','sent','superseded')
+                    )
+                    ORDER BY older.id LIMIT 1 OFFSET 1),
+                   (SELECT MIN(earlier.id) FROM events earlier WHERE earlier.task_id=e.task_id
+                    AND earlier.type='daddy.message'
+                    AND json_extract(earlier.data,'$.messageId')=m.id)
+                 ))
+               ELSE 0 END
+           ) LIMIT 1`,
+      )
+      .get(message.taskId, started, message.id, started);
+  return !!store.db
+    .prepare(
+      `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
+    (json_extract(data,'$.sender')='user' OR json_extract(data,'$.phase')='final') LIMIT 1`,
+    )
+    .get(message.taskId, message.id);
 }
 
 export function reminderOpen(store: Store, question: OwnerQuestion) {
@@ -65,18 +146,27 @@ export function reminderOpen(store: Store, question: OwnerQuestion) {
   }
   const message = store.messageById(group.id, question.messageId);
   if (!message?.needsReply || message.phase !== 'final' || message.sender !== 'agent') return false;
-  const later = store.db
-    .prepare(
-      `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
-    (json_extract(data,'$.sender')='user' OR json_extract(data,'$.phase')='final') LIMIT 1`,
-    )
-    .get(group.id, message.id);
-  if (later) return false;
+  if (hasReplyAfterQuestion(store, message)) return false;
   if (group.daddyState === 'needs_input') return true;
   const job = store.daddyJobs(group.id).find((j) => j.id === message.runId);
   if (!job?.waitingTaskId) return false;
   const task = store.tasks(group.id).find((t) => t.id === job.waitingTaskId);
   return task?.state === 'needs_input' && !taskRequestKey(store, task);
+}
+
+export function privateAgentReplyAllowed(store: Store, group: ReviewGroup, message: Message) {
+  const job = message.runId && store.daddyJobs(group.id).find((job) => job.id === message.runId);
+  if (job && job.trigger === 'user') return true;
+  const prefs = notificationPreferences(store);
+  if (!prefs.enabled) return false;
+  if (
+    prefs.mode !== 'attention' ||
+    group.daddyState === 'needs_input' ||
+    (message.needsReply && reminderOpen(store, { groupId: group.id, messageId: message.id }))
+  )
+    return true;
+  const tasks = store.tasks(group.id);
+  return tasks.length > 0 && tasks.every((task) => task.state === 'complete');
 }
 
 export function nextReminderId(store: Store, originalId: string, time: number) {
