@@ -164,7 +164,8 @@ function legacyConflictFeedback(
   const history = store.db
     .prepare(
       `SELECT type,run_id,data FROM events WHERE task_id=? AND id>? AND id<?
-     AND type IN ('revision.changed','task.state','job.queued','author.feedback_snapshot','author.conflict_checkpoint')
+     AND type IN ('revision.changed','task.state','job.queued','conflict.timeout_retry',
+       'message.created','job.completed','job.cancelled','author.feedback_snapshot','author.conflict_checkpoint')
      ORDER BY id`,
     )
     .iterate(taskId, publishedAt, saveEventId);
@@ -187,11 +188,19 @@ function legacyConflictFeedback(
   let pausedGeneration: number | undefined;
   let restoringFix = false;
   let latestFix: string | undefined;
+  let timeout: { previous: string; replacement?: string } | undefined;
+  let lastChatReply: string | undefined;
+  let chatInput: { chat: string; fix: string; completed: boolean } | undefined;
+  const cancelledFixes = new Set<string>();
   const fixGenerationMatches = () =>
     !latestFix || queuedFixes.get(latestFix) === readJob(latestFix)?.generation;
   const fingerprint = feedbackFingerprint(snapshot);
   for (const event of history) {
     const data = JSON.parse(String(event.data));
+    if (timeout && event.type !== (timeout.replacement ? 'conflict.timeout_retry' : 'job.queued'))
+      return;
+    const precedingChatReply = lastChatReply;
+    lastChatReply = undefined;
     switch (event.type) {
       case 'revision.changed': {
         if (pendingPin || data.revision?.head !== snapshot.revision.head) return;
@@ -201,6 +210,7 @@ function legacyConflictFeedback(
         queuedFixes.clear();
         latestFixAttempt.clear();
         queuedChats.clear();
+        chatInput = undefined;
         latestFix = undefined;
         ordinaryRun = undefined;
         break;
@@ -216,8 +226,31 @@ function legacyConflictFeedback(
         if (restoringFix && (data.state !== 'fixing' || data.generation !== pausedGeneration))
           return;
         restoringFix = false;
+        chatInput =
+          conflict &&
+          data.state === 'needs_input' &&
+          data.previousState === 'fixing' &&
+          data.generation === taskGeneration &&
+          latestFix &&
+          precedingChatReply &&
+          queuedChats.get(precedingChatReply) === taskGeneration
+            ? { chat: precedingChatReply, fix: latestFix, completed: false }
+            : undefined;
         if (data.state === 'fixing') {
-          if (data.reason === 'Worker assigned to resolve the GitHub merge conflict') {
+          if (
+            data.reason ===
+            'Continuing conflict resolution in the saved worker copy after a timeout'
+          ) {
+            if (
+              !conflict ||
+              pendingPin ||
+              !latestFix ||
+              data.generation !== taskGeneration ||
+              !fixGenerationMatches()
+            )
+              return;
+            timeout = { previous: latestFix };
+          } else if (data.reason === 'Worker assigned to resolve the GitHub merge conflict') {
             if (pendingPin) {
               if (pendingPin.generation !== data.generation) return;
               pinned = pendingPin.revision;
@@ -228,13 +261,7 @@ function legacyConflictFeedback(
               }
             } else if (!conflict) return;
             conflict = true;
-          } else if (
-            pendingPin ||
-            (conflict &&
-              data.reason !==
-                'Continuing conflict resolution in the saved worker copy after a timeout')
-          )
-            return;
+          } else if (pendingPin || conflict) return;
         } else if (pendingPin || (data.state !== 'paused' && data.state !== 'needs_input')) return;
         state = data.state;
         taskGeneration = data.generation;
@@ -283,6 +310,13 @@ function legacyConflictFeedback(
           break;
         }
         if (pendingPin || job?.role !== 'author' || job.kind !== 'fix') return;
+        if (timeout) {
+          // The scheduler journals the queue entry before the timeout link.
+          if (!job.timeoutRetry || data.replaces) return;
+          timeout.replacement = event.run_id;
+          break;
+        }
+        if (job.timeoutRetry && !job.firstAttemptId) return;
         const firstAttempt = job.firstAttemptId ?? job.id;
         if (state === 'paused') {
           // Session resume carries the last attempt into the pause's generation.
@@ -310,6 +344,58 @@ function legacyConflictFeedback(
         }
         break;
       }
+      case 'conflict.timeout_retry': {
+        if (
+          !timeout?.replacement ||
+          event.run_id !== timeout.replacement ||
+          data.previousRun !== timeout.previous ||
+          taskGeneration === undefined
+        )
+          return;
+        const previous = readJob(timeout.previous);
+        if (
+          previous?.role !== 'author' ||
+          previous.kind !== 'fix' ||
+          !previous.startedAt ||
+          previous.status !== 'failed' ||
+          previous.errorCode !== 'run_timeout' ||
+          previous.generation !== taskGeneration ||
+          queuedFixes.get(timeout.previous) !== taskGeneration
+        )
+          return;
+        queuedFixes.set(timeout.replacement, taskGeneration);
+        latestFixAttempt.set(timeout.replacement, timeout.replacement);
+        latestFix = timeout.replacement;
+        timeout = undefined;
+        break;
+      }
+      case 'message.created': {
+        if (
+          typeof event.run_id === 'string' &&
+          data.messageId === event.run_id &&
+          queuedChats.has(event.run_id)
+        ) {
+          const message = store.messageById(taskId, event.run_id);
+          if (message?.sender === 'agent' && message.runId === event.run_id)
+            lastChatReply = event.run_id;
+        }
+        break;
+      }
+      case 'job.completed': {
+        if (chatInput && event.run_id === chatInput.chat && data.kind === 'chat') {
+          const chat = readJob(chatInput.chat);
+          chatInput.completed =
+            chat?.kind === 'chat' &&
+            chat.status === 'completed' &&
+            chat.generation === taskGeneration;
+        }
+        break;
+      }
+      case 'job.cancelled': {
+        if (typeof event.run_id === 'string' && data.kind === 'fix')
+          cancelledFixes.add(event.run_id);
+        break;
+      }
       case 'author.feedback_snapshot':
         if (!conflict && event.run_id === ordinaryRun)
           admitted =
@@ -325,8 +411,11 @@ function legacyConflictFeedback(
   }
   const savedGeneration = queuedFixes.get(runId);
   if (
-    state === 'fixing' &&
+    (state === 'fixing' ||
+      (state === 'needs_input' && chatInput?.completed && chatInput.fix === runId)) &&
     conflict &&
+    !timeout &&
+    !cancelledFixes.has(runId) &&
     !needsCheckpoint &&
     !pendingPin &&
     savedGeneration !== undefined &&

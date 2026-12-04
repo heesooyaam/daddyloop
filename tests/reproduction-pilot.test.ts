@@ -8,7 +8,7 @@ import { Store } from '../src/core/store.js';
 import { Worker } from '../src/runtime/worker.js';
 import { healthy } from './planning-fixture.js';
 import { InstructionPresets } from '../src/core/instruction-presets.js';
-import type { PullRequest, Task } from '../src/core/types.js';
+import { AppError, type PullRequest, type Task } from '../src/core/types.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { taskSession } from '../src/runtime/agent.js';
 import { buildContext } from '../src/runtime/context.js';
@@ -338,6 +338,96 @@ it.each([
     pause: 'session-two-chats-queued-unproved',
     alreadyPassing: false,
   },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout-unproved',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout-no-link',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout-wrong-run',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-incomplete',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-worker-chat-incomplete',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout-unproved',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout-no-link',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout-wrong-run',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-chat-incomplete',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-worker-chat-incomplete',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-timeout-repeat',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-partial-merge',
+    pause: 'session-profile-timeout-pause-unproved',
+    alreadyPassing: false,
+  },
+  {
+    pilot: true,
+    repair: 'legacy-direct-merge',
+    pause: 'session-profile-chat-incomplete-unproved',
+    alreadyPassing: false,
+  },
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -402,6 +492,8 @@ it.each([
       const sessionPause = pause.startsWith('session');
       const noReport =
         pause.endsWith('-unproved') ||
+        pause.endsWith('-no-link') ||
+        pause.endsWith('-wrong-run') ||
         pause === 'session-profile-detached' ||
         standaloneMerge ||
         repair === 'external' ||
@@ -661,10 +753,13 @@ it.each([
         return replacementId;
       }
 
-      async function finishChat(id: string) {
+      async function finishChat(id: string, incomplete = false) {
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
-          return result('Explained the published findings after the restart');
+          return {
+            ...result('Explained the published findings after the restart'),
+            status: incomplete ? 'incomplete' : 'completed',
+          };
         });
         await f.worker.tick();
         await f.worker.waitForGroup(group.id);
@@ -675,7 +770,14 @@ it.each([
         if (needsDependency) await setDependency([prerequisite.id], 'hold-replacement-fix');
         const chatRole = pause.includes('-worker-') ? 'author' : 'reviewer';
         replacementChatId = await runChat(chatRole, pause.endsWith('-before'));
-        if (replacementChatId) await finishChat(replacementChatId);
+        if (replacementChatId)
+          await finishChat(replacementChatId, pause.includes('-chat-incomplete'));
+        if (pause.includes('-chat-incomplete')) {
+          expect(f.store.getTask(task.id).state).toBe('needs_input');
+          expect(f.store.activeJobs(task.id)).toContainEqual(
+            expect.objectContaining({ id: finalFix.id, kind: 'fix', status: 'queued' }),
+          );
+        }
       }
       if (pause.startsWith('session-two-chats')) {
         const first = (await runChat('author', false))!;
@@ -714,6 +816,39 @@ it.each([
       }
       if (needsDependency) await setDependency([], 'release-replacement-fix');
       else f.store.saveTask({ ...f.store.getTask(task.id), dependsOn: [] });
+
+      let timedRetryId: string | undefined;
+      if (pause.startsWith('session-profile-timeout')) {
+        f.store.saveTask({ ...f.store.getTask(task.id), authorWorktree: f.dir });
+        for (let attempt = 0; attempt < (pause.endsWith('-repeat') ? 2 : 1); attempt++) {
+          const previousId = finalFix.id;
+          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            expect(input.job.id).toBe(previousId);
+            throw new AppError('run_timeout', 'Stopped the running fix');
+          });
+          await f.worker.tick();
+          await f.worker.waitForGroup(group.id);
+          const retry = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+          expect(retry).toMatchObject({ timeoutRetry: true, status: 'queued' });
+          expect(retry.id).not.toBe(previousId);
+          expect(f.store.events(task.id)).toContainEqual(
+            expect.objectContaining({
+              type: 'conflict.timeout_retry',
+              runId: retry.id,
+              data: expect.objectContaining({ previousRun: previousId }),
+            }),
+          );
+          timedRetryId = retry.id;
+          finalFix = retry;
+          f.store.saveJob({ ...retry, notBefore: undefined });
+        }
+        if (pause === 'session-profile-timeout-pause-unproved') {
+          await f.daddy.pause(group.id);
+          await f.daddy.resume(group.id);
+          finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
+          expect(finalFix.firstAttemptId).toBe(timedRetryId);
+        }
+      }
 
       const evidence = new Map<string, string>();
       f.agentRuntime.run.mockImplementation(async (input) => {
@@ -853,6 +988,18 @@ it.each([
             ...f.store.jobs(task.id).find(({ id }) => id === resumed.id)!,
             firstAttemptId: 'unrelated-fix',
           });
+        if (pause.endsWith('-no-link'))
+          f.store.db
+            .prepare(
+              "DELETE FROM events WHERE task_id=? AND run_id=? AND type='conflict.timeout_retry'",
+            )
+            .run(task.id, timedRetryId!);
+        if (pause.endsWith('-wrong-run'))
+          f.store.db
+            .prepare(
+              "UPDATE events SET data=json_set(data,'$.previousRun',?) WHERE task_id=? AND run_id=? AND type='conflict.timeout_retry'",
+            )
+            .run(firstFix.id, task.id, timedRetryId!);
         reopened = new Store(join(f.dir, 'state.sqlite'));
         reviewEngine = new Engine(reopened, () => new DemoProvider(reopened!));
         restarted = new Worker(reviewEngine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy);
