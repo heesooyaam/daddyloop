@@ -15,13 +15,28 @@ export interface ReviewProvider {
   targetAdvanced?(ref: PRRef, before: string, after: string): Promise<boolean>;
   prepareMerge?(ref: PRRef): Promise<(expectedHead: string) => Promise<string>>;
   findReview(ref: PRRef, marker: string): Promise<ReviewHandle | undefined>;
-  createReview(
+  createReview(ref: PRRef, revision: Revision, marker: string): Promise<ReviewHandle>;
+  /** Creation with the same marker and revision atomically returns the same review. */
+  readonly idempotentReviewCreation?: true;
+  reviewAccount?(): Promise<string>;
+  inspectReviewStart?(
     ref: PRRef,
-    revision: Revision,
     marker: string,
-    confirmOwner?: (owner: string) => Promise<void>,
-  ): Promise<ReviewHandle>;
-  getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot>;
+    owner: string,
+    observeMatch?: (handle: ReviewHandle) => void,
+    knownId?: string,
+    observeCandidate?: (handle: ReviewHandle) => void,
+  ): Promise<{
+    match?: ReviewHandle;
+    occupied: boolean;
+  }>;
+  postReview?(ref: PRRef, revision: Revision, marker: string, owner: string): Promise<ReviewHandle>;
+  getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    observeHeader?: (snapshot: ReviewSnapshot) => void,
+    observeComments?: (comments: ReviewComment[], updatedAt?: Map<string, number>) => void,
+  ): Promise<ReviewSnapshot>;
   discardSupersededDraft?(
     ref: PRRef,
     review: ReviewHandle,
