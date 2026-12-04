@@ -60,7 +60,7 @@ import {
   type WorkerRequest,
 } from './types.js';
 import type { ReviewProvider } from '../providers/provider.js';
-import { redact } from './security.js';
+import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
 import { inheritedProfiles } from './agents.js';
 
 const interruptedSubmission =
@@ -254,13 +254,19 @@ export class Engine {
     task.state = state;
     task.reason = reason;
     this.store.saveTask(task);
-    this.store.event(task.id, 'task.state', {
-      state,
-      previousState,
-      reason,
-      generation: task.generation,
-      head: task.revision?.head,
-    });
+    this.store.event(
+      task.id,
+      'task.state',
+      {
+        state,
+        previousState,
+        reason,
+        generation: task.generation,
+        head: task.revision?.head,
+        ...(reviewDispute && { reviewDispute }),
+      },
+      request?.id,
+    );
   }
   async review(id: string, retry = false, clarification?: string) {
     return this.lock(id, async () => {
@@ -943,13 +949,18 @@ export class Engine {
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
       return { reason: redact(task.reason) };
     if (!job) return { step: 'review', head: task.revision?.head };
-    const result = this.recordedAgentResult(task.id, job.id);
+    const requestJob =
+      task.inputRequest?.generation === task.generation
+        ? this.store.jobs(task.id).find(({ id }) => id === task.inputRequest?.runId)
+        : job;
+    const reply = requestJob && this.recordedInputReply(task, requestJob);
+    const result = reply?.result;
     if (
-      job.generation === task.generation &&
+      reply &&
       result?.question?.trim() &&
-      result.question.trim() === task.reason.trim()
+      matchesRecordedReplyText(task.reason.trim(), result.question.trim(), reply.structured)
     )
-      return { question: redact(result.question), head: result.checkedHead };
+      return { question: redact(task.reason), head: result.checkedHead };
     return {
       step: job.kind,
       status: result?.status ?? job.status,
@@ -1355,24 +1366,34 @@ export class Engine {
         job.generation === task.generation &&
         task.resumeState === 'reviewing'
       ) {
-        const result =
+        const reply =
           job.status === 'completed'
-            ? this.recordedAgentResult(id, job.id)
+            ? this.store.recordedAgentReply(id, job.id, Number.MAX_SAFE_INTEGER)
             : job.status === 'failed' &&
                 job.error === task.reason &&
                 task.revision &&
                 !['stale_revision', 'run_cancelled'].includes(job.errorCode ?? '')
               ? {
-                  status: 'incomplete' as const,
-                  checkedHead: task.revision.head,
-                  summary: task.reason,
-                  question: '',
+                  structured: true,
+                  result: {
+                    status: 'incomplete' as const,
+                    checkedHead: task.revision.head,
+                    summary: task.reason,
+                    question: '',
+                  },
                 }
               : undefined;
+        const result = reply?.result;
         if (
+          reply &&
           result &&
+          result.checkedHead === task.revision?.head &&
           result.status !== 'completed' &&
-          (result.question || result.summary) === task.reason &&
+          matchesRecordedReplyText(
+            task.reason,
+            result.question || result.summary,
+            reply.structured,
+          ) &&
           (await this.stageReviewFindings(
             task,
             job,
@@ -1728,27 +1749,6 @@ export class Engine {
     );
   }
 
-  private recordedAgentResult(taskId: string, runId: string): AgentResult | undefined {
-    const result = this.store.db
-      .prepare(
-        "SELECT json_extract(data,'$.text') AS text FROM events WHERE task_id=? AND run_id=? AND type='runtime.item' AND json_extract(data,'$.type')='agentMessage' AND json_extract(data,'$.phase')='final_answer' ORDER BY id DESC LIMIT 1",
-      )
-      .get(taskId, runId);
-    if (typeof result?.text !== 'string') return;
-    try {
-      const value = JSON.parse(result.text);
-      if (
-        value &&
-        typeof value.summary === 'string' &&
-        typeof value.checkedHead === 'string' &&
-        (value.question == null || typeof value.question === 'string')
-      )
-        return value;
-    } catch {
-      /* Earlier agents could leave plain text instead of a structured result. */
-    }
-  }
-
   async recoverInterruptedFix(id: string, checkpoint: (task: Task) => Promise<string>) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
@@ -1782,7 +1782,7 @@ export class Engine {
           previous.generation !== task.generation
         )
           return;
-        const result = this.recordedAgentResult(id, previous.id);
+        const result = this.store.recordedAgentResult(id, previous.id);
         if (
           !result ||
           !requestsHumanInput(result) ||
@@ -1866,10 +1866,12 @@ export class Engine {
         return;
       }
       if (job.status !== 'completed' || !autoMergeEnabled(this.store, task)) return;
-      const result = this.recordedAgentResult(task.id, job.id);
+      const reply = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
+      const result = reply?.result;
       if (
+        !reply ||
         result?.status !== 'incomplete' ||
-        result.summary !== task.reason ||
+        !matchesRecordedReplyText(task.reason, result.summary, reply.structured) ||
         result.question ||
         result.checkedHead !== task.revision?.head
       )
@@ -2995,7 +2997,12 @@ export class Engine {
       this.store.enqueue(task, 'author', 'chat', next.text, next.id);
     });
   }
-  async completeJob(job: Job, result: AgentResult, saveFix?: (task: Task) => Promise<string>) {
+  async completeJob(
+    job: Job,
+    result: AgentResult,
+    saveFix?: (task: Task) => Promise<string>,
+    fixFeedback?: ReviewSnapshot | null,
+  ) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
       if (task.generation !== job.generation || task.state === 'paused') {
@@ -3011,6 +3018,7 @@ export class Engine {
         !result.disputedCommentIds?.length
       ) {
         const head = await saveFix(task);
+        const feedback = fixFeedback === undefined ? task.feedback : fixFeedback;
         this.store.transaction(() => {
           // Recovery can submit this commit even if the following PR read never finishes.
           this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
@@ -3027,6 +3035,9 @@ export class Engine {
               branch: task.pr?.branch,
               targetBranch: task.pr?.targetBranch,
               conflict: task.fixingMergeConflict,
+              feedbackHead: feedback?.status === 'published' ? feedback.revision.head : null,
+              feedbackFingerprint:
+                feedback?.status === 'published' ? feedbackFingerprint(feedback) : undefined,
             },
             job.id,
           );
@@ -3192,6 +3203,42 @@ export class Engine {
           'needs_input',
           'PR changed while the agent was working; its result did not advance the workflow',
         );
+        return;
+      }
+      if (job.kind === 'chat' && job.deferredResult && pr.state === 'open') {
+        const snapshot =
+          result.status === 'completed' && job.role === 'reviewer' && task.review
+            ? await this.provider(prRef(task)).getReview(prRef(task), task.review)
+            : undefined;
+        this.store.transaction(() => {
+          this.store.event(
+            task.id,
+            'chat.deferred_delivered',
+            redactEvent({ generation: job.generation, result }),
+            job.id,
+          );
+          this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
+          if (job.actionId && task.deferredWorkerInstructions)
+            task.deferredWorkerInstructions = task.deferredWorkerInstructions.filter(
+              (entry) => entry.id !== job.actionId,
+            );
+          if (result.status !== 'completed') {
+            task.resumeState = task.state;
+            if (job.role === 'reviewer') task.reviewFinished = false;
+            this.state(
+              task,
+              'needs_input',
+              result.question || result.summary || 'Agent did not complete its work',
+              requestsHumanInput(result) ? job : undefined,
+            );
+          } else {
+            if (snapshot) {
+              task.snapshot = snapshot;
+              task.summary = result.summary;
+            }
+            this.store.saveTask(task);
+          }
+        });
         return;
       }
       this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
@@ -3561,6 +3608,110 @@ export class Engine {
       return task;
     });
   }
+  private recordedInputReply(task: Task, job: Job, before = Number.MAX_SAFE_INTEGER) {
+    if (job.generation !== task.generation) return;
+    const accepted = this.store.recordedAgentReply(task.id, job.id, before);
+    if (job.kind !== 'chat')
+      return accepted?.result.checkedHead === task.revision?.head ? accepted : undefined;
+    const message = this.store.messageById(task.id, job.id);
+    if (message?.runId !== job.id || message.sender !== 'agent' || message.role !== job.role)
+      return;
+    const delivery = this.store.db
+      .prepare(
+        `SELECT id,data FROM events WHERE task_id=? AND run_id=? AND type='chat.deferred_delivered'
+       AND id<? AND json_extract(data,'$.generation')=? ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, job.id, before, job.generation);
+    if (!delivery) {
+      if (
+        !accepted ||
+        accepted.result.checkedHead !== task.revision?.head ||
+        this.store.chatReplyPredatesAttempt(job, accepted, before)
+      )
+        return;
+      return accepted;
+    }
+    const result = (JSON.parse(String(delivery.data)) as { result: AgentResult }).result;
+    if (
+      result?.checkedHead !== task.revision?.head ||
+      !result ||
+      !matchesRecordedReplyText(message.text, result.summary, true)
+    )
+      return;
+    const previous =
+      !accepted &&
+      this.store
+        .jobs(task.id)
+        .findLast(
+          (candidate) =>
+            candidate.id !== job.id &&
+            candidate.status === 'cancelled' &&
+            candidate.kind === 'chat' &&
+            candidate.role === job.role &&
+            candidate.input === job.input &&
+            candidate.generation < job.generation &&
+            !!candidate.deferredResult &&
+            (candidate.firstAttemptId ?? candidate.id) === job.firstAttemptId,
+        );
+    const origin =
+      accepted ||
+      (previous
+        ? this.store.recordedAgentReply(task.id, job.firstAttemptId!, Number(delivery.id))
+        : undefined);
+    const matches = (reply: AgentResult, structured: boolean) =>
+      origin?.result.checkedHead === reply.checkedHead &&
+      origin.result.status === reply.status &&
+      matchesRecordedReplyText(message.text, origin.result.summary, origin.structured) &&
+      matchesRecordedReplyText(
+        task.reason,
+        origin.result.question || origin.result.summary,
+        origin.structured,
+      ) &&
+      matchesRecordedReplyText(task.reason, reply.question || reply.summary, structured);
+    if (
+      matches(result, true) &&
+      (!previous ||
+        (previous.deferredResult &&
+          matches(previous.deferredResult, true) &&
+          previous.deferredResult.summary === message.text))
+    )
+      return { result, structured: true };
+  }
+
+  private interruptedInputOwner(task: Task) {
+    const state = this.store.db
+      .prepare(
+        "SELECT id,run_id,data FROM events WHERE task_id=? AND type='task.state' ORDER BY id DESC LIMIT 1",
+      )
+      .get(task.id);
+    if (!state) return;
+    const data = JSON.parse(String(state.data));
+    if (
+      data.state !== 'needs_input' ||
+      data.reason !== task.reason ||
+      data.generation !== task.generation ||
+      (data.head && data.head !== task.revision?.head)
+    )
+      return;
+    if (typeof state.run_id === 'string')
+      return {
+        id: state.run_id,
+        before: Number(state.id),
+        dispute: data.reviewDispute === 'daddy' ? ('daddy' as const) : undefined,
+      };
+    // Older transitions did not name the producer. Use the message preceding
+    // this transition, within the same interval between state changes.
+    const message = this.store.db
+      .prepare(
+        `SELECT run_id FROM events WHERE task_id=? AND type='message.created' AND id<?
+       AND id>coalesce((SELECT max(id) FROM events WHERE task_id=? AND type='task.state' AND id<?),0)
+       ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, state.id, task.id, state.id);
+    if (typeof message?.run_id === 'string')
+      return { id: message.run_id, before: Number(state.id), dispute: undefined };
+  }
+
   recoverInterruptedJobs() {
     for (const task of this.store.tasks()) {
       if (
@@ -3647,15 +3798,21 @@ export class Engine {
         this.queueConflictContinuation(task, job)
       )
         continue;
-      if (!job || job.status !== 'completed' || job.generation !== task.generation) continue;
-      const result = this.recordedAgentResult(task.id, job.id);
+      const owner = this.interruptedInputOwner(task);
+      const producer = owner ? this.store.jobs(task.id).find(({ id }) => id === owner.id) : job;
+      if (!producer || producer.status !== 'completed' || (!owner && producer.kind === 'chat'))
+        continue;
+      const reply = this.recordedInputReply(task, producer, owner?.before);
       if (
-        result &&
-        requestsHumanInput(result) &&
-        result.checkedHead === task.revision?.head &&
-        (result.question || result.summary) === task.reason
+        reply &&
+        requestsHumanInput(reply.result) &&
+        matchesRecordedReplyText(
+          task.reason,
+          reply.result.question || reply.result.summary,
+          reply.structured,
+        )
       ) {
-        this.state(task, 'needs_input', task.reason, job);
+        this.state(task, 'needs_input', task.reason, producer, owner?.dispute);
       }
     }
     for (const task of this.store.tasks())
@@ -3920,6 +4077,7 @@ export class Engine {
       status: 'queued',
       startedAt: undefined,
       firstStartedAt: undefined,
+      chatClaimEventId: undefined,
       finishedAt: undefined,
       threadId: undefined,
       turnId: undefined,

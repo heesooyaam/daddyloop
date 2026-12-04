@@ -10,6 +10,7 @@ import {
   architectProfileFor,
   now,
   type Task,
+  type AgentResult,
   type Event,
   type Job,
   type Message,
@@ -346,6 +347,15 @@ export class Store {
         const startedAt = now();
         job.firstStartedAt ??= job.startedAt ?? startedAt;
         job.startedAt = startedAt;
+        if (job.kind === 'chat')
+          job.chatClaimEventId = this.event(
+            job.taskId,
+            'job.chat_claimed',
+            {
+              generation: job.generation,
+            },
+            job.id,
+          ).id;
         this.saveJob(job);
         return job;
       }
@@ -480,6 +490,67 @@ export class Store {
         this.saveJob(job);
       }
   }
+  recordedAgentResult(
+    taskId: string,
+    runId: string,
+    before = Number.MAX_SAFE_INTEGER,
+  ): AgentResult | undefined {
+    return this.recordedAgentReply(taskId, runId, before)?.result;
+  }
+
+  recordedAgentReply(taskId: string, runId: string, before: number) {
+    const result = this.db
+      .prepare(
+        `SELECT id,at,type, CASE WHEN type='runtime.result' THEN data ELSE json_extract(data,'$.text') END AS text
+         FROM events WHERE task_id=? AND run_id=? AND id<?
+         AND (type='runtime.result' OR (type='runtime.item' AND json_extract(data,'$.type')='agentMessage'
+           AND json_extract(data,'$.phase') IS NOT 'commentary'))
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(taskId, runId, before);
+    if (typeof result?.text !== 'string') return;
+    try {
+      const value = JSON.parse(result.text);
+      if (
+        value &&
+        typeof value.summary === 'string' &&
+        typeof value.checkedHead === 'string' &&
+        (value.question == null || typeof value.question === 'string')
+      )
+        return {
+          result: value as AgentResult,
+          structured: result.type === 'runtime.result',
+          eventId: Number(result.id),
+          at: String(result.at),
+        };
+    } catch {
+      /* Earlier agents could leave plain text instead of a structured result. */
+    }
+  }
+
+  chatReplyPredatesAttempt(job: Job, reply: { at: string; eventId: number }, before: number) {
+    const boundary = this.db
+      .prepare(
+        `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
+       AND (type='job.queued' OR (type='job.chat_claimed' AND json_extract(data,'$.generation')=?))
+       LIMIT 1`,
+      )
+      .get(job.taskId, job.id, reply.eventId, before, job.generation);
+    if (boundary) return true;
+    // The row and event commit together. The cursor still orders two records
+    // in the same millisecond if the claim itself is missing from the journal.
+    if (job.chatClaimEventId !== undefined) return reply.eventId <= job.chatClaimEventId;
+    if (job.startedAt && reply.at < job.startedAt) return true;
+    if (job.startedAt !== reply.at || !job.firstStartedAt || job.firstStartedAt >= reply.at)
+      return false;
+    return !this.db
+      .prepare(
+        `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND id<?
+       AND type='job.chat_claimed' AND at=? AND json_extract(data,'$.generation')=? LIMIT 1`,
+      )
+      .get(job.taskId, job.id, reply.eventId, job.startedAt, job.generation);
+  }
+
   message(
     taskId: string,
     role: Message['role'],
