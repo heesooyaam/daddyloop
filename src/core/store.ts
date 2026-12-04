@@ -346,22 +346,14 @@ export class Store {
           !this.db
             .prepare(
               `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type='job.queued'
-              AND json_extract(data,'$.error')=?
-              AND CASE WHEN ? IS NULL THEN at>? ELSE json_extract(data,'$.reviewClaimId')=? END`,
+              AND json_extract(data,'$.reviewClaimId')=?`,
             )
-            .get(
-              job.taskId,
-              job.id,
-              job.error,
-              job.reviewClaimId ?? null,
-              job.startedAt,
-              job.reviewClaimId ?? null,
-            )
+            .get(job.taskId, job.id, job.reviewClaimId ?? null)
         )
           this.event(
             job.taskId,
             'review.retry_without_receipt',
-            { generation: job.generation },
+            { generation: job.generation, legacy: job.reviewClaimId === undefined },
             job.id,
           );
         if (job.kind === 'review')
@@ -370,6 +362,7 @@ export class Store {
             'review.job_claimed',
             {
               generation: job.generation,
+              tracksFeedbackAdmission: true,
             },
             job.id,
           ).id;

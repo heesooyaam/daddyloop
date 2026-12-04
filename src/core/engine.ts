@@ -2832,17 +2832,35 @@ export class Engine {
       if (task.generation !== job.generation || !sameOpenTarget(task.pr, pr))
         throw new AppError('stale_revision', 'The PR changed before the reviewer started.');
       if (!needsFeedbackRecheck(task, pr)) return task;
-      const publication = recordedRecheckPublication(this.store, task, job.id);
-      const recorded = publication && 'review' in publication ? publication : undefined;
-      const review = recorded?.review ?? (publication ? undefined : task.feedbackRecheckReview);
+      if (job.reviewClaimId)
+        this.store.event(
+          task.id,
+          'review.feedback_admission_started',
+          { reviewClaimId: job.reviewClaimId },
+          job.id,
+        );
       const provider = this.provider(prRef(task));
+      const reads = new Map<string, ReviewSnapshot>();
+      const readReview = async (review: ReviewHandle) => {
+        const cached = reads.get(review.id);
+        if (cached) return cached;
+        const native = await provider.getReview(prRef(task), review);
+        reads.set(review.id, native);
+        return native;
+      };
+      let publication: Awaited<ReturnType<typeof recordedRecheckPublication>>;
       let snapshot: ReviewSnapshot | undefined;
       let current: PullRequest;
+      let review: ReviewHandle | undefined;
       try {
-        snapshot =
-          review?.revision.head === pr.head
-            ? await provider.getReview(prRef(task), review)
-            : undefined;
+        publication = await recordedRecheckPublication(this.store, task, job.id, readReview);
+        review =
+          publication && 'review' in publication
+            ? publication.review
+            : publication
+              ? undefined
+              : task.feedbackRecheckReview;
+        snapshot = review?.revision.head === pr.head ? await readReview(review) : undefined;
         current = await provider.getPR(prRef(task));
       } catch (error) {
         if (error instanceof GitHubRetryError) onReadRetry?.();
@@ -2858,6 +2876,7 @@ export class Engine {
           'stale_revision',
           'The PR changed while its published findings were read.',
         );
+      const recorded = publication && 'review' in publication ? publication : undefined;
       const confirmedComments =
         recorded?.comments ??
         (snapshot?.status === 'published' && sameRevision(snapshot.revision, review?.revision)
