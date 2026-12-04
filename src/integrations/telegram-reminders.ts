@@ -44,18 +44,34 @@ function questionEvent(store: Store, message: Message) {
 }
 
 export function latestDialogQuestionId(store: Store, groupId: string) {
-  const row = store.db
+  const questions = store.db
     .prepare(
-      `SELECT m.id FROM messages m
+      `SELECT id, json_extract(data,'$.questionStartedEvent') AS started FROM messages
        WHERE task_id=? AND json_extract(data,'$.sender')='agent'
          AND json_extract(data,'$.phase')='final' AND json_extract(data,'$.needsReply')=1
-       ORDER BY COALESCE(json_extract(m.data,'$.questionStartedEvent'), (
-         SELECT MIN(e.id) FROM events e WHERE e.task_id=m.task_id AND e.type='daddy.message'
-         AND json_extract(e.data,'$.messageId')=m.id
-       )) DESC, m.rowid DESC LIMIT 1`,
+       ORDER BY rowid DESC`,
     )
-    .get(groupId);
-  return typeof row?.id === 'string' ? row.id : undefined;
+    .all(groupId);
+  if (questions.length <= 1) return questions[0]?.id as string | undefined;
+  const firstEvents = new Map(
+    store.db
+      .prepare(
+        `SELECT json_extract(data,'$.messageId') AS messageId, MIN(id) AS id
+       FROM events WHERE task_id=? AND type='daddy.message' GROUP BY json_extract(data,'$.messageId')`,
+      )
+      .all(groupId)
+      .map(({ messageId, id }) => [messageId, Number(id)]),
+  );
+  let latest = questions[0];
+  let latestEvent = -Infinity;
+  for (const question of questions) {
+    const event = question.started ?? firstEvents.get(question.id);
+    if (event != null && Number(event) > latestEvent) {
+      latest = question;
+      latestEvent = Number(event);
+    }
+  }
+  return String(latest.id);
 }
 
 export function hasReplyAfterQuestion(store: Store, message: Message) {
@@ -72,10 +88,20 @@ export function hasReplyAfterQuestion(store: Store, message: Message) {
                json_extract(m.data,'$.sender')='user'
                OR (
                  json_extract(m.data,'$.phase')='final'
-                 AND COALESCE(json_extract(e.data,'$.finalized'), NOT EXISTS (
-                   SELECT 1 FROM events earlier WHERE earlier.task_id=e.task_id
-                   AND earlier.type='daddy.message' AND earlier.id<e.id
-                   AND json_extract(earlier.data,'$.messageId')=m.id
+                 AND COALESCE(json_extract(e.data,'$.finalized'), e.id=COALESCE(
+                   (SELECT older.id FROM events older WHERE older.task_id=e.task_id
+                    AND older.type='daddy.message' AND json_extract(older.data,'$.messageId')=m.id
+                    AND EXISTS (
+                      SELECT 1 FROM notifications final
+                      JOIN notifications progress ON progress.id=substr(final.id,1,length(final.id)-5)||'progress'
+                      WHERE final.id GLOB 'telegram:dialog:*:'||m.id||':final'
+                      AND final.status IN ('queued','sent','superseded')
+                      AND progress.status IN ('queued','sent','superseded')
+                    )
+                    ORDER BY older.id LIMIT 1 OFFSET 1),
+                   (SELECT MIN(earlier.id) FROM events earlier WHERE earlier.task_id=e.task_id
+                    AND earlier.type='daddy.message'
+                    AND json_extract(earlier.data,'$.messageId')=m.id)
                  ))
                )
              )

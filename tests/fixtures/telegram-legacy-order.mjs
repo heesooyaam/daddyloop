@@ -19,10 +19,12 @@ const recoveryWriters = [
   '01869811d5014e44fcc26fd6407af7e7a83cf07c',
 ];
 const clockWriter = 'd4929577f4b949c411ca215221ee13423953661f';
+const preFinalized = 'b49a43260276b48e31e1798b3253cd3b98232f30';
 const revisions = [
   ...new Set([
     release,
     clockWriter,
+    preFinalized,
     ...recoveryWriters,
     ...(replayRevision ? [replayRevision] : []),
   ]),
@@ -318,18 +320,32 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
     }
     if (splitRoute || scenario.startsWith('mixed '))
       store.setSetting('telegram.currentDaddy', group);
-    bot.configure({ daddy, usage: { read: async () => ({ agents: [] }) } });
+    bot.configure({
+      daddy,
+      usage: {
+        read: async () => ({ agents: [] }),
+        prepare: async () => ({ id: group, title: 'Fixture account', availableCount: 1 }),
+      },
+    });
     const notify = async (event) => {
       bot.workspace.onEvent(event);
       await bot.workspace.pending;
     };
-    const reply = async (id, text, phase, runId = 'turn', needsReply = false, defer = false) => {
+    const reply = async (
+      id,
+      text,
+      phase,
+      runId = 'turn',
+      needsReply = false,
+      defer = false,
+      session = group,
+    ) => {
       store.db.prepare('INSERT INTO messages VALUES(?,?,?)').run(
         id,
-        group,
+        session,
         JSON.stringify({
           id,
-          taskId: group,
+          taskId: session,
           text,
           phase,
           sender: 'agent',
@@ -338,7 +354,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           at: new Date().toISOString(),
         }),
       );
-      const event = store.event(group, 'daddy.message', { messageId: id }, runId ?? undefined);
+      const event = store.event(session, 'daddy.message', { messageId: id }, runId ?? undefined);
       if (!defer) await notify(event);
       return event;
     };
@@ -352,6 +368,13 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
     };
     let nextUpdate = 17;
     const menu = async (privateChat = false, action = kind, thread = topic.threadId) => {
+      if (action === 'repoPicker') {
+        const board = daddy.board.bind(daddy);
+        daddy.board = (...args) => ({
+          ...board(...args),
+          workspace: { name: 'Fixture', repoPath: '/fixture' },
+        });
+      }
       const chat = privateChat
         ? { id: 7, type: 'private' }
         : { id: topic.chatId, type: 'supergroup' };
@@ -377,6 +400,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         renameHelp: '/rename',
         taskHelp: '/task',
         limits: '/limits',
+        resetPreview: 'dad:limits:prepare',
+        repoPicker: '/repo',
         workerHelp: '/worker',
         cleanupHelp: '/cleanup',
         updatesHelp: '/updates',
@@ -479,13 +504,15 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             await notify(store.events(group).at(-1));
           },
           drain: () => api.delivery.flush(),
-          claimChat: (kind = 'chat') => assert.ok(store.claim((job) => job.kind === kind)),
+          claimChat: (kind = 'chat') => store.claim((job) => job.kind === kind),
           tick: (delta) => {
             clock += delta;
           },
           taskChat: (role) => engine.chat(taskId, role, 'Continue'),
-          taskQuestion: async (question = 'Which fixture?', enqueue = true) => {
-            const job = store.jobs(taskId).at(-1);
+          taskQuestion: async (question = 'Which fixture?', enqueue = true, runId) => {
+            const job = runId
+              ? store.jobs(taskId).find(({ id }) => id === runId)
+              : store.jobs(taskId).at(-1);
             assert.ok(job);
             if (job.status === 'running')
               store.saveJob({ ...job, status: 'completed', finishedAt: new Date().toISOString() });
@@ -713,12 +740,13 @@ async function replay(
   captureTitle = false,
   inspect,
 ) {
+  const reader = inspect?.reader ?? replayRevision;
   const { Store: CurrentStore } = await import(
-    replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
+    reader ? pinned('src/core/store.ts', reader) : '../../src/core/store.ts'
   );
   const { TelegramDelivery } = await import(
-    replayRevision
-      ? pinned('src/integrations/telegram-delivery.ts', replayRevision)
+    reader
+      ? pinned('src/integrations/telegram-delivery.ts', reader)
       : '../../src/integrations/telegram-delivery.ts'
   );
   const actions = [];
@@ -739,7 +767,7 @@ async function replay(
                   : sentLabel(body)),
             );
           const id = 102 + actions.length;
-          inspect?.onCall(method, body, id);
+          inspect?.onCall?.(method, body, id);
           return { message_id: id };
         },
       },
@@ -759,8 +787,8 @@ async function replay(
   inspect?.initialize?.(store);
   if (inspect?.replay) {
     const { TelegramWorkspace } = await import(
-      replayRevision
-        ? pinned('src/integrations/telegram-workspace.ts', replayRevision)
+      reader
+        ? pinned('src/integrations/telegram-workspace.ts', reader)
         : '../../src/integrations/telegram-workspace.ts'
     );
     workspace = new TelegramWorkspace(
@@ -785,7 +813,7 @@ async function replay(
     );
   }
   const replayHistory = async () => {
-    workspace?.replay();
+    if (!inspect?.skipHistory) workspace?.replay();
     await workspace?.pending;
   };
   try {
@@ -804,7 +832,10 @@ async function replay(
     await inspect?.afterDrain?.(store, workspace, delivery);
     if (inspect?.reminder) {
       clock += 31 * 60_000;
+      const start = performance.now();
       workspace.remindOwners();
+      const elapsed = performance.now() - start;
+      inspect?.onReminderScan?.(elapsed);
       await workspace.pending;
       await delivery.flush();
     }
@@ -1887,6 +1918,37 @@ try {
           assert.ok(replies[0].id < replies[1].id);
         }
       }
+      if (privateChat)
+        await runCase(
+          '4794472623',
+          'two-sessions-' + menuFirst,
+          async ({ store, reply, tick }) => {
+            store.saveGroup({ ...store.getGroup(group), id: secondGroup, title: 'Other session' });
+            const c = () => reply('C', 'Reply C', 'final', null, false, false, secondGroup);
+            if (menuFirst) await c();
+            else await b(reply);
+            tick(-1);
+            if (menuFirst) await b(reply);
+            else await c();
+            tick(1);
+          },
+          menuFirst ? ['C', 'B'] : ['B', 'C'],
+          undefined,
+          { reopen: true },
+        );
+      await runCase(
+        '4794472853',
+        'rename-between-' + menuFirst,
+        async ({ reply, menu, tick }) => {
+          await reply('C', 'Reply C', 'final', null);
+          if (menuFirst) await menu('rename');
+          tick(-1);
+          await b(reply);
+          tick(1);
+          if (!menuFirst) await menu('rename');
+        },
+        menuFirst ? ['C', '/rename', 'B'] : ['C', 'B', '/rename'],
+      );
       for (const rollbackAfterTransition of [false, true]) {
         await runCase(
           '4793998063',
@@ -1916,16 +1978,57 @@ try {
           prepare(true),
         );
       }
+      for (const rollbackAfterTransition of [false, true]) {
+        await runCase(
+          '4794473834',
+          'notice-overlap-' + rollbackAfterTransition + '-' + menuFirst,
+          async ({
+            taskQuestion,
+            taskChat,
+            claimChat,
+            daddy,
+            menu,
+            notify,
+            reply,
+            tick,
+            advance,
+          }) => {
+            const first = claimChat('implement');
+            assert.ok(first);
+            await taskChat('author');
+            await taskQuestion('Which version?', false, first.id);
+            await daddy.settings(group, {
+              instructions: { daddy: {}, worker: { prompt: 'Earlier value' } },
+            });
+            advance();
+            if (!rollbackAfterTransition) tick(-1);
+            const event = await taskQuestion('Which fixture?', false);
+            if (rollbackAfterTransition) tick(-1);
+            await notify(event);
+            await menu('instructionList');
+            tick(2);
+            if (!menuFirst) await b(reply);
+            await menu('instructions');
+            if (menuFirst) await b(reply);
+          },
+          [
+            'question',
+            'instructions:old',
+            ...(menuFirst ? ['instructions', 'B'] : ['B', 'instructions']),
+          ],
+          prepare(true),
+        );
+      }
       for (const view of ['queueList', 'status', 'board', 'taskDetails']) {
         const label =
           view === 'board' ? 'resume' : view === 'taskDetails' ? 'task merge:old' : '/status';
-        for (const phase of ['implement', 'second question']) {
-          if (phase === 'second question' && !['queueList', 'taskDetails'].includes(view)) continue;
+        for (const phase of ['implement', 'second question', 'multiline question']) {
+          if (phase !== 'implement' && !['queueList', 'taskDetails'].includes(view)) continue;
           await runCase(
-            '4793997803',
+            phase === 'multiline question' ? '4794473580' : '4793997803',
             'task-' + phase + '-' + view + '-' + menuFirst,
             async ({ taskQuestion, taskChat, implementTask, claimChat, menu, reply }) => {
-              if (phase === 'second question') {
+              if (phase !== 'implement') {
                 await taskChat('author');
                 await taskQuestion('Which version?', false);
                 await taskChat('author');
@@ -1934,7 +2037,13 @@ try {
               if (phase === 'implement') {
                 await implementTask();
                 claimChat('implement');
-              } else await taskQuestion('Which fixture?', false);
+              } else
+                await taskQuestion(
+                  phase === 'multiline question'
+                    ? 'Which fixture?\n\nKeep the archive.'
+                    : 'Which fixture?',
+                  false,
+                );
               await menu(view);
               if (menuFirst) await b(reply);
             },
@@ -1946,7 +2055,15 @@ try {
         }
       }
       for (const prior of privateChat
-        ? ['renameHelp', 'workerHelp', 'workspaces', 'taskHelp', 'limits']
+        ? [
+            'renameHelp',
+            'workerHelp',
+            'workspaces',
+            'taskHelp',
+            'limits',
+            'resetPreview',
+            'repoPicker',
+          ]
         : [
             'renameHelp',
             'workerHelp',
@@ -1955,9 +2072,15 @@ try {
             'groupHelp',
             'taskHelp',
             'limits',
+            'resetPreview',
+            'repoPicker',
           ]) {
         await runCase(
-          ['taskHelp', 'limits'].includes(prior) ? '4793997548' : '4793366359',
+          ['resetPreview', 'repoPicker'].includes(prior)
+            ? '4794473352'
+            : ['taskHelp', 'limits'].includes(prior)
+              ? '4793997548'
+              : '4793366359',
           'rename-after-' + prior + '-' + menuFirst,
           async ({ daddy, menu, advance, reply }) => {
             daddy.rename(group, 'Recovered title');
@@ -1976,7 +2099,11 @@ try {
           ['ru', 'en'],
         ])
           await runCase(
-            ['taskHelp', 'limits'].includes(prior) ? '4793997548' : '4793366359',
+            ['resetPreview', 'repoPicker'].includes(prior)
+              ? '4794473352'
+              : ['taskHelp', 'limits'].includes(prior)
+                ? '4793997548'
+                : '4793366359',
             'locale-prompt-' + prior + '-' + from + '-' + menuFirst,
             async ({ store, advance, menu, reply }) => {
               setLocale(store, from);
@@ -2106,15 +2233,18 @@ try {
         ({ method, body }) =>
           method === 'sendMessage' && body.entities?.some(({ url }) => url === 'tg://user?id=7'),
       );
-    for (const input of ['none', 'before', 'after']) {
-      const name = 'pending-final-' + input;
-      if (!matches('4793998341', name)) continue;
+    for (const [finishes, input] of [0, 1, 2].flatMap((n) =>
+      ['none', 'before', 'after'].map((input) => [n, input]),
+    )) {
+      const name = 'pending-final-' + finishes + '-' + input;
+      const finding = finishes === 1 ? '4793998341' : '4794474016';
+      if (!matches(finding, name)) continue;
       const path = join(directory, name + '-' + privateChat);
       await run(path, false, 0, 'recorded history', {
         privateChat,
         history: async ({ store, reply, promote, ownerReply, tick }) => {
           await reply('C', 'Reply C', 'progress', 'next');
-          await promote(false, false);
+          for (let i = 0; i < finishes; i++) await promote(false, false);
           if (input === 'before') await ownerReply();
           tick(1);
           await promote();
@@ -2139,6 +2269,73 @@ try {
         name,
       );
       assert.equal(mentions(calls).length, input === 'after' ? 0 : 1, '4793998341 ' + name);
+    }
+    for (const closes of [true, false]) {
+      const name = 'pre-finalized-' + closes;
+      if (!matches('4794474255', name)) continue;
+      const path = join(directory, name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', { privateChat, history: async () => {} });
+      await replay(path, 'A', true, false, {
+        reader: preFinalized,
+        replay: true,
+        async afterDrain(store, workspace, delivery) {
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+          const notify = async () => {
+            workspace.onEvent(store.events(group).at(-1));
+            await workspace.pending;
+            await delivery.flush();
+          };
+          store.daddyMessage(group, 'agent', 'Working', 'work', undefined, { phase: 'progress' });
+          await notify();
+          if (!closes) {
+            store.finishDaddyReply(group, 'Working', 'work');
+            await notify();
+          }
+          clock++;
+          store.daddyMessage(group, 'agent', 'Question?', 'q', undefined, { phase: 'progress' });
+          store.finishDaddyReply(group, 'Question?', 'q', true);
+          clock++;
+          store.finishDaddyReply(group, 'Working', 'work');
+          await notify();
+        },
+      });
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        afterDeadline: true,
+        replay: true,
+        reminder: true,
+        onCall: (method, body) => calls.push({ method, body }),
+      });
+      assert.equal(mentions(calls).length, closes ? 0 : 2, '4794474255 ' + name);
+    }
+    for (const previous of ['question', 'final']) {
+      const name = 'legacy-reminder-' + previous;
+      if (!matches('4794474016', name)) continue;
+      const path = join(directory, name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', {
+        privateChat,
+        async history({ store, reply, promote, tick }) {
+          await reply('C', 'Reply C', 'progress', 'next');
+          tick(1);
+          await reply('B', 'First?', 'final', 'first', previous === 'question');
+          tick(1);
+          await promote();
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+        },
+      });
+      await replay(path, 'A', true, false, { afterDeadline: true, replay: true });
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        afterDeadline: true,
+        replay: true,
+        reminder: true,
+        onCall: (method, body) => calls.push({ method, body }),
+      });
+      const reminders = mentions(calls).filter(({ body }) =>
+        /Reminder:|Напоминание/.test(body.text),
+      );
+      assert.equal(reminders.length, 1, '4794474016 ' + name);
+      assert.match(reminders[0].body.text, /Reply C$/);
     }
     for (const previous of ['question', 'final', 'direct']) {
       const name = 'remind-most-recent-' + previous;
@@ -2208,6 +2405,39 @@ try {
         );
         assert.equal(sentMentions[0].body.reply_parameters?.message_id, original.id);
       }
+    }
+  }
+  if (matches('4794474462', 'answered-reminder-scan')) {
+    const path = join(directory, 'answered-reminder-scan');
+    await run(path, false, 0, 'recorded history', { privateChat: true, history: async () => {} });
+    let count = 0;
+    for (const size of [1500, 3000]) {
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        afterDeadline: true,
+        replay: true,
+        skipHistory: true,
+        reminder: true,
+        initialize(store) {
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+          store.transaction(() => {
+            for (; count < size; count++) {
+              store.finishDaddyReply(group, 'Question ' + count, 'question-' + count, true);
+              store.daddyMessage(group, 'user', 'Answer ' + count);
+            }
+          });
+        },
+        onReminderScan(ms) {
+          assert.ok(
+            ms < 350,
+            '4794474462 remindOwners blocked for ' + ms.toFixed(0) + ' ms at ' + size,
+          );
+        },
+        onCall(method, body) {
+          if (method === 'sendMessage' && /Reminder:|Напоминание/.test(body.text)) calls.push(body);
+        },
+      });
+      assert.deepEqual(calls, []);
     }
   }
   if (
@@ -2400,7 +2630,7 @@ try {
       }
     }
   }
-  if (!selected || selected.startsWith('4793997277')) {
+  if (!selected || /^479(3997277|4473091)/.test(selected)) {
     const { TelegramDelivery: Writer } = await import(
       pinned('src/integrations/telegram-delivery.ts', recoveryWriters[0])
     );
@@ -2414,9 +2644,13 @@ try {
       replayRevision ? pinned('src/core/store.ts', replayRevision) : '../../src/core/store.ts'
     );
     for (const route of [{ chatId: 7 }, { chatId: -10042, threadId: 17 }]) {
-      for (const waited of [false, true]) {
-        const name = 'tail-' + waited + '-' + route.chatId;
-        if (!matches('4793997277', name)) continue;
+      for (const [waited, boundary] of [
+        [false, false],
+        [false, true],
+        [true, false],
+      ]) {
+        const name = 'tail-' + waited + '-' + route.chatId + (boundary ? '-boundary' : '');
+        if (!matches(boundary ? '4794473091' : '4793997277', name)) continue;
         clock = at;
         const deadline = at + 10_000;
         const old = new WriterStore(join(directory, 'old-' + name));
@@ -2470,7 +2704,7 @@ try {
           assert.equal(old.setting('telegram.deliveryLimit:tail_fixture:local'), deadline, name);
           finishFirst();
           await new Promise(setImmediate);
-          clock = deadline + 1;
+          clock = deadline + Number(!boundary);
           if (!waited) {
             await writer.flush();
             inFlight = startReply();
@@ -2484,7 +2718,7 @@ try {
           assert.equal(reply.messages[0].id, 101);
           assert.equal(reply.revision, 1);
           assert.equal(reply.attempts, 0);
-          assert.equal(reply.nextAttemptAt, waited ? deadline : deadline + 1);
+          assert.equal(reply.nextAttemptAt, waited ? deadline : deadline + Number(!boundary));
           old.db.prepare('VACUUM INTO ?').run(upgraded);
         } finally {
           finishFirst();
