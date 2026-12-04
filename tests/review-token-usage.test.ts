@@ -58,6 +58,10 @@ it.each([
     'pad-last:extra-span',
     'pad-last:extra-call',
     'pad-last:tie',
+    'pad-last:tie-raised',
+    'pad-last:extra-span-touch',
+    'pad-last:extra-span-shift',
+    'pad-last:extra-call-touch',
   ].map((order) => `disjoint-breakdown:nested:${order}`),
   'disjoint-breakdown:high',
   'disjoint-breakdown:low',
@@ -482,6 +486,10 @@ it.each([
     'pad-last:extra-span',
     'pad-last:extra-call',
     'pad-last:tie',
+    'pad-last:tie-raised',
+    'pad-last:extra-span-touch',
+    'pad-last:extra-span-shift',
+    'pad-last:extra-call-touch',
   ].map((order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}`),
   ...['call:order-first', 'call:order-last', 'call:order-extend', 'call:order-first-extend'].map(
     (order) => `compact-usage-window-handoff:seen-call:both-seen:outer:${order}`,
@@ -493,6 +501,10 @@ it.each([
     'own-zero:marker-late',
     'own-zero:reverse-zero:marker',
     'own-zero:reverse-zero:marker-late',
+    ...['detached', 'direct', 'own-bridge'].flatMap((kind) =>
+      ['marker', 'marker-late'].map((marker) => `copy-origin:${kind}:positive-first:${marker}`),
+    ),
+    'copy-origin:detached:positive-last:marker-late',
     ...['012', '021', '102', '120', '201', '210'].map(
       (order) => `own-zero:positive-${order}:marker-late`,
     ),
@@ -609,6 +621,9 @@ function measurement(calls: number, coverage = 'partial') {
 function windowEvidenceMeasurement(mode: string) {
   if (mode.includes('boundary-variants:'))
     return mode.endsWith(':own-zero') ? measurement(0, 'complete') : unknown;
+  if (mode.includes(':self-reset-')) return measurement(4);
+  if (mode.includes(':copy-origin:')) return measurement(mode.includes(':detached:') ? 1 : 2);
+  if (mode.endsWith(':tie-raised')) return { ...measurement(4), total_tokens: 525 };
   if (mode.includes('terminal-path:gap-end:'))
     return measurement(
       mode.includes(':owner-') ||
@@ -822,6 +837,20 @@ it.each([
     ),
     'replay-old-before-resume',
     'replay-new-before-resume',
+    'replay-variant-before:copy-first',
+    'replay-variant-before:copy-last',
+    'replay-variant-before:only-new',
+    'self-reset-control',
+    'self-reset-end-resume',
+    'self-reset-end-during',
+    'self-reset-new-resume',
+    'self-reset-new-during',
+    'successor-fork-current',
+    'successor-fork-legacy',
+    'successor-chain-current',
+    'successor-chain-legacy',
+    'upgrade-ancient-fork-legacy',
+    'upgrade-ancient-chain-legacy',
     'upgrade-fork-current',
     'upgrade-fork-legacy',
     'upgrade-chain-current',
@@ -870,6 +899,12 @@ it.each([
     'own-zero:cancel-marker-late',
     'own-zero:reverse-zero:cancel-marker',
     'own-zero:reverse-zero:cancel-marker-late',
+    ...['detached', 'direct', 'own-bridge'].flatMap((kind) =>
+      ['marker', 'marker-late'].map(
+        (marker) => `copy-origin:${kind}:positive-first:cancel-${marker}`,
+      ),
+    ),
+    'copy-origin:detached:positive-last:cancel-marker-late',
     ...['012', '021', '102', '120', '201', '210'].map(
       (order) => `own-zero:positive-${order}:cancel-marker-late`,
     ),
@@ -1053,6 +1088,7 @@ async function verifySuccessorUsage(
     mode.endsWith(':fork-gap-before') ||
     mode.endsWith(':merge-gap-before') ||
     mode.endsWith(':merge-gap-linked-before') ||
+    mode.includes(':replay-variant-') ||
     (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend'))) ||
     (mode.includes(':late-edge:') && !mode.endsWith(':control'));
   const suffix =
@@ -1078,7 +1114,11 @@ async function verifySuccessorUsage(
     mode.includes(':owner-') ||
     mode.includes(':merge-gap-');
   const expectedCalls = gap
-    ? mode.endsWith(':linked') || oldTail || mode.includes(':replay-new')
+    ? mode.endsWith(':linked') ||
+      oldTail ||
+      mode.includes(':replay-new') ||
+      mode.includes(':self-reset-new') ||
+      mode.includes(':successor-')
       ? 2
       : 3
     : suffix === ':rejoin-next'
@@ -1093,19 +1133,28 @@ async function verifySuccessorUsage(
     const key = 'codex.reviewUsage:thread-fixture';
     const saved = store.setting<{ turnId: string; baseline: Record<string, unknown> }>(key);
     if (mode.endsWith('-legacy') || mode.includes('-legacy-')) {
-      if (mode.includes(':upgrade-seen-') || mode.includes(':replay-')) {
-        // Serialized by trackUsage from 495169bb, before turnEvidence existed.
+      if (
+        mode.includes(':upgrade-seen-') ||
+        mode.includes(':upgrade-ancient-') ||
+        mode.includes(':successor-') ||
+        mode.includes(':replay-')
+      ) {
+        // Serialized by trackUsage from 495169bb and 31e8f49, before turnEvidence existed.
         const records = JSON.parse(
           readFileSync(
             new URL('./fixtures/usage-checkpoint-495169bb.json', import.meta.url),
             'utf8',
           ),
         );
-        const history = mode.includes(':upgrade-seen-')
-          ? 'seen'
-          : mode.includes(':replay-new')
-            ? 'new'
-            : 'echo';
+        const history = mode.includes(':upgrade-ancient-')
+          ? 'ancient'
+          : mode.includes(':successor-')
+            ? 'gap'
+            : mode.includes(':upgrade-seen-')
+              ? 'seen'
+              : mode.includes(':replay-new')
+                ? 'new'
+                : 'echo';
         store.setSetting(key, records[history]);
       } else {
         const { turnEvidence: _omitted, ...baseline } = saved!.baseline;
@@ -1127,9 +1176,10 @@ async function verifySuccessorUsage(
       mode.endsWith(':merge-gap-after') ||
       mode.endsWith(':merge-gap-linked-after') ||
       mode.includes(':upgrade-fork') ||
-      mode.includes(':upgrade-seen-fork')
+      mode.includes(':upgrade-seen-fork') ||
+      mode.includes(':upgrade-ancient-fork')
         ? measurement(1)
-        : measurement(expectedCalls, 'complete')),
+        : measurement(expectedCalls, mode.includes(':successor-fork-') ? 'partial' : 'complete')),
       turn_id: 'turn-third',
     });
     if (ambiguous) expect(saved).toBeFalsy();

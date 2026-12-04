@@ -150,14 +150,19 @@ const cumulativePadding = (id) => {
       inputTokens: 1210,
       cachedInputTokens: 303,
       outputTokens: 363,
-      totalTokens: mode.endsWith(':tie') ? 9883 : 9775,
+      totalTokens: mode.endsWith(':tie-raised') ? 9884 : mode.endsWith(':tie') ? 9883 : 9775,
     },
     last: counts(0),
   });
 };
 const replayPredecessor = (id) => {
-  if (mode.includes(':replay-end')) windowUsage(id, 5);
-  if (mode.includes(':replay-old') || mode.includes(':replay-new')) windowUsage(id, 6);
+  if (mode.includes(':replay-end') || mode.includes(':self-reset-end')) windowUsage(id, 5);
+  if (
+    mode.includes(':replay-old') ||
+    mode.includes(':replay-new') ||
+    mode.includes(':self-reset-new')
+  )
+    windowUsage(id, 6);
 };
 const secondJoin = (id) =>
   sendUsage(id, {
@@ -177,15 +182,21 @@ const nestedCalls = (id) => {
   windowUsage(id, 12, mode.endsWith(':span') ? 0 : 2);
   if (mode.includes(':pad-last')) cumulativePadding(id);
   if (mode.includes(':extra-')) {
+    const start = mode.endsWith('-touch') ? 9438 : mode.endsWith('-shift') ? 9437 : 9200;
     sendUsage(id, {
-      total: { inputTokens: 700, cachedInputTokens: 175, outputTokens: 210, totalTokens: 9200 },
+      total: { inputTokens: 700, cachedInputTokens: 175, outputTokens: 210, totalTokens: start },
       last: counts(0),
     });
-    const last = mode.endsWith(':extra-call')
+    const last = mode.includes(':extra-call')
       ? { inputTokens: 40, cachedInputTokens: 10, outputTokens: 12, totalTokens: 52 }
       : counts(0);
     sendUsage(id, {
-      total: { inputTokens: 740, cachedInputTokens: 185, outputTokens: 222, totalTokens: 9252 },
+      total: {
+        inputTokens: 740,
+        cachedInputTokens: 185,
+        outputTokens: 222,
+        totalTokens: start + 52,
+      },
       last,
     });
   }
@@ -407,7 +418,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       if (mode.includes(':upgrade-')) {
         windowUsage('turn-second', 4, 0);
         windowUsage('turn-second', 5);
-        if (mode.includes('upgrade-fork') || mode.includes('upgrade-seen-fork'))
+        if (
+          mode.includes('upgrade-fork') ||
+          mode.includes('upgrade-seen-fork') ||
+          mode.includes('upgrade-ancient-fork')
+        )
           gapFork('turn-second');
       }
       if (mode.endsWith(':repeat')) windowUsage('turn-second', 5);
@@ -514,6 +529,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       } else if (compactHandoff && mode.includes(':stored-copies:isolated:')) {
         if (mode.includes(':bridge:')) bridgeHistory(id);
         else {
+          if (mode.includes(':copy-origin:')) historicalCallPoint(id, 3);
           previousCall(id);
           refineWindow(id);
         }
@@ -836,17 +852,26 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           fullWindow(id);
           windowUsage(id, 1);
         } else if (mode.includes(':terminal-path:work-order:') || mode.includes(':gap-end:')) {
-          if (mode.includes(':replay-new')) historicalCallPoint(id, 6);
-          else if (mode.includes(':replay-')) windowUsage(id, 6);
-          if (mode.endsWith(':owner-old')) oldBranch(id);
-          if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) insidePair(id);
-          refineWindow(id);
-          if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 3);
+          if (mode.includes(':self-reset-')) {
+            if (mode.includes(':self-reset-new')) historicalCallPoint(id, 6);
+            else windowUsage(id, 6);
+            largeMarker(id);
+            sendUsage(id, { total: counts(1, 16515), last: counts(1) });
+            sendUsage(id, { total: counts(2, 16646), last: counts(1) });
+          } else {
+            if (mode.includes(':replay-new')) historicalCallPoint(id, 6);
+            else if (mode.includes(':replay-')) windowUsage(id, 6);
+            if (mode.endsWith(':owner-old')) oldBranch(id);
+            if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) insidePair(id);
+            refineWindow(id);
+            if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 3);
+          }
         } else if (mode.includes(':boundary-variants:')) {
           boundaryZeroVariants(id);
         } else if (mode.includes(':stored-copies:isolated:')) {
           if (mode.includes(':bridge:')) bridgeHistory(id);
           else {
+            if (mode.includes(':copy-origin:')) historicalCallPoint(id, 3);
             previousCall(id);
             refineWindow(id);
           }
@@ -889,17 +914,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, 9);
       } else if (checkpointSuccessor) {
         const first =
-          mode.includes(':gap-end:') || mode.endsWith(':rejoin-next')
-            ? 7
-            : mode.endsWith(':rejoined')
-              ? 6
-              : mode.endsWith(':unproven-reset')
-                ? 10
-                : mode.endsWith(':high')
-                  ? 7
-                  : mode.endsWith(':zero')
-                    ? 4
-                    : 5;
+          mode.includes(':successor-fork-') || mode.includes(':successor-chain-')
+            ? 6
+            : mode.includes(':gap-end:') || mode.endsWith(':rejoin-next')
+              ? 7
+              : mode.endsWith(':rejoined')
+                ? 6
+                : mode.endsWith(':unproven-reset')
+                  ? 10
+                  : mode.endsWith(':high')
+                    ? 7
+                    : mode.endsWith(':zero')
+                      ? 4
+                      : 5;
         if (mode.endsWith('-during')) {
           send({ id: m.id, result: { turn: { id } } });
           windowUsage(id, first);
@@ -910,8 +937,21 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         }
         windowUsage(id, first);
         windowUsage(id, first + 1);
+        if (mode.includes(':successor-fork-'))
+          sendUsage(id, {
+            total: {
+              inputTokens: 650,
+              cachedInputTokens: 163,
+              outputTokens: 195,
+              totalTokens: 9040,
+            },
+            last: { inputTokens: 150, cachedInputTokens: 38, outputTokens: 45, totalTokens: 193 },
+          });
       } else if (checkpointConsumer || compactHandoff) {
-        if (mode.includes(':gap-end:owner-')) {
+        if (mode.includes(':self-reset-')) {
+          fullWindow(id);
+          for (const n of [1, 2, 3, 4, 5]) windowUsage(id, n);
+        } else if (mode.includes(':gap-end:owner-')) {
           windowUsage(id, 3);
           windowUsage(id, 4);
           windowUsage(id, 6);
@@ -920,6 +960,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           windowUsage(id, 5);
           if (mode.includes(':gap-end:tail-') || mode.endsWith(':old-tail')) windowUsage(id, 6);
           if (mode.includes(':replay-')) windowUsage(id, 4);
+          if (mode.includes(':replay-variant-')) {
+            if (mode.endsWith(':copy-first')) windowUsage(id, 6);
+            sendUsage(id, {
+              total: counts(6, 8978),
+              last: { inputTokens: 40, cachedInputTokens: 10, outputTokens: 12, totalTokens: 52 },
+            });
+            if (mode.endsWith(':copy-last')) windowUsage(id, 6);
+          }
           if (mode.includes(':upgrade-seen-')) windowUsage(id, 4, 0);
           if (mode.includes('-before-') && mode.includes(':replay-')) replayPredecessor(id);
           if (mode.includes(':merge-gap-')) {
@@ -1016,7 +1064,16 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
               if (mode.endsWith('two-calls'))
                 sendUsage(id, { total: counts(3, 16777), last: counts(1) });
             } else {
-              if (mode.includes(':positive-')) {
+              if (mode.includes(':copy-origin:')) {
+                if (compactHandoff) windowUsage(id, 2, 0);
+                if (mode.includes(':own-bridge:')) windowUsage(id, 3);
+                else historicalCallPoint(id, 3);
+                const positive = () => windowUsage(id, 4, mode.includes(':direct:') ? 2 : 1);
+                if (mode.includes(':positive-first:')) positive();
+                windowUsage(id, 4, 0);
+                previousCall(id);
+                if (!mode.includes(':positive-first:')) positive();
+              } else if (mode.includes(':positive-')) {
                 // In the continuation, explicitly observe the starting point.
                 if (compactHandoff) windowUsage(id, 2, 0);
                 const reports = [
