@@ -58,6 +58,9 @@ it.each([
   'shared-usage-abort:incompatible-before-first',
   'shared-usage-abort:incompatible-after-first',
   'shared-usage-abort:incompatible-reversed-work',
+  'shared-usage-abort:inside-call-before',
+  'shared-usage-abort:inside-call-after',
+  'shared-usage-abort:inside-call-late-proof',
 ])(
   'keeps cancelled usage by run in a database copy when a shared reviewer switches tasks (%s)',
   async (mode) => {
@@ -183,6 +186,9 @@ it.each([
   ['happy', null, 'unknown', undefined],
   ['zero-usage', 0, 'complete', undefined],
   ['usage-without-baseline', 131, 'partial', 'codex:thread-fixture'],
+  ['usage-without-baseline-reversed', 131, 'partial', 'codex:thread-fixture'],
+  ['usage-without-baseline-bridged', 262, 'partial', 'codex:thread-fixture'],
+  ['usage-without-baseline-echo', null, 'unknown', 'codex:thread-fixture'],
 ] as const)(
   'reports only attributable usage (%s)',
   async (mode, total, coverage, reviewerThreadId) => {
@@ -194,6 +200,15 @@ it.each([
       const job = f.store.jobs(f.task.id)[0];
       await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
       expect(f.store.db.prepare(query).get(job.id)).toMatchObject({
+        ...(mode.startsWith('usage-without-baseline')
+          ? total === null
+            ? unknown
+            : {
+                input_tokens: total === 262 ? 200 : 100,
+                cached_input_tokens: total === 262 ? 50 : 25,
+                output_tokens: total === 262 ? 60 : 30,
+              }
+          : {}),
         total_tokens: total,
         coverage,
       });
@@ -267,6 +282,8 @@ it.each([
   ...windowOrders.map((order) => `compact-usage-window-chain:${order}`),
   'compact-usage-window-handoff:before',
   'compact-usage-window-handoff:late',
+  'compact-usage-window-handoff:reversed-window:between',
+  'compact-usage-window-handoff:reversed-window:after',
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
   const f = await fixture();
   const agent = registry(f.store, runtime(mode));
@@ -297,7 +314,17 @@ it.each([
     expect(f.store.db.prepare(query).all(job.id)).toEqual([
       expect.objectContaining({
         turn_id: 'turn-after-compact',
-        ...(mode === 'compact-usage-only-first' ? unknown : continuation),
+        ...(mode.includes('reversed-window')
+          ? {
+              input_tokens: 300,
+              cached_input_tokens: 75,
+              output_tokens: 90,
+              total_tokens: 393,
+              coverage: 'complete',
+            }
+          : mode === 'compact-usage-only-first'
+            ? unknown
+            : continuation),
       }),
       expect.objectContaining({
         turn_id: 'turn-fixture',
@@ -310,49 +337,85 @@ it.each([
   }
 });
 
-it.each(['before', 'late', 'legacy:late'])(
-  'retains the window chain after reopening SQLite (%s)',
-  async (mode) => {
-    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-usage-chain-'));
-    const path = join(dir, 'daddyloop.sqlite');
+it.each([
+  'before',
+  'late',
+  'legacy:late',
+  'crash-before:late',
+  'crash-after:late',
+  'crash-before:reverse',
+  'crash-after:reverse',
+  'reversed-window:between',
+  'reversed-window:after',
+])('retains the window chain after reopening SQLite (%s)', async (mode) => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-usage-chain-'));
+  const path = join(dir, 'daddyloop.sqlite');
+  try {
+    const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
+    const a = registry(f.store, runtime('window-checkpoint-a:' + mode, f.store));
+    const first = new Worker(f.engine, new Workspaces('/tmp'), a, a, healthy, 0);
+    if (mode.startsWith('crash-')) {
+      const save = f.store.setSetting.bind(f.store);
+      vi.spyOn(f.store, 'setSetting').mockImplementation((key, value) => {
+        if (key !== 'codex.reviewUsage:thread-fixture' || !value) return save(key, value);
+        if (mode.startsWith('crash-after')) save(key, value);
+        throw new Error('Interrupted while saving Codex usage');
+      });
+    }
     try {
-      const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
-      const a = registry(f.store, runtime('window-checkpoint-a:' + mode, f.store));
-      const first = new Worker(f.engine, new Workspaces('/tmp'), a, a, healthy, 0);
-      try {
-        await first.tick();
-        await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
-        if (mode.startsWith('legacy:')) {
-          const key = 'codex.reviewUsage:thread-fixture';
-          const checkpoint = f.store.setting<{ turnId: string; baseline: Record<string, unknown> }>(
-            key,
-          )!;
-          const { latest, first, reset } = checkpoint.baseline;
-          f.store.setSetting(key, {
-            turnId: checkpoint.turnId,
-            baseline: { latest, first, reset },
-          });
-        }
-      } finally {
-        await first.stop();
-        f.store.close();
+      await first.tick();
+      const status = mode.startsWith('crash-') ? 'failed' : 'completed';
+      await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe(status));
+      if (mode.startsWith('crash-')) {
+        expect(f.store.jobs(f.task.id)[0].error).toContain('Interrupted while saving Codex usage');
       }
-      const store = new Store(path);
-      const engine = new Engine(store, () => new DemoProvider(store));
-      const b = registry(store, runtime('window-checkpoint-b:' + mode, store));
-      const second = new Worker(engine, new Workspaces('/tmp'), b, b, healthy, 0);
-      try {
-        const task = await engine.create({
-          ...f.task,
-          ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
+      if (mode.startsWith('legacy:')) {
+        const key = 'codex.reviewUsage:thread-fixture';
+        const checkpoint = f.store.setting<{ turnId: string; baseline: Record<string, unknown> }>(
+          key,
+        )!;
+        const { latest, first, reset } = checkpoint.baseline;
+        f.store.setSetting(key, {
+          turnId: checkpoint.turnId,
+          baseline: { latest, first, reset },
         });
-        store.saveTask({ ...task, reviewerThreadId: store.getTask(f.task.id).reviewerThreadId });
-        await second.tick();
-        await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
-        expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
-          turn_id: 'turn-second',
-          ...(mode.startsWith('legacy:')
-            ? { ...measured, coverage: 'partial' }
+      }
+    } finally {
+      await first.stop();
+      f.store.close();
+    }
+    const store = new Store(path);
+    const engine = new Engine(store, () => new DemoProvider(store));
+    const b = registry(store, runtime('window-checkpoint-b:' + mode, store));
+    const second = new Worker(engine, new Workspaces('/tmp'), b, b, healthy, 0);
+    try {
+      if (mode.startsWith('crash-'))
+        expect(store.db.prepare(query).get(store.jobs(f.task.id)[0].id)).toMatchObject({
+          input_tokens: 200,
+          cached_input_tokens: 50,
+          output_tokens: 60,
+          total_tokens: 262,
+          coverage: 'partial',
+        });
+      const task = await engine.create({
+        ...f.task,
+        ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
+      });
+      store.saveTask({ ...task, reviewerThreadId: store.getTask(f.task.id).reviewerThreadId });
+      await second.tick();
+      await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
+      expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
+        turn_id: 'turn-second',
+        ...(mode.startsWith('legacy:') || mode.startsWith('crash-before')
+          ? { ...measured, coverage: 'partial' }
+          : mode.startsWith('reversed-window')
+            ? {
+                input_tokens: 300,
+                cached_input_tokens: 75,
+                output_tokens: 90,
+                total_tokens: 393,
+                coverage: 'complete',
+              }
             : {
                 input_tokens: 200,
                 cached_input_tokens: 50,
@@ -360,16 +423,15 @@ it.each(['before', 'late', 'legacy:late'])(
                 total_tokens: 262,
                 coverage: 'complete',
               }),
-        });
-      } finally {
-        await second.stop();
-        store.close();
-      }
+      });
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      await second.stop();
+      store.close();
     }
-  },
-);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it.each(['forward', 'reverse', ...windowOrders.map((order) => `chain:${order}`)])(
   'reports the same spend for a resumed window (%s)',

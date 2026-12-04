@@ -19,11 +19,14 @@ import { type Executable } from '../../../runtime/executable.js';
 import type { Store } from '../../../core/store.js';
 import {
   advanceUsageBaseline,
+  ambiguousWindowBoundary,
   countsRegressed,
   parseUsage,
   restoreUsageBoundary,
   serializeUsageBoundary,
+  tightenUsageLimit,
   trackUsage,
+  workBoundaryLimit,
   type UsageBoundary,
   type UsageSnapshot,
 } from './turn-usage.js';
@@ -174,10 +177,12 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     const precedingUsage = new Map<string, UsageSnapshot[]>();
     const earlyUsage: { turnId: string; snapshot: UsageSnapshot }[] = [];
     const workUsage: UsageSnapshot[] = [];
+    const boundarySamples: UsageSnapshot[] = [];
     let boundaryLimit: UsageSnapshot['total'] | undefined;
-    let sawWorkReset = false;
     let candidates: UsageSnapshot[] = [];
     let usage: ReturnType<typeof trackUsage> | undefined;
+    const precedingSamples = () =>
+      confirmedBoundary ? [confirmedBoundary.latest, ...candidates] : candidates;
     const foldBoundary = (samples: UsageSnapshot[]) =>
       samples.reduce(
         advanceUsageBaseline,
@@ -189,20 +194,21 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         baseline = foldBoundary(
           candidates.filter((candidate) => !countsRegressed(limit, candidate.total)),
         );
-      if (
+      const uncertainStart =
         baseline &&
         (countsRegressed(limit, baseline.latest.total) ||
+          ambiguousWindowBoundary(baseline, confirmedBoundary, candidates, limit) ||
           (confirmedBoundary &&
             !countsRegressed(limit, confirmedBoundary.latest.total) &&
-            countsRegressed(baseline.latest.total, confirmedBoundary.latest.total)))
-      )
-        // The observed work can follow either series. Only its measured growth is attributable.
-        baseline = undefined;
+            countsRegressed(baseline.latest.total, confirmedBoundary.latest.total)));
+      // Even if we can only measure growth within the work turn, retain evidence
+      // that identifies a replayed window reset.
       usage = trackUsage(
         activeThread,
         id,
         baseline && serializeUsageBoundary(baseline),
         !input.threadId,
+        !uncertainStart,
       );
       let updated;
       for (const sample of workUsage) updated = usage.observe(sample) ?? updated;
@@ -212,22 +218,29 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       if (!usage || !turnId || !threadId) return;
       if (id === turnId) {
         workUsage.push(snapshot);
-        if (snapshot.contextFull) {
-          sawWorkReset ||= boundaryLimit !== undefined;
-        } else if (
-          !boundaryLimit ||
-          (!sawWorkReset &&
-            countsRegressed(snapshot.total, boundaryLimit) &&
-            !countsRegressed(boundaryLimit, snapshot.total))
-        ) {
-          boundaryLimit = snapshot.total;
-          return reconcileUsage(turnId, threadId, boundaryLimit);
+        if (!snapshot.contextFull && !usage.crossedReset()) {
+          boundarySamples.push(snapshot);
+          const limit = tightenUsageLimit(
+            boundaryLimit,
+            workBoundaryLimit(snapshot, precedingSamples()),
+          );
+          if (!boundaryLimit || countsRegressed(limit, boundaryLimit)) {
+            boundaryLimit = limit;
+            return reconcileUsage(turnId, threadId, limit);
+          }
         }
         return usage.observe(snapshot);
       }
       if (id !== baselineTurnId) return;
       candidates.push(snapshot);
-      if (boundaryLimit) return reconcileUsage(turnId, threadId, boundaryLimit);
+      if (boundarySamples.length) {
+        const preceding = precedingSamples();
+        boundaryLimit = boundarySamples.reduce<UsageSnapshot['total'] | undefined>(
+          (limit, sample) => tightenUsageLimit(limit, workBoundaryLimit(sample, preceding)),
+          undefined,
+        );
+        if (boundaryLimit) return reconcileUsage(turnId, threadId, boundaryLimit);
+      }
     };
     let final = '',
       completed = false;

@@ -14,6 +14,7 @@ const resumedWindow = mode.startsWith('window-resume-');
 const checkpointProducer = mode.startsWith('window-checkpoint-a');
 const checkpointConsumer = mode.startsWith('window-checkpoint-b');
 const compactHandoff = mode.startsWith('compact-usage-window-handoff:');
+const reversedWindow = mode.includes('reversed-window');
 const windowOrder = mode.split(':')[1];
 const interveningTurn = sharedOrder === 'intervening';
 const replayAfterWindowGrowth = mode === 'compact-usage-window-reset-repeat';
@@ -120,8 +121,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
     }
     if (m.method === 'thread/resume' && checkpointConsumer) {
+      if (mode.endsWith(':reverse')) fullWindow('turn-fixture');
       windowUsage('turn-fixture', 3);
       if (mode.endsWith(':late')) fullWindow('turn-fixture');
+      if (reversedWindow) windowUsage('turn-fixture', 5);
     }
   }
   if (m.method === 'thread/inject_items')
@@ -153,7 +156,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, 1);
         windowUsage(id, 2);
         windowUsage(id, 3);
-        if (windowOrder === 'before') fullWindow(id);
+        if (windowOrder === 'before' || reversedWindow) fullWindow(id);
+        if (reversedWindow) windowUsage(id, 5);
       } else if (mode.startsWith('compact-usage-window') && windowOrder) windowSequence(id);
       else if (mode.startsWith('compact-usage-window')) {
         if (!windowWithoutBaseline) fullWindow(id);
@@ -170,24 +174,40 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (m.method === 'turn/start') {
     if (sharedAbort) {
       if (sharedOrder) {
+        const insideCall = () =>
+          sendUsage('turn-fixture', {
+            total: {
+              ...counts(0, 328),
+              inputTokens: 250,
+              cachedInputTokens: 60,
+              outputTokens: 75,
+            },
+            last: counts(1),
+          });
         const reversedWork = sharedOrder === 'incompatible-reversed-work';
         if (sharedOrder === 'in-flight') usage('turn-fixture', 2);
         if (sharedOrder === 'incompatible-before-first') usage('turn-fixture', 9);
         if (reversedWork) usage('turn-fixture', 4);
-        usage(
-          turnId,
-          reversedWork
-            ? 5
-            : mode.includes(':echo:')
-              ? 2
-              : interveningTurn || sharedOrder === 'refined'
-                ? 4
-                : 3,
-        );
+        if (sharedOrder === 'inside-call-before' || sharedOrder === 'inside-call-late-proof')
+          insideCall();
+        if (sharedOrder === 'inside-call-late-proof') sendUsage(turnId, { total: counts(3) });
+        else
+          usage(
+            turnId,
+            reversedWork
+              ? 5
+              : mode.includes(':echo:')
+                ? 2
+                : interveningTurn || sharedOrder === 'refined'
+                  ? 4
+                  : 3,
+          );
         if (sharedOrder === 'after-sample') usage('turn-fixture', 2);
         send({ id: m.id, result: { turn: { id: turnId } } });
         if (!sharedOrder.startsWith('incompatible-') || sharedOrder === 'incompatible-after-first')
           usage('turn-fixture', 9);
+        if (sharedOrder === 'inside-call-after') insideCall();
+        if (sharedOrder === 'inside-call-late-proof') usage(turnId, 3);
         usage('unrelated-turn', 3);
         if (!mode.includes(':echo:')) usage(turnId, reversedWork ? 3 : 5);
         const signalSamplesSent = () =>
@@ -325,12 +345,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, 1);
         windowUsage(id, 2);
         windowUsage(id, 3);
-        if (mode.endsWith(':before')) fullWindow(id);
+        if (mode.endsWith(':before') || mode.includes(':crash-') || reversedWindow) fullWindow(id);
       }
       if (checkpointConsumer || compactHandoff) {
-        windowUsage(id, 4);
-        if (compactHandoff && windowOrder === 'late') fullWindow(id);
-        windowUsage(id, 5);
+        if (reversedWindow) {
+          windowUsage(id, 6);
+          if (mode.endsWith(':between')) fullWindow(id);
+          windowUsage(id, 4);
+          if (mode.endsWith(':after')) fullWindow(id);
+        } else {
+          windowUsage(id, 4);
+          if (compactHandoff && windowOrder === 'late') fullWindow(id);
+          windowUsage(id, 5);
+        }
       }
       if (resumedWindow) {
         windowUsage(id, windowOrder ? 3 : 2);
@@ -374,8 +401,15 @@ function complete(id = turnId) {
     usage(turnId, 2);
     usage(turnId, 2, mode.endsWith('-zero') ? 0 : 1);
   }
-  if (mode === 'usage-without-baseline') {
-    for (const count of [7, 7, 8]) usage(turnId, count);
+  if (mode.startsWith('usage-without-baseline')) {
+    const observations = mode.endsWith('-reversed')
+      ? [8, 7]
+      : mode.endsWith('-echo')
+        ? [7, 7]
+        : mode.endsWith('-bridged')
+          ? [9, 7, 8]
+          : [7, 7, 8];
+    for (const count of observations) usage(turnId, count);
   }
   if (mode === 'messages') {
     for (const item of [
