@@ -1,5 +1,5 @@
 import { on } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
@@ -48,9 +48,17 @@ it.each([
   'overlap:middle',
   'overlap:late',
   ...['control', 'before', 'after'].map((order) => `repeat-point:${order}`),
-  ...['atomic', 'span', 'separate', 'crossing', 'pad-first', 'pad-last'].map(
-    (order) => `disjoint-breakdown:nested:${order}`,
-  ),
+  ...[
+    'atomic',
+    'span',
+    'separate',
+    'crossing',
+    'pad-first',
+    'pad-last',
+    'pad-last:extra-span',
+    'pad-last:extra-call',
+    'pad-last:tie',
+  ].map((order) => `disjoint-breakdown:nested:${order}`),
   'disjoint-breakdown:high',
   'disjoint-breakdown:low',
   'disjoint-breakdown:input-gap',
@@ -465,9 +473,16 @@ it.each([
   ...['input-gap', 'input-touch', 'input-cross', 'input-end-control', 'input-end-mismatch'].map(
     (order) => `compact-usage-window-handoff:disjoint-breakdown:${order}`,
   ),
-  ...['atomic', 'span', 'crossing', 'pad-first', 'pad-last'].map(
-    (order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}`,
-  ),
+  ...[
+    'atomic',
+    'span',
+    'crossing',
+    'pad-first',
+    'pad-last',
+    'pad-last:extra-span',
+    'pad-last:extra-call',
+    'pad-last:tie',
+  ].map((order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}`),
   ...['call:order-first', 'call:order-last', 'call:order-extend', 'call:order-first-extend'].map(
     (order) => `compact-usage-window-handoff:seen-call:both-seen:outer:${order}`,
   ),
@@ -478,6 +493,9 @@ it.each([
     'own-zero:marker-late',
     'own-zero:reverse-zero:marker',
     'own-zero:reverse-zero:marker-late',
+    ...['012', '021', '102', '120', '201', '210'].map(
+      (order) => `own-zero:positive-${order}:marker-late`,
+    ),
   ].map((order) => `compact-usage-window-handoff:stored-copies:isolated:${order}`),
   ...['prefix-zero-first', 'prefix-positive-last', 'forward', 'reverse', 'bridged'].map(
     (order) => `compact-usage-window-handoff:seen-call:both-seen:${order}`,
@@ -593,10 +611,15 @@ function windowEvidenceMeasurement(mode: string) {
     return mode.endsWith(':own-zero') ? measurement(0, 'complete') : unknown;
   if (mode.includes('terminal-path:gap-end:'))
     return measurement(
-      mode.includes(':owner-') || mode.includes(':merge-gap-') ? 4 : 3,
+      mode.includes(':owner-') ||
+        mode.includes(':merge-gap-') ||
+        mode.includes(':replay-new-before-')
+        ? 4
+        : 3,
       mode.endsWith(':branch-early') ||
         mode.endsWith(':fork-gap-before') ||
-        mode.endsWith(':merge-gap-before')
+        mode.endsWith(':merge-gap-before') ||
+        mode.endsWith(':merge-gap-linked-before')
         ? 'partial'
         : 'complete',
     );
@@ -604,7 +627,15 @@ function windowEvidenceMeasurement(mode: string) {
     return mode.includes(':outer:span')
       ? measurement(4, mode.includes(':cancel-') ? 'partial' : 'complete')
       : measurement(mode.endsWith('-extend') ? 6 : 5);
-  if (mode.includes(':isolated:own-zero:')) return measurement(0);
+  if (mode.includes(':isolated:own-zero:')) return measurement(mode.includes(':positive-') ? 2 : 0);
+  if (mode.includes(':nested:pad-last:extra-'))
+    return {
+      ...measurement(4),
+      input_tokens: 440,
+      cached_input_tokens: 110,
+      output_tokens: 132,
+      total_tokens: 576,
+    };
   if (mode.includes(':isolated:bridge:') && mode.endsWith('two-calls')) return measurement(2);
   if (mode.includes(':nested:span')) return measurement(3);
   if (mode.includes(':isolated:bridge:')) return measurement(1);
@@ -780,6 +811,17 @@ it.each([
     'merge-gap-before',
     'merge-gap-after',
     'merge-gap-control',
+    'merge-gap-linked-before',
+    'merge-gap-linked-after',
+    'merge-gap-linked-control',
+    ...['fork', 'chain'].flatMap((kind) =>
+      ['current', 'legacy'].map((format) => `upgrade-seen-${kind}-${format}`),
+    ),
+    ...['end', 'new'].flatMap((kind) =>
+      ['resume', 'during'].map((when) => `replay-${kind}-legacy-${when}`),
+    ),
+    'replay-old-before-resume',
+    'replay-new-before-resume',
     'upgrade-fork-current',
     'upgrade-fork-legacy',
     'upgrade-chain-current',
@@ -828,6 +870,9 @@ it.each([
     'own-zero:cancel-marker-late',
     'own-zero:reverse-zero:cancel-marker',
     'own-zero:reverse-zero:cancel-marker-late',
+    ...['012', '021', '102', '120', '201', '210'].map(
+      (order) => `own-zero:positive-${order}:cancel-marker-late`,
+    ),
   ].map((order) => `stored-copies:isolated:${order}`),
   'stored-copies:zero:marker:legacy',
   'stored-copies:missing-last:cancel-marker',
@@ -1007,6 +1052,7 @@ async function verifySuccessorUsage(
     mode.endsWith(':branch-early') ||
     mode.endsWith(':fork-gap-before') ||
     mode.endsWith(':merge-gap-before') ||
+    mode.endsWith(':merge-gap-linked-before') ||
     (mode.includes('terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend'))) ||
     (mode.includes(':late-edge:') && !mode.endsWith(':control'));
   const suffix =
@@ -1046,9 +1092,25 @@ async function verifySuccessorUsage(
   try {
     const key = 'codex.reviewUsage:thread-fixture';
     const saved = store.setting<{ turnId: string; baseline: Record<string, unknown> }>(key);
-    if (mode.includes(':upgrade-') && mode.endsWith('-legacy')) {
-      const { turnEvidence: _omitted, ...baseline } = saved!.baseline;
-      store.setSetting(key, { turnId: saved!.turnId, baseline });
+    if (mode.endsWith('-legacy') || mode.includes('-legacy-')) {
+      if (mode.includes(':upgrade-seen-') || mode.includes(':replay-')) {
+        // Serialized by trackUsage from 495169bb, before turnEvidence existed.
+        const records = JSON.parse(
+          readFileSync(
+            new URL('./fixtures/usage-checkpoint-495169bb.json', import.meta.url),
+            'utf8',
+          ),
+        );
+        const history = mode.includes(':upgrade-seen-')
+          ? 'seen'
+          : mode.includes(':replay-new')
+            ? 'new'
+            : 'echo';
+        store.setSetting(key, records[history]);
+      } else {
+        const { turnEvidence: _omitted, ...baseline } = saved!.baseline;
+        store.setSetting(key, { turnId: saved!.turnId, baseline });
+      }
     }
     const task = await engine.create({
       ...previous,
@@ -1063,7 +1125,9 @@ async function verifySuccessorUsage(
       mode.endsWith(':branch-late') ||
       mode.endsWith(':fork-gap-after') ||
       mode.endsWith(':merge-gap-after') ||
-      mode.includes(':upgrade-fork')
+      mode.endsWith(':merge-gap-linked-after') ||
+      mode.includes(':upgrade-fork') ||
+      mode.includes(':upgrade-seen-fork')
         ? measurement(1)
         : measurement(expectedCalls, 'complete')),
       turn_id: 'turn-third',
@@ -1075,15 +1139,16 @@ async function verifySuccessorUsage(
         baseline: {
           latest: {
             total: {
-              totalTokens: oldTail
-                ? 8978
-                : gap || suffix === ':rejoined' || suffix === ':rejoin-next'
-                  ? 8847
-                  : suffix === ':high'
-                    ? 8978
-                    : suffix === ':zero'
-                      ? 8585
-                      : 8716,
+              totalTokens:
+                oldTail || mode.includes(':replay-new-before-')
+                  ? 8978
+                  : gap || suffix === ':rejoined' || suffix === ':rejoin-next'
+                    ? 8847
+                    : suffix === ':high'
+                      ? 8978
+                      : suffix === ':zero'
+                        ? 8585
+                        : 8716,
             },
           },
         },
