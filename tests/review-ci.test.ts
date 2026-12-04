@@ -185,11 +185,20 @@ it('admits only a raised task budget at the observed head and generation in an a
     f.store.saveTask({ ...task, round: 15, reviewRoundLimit: 15 });
     await f.engine.review(task.id);
     const held = f.store.getTask(task.id);
-    const expected = { head: held.revision!.head, generation: held.generation, groupId: group.id };
+    const expected = {
+      head: held.revision!.head,
+      revision: held.revision,
+      generation: held.generation,
+      groupId: group.id,
+    };
     await expect(
       f.engine.action(task.id, 'resume-review-limit', '', expected),
     ).rejects.toMatchObject({ code: 'review_limit_held' });
-    await f.daddy.taskReviewLimit(group.id, task.id, 16);
+    await f.daddy.taskReviewLimit(group.id, task.id, 16, {
+      task: expected,
+      groupGeneration: f.daddy.group(group.id).generation,
+      limit: 15,
+    });
     await expect(
       f.engine.action(task.id, 'resume-review-limit', '', { ...expected, head: 'stale' }),
     ).rejects.toThrow();
