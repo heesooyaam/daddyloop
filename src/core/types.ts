@@ -438,6 +438,7 @@ export interface Job {
   error?: string;
   startedAt?: string;
   firstStartedAt?: string;
+  reviewClaimId?: number;
   finishedAt?: string;
   createdAt: string;
   actionId?: string;

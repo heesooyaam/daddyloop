@@ -1013,6 +1013,7 @@ export class Worker {
           {
             kind: job.kind,
             error: job.error,
+            reviewClaimId: job.reviewClaimId,
             ...(job.kind === 'review' && job.status === 'queued' && !feedbackAdmissionStarted
               ? { beforeFeedbackAdmission: true }
               : {}),

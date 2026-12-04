@@ -554,6 +554,7 @@ export class Engine {
           {
             generation: task.generation,
             target: reviewTarget(task),
+            selectionVerified: true,
             ...confirmed,
           },
           job.id,
@@ -2924,6 +2925,7 @@ export class Engine {
               target: reviewTarget(task),
               review: recorded.review,
               comments: confirmedComments,
+              selectionVerified: true,
             },
             job.id,
           );
