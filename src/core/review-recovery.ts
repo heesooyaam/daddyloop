@@ -282,12 +282,54 @@ export function conflictReviewHandle(
   };
 }
 
-// Before the recheck stored a handle, its queued transition was the durable
-// boundary between the old publication and the replacement review.
-export function legacyFeedbackRecheckReview(store: Store, task: Task): ReviewHandle | undefined {
+function confirmedPartialComments(
+  store: Store,
+  taskId: string,
+  marker: string,
+  publicationId: number,
+  count: unknown,
+) {
+  if (typeof count !== 'number' || count <= 0) return;
+  const writes = store.db
+    .prepare(
+      `SELECT o.id,o.result FROM operations o JOIN events e
+      ON e.task_id=o.task_id AND json_extract(e.data,'$.operationId')=o.id
+      WHERE o.task_id=? AND o.status='done' AND e.id<?
+      AND e.type IN ('operation.completed','operation.recovered')
+      AND (o.id GLOB ? OR o.id GLOB ? OR o.id GLOB ?)
+      GROUP BY o.id ORDER BY min(e.id)`,
+    )
+    .all(
+      taskId,
+      publicationId,
+      marker + ':comment:*',
+      marker + ':*:edit_comment:*',
+      marker + ':*:remove_comment:*',
+    );
+  const comments = new Map<string, ReviewComment>();
+  for (const write of writes) {
+    const comment = JSON.parse(String(write.result)) as ReviewComment | null;
+    if (typeof comment?.id !== 'string') return;
+    const [scope, tool] = String(write.id)
+      .slice(marker.length + 1)
+      .split(':');
+    if (scope !== 'comment' && tool === 'remove_comment') {
+      if (!comments.delete(comment.id)) return;
+    } else {
+      if (typeof comment.body !== 'string' || comments.has(comment.id) !== (scope !== 'comment'))
+        return;
+      comments.set(comment.id, comment);
+    }
+  }
+  if (comments.size === count) return [...comments.values()];
+}
+
+// The queued transition pins which publication preceded the recheck. An old
+// reconcile may have dropped its handle or overwritten all of its comments.
+export function recordedRecheckPublication(store: Store, task: Task) {
   const snapshot = task.feedback;
   const target = reviewTarget(task);
-  if (!target || snapshot?.status !== 'published' || !snapshot.comments.length) return;
+  if (!target || snapshot?.status !== 'published') return;
   const queued = store.db
     .prepare(
       `SELECT id,json_extract(data,'$.generation') AS generation
@@ -316,19 +358,21 @@ export function legacyFeedbackRecheckReview(store: Store, task: Task): ReviewHan
     .all(task.id, revision.id, snapshot.revision.head);
   const reviewOperation = store.db.prepare(
     `SELECT id FROM operations WHERE task_id=? AND status='done' AND json_extract(result,'$.id')=?
-    AND json_extract(result,'$.revision.head')=?`,
+    AND json_extract(result,'$.revision.head')=? AND json_extract(result,'$.marker')=id`,
   );
   const commentOperation = store.db.prepare(
     `SELECT 1 FROM operations WHERE task_id=? AND status='done' AND id GLOB ?
     AND json_extract(result,'$.id')=?`,
   );
-  const matches = new Map<string, ReviewHandle>();
+  const savedMarker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
+  const matches = new Map<string, { review: ReviewHandle; comments?: ReviewComment[] }>();
   for (const publication of publications) {
+    const publicationId = Number(publication.id);
     if (
       historyMoved(
         store,
         task.id,
-        Number(publication.id),
+        publicationId,
         Number.MAX_SAFE_INTEGER,
         snapshot.revision.head,
         target,
@@ -336,24 +380,48 @@ export function legacyFeedbackRecheckReview(store: Store, task: Task): ReviewHan
     )
       break;
     const evidence = JSON.parse(String(publication.data));
-    if (typeof evidence.reviewId !== 'string') continue;
-    const recorded = evidence.snapshot as ReviewSnapshot | undefined;
-    const marker = reviewOperation.get(task.id, evidence.reviewId, snapshot.revision.head)?.id;
-    const ownMarker = typeof marker === 'string' && marker.startsWith('daddyloop:' + task.id + ':');
-    const sameFindings = recorded
-      ? snapshot.comments.every(({ id }) => recorded.comments.some((comment) => comment.id === id))
-      : ownMarker &&
-        snapshot.comments.every(({ id }) =>
-          commentOperation.get(task.id, marker + ':comment:*', id),
-        );
-    if (!sameFindings || !sameRevision(recorded?.revision ?? evidence.revision, snapshot.revision))
+    const reviewId: unknown = evidence.reviewId;
+    if (
+      typeof reviewId !== 'string' ||
+      matches.has(reviewId) ||
+      (task.feedbackRecheckReview && task.feedbackRecheckReview.id !== reviewId)
+    )
       continue;
+
+    const recorded = evidence.snapshot as ReviewSnapshot | undefined;
+    if (!sameRevision(recorded?.revision ?? evidence.revision, snapshot.revision)) continue;
+    const marker = reviewOperation.get(task.id, reviewId, snapshot.revision.head)?.id;
+    const ownMarker = typeof marker === 'string' && marker.startsWith('daddyloop:' + task.id + ':');
+    if (
+      !task.feedbackRecheckReview &&
+      !snapshot.comments.length &&
+      savedMarker?.startsWith('daddyloop:' + task.id + ':') &&
+      marker !== savedMarker
+    )
+      continue;
+    const comments =
+      recorded?.status === 'published'
+        ? recorded.comments
+        : ownMarker && publication.type === 'review.findings_published'
+          ? confirmedPartialComments(store, task.id, marker, publicationId, evidence.comments)
+          : undefined;
+    const sameFindings = snapshot.comments.length
+      ? recorded
+        ? snapshot.comments.every(({ id }) =>
+            recorded.comments.some((comment) => comment.id === id),
+          )
+        : ownMarker &&
+          snapshot.comments.every(({ id }) =>
+            commentOperation.get(task.id, marker + ':comment:*', id),
+          )
+      : !!comments?.length;
+    if (!sameFindings) continue;
     const binding = conflictReviewHandle(store, task, {
-      reviewId: evidence.reviewId,
+      reviewId,
       snapshot,
       marker: ownMarker ? marker : undefined,
     });
-    if (binding) matches.set(evidence.reviewId, binding.review);
+    if (binding) matches.set(reviewId, { review: binding.review, comments });
   }
   if (matches.size === 1) return matches.values().next().value;
 }
@@ -519,7 +587,8 @@ function documentedConflictAttempt(
     WHERE e.task_id=? AND e.id>? AND e.id<? AND e.type='job.queued'
     AND json_extract(j.data,'$.generation')=?
     AND json_extract(j.data,'$.kind')='fix' AND json_extract(j.data,'$.role')='author'
-    ORDER BY e.id`,
+    AND json_extract(e.data,'$.error') IS NULL
+    GROUP BY j.id ORDER BY min(e.id)`,
   );
   const states = store.db
     .prepare(
@@ -568,7 +637,7 @@ function documentedConflictAttempt(
     states[0]?.id ?? stopped.id,
     assignment.generation,
   );
-  if (!original) return false;
+  if (!original || original.first.timeoutRetry) return false;
 
   let current = original.current;
   for (let index = 0; index < states.length; index += 2) {
@@ -591,7 +660,12 @@ function documentedConflictAttempt(
       resumed.reason === 'Worker assigned to resolve the GitHub merge conflict'
     ) {
       const resumedAttempt = latestContinuation(resumed.id, end, resumed.generation);
-      if (!resumedAttempt || resumedAttempt.first.firstAttemptId) return false;
+      if (
+        !resumedAttempt ||
+        resumedAttempt.first.firstAttemptId ||
+        resumedAttempt.first.timeoutRetry
+      )
+        return false;
       current = resumedAttempt.current;
     } else {
       if (

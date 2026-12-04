@@ -3,7 +3,7 @@ import {
   feedbackFingerprint,
   conflictReviewHandle,
   legacyConflictFeedback,
-  legacyFeedbackRecheckReview,
+  recordedRecheckPublication,
   legacySavedFixReceipt,
   restoreFeedbackRecheck,
   reviewTarget,
@@ -2790,8 +2790,7 @@ export class Engine {
     });
   }
 
-  private updateRecheckFeedback(task: Task, snapshot: ReviewSnapshot) {
-    const previous = task.feedback;
+  private updateRecheckFeedback(task: Task, snapshot: ReviewSnapshot, previous = task.feedback) {
     const ids = new Set(snapshot.comments.map(({ id }) => id));
     task.feedback = {
       ...snapshot,
@@ -2810,7 +2809,8 @@ export class Engine {
       if (task.generation !== job.generation || !sameOpenTarget(task.pr, pr))
         throw new AppError('stale_revision', 'The PR changed before the reviewer started.');
       if (!needsFeedbackRecheck(task, pr)) return task;
-      const review = task.feedbackRecheckReview ?? legacyFeedbackRecheckReview(this.store, task);
+      const recorded = recordedRecheckPublication(this.store, task);
+      const review = task.feedbackRecheckReview ?? recorded?.review;
       const provider = this.provider(prRef(task));
       const snapshot =
         review?.revision.head === pr.head
@@ -2827,6 +2827,11 @@ export class Engine {
           'stale_revision',
           'The PR changed while its published findings were read.',
         );
+      if (recorded?.comments && task.feedback)
+        this.updateRecheckFeedback(task, task.feedback, {
+          ...task.feedback,
+          comments: recorded.comments,
+        });
       if (!sameRevision(pr, current)) {
         const advanced =
           task.ref.provider === 'github' &&

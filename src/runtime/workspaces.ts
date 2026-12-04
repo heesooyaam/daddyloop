@@ -200,13 +200,13 @@ export class Workspaces {
     };
   }
 
-  private async ordinaryFixMerge(
+  private async localFixMerge(
     cwd: string,
     head: string,
     pins: NonNullable<Task['obsoleteConflict']>[],
+    signature: Awaited<ReturnType<Workspaces['conflictSignature']>>,
     signal?: AbortSignal,
   ) {
-    const signature = await this.conflictSignature(cwd, signal);
     if (signature.merging) return signature;
     if (signature.head === head) return;
 
@@ -308,17 +308,22 @@ export class Workspaces {
         : [];
     let archived: (typeof previous)[number] | undefined;
     if (role === 'author' && (ordinaryFix || pins.length) && existsSync(target)) {
-      const signature = ordinaryFix
-        ? await this.ordinaryFixMerge(target, task.revision.head, pins, signal)
-        : await this.conflictSignature(target, signal);
-      if (signature && task.fixingMergeConflict && !task.conflictCheckpoint) {
+      const signature = await this.conflictSignature(target, signal);
+      if (task.fixingMergeConflict && !task.conflictCheckpoint) {
         const currentPin = pins.find(
           (pin) =>
             pin.checkpoint && sameRevision(pin.revision, task.revision) && signature.matches(pin),
         );
         if (currentPin) task.conflictCheckpoint = currentPin.checkpoint;
       }
-      const old = signature && previous.find(({ pin }) => signature.matches(pin));
+      const localMerge = await this.localFixMerge(
+        target,
+        task.revision.head,
+        pins,
+        signature,
+        signal,
+      );
+      const old = localMerge && previous.find(({ pin }) => localMerge.matches(pin));
       if (old) {
         await run(
           [
@@ -336,7 +341,7 @@ export class Workspaces {
           );
         await run(['--git-dir', bare, 'worktree', 'move', target, old.path], root);
         archived = old;
-      } else if (ordinaryFix && signature) {
+      } else if (ordinaryFix && localMerge) {
         throw new AppError(
           'workspace_diverged',
           'The worker copy contains an unverified merge. Its changes were preserved for inspection.',
@@ -348,12 +353,19 @@ export class Workspaces {
       for (const path of paths) {
         if (!existsSync(path)) continue;
         await this.verifyCopy(path, bare, signal);
-        const signature = ordinaryFix
-          ? await this.ordinaryFixMerge(path, task.revision.head, pins, signal)
-          : await this.conflictSignature(path, signal);
+        const signature = await this.conflictSignature(path, signal);
+        const localMerge = await this.localFixMerge(
+          path,
+          task.revision.head,
+          pins,
+          signature,
+          signal,
+        );
         archived =
-          signature &&
-          previous.find((candidate) => candidate.path === path && signature.matches(candidate.pin));
+          localMerge &&
+          previous.find(
+            (candidate) => candidate.path === path && localMerge.matches(candidate.pin),
+          );
         if (archived) break;
       }
     }
@@ -381,7 +393,14 @@ export class Workspaces {
         if (previousCopy) {
           await this.verifyCopy(previousCopy.path, bare, signal);
           const signature = await this.conflictSignature(previousCopy.path, signal);
-          if (signature.matches(previousCopy.pin)) {
+          const localMerge = await this.localFixMerge(
+            previousCopy.path,
+            task.revision.head,
+            pins,
+            signature,
+            signal,
+          );
+          if (localMerge?.matches(previousCopy.pin)) {
             await run(['merge-base', '--is-ancestor', task.revision.head, current], bare);
             task.conflictCheckpoint = current;
           }

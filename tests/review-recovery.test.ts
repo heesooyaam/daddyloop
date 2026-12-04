@@ -4,6 +4,7 @@ import { git } from '../src/runtime/git.js';
 import { join } from 'node:path';
 import { daddyFixture } from './daddy-fixture.js';
 import { DemoProvider } from '../src/providers/demo.js';
+import { GitHubRetryError } from '../src/providers/github-quota.js';
 import { taskSession } from '../src/runtime/agent.js';
 import { Store } from '../src/core/store.js';
 import { Engine } from '../src/core/engine.js';
@@ -554,6 +555,19 @@ it.each([
   'legacy queued partial recheck with unrelated base',
   'legacy queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and edited finding',
+  'legacy checkpoint carried after repeated provider read from checkpoint',
+  'legacy checkpoint carried after repeated provider read without the original queue from checkpoint',
+  'legacy checkpoint carried with session pause before stale failure after repeated provider read from checkpoint',
+  'legacy checkpoint carried with session pause after stale failure after timeout missing link and original queue from checkpoint',
+  'legacy checkpoint carried retaining conflict after local merge and child from checkpoint',
+  'legacy checkpoint carried retaining conflict after local merge and child with preparation record from checkpoint',
+  'legacy checkpoint carried retaining conflict with missing base after local merge and child from checkpoint',
+  'legacy checkpoint carried retaining conflict after local merge from checkpoint',
+  'legacy queued partial recheck with unrelated base and deleted finding before legacy reconcile',
+  'modern queued partial recheck with unrelated base and deleted finding before legacy reconcile',
+  'modern queued partial recheck with unrelated base and deleted finding before legacy reconcile with verification',
+  'modern queued partial recheck with unrelated base and deleted finding before legacy reconcile without handle',
+  'modern queued partial recheck with unrelated base and deleted finding before legacy reconcile with another finding',
   'legacy checkpoint carried clearing conflict with checkpoint merge before restart from checkpoint',
   'legacy checkpoint carried clearing conflict with checkpoint merge without restart from checkpoint',
   'legacy checkpoint carried clearing conflict after local merge and child from checkpoint',
@@ -922,6 +936,10 @@ it.each([
     const checkpointContainsMerge = variant.includes('with checkpoint merge');
 
     const timeoutBeforePause = variant.includes('after timeout');
+    const repeatedProviderRead = variant.includes('repeated provider read');
+    const missingOriginalQueue = variant.includes('and original queue');
+    const missingFirstEnqueue = variant.includes('without the original queue');
+    const preservePreparationRecord = variant.includes('with preparation record');
     const missingTimeoutLink = variant.includes('timeout missing link');
     const localMergeChild = variant.includes('local merge and child');
     const interruptedRecheck = variant.includes('unchanged base interrupted');
@@ -931,6 +949,7 @@ it.each([
       missingBase ||
       withoutPins ||
       missingTaskPause ||
+      missingFirstEnqueue ||
       missingTimeoutLink;
     const legacySameBaseRecheck = variant.includes('old recheck');
     const sameBasePolicyCase = variant.startsWith('edited partial finding with unchanged base');
@@ -957,6 +976,9 @@ it.each([
     const editAfterReconcile = legacyReconcile || variant.endsWith('after reconcile');
     const deletedFinding = variant.includes('and deleted finding');
     const checkAccountability = variant.endsWith('available review') || deletedFinding;
+    const legacyEmptyFeedback = variant.includes('deleted finding before legacy reconcile');
+    const verifyLegacyFinding = variant.endsWith('with verification');
+    const anotherFinding = variant.endsWith('with another finding');
     const advanceBeforeRead = variant.endsWith('advancing before final read');
     const advanceDuringRead = variant.endsWith('advancing during final read');
     const changeHeadDuringRead = variant.endsWith('changed head during final read');
@@ -1168,7 +1190,43 @@ it.each([
           reopened.close();
         }
       }
+      let originalRepairId: string | undefined;
       if (carriedCheckpoint) {
+        originalRepairId = f.store.activeJobs(task.id)[0]?.id;
+        if (repeatedProviderRead) {
+          const nativeRead = DemoProvider.prototype.getReview;
+          let refused = false;
+          const read = vi
+            .spyOn(DemoProvider.prototype, 'getReview')
+            .mockImplementation(async function (this: DemoProvider, ...args) {
+              if (args[1].id === bound.reviewId && !refused) {
+                refused = true;
+                throw new GitHubRetryError(
+                  'github_read_unavailable',
+                  'GitHub read failed (HTTP 503).',
+                  Date.now() - 1,
+                  false,
+                  503,
+                );
+              }
+              return nativeRead.call(this, ...args);
+            });
+          try {
+            await runWorkerTurn();
+            expect(refused).toBe(true);
+            expect(f.store.activeJobs(task.id)).toMatchObject([
+              { id: originalRepairId, status: 'queued' },
+            ]);
+            expect(
+              f.store
+                .events(task.id)
+                .filter((event) => event.type === 'job.queued' && event.runId === originalRepairId),
+            ).toHaveLength(2);
+            expect(f.agentRuntime.run).not.toHaveBeenCalled();
+          } finally {
+            read.mockRestore();
+          }
+        }
         if (timeoutBeforePause) {
           if (variant.includes('timeout between pauses')) {
             await f.daddy.pause(group.id);
@@ -1333,18 +1391,32 @@ it.each([
         } finally {
           reopen.close();
         }
-        if (oldMergeWithoutReceipt || carriedCheckpoint) {
+        if (oldMergeWithoutReceipt || (carriedCheckpoint && !preservePreparationRecord)) {
           const old = current();
           delete old.obsoleteConflict;
           f.store.saveTask(old);
           f.store.db
             .prepare("DELETE FROM events WHERE task_id=? AND type='author.conflict_preparing'")
             .run(task.id);
-          if (missingTimeoutLink)
+          if (missingTimeoutLink) {
             f.store.db
               .prepare("DELETE FROM events WHERE task_id=? AND type='conflict.timeout_retry'")
               .run(task.id);
-          else if (withoutPins)
+            if (missingOriginalQueue) {
+              expect(originalRepairId).toBeTruthy();
+              const removed = f.store.db
+                .prepare("DELETE FROM events WHERE task_id=? AND type='job.queued' AND run_id=?")
+                .run(task.id, originalRepairId!);
+              expect(removed.changes).toBe(1);
+            }
+          } else if (missingFirstEnqueue) {
+            const removed = f.store.db
+              .prepare(
+                "DELETE FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND json_extract(data,'$.error') IS NULL",
+              )
+              .run(task.id, originalRepairId!);
+            expect(removed.changes).toBe(1);
+          } else if (withoutPins)
             f.store.db
               .prepare(
                 "DELETE FROM events WHERE task_id=? AND type='revision.changed' AND json_extract(data,'$.revision.head')=? AND json_extract(data,'$.revision.base')<>?",
@@ -1539,7 +1611,12 @@ it.each([
               current().authorWorktree!,
             ),
           ).toBe('written before restart');
-        if (interruptedRecheck || variant.includes('pause before stale failure')) {
+        if (
+          interruptedRecheck ||
+          repeatedProviderRead ||
+          variant.includes('pause before stale failure') ||
+          (carriedCheckpoint && !targetClearsConflict && localMergeChild)
+        ) {
           const saved = current().pendingAuthorHead!;
           const cwd = current().authorWorktree!;
           await git(['config', 'protocol.allow', 'never'], cwd);
@@ -1961,6 +2038,26 @@ it.each([
             path: 'feature',
             line: 1,
           });
+          if (anotherFinding)
+            await f.engine.broker.call(input.job, 'add_comment', {
+              key: 'another-finding',
+              body: 'Another published finding',
+              path: 'feature',
+              line: 1,
+            });
+          if (verifyLegacyFinding) {
+            const scratch = (await f.engine.broker.call(input.job, 'add_comment', {
+              key: 'only-a-draft',
+              body: 'Removed before publication',
+              path: 'feature',
+              line: 1,
+            })) as { id: string };
+            await f.engine.broker.call(input.job, 'remove_comment', {
+              id: scratch.id,
+              outcome: 'withdrawn',
+              reason: 'Draft observation was disproved',
+            });
+          }
         }
         return {
           status: 'incomplete',
@@ -2070,10 +2167,15 @@ it.each([
           if (!targetBranchChanged)
             expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('stale_revision');
           const reviewId = current().conflictFeedback?.reviewId ?? current().review?.id;
+          const deletedId = legacyEmptyFeedback
+            ? f.store.setting<NonNullable<typeof input.task.feedback>>('demo-review:' + reviewId)
+                ?.comments[0].id
+            : undefined;
+          if (legacyEmptyFeedback) expect(deletedId).toBeTruthy();
           const editDivergedFinding = () => {
             const key = 'demo-review:' + reviewId;
             const snapshot = f.store.setting<NonNullable<typeof input.task.feedback>>(key)!;
-            if (deletedFinding) snapshot.comments = [];
+            if (deletedFinding) snapshot.comments.shift();
             else snapshot.comments[0].body = 'Edited after base divergence';
             f.store.setSetting(key, snapshot);
           };
@@ -2083,9 +2185,15 @@ it.each([
             const engine = new Engine(reopen, () => f.engine.provider(ref));
             engine.recoverInterruptedJobs();
             await engine.reconcile(task.id);
-            if (legacyReconcile) {
+            if (legacyReconcile || legacyEmptyFeedback) {
               const old = reopen.getTask(task.id);
-              delete old.feedbackRecheckReview;
+              if (legacyReconcile || variant.endsWith('without handle'))
+                delete old.feedbackRecheckReview;
+              if (legacyEmptyFeedback) {
+                old.feedback!.comments = old.feedback!.comments.filter(
+                  ({ id }) => id !== deletedId,
+                );
+              }
               reopen.saveTask(old);
             }
           } finally {
@@ -2102,6 +2210,7 @@ it.each([
               status: 'completed',
               summary: 'No new findings',
               checkedHead: pr.head,
+              ...(verifyLegacyFinding && { verifiedCommentIds: [deletedId!] }),
             }));
           if (pendingDuringAdmission || pendingBeforeAdmission) {
             f.store.saveTask({
@@ -2181,10 +2290,19 @@ it.each([
             await runWorkerTurn();
           }
           if (checkAccountability) {
-            expect(current().state).toBe('needs_input');
-            expect(current().reason).toContain('previously published findings');
+            if (verifyLegacyFinding) expect(current().state).toBe('awaiting_publication');
+            else {
+              expect(current().state).toBe('needs_input');
+              expect(current().reason).toContain('previously published findings');
+            }
           }
           const next = f.agentRuntime.run.mock.calls[calls + 1]?.[0];
+          if (legacyEmptyFeedback) {
+            const restored = next?.task.feedback?.comments ?? [];
+            expect(restored).toHaveLength(anotherFinding ? 2 : 1);
+            expect(restored.map(({ id }) => id)).toContain(deletedId);
+            expect(next?.prompt).not.toContain('Removed before publication');
+          }
           if (untrustedBase || replacedHeadBeforeAdmission) {
             expect(next?.job).toMatchObject({ role: 'reviewer', kind: 'review' });
             expect(next?.task.revision?.head).toBe(pr.head);
