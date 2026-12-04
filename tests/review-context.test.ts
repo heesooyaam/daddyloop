@@ -17,12 +17,16 @@ import { daddyFixture } from './daddy-fixture.js';
 import { dequeueThroughBoundary } from './fixtures/restart-order.js';
 
 it.each([
-  { pilot: false, interrupted: false },
-  { pilot: true, interrupted: false },
-  { pilot: true, interrupted: true },
+  { check: 'order', pilot: false, interrupted: false, available: true },
+  { check: 'order', pilot: true, interrupted: false, available: true },
+  { check: 'order', pilot: true, interrupted: true, available: true },
+  { check: 'reproduction', pilot: false, interrupted: false, available: true },
+  { check: 'reproduction', pilot: true, interrupted: false, available: true },
+  { check: 'reproduction', pilot: true, interrupted: true, available: true },
+  { check: 'reproduction', pilot: true, interrupted: false, available: false },
 ])(
-  'delivers FIFO correction evidence with pilot=$pilot and interrupted=$interrupted',
-  async ({ pilot, interrupted }) => {
+  'delivers $check correction evidence with pilot=$pilot, interrupted=$interrupted and available=$available',
+  async ({ check, pilot, interrupted, available }) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-correction-report-'));
     const path = join(dir, 'state.sqlite');
     let store = new Store(path);
@@ -31,16 +35,21 @@ it.each([
         new URL('../docs/instructions/en.md', import.meta.url),
         'utf8',
       );
+      const reproduction = check === 'reproduction';
+      const promptStart = reproduction
+        ? '> For a selected published behavioral finding'
+        : '> If a correction concerns';
       const pilotPrompt = instructions
         .split('\n')
-        .find((line) => line.startsWith('> If a correction concerns'))!
+        .find((line) => line.startsWith(promptStart))!
         .slice(2);
       const preset = new InstructionPresets(store).save({
-        name: 'Operation order pilot',
+        name: reproduction ? 'Published finding reproduction pilot' : 'Operation order pilot',
         instructions: { daddy: {}, worker: { prompt: pilotPrompt } },
       });
       const workerPrompt = 'Run the usual regression checks.';
-      const reviewerPrompt = 'Verify the full contract independently.';
+      const reviewerPrompt =
+        'Independently verify the full original scope on the submitted fix SHA, even if prior coverage can be reused.';
       const groupId = 'order-pilot-session';
       const f = await fixture({ groupId }, store);
       store.saveGroup({
@@ -84,15 +93,31 @@ it.each([
       expect(fixSession.prompt).toContain('Preserve FIFO after reopening the queue.');
       expect(fixSession.instructions).toContain(workerPrompt);
       expect(fixSession.instructions).not.toContain(reviewerPrompt);
-      const twoRuns = 'Run it continuously and repeat it with a save and resume';
-      expect(pilotPrompt).toContain(twoRuns);
-      const hasPilotCheck = fixSession.instructions.includes(twoRuns);
-      expect(hasPilotCheck).toBe(pilot);
+      const reviewedHead = f.task.revision!.head;
+      const savedHead = 'f'.repeat(40);
+      expect(fixSession.prompt).toContain('"publishedFeedback"');
+      expect(fixSession.prompt).toContain(finding.id);
+      expect(fixSession.prompt).toContain(reviewedHead);
+      expect(fixSession.instructions.includes(pilotPrompt)).toBe(pilot);
       const evidence = [`${finding.id} — FIFO after reopening SQLite`];
       const command = 'Command: npm test -- tests/restart-order-pilot.test.ts';
       const boundary = 'Resume point: reopen SQLite after A, with B requeued and C waiting';
-      if (hasPilotCheck) {
-        expect(fixSession.instructions).toContain(pilotPrompt);
+      if (reproduction && available) {
+        // The usual worker policy can produce this same evidence in either arm.
+        const before = await dequeueThroughBoundary(true, true);
+        const after = await dequeueThroughBoundary(true, false);
+        expect(before).toEqual(['A', 'C', 'B']);
+        expect(after).toEqual(['A', 'B', 'C']);
+        evidence.push(
+          command,
+          boundary,
+          'Expected: A, B, C',
+          `Before: ${before.join(', ')}`,
+          `After: ${after.join(', ')}`,
+        );
+      } else if (reproduction) {
+        evidence.push('Before/after unavailable: the original runtime fixture is unavailable.');
+      } else if (pilot) {
         const continuous = await dequeueThroughBoundary(false, false);
         const resumed = await dequeueThroughBoundary(true, false);
         evidence.push(
@@ -103,16 +128,12 @@ it.each([
           `Resumed: ${resumed.join(', ')}`,
         );
       }
-      const savedHead = 'f'.repeat(40);
       const result = f.result({ summary: evidence.join('\n') });
       if (interrupted) {
         const providerRead = new Error('Stopped before reading the PR');
         vi.spyOn(f.provider, 'getPR').mockRejectedValueOnce(providerRead);
         await expect(f.engine.completeJob(fix, result, async () => savedHead)).rejects.toBe(
           providerRead,
-        );
-        expect(store.events(f.task.id)).toContainEqual(
-          expect.objectContaining({ type: 'author.fixes_saved', runId: fix.id }),
         );
       } else {
         await f.engine.completeJob(fix, result, async () => savedHead);
@@ -122,6 +143,16 @@ it.each([
 
       store.close();
       store = new Store(path);
+      expect(store.events(f.task.id)).toContainEqual(
+        expect.objectContaining({
+          type: 'author.fixes_saved',
+          runId: fix.id,
+          data: expect.objectContaining({
+            head: savedHead,
+            revision: expect.objectContaining({ head: reviewedHead }),
+          }),
+        }),
+      );
       const provider = new DemoProvider(store);
       const engine = new Engine(store, () => provider);
       if (interrupted) {
@@ -142,11 +173,12 @@ it.each([
       expect(reviewer.readOnly).toBe(true);
       expect(reviewer.instructions).toContain(reviewerPrompt);
       expect(reviewer.instructions).not.toContain(workerPrompt);
-      expect(reviewer.instructions).not.toContain(twoRuns);
+      expect(reviewer.instructions).not.toContain(pilotPrompt);
       const context = reviewer.prompt;
-      expect(context).not.toContain(twoRuns);
+      expect(context).not.toContain(pilotPrompt);
+      expect(context).not.toContain(preset.name);
       expect(context).toContain(`"correctionReport": ${JSON.stringify(result.summary)}`);
-      if (pilot) {
+      if (pilot && !reproduction) {
         expect(result.summary.split('\n')).toEqual([
           `${finding.id} — FIFO after reopening SQLite`,
           command,
