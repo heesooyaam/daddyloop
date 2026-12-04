@@ -60,7 +60,7 @@ import {
   type WorkerRequest,
 } from './types.js';
 import type { ReviewProvider } from '../providers/provider.js';
-import { redact } from './security.js';
+import { redact, redactEvent } from './security.js';
 import { inheritedProfiles } from './agents.js';
 
 const interruptedSubmission =
@@ -3180,6 +3180,42 @@ export class Engine {
           'needs_input',
           'PR changed while the agent was working; its result did not advance the workflow',
         );
+        return;
+      }
+      if (job.kind === 'chat' && job.deferredResult && pr.state === 'open') {
+        const snapshot =
+          result.status === 'completed' && job.role === 'reviewer' && task.review
+            ? await this.provider(prRef(task)).getReview(prRef(task), task.review)
+            : undefined;
+        this.store.transaction(() => {
+          this.store.event(
+            task.id,
+            'chat.deferred_delivered',
+            redactEvent({ generation: job.generation, result }),
+            job.id,
+          );
+          this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
+          if (job.actionId && task.deferredWorkerInstructions)
+            task.deferredWorkerInstructions = task.deferredWorkerInstructions.filter(
+              (entry) => entry.id !== job.actionId,
+            );
+          if (result.status !== 'completed') {
+            task.resumeState = task.state;
+            if (job.role === 'reviewer') task.reviewFinished = false;
+            this.state(
+              task,
+              'needs_input',
+              result.question || result.summary || 'Agent did not complete its work',
+              requestsHumanInput(result) ? job : undefined,
+            );
+          } else {
+            if (snapshot) {
+              task.snapshot = snapshot;
+              task.summary = result.summary;
+            }
+            this.store.saveTask(task);
+          }
+        });
         return;
       }
       this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);

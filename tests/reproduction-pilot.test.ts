@@ -789,6 +789,38 @@ it.each([
       'session-chat-pause-lineage-reviewer-receipt-round19-claude-format-altered',
     ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
   ),
+  ...(['legacy-direct-merge', 'legacy-partial-merge'] as const).flatMap((repair) =>
+    [
+      'session-chat-pause-lineage-reviewer-receipt-round20-codex-quote-literal-early',
+      'session-chat-pause-lineage-reviewer-receipt-round20-codex-quote-escaped-early',
+      'session-chat-pause-lineage-reviewer-receipt-round20-codex-quote-literal-late',
+      'session-chat-pause-lineage-reviewer-receipt-round20-codex-quote-escaped-late',
+      'session-chat-pause-lineage-reviewer-receipt-round20-codex-quote-literal-missing',
+      'session-chat-pause-lineage-reviewer-receipt-round20-codex-quote-literal-incomplete-early',
+      'session-chat-pause-lineage-reviewer-receipt-round20-codex-quote-escaped-incomplete-late',
+      ...(['reviewer', 'worker'] as const).flatMap((role) => [
+        ...(['original', 'exchanged'] as const).flatMap(
+          (variant) =>
+            [
+              `session-profile-${role}-chat-error-tied-retry-cut-before-legacy-stale-${variant}`,
+              `session-profile-${role}-chat-error-tied-retry-cut-after-legacy-stale-${variant}`,
+              `session-profile-${role}-chat-error-tied-deferred-once-tool-completed-${variant}`,
+              `session-profile-${role}-chat-error-tied-deferred-once-tool-failed-${variant}`,
+            ] as const,
+        ),
+        ...(['claude', 'codex'] as const).flatMap(
+          (engine) =>
+            [
+              `session-chat-pause-lineage-${role}-receipt-round20-${engine}-carry-valid`,
+              `session-chat-pause-lineage-${role}-receipt-round20-${engine}-carry-tampered`,
+              `session-chat-pause-lineage-${role}-receipt-round20-${engine}-carry-profile-before`,
+              `session-chat-pause-lineage-${role}-receipt-round20-${engine}-carry-profile-after-claim`,
+              `session-chat-pause-lineage-${role}-receipt-round20-${engine}-carry-profile-unproved`,
+            ] as const,
+        ),
+      ]),
+    ].map((pause) => ({ pilot: true, repair, pause, alreadyPassing: false })),
+  ),
 ] as const)(
   'checks the selected finding at worker admission with pilot=$pilot, repair=$repair, pause=$pause, alreadyPassing=$alreadyPassing',
   async ({ pilot, repair, pause, alreadyPassing }) => {
@@ -873,6 +905,7 @@ it.each([
         pause.endsWith('-claude-no-result') ||
         (pause.includes('-format-') && pause.includes('-altered')) ||
         (pause.includes('-round19-') && /-(wrong-head|missing|carry-detached)$/.test(pause)) ||
+        (pause.includes('-round20-') && /-(tampered|missing)$/.test(pause)) ||
         /-round17-.*-missing$/.test(pause) ||
         pause.includes('-neighbor-late-') ||
         pause.endsWith('-completion-unfinished') ||
@@ -1149,9 +1182,11 @@ it.each([
       const usageOnly = pause.includes('-tied-usage');
       const adjacentMarkers = pause.includes('-adjacent-markers-');
       const fakeToken = 'ghp_' + 'a'.repeat(20);
-      const round17 = pause.includes('-round17-') || pause.includes('-round19-');
+      const round20 = pause.includes('-round20-');
+      const round17 = pause.includes('-round17-') || pause.includes('-round19-') || round20;
       const round19 = pause.includes('-round19-');
       const cutRetry = pause.includes('-retry-cut-');
+      const staleAttachment = pause.includes('-legacy-stale-');
       const toolOrDiagnostic = /-deferred-once-(tool|diagnostic)-/.test(pause);
       let deferReply = false;
       let resumedOutcomeId: string | undefined;
@@ -1167,9 +1202,16 @@ it.each([
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(id);
           const error = new AppError('agent_failed', 'The chat agent stopped');
-          if (toolOrDiagnostic && outcome === 'failed') {
+          if (staleAttachment && firstChatId) {
+            input.onEvent('tool.started', { tool: 'read_review' });
+          } else if (toolOrDiagnostic && outcome === 'failed') {
             if (pause.includes('-once-tool-')) {
-              input.onEvent('tool.started', { tool: 'read_review' });
+              const type = pause.includes('-tool-completed-')
+                ? 'tool.completed'
+                : pause.includes('-tool-failed-')
+                  ? 'tool.failed'
+                  : 'tool.started';
+              input.onEvent(type, { tool: 'read_review' });
             } else input.onEvent('runtime.diagnostic', { text: 'Started' });
           } else if (
             pause.includes('-chat-error-tied-') &&
@@ -1210,28 +1252,31 @@ it.each([
             }
           }
           const summary =
-            pause.includes('-claude-format-') && id === resumedOutcomeId
-              ? 'Check authorization: pending\u00a0before retrying'
-              : pause.includes('-format-codex-')
-                ? 'Check authorization: pending\nbefore retrying'
-                : pause.includes('-claude-format-')
-                  ? 'Check authorization: pending\u00a0before retrying'
-                  : adjacentMarkers
-                    ? fakeToken +
-                      (pause.endsWith('-separated') ? ' ' : '') +
-                      '[REDACTED]. Check authorization: pending\u00a0before retrying'
-                    : pause.includes('-marker-')
-                      ? 'Already [REDACTED]. Check authorization: pending\u00a0before retrying'
-                      : (pause.includes('-neighbor-pause-') || pause.includes('-failed-pause-')) &&
-                          input.job.input === 'Explain a separate question'
-                        ? 'Reply about the separate question'
-                        : pause.includes('-unicode-')
-                          ? 'Check authorization: pending\u00a0before retrying'
-                          : pause.includes('-multiline-')
-                            ? 'Check authorization: pending\nbefore retrying'
-                            : pause.includes('-redacted-')
-                              ? 'Check authorization: pending before retrying'
-                              : 'Explained the published findings after the restart';
+            pause.includes('-quote-') && id === resumedOutcomeId
+              ? 'Check authorization: pending" before retrying'
+              : pause.includes('-claude-format-') && id === resumedOutcomeId
+                ? 'Check authorization: pending\u00a0before retrying'
+                : pause.includes('-format-codex-')
+                  ? 'Check authorization: pending\nbefore retrying'
+                  : pause.includes('-claude-format-')
+                    ? 'Check authorization: pending\u00a0before retrying'
+                    : adjacentMarkers
+                      ? fakeToken +
+                        (pause.endsWith('-separated') ? ' ' : '') +
+                        '[REDACTED]. Check authorization: pending\u00a0before retrying'
+                      : pause.includes('-marker-')
+                        ? 'Already [REDACTED]. Check authorization: pending\u00a0before retrying'
+                        : (pause.includes('-neighbor-pause-') ||
+                              pause.includes('-failed-pause-')) &&
+                            input.job.input === 'Explain a separate question'
+                          ? 'Reply about the separate question'
+                          : pause.includes('-unicode-')
+                            ? 'Check authorization: pending\u00a0before retrying'
+                            : pause.includes('-multiline-')
+                              ? 'Check authorization: pending\nbefore retrying'
+                              : pause.includes('-redacted-')
+                                ? 'Check authorization: pending before retrying'
+                                : 'Explained the published findings after the restart';
           const reply = {
             ...result(
               summary,
@@ -1298,6 +1343,7 @@ it.each([
                 task: {
                   ...input.task,
                   reviewerWorktree: setupError ? join(f.dir, 'missing') : f.dir,
+                  authorWorktree: f.dir,
                 },
                 job: {
                   ...input.job,
@@ -1331,7 +1377,11 @@ it.each([
               verifiedCommentIds: [],
               disputedCommentIds: [],
             });
-            const wire = pause.includes('-literal') ? raw : raw.replace('\u00a0', '\\u00a0');
+            const wire = pause.includes('-quote-escaped-')
+              ? raw.replace('\\"', '\\u0022')
+              : pause.includes('-literal')
+                ? raw
+                : raw.replace('\u00a0', '\\u00a0');
             const runtime = new CodexRuntime({
               executable: process.execPath,
               args: [resolve('tests/fixtures/fake-codex.mjs'), 'reply-json', wire],
@@ -1339,6 +1389,10 @@ it.each([
             });
             const accepted = await runtime.run({ ...input, tools: [] });
             expect(accepted).toMatchObject(answer);
+            if (!round20)
+              f.store.db
+                .prepare("DELETE FROM events WHERE run_id=? AND type='runtime.result'")
+                .run(id);
             return accepted;
           }
           if (/chat-(question|completion)-|-lineage-.*-receipt-/.test(pause)) {
@@ -1532,7 +1586,9 @@ it.each([
               ? queued[2]
               : events.find(
                   ({ type, runId, id }) =>
-                    type === 'session.attached' && runId === second.id && id > initial.id,
+                    type === (staleAttachment ? 'tool.started' : 'session.attached') &&
+                    runId === second.id &&
+                    id > initial.id,
                 )!;
           expect(retryStart.id).toBeGreaterThan(failure[1].id);
           if (!singleDeferral) expect(retryStart.id).toBeLessThan(secondFailure.id);
@@ -1741,7 +1797,7 @@ it.each([
           if (/-receipt-(twice-)?detached$/.test(pause))
             f.store.saveJob({ ...chat, firstAttemptId: 'unrelated-chat' });
 
-          if (pause.includes('-profile-')) {
+          if (pause.includes('-profile-') && !pause.includes('-carry-')) {
             const role = chat.role as 'author' | 'reviewer';
             const profile = { engine: 'claude', model: 'opus', effort: 'high' };
             const switchProfile = () =>
@@ -1869,7 +1925,31 @@ it.each([
                 status: 'queued',
                 deferredResult: { checkedHead: reviewedHead },
               });
-              if (!pause.endsWith('-after')) {
+              if (pause.includes('-carry-profile-')) {
+                f.store.saveJob({ ...deferred, notBefore: undefined });
+                if (!pause.endsWith('-profile-before'))
+                  expect(f.store.claim(({ id }) => id === deferred.id)?.id).toBe(deferred.id);
+                const profile = { engine: 'claude', model: 'opus', effort: 'high' };
+                if (chat.role === 'author')
+                  await f.daddy.configureWorker(group.id, 1, profile, { force: true });
+                else
+                  await f.daddy.settings(group.id, {
+                    profiles: { daddy: profile },
+                    forceDaddy: true,
+                  });
+                deferred = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
+                expect(deferred.id === chat.id).toBe(pause.endsWith('-profile-before'));
+                if (deferred.id !== chat.id) {
+                  expect(f.store.events(task.id)).toContainEqual(
+                    expect.objectContaining({
+                      type: 'job.queued',
+                      runId: deferred.id,
+                      data: expect.objectContaining({ replaces: chat.id }),
+                    }),
+                  );
+                  replacementChatId = deferred.id;
+                }
+              } else if (!pause.endsWith('-after')) {
                 await pauseAgain();
                 deferred = f.store.activeJobs(task.id).find(({ kind }) => kind === 'chat')!;
                 expect(deferred.id).not.toBe(chat.id);
@@ -1878,18 +1958,42 @@ it.each([
                   deferredResult: { checkedHead: reviewedHead },
                 });
               }
+              const deliveredHead = pause.endsWith('-tampered') ? versions.base : reviewedHead;
+              const deliver = vi.spyOn(f.engine, 'completeJob');
               f.store.saveJob({
                 ...deferred,
                 ...(pause.endsWith('-detached') ? { firstAttemptId: 'unrelated' } : {}),
+                deferredResult: { ...deferred.deferredResult!, checkedHead: deliveredHead },
                 notBefore: undefined,
               });
               const calls = f.agentRuntime.run.mock.calls.length;
               await f.worker.tick();
               await f.worker.waitForGroup(group.id);
               expect(f.agentRuntime.run.mock.calls).toHaveLength(calls);
+              expect(
+                deliver.mock.calls.find(([job]) => job.id === deferred.id)?.[1].checkedHead,
+              ).toBe(deliveredHead);
+              deliver.mockRestore();
               chat = f.store.jobs(task.id).find(({ id }) => id === deferred.id)!;
               expect(chat.status).toBe('completed');
               if (pause.endsWith('-after')) await pauseAgain();
+            }
+            if (pause.includes('-quote-')) {
+              expect(f.store.jobs(task.id).find(({ id }) => id === chat.id)?.status).toBe(
+                'completed',
+              );
+              expect(f.store.messageById(task.id, chat.id)?.text).toBe(
+                'Check authorization: pending" before retrying',
+              );
+              const raw = f.store
+                .events(task.id)
+                .find(({ type, runId }) => type === 'runtime.item' && runId === chat.id)!;
+              expect(JSON.stringify(raw.data)).toContain('[REDACTED]');
+              expect(JSON.stringify(raw.data)).not.toContain('pending');
+              if (pause.endsWith('-missing'))
+                f.store.db
+                  .prepare("DELETE FROM events WHERE run_id=? AND type='runtime.result'")
+                  .run(chat.id);
             }
             if (round19 && !deferReply) {
               expect(f.store.jobs(task.id).find(({ id }) => id === chat.id)?.status).toBe(
@@ -2305,7 +2409,7 @@ it.each([
               )
               .run(chat.id, lateChat.neighbor, chat.id, task.id, chat.id, lateChat.neighbor);
         }
-        if (!cutRetry || pause.includes('-cut-before-legacy-'))
+        if (!cutRetry || pause.includes('-legacy-stale-') || pause.includes('-cut-before-legacy-'))
           f.store.db
             .prepare("DELETE FROM events WHERE type='job.chat_claimed' AND task_id=?")
             .run(task.id);
