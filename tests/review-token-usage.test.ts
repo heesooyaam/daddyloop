@@ -1,3 +1,4 @@
+import { on } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -331,10 +332,18 @@ it.each([
   );
   const agent = registry(f.store, runtime('compact-usage-overflow:' + mode));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+  const events = on(f.store.changes, 'event', { signal: AbortSignal.timeout(12_000) });
   try {
     await worker.tick();
     const { id } = f.store.jobs(f.task.id)[0];
-    await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+    for await (const [event] of events) {
+      if (
+        event.runId === id &&
+        ['job.completed', 'job.failed', 'job.cancelled'].includes(event.type)
+      )
+        break;
+    }
+    expect(f.store.jobs(f.task.id)[0].status).toBe('completed');
     const copyPath = join(dir, 'copy.sqlite');
     await backup(f.store.db, copyPath);
     const copy = new DatabaseSync(copyPath, { readOnly: true });
@@ -347,6 +356,7 @@ it.each([
       copy.close();
     }
   } finally {
+    await events.return?.();
     await worker.stop();
     f.store.close();
     rmSync(dir, { recursive: true, force: true });
