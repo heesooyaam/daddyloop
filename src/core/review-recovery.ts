@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { resultSchema } from '../runtime/agent.js';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import { matchesRedactedJsonText } from './security.js';
 import type { Store } from './store.js';
@@ -185,6 +186,9 @@ function legacyConflictFeedback(
   const lastFailure = store.db.prepare(
     "SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.failed' AND id>? AND id<? ORDER BY id DESC LIMIT 1",
   );
+  const lastQueue = store.db.prepare(
+    "SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND id>? AND id<? ORDER BY id DESC LIMIT 1",
+  );
   const chatActivity = store.db.prepare(
     `SELECT id FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
      AND type IN ('session.attached','runtime.item','runtime.text','runtime.diagnostic','runtime.error')
@@ -194,6 +198,11 @@ function legacyConflictFeedback(
     `SELECT id,at FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
      AND type='message.created' AND json_extract(data,'$.messageId')=run_id ORDER BY id DESC LIMIT 1`,
   );
+  const claudeText = store.db.prepare(
+    `SELECT json_extract(data,'$.delta') AS text, json_extract(data,'$.itemId') AS item
+     FROM events WHERE task_id=? AND run_id=? AND type='runtime.text' AND id>? AND id<?
+     ORDER BY id`,
+  );
   const readJob = (id: string) => {
     const row = jobRecord.get(taskId, id);
     if (typeof row?.data === 'string') return JSON.parse(row.data) as Job;
@@ -202,6 +211,8 @@ function legacyConflictFeedback(
   let admitted = false;
   let taskGeneration: number | undefined;
   let pausedGeneration: number | undefined;
+  let taskReason: string | undefined;
+  let pausedReason: string | undefined;
   let restoringFix = false;
   let latestFix: string | undefined;
   const timedOutRevisions: ReviewFixAttempt['before'][] = [];
@@ -235,26 +246,52 @@ function legacyConflictFeedback(
     job.startedAt &&
     job.startedAt <= at &&
     (!job.finishedAt || job.finishedAt >= at);
+  const failureInAttempt = (job: Job, stateEvent: number) => {
+    const terminal = lastFailure.get(taskId, job.id, publishedAt, saveEventId);
+    if (!terminal || Number(terminal.id) <= stateEvent) return;
+    const attempt = lastQueue.get(taskId, job.id, publishedAt, Number(terminal.id));
+    if (!attempt || Number(attempt.id) >= stateEvent) return;
+    const activity = chatActivity.get(taskId, job.id, Number(attempt.id), Number(terminal.id));
+    if (activity && Number(activity.id) >= stateEvent) return;
+    return terminal.id;
+  };
   const failedChatAt = (at: string, reason: string, stateEvent: number) => {
     let candidate: string | undefined;
     for (const id of queuedChats.keys()) {
       const job = readJob(id);
       if (job?.status !== 'failed' || job.error !== reason || !chatRanAt(job, at)) continue;
-      const terminal = lastFailure.get(taskId, id, publishedAt, saveEventId);
-      if (!terminal || Number(terminal.id) <= stateEvent) continue;
-      const activity = chatActivity.get(taskId, id, publishedAt, saveEventId);
-      if (activity && Number(activity.id) >= stateEvent) continue;
+      if (failureInAttempt(job, stateEvent) === undefined) continue;
       if (candidate) return;
       candidate = id;
     }
     return candidate;
+  };
+  const readChatResult = (job: Job, before: number) => {
+    const result = store.recordedAgentResult(taskId, job.id, before);
+    if (result || job.profile?.engine !== 'claude') return result;
+    // Claude logs the blocks of each assistant message separately.
+    const messages = new Map<string, string[]>();
+    for (const { text, item } of claudeText.iterate(taskId, job.id, publishedAt, before)) {
+      if (typeof text !== 'string' || typeof item !== 'string') continue;
+      const blocks = messages.get(item) ?? [];
+      blocks.push(text);
+      messages.set(item, blocks);
+    }
+    for (const blocks of [...messages.values()].reverse()) {
+      try {
+        const parsed = resultSchema.safeParse(JSON.parse(blocks.join('\n\n')));
+        if (parsed.success) return { ...parsed.data, question: parsed.data.question ?? undefined };
+      } catch {
+        // Plain assistant text cannot prove a structured result.
+      }
+    }
   };
   const recordedChatReply = (input: NonNullable<typeof chatInput>, job: Job) => {
     if (!chatRanAt(job, input.at)) return;
     const message = store.messageById(taskId, job.id);
     if (message?.sender !== 'agent' || message.runId !== job.id || message.role !== job.role)
       return;
-    const result = store.recordedAgentResult(taskId, job.id, input.stateEvent);
+    const result = readChatResult(job, input.stateEvent);
     if (
       result &&
       (result.status === 'incomplete' || result.status === 'needs_input') &&
@@ -284,7 +321,7 @@ function legacyConflictFeedback(
     const job = input.chat && readJob(input.chat);
     return job && job.status === 'cancelled' && recordedChatReply(input, job);
   };
-  const confirmResumedCompletion = (before: number) => {
+  const confirmResumedCompletion = (before: number, at: unknown) => {
     if (!chatInput?.awaitingResumedReply || !chatInput.chat) return;
     const job = readJob(chatInput.chat);
     if (
@@ -294,15 +331,15 @@ function legacyConflictFeedback(
       queuedChats.get(job.id) !== taskGeneration ||
       !job.startedAt ||
       !job.finishedAt ||
-      typeof savedAt !== 'string' ||
-      job.finishedAt > savedAt
+      typeof at !== 'string' ||
+      job.finishedAt > at
     )
       return;
     const receipt = chatMessage.get(taskId, job.id, chatInput.stateEvent, before);
     if (!receipt || job.startedAt > String(receipt.at) || job.finishedAt < String(receipt.at))
       return;
     const message = store.messageById(taskId, job.id);
-    const result = store.recordedAgentResult(taskId, job.id, Number(receipt.id));
+    const result = readChatResult(job, Number(receipt.id));
     if (
       message?.sender === 'agent' &&
       message.role === job.role &&
@@ -324,6 +361,8 @@ function legacyConflictFeedback(
     const data = JSON.parse(String(event.data));
     if (timeout && event.type !== (timeout.replacement ? 'conflict.timeout_retry' : 'job.queued'))
       return;
+    if (event.type === 'task.state' || (event.type === 'job.queued' && data.replaces))
+      confirmResumedCompletion(Number(event.id), event.at);
     const precedingChatReply = lastChatReply;
     lastChatReply = undefined;
     switch (event.type) {
@@ -383,12 +422,7 @@ function legacyConflictFeedback(
         if (resumedFix) {
           if (data.generation !== pausedGeneration) return;
           if (pausedChatInput) {
-            if (
-              data.state !== 'needs_input' ||
-              data.reason !== pausedChatInput.reason ||
-              !latestFix
-            )
-              return;
+            if (data.state !== 'needs_input' || data.reason !== pausedReason || !latestFix) return;
             const awaitingResumedReply = !pausedChatInput.confirmed;
             if (awaitingResumedReply && !resumedChatId) return;
             chatInput = {
@@ -401,6 +435,7 @@ function legacyConflictFeedback(
           pausedChatInput = undefined;
           resumedChatId = undefined;
         } else {
+          if (data.state === 'paused') pausedReason = taskReason;
           // Session resume can requeue the fix while restoring the chat's input request.
           pausedChatInput =
             data.state === 'paused' &&
@@ -450,6 +485,7 @@ function legacyConflictFeedback(
             if (chatInput) confirmRecordedCompletion(chatInput);
           }
         }
+        taskReason = data.reason;
         if (data.state === 'fixing') {
           if (
             data.reason ===
@@ -508,8 +544,12 @@ function legacyConflictFeedback(
         let replaced = false;
         const replacingRestoredChat =
           chat && chatInput?.awaitingResumedReply && chatInput.chat === data.replaces;
+        const replacingAssignedFix =
+          fix && chatInput?.awaitingResumedReply && chatInput.fix === data.replaces;
         if (
-          (assignedFixCanRun() || (chat && chatInput?.awaitingResumedReply)) &&
+          (assignedFixCanRun() ||
+            (chat && chatInput?.awaitingResumedReply) ||
+            replacingAssignedFix) &&
           typeof data.replaces === 'string'
         ) {
           // Reconfiguring an active turn moves the queued fixes in the same transaction.
@@ -583,11 +623,14 @@ function legacyConflictFeedback(
           )
             return;
           restoringFix = true;
-        } else if (!assignedFixCanRun() || (job.firstAttemptId && !replaced)) return;
+        } else if (
+          (!assignedFixCanRun() && !(replacingAssignedFix && replaced)) ||
+          (job.firstAttemptId && !replaced)
+        )
+          return;
         if (typeof taskGeneration !== 'number') return;
         queuedFixes.set(event.run_id, taskGeneration);
-        if (chatInput?.confirmed && replaced && chatInput.fix === data.replaces)
-          chatInput.fix = event.run_id;
+        if (chatInput && replaced && chatInput.fix === data.replaces) chatInput.fix = event.run_id;
         latestFix = event.run_id;
         latestFixAttempt.set(firstAttempt, event.run_id);
         if (!conflict) {
@@ -660,11 +703,10 @@ function legacyConflictFeedback(
           event.type === 'job.completed' &&
           job.id === chatInput.chat
         ) {
-          confirmResumedCompletion(Number(event.id));
+          confirmResumedCompletion(Number(event.id), event.at);
           break;
         }
         if (!chatRanAt(job, chatInput.at)) break;
-        const activity = chatActivity.get(taskId, job.id, publishedAt, saveEventId);
         const completed =
           event.type === 'job.completed'
             ? event.run_id === chatInput.chat && job.status === 'completed'
@@ -672,10 +714,9 @@ function legacyConflictFeedback(
               job.status === 'failed' &&
               data.error === chatInput.reason &&
               job.error === data.error &&
-              (!activity || Number(activity.id) < chatInput.stateEvent) &&
               // Engine and Worker can both journal a failure. The terminal
               // receipt identifies its ordered transition even at equal times.
-              lastFailure.get(taskId, job.id, publishedAt, saveEventId)?.id === event.id;
+              failureInAttempt(job, chatInput.stateEvent) === event.id;
         if (completed) chatInput.confirmed = true;
         break;
       }
@@ -697,7 +738,7 @@ function legacyConflictFeedback(
         break;
     }
   }
-  confirmResumedCompletion(saveEventId);
+  confirmResumedCompletion(saveEventId, savedAt);
   const savedGeneration = queuedFixes.get(runId);
   if (
     (state === 'fixing' ||

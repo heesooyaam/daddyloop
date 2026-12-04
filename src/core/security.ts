@@ -53,6 +53,8 @@ export function matchesRedactedJsonText(text: string | undefined, recorded: stri
     const prefix = encode(fragments[index - 1]);
     const next = new Set<number>();
     for (const start of offsets) {
+      if (text.startsWith('[REDACTED]' + visible, start))
+        next.add(start + '[REDACTED]'.length + visible.length);
       for (let end = visible ? start + 1 : text.length; end <= text.length; end++) {
         if (end <= start) continue;
         if (!text.startsWith(visible, end)) continue;
