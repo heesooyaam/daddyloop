@@ -175,7 +175,7 @@ function legacyConflictFeedback(
   let needsCheckpoint = false;
   const queuedFixes = new Map<string, number>();
   const latestFixAttempt = new Map<string, string>();
-  const queuedChats = new Set<string>();
+  const queuedChats = new Map<string, number>();
   const jobRecord = store.db.prepare('SELECT data FROM jobs WHERE task_id=? AND id=?');
   const readJob = (id: string) => {
     const row = jobRecord.get(taskId, id);
@@ -186,21 +186,33 @@ function legacyConflictFeedback(
   let taskGeneration: number | undefined;
   let pausedGeneration: number | undefined;
   let restoringFix = false;
+  let latestFix: string | undefined;
+  const fixGenerationMatches = () =>
+    !latestFix || queuedFixes.get(latestFix) === readJob(latestFix)?.generation;
   const fingerprint = feedbackFingerprint(snapshot);
   for (const event of history) {
     const data = JSON.parse(String(event.data));
     switch (event.type) {
       case 'revision.changed': {
         if (pendingPin || data.revision?.head !== snapshot.revision.head) return;
+        if (conflict && (!fixGenerationMatches() || data.generation !== (taskGeneration ?? -1) + 1))
+          return;
         pendingPin = data;
         queuedFixes.clear();
         latestFixAttempt.clear();
         queuedChats.clear();
+        latestFix = undefined;
         ordinaryRun = undefined;
         break;
       }
       case 'task.state': {
         if (data.head && data.head !== snapshot.revision.head) return;
+        if (
+          conflict &&
+          (data.state === 'paused' || data.state === 'needs_input') &&
+          !fixGenerationMatches()
+        )
+          return;
         if (restoringFix && (data.state !== 'fixing' || data.generation !== pausedGeneration))
           return;
         restoringFix = false;
@@ -250,21 +262,24 @@ function legacyConflictFeedback(
             job?.role === previous.role &&
             job.kind === previous.kind &&
             job.firstAttemptId === (previous.firstAttemptId ?? previous.id) &&
-            job.generation === previous.generation + 1 &&
-            (chat
-              ? queuedChats.has(previous.id)
-              : queuedFixes.get(previous.id) === previous.generation)
+            job.generation > previous.generation &&
+            taskGeneration === previous.generation &&
+            (chat ? queuedChats : queuedFixes).get(previous.id) === previous.generation
           ) {
-            for (const [id, generation] of queuedFixes) {
-              if (id !== previous.id && generation === previous.generation)
-                queuedFixes.set(id, job.generation);
-            }
-            if (taskGeneration === previous.generation) taskGeneration = job.generation;
+            // The replacement can itself move later. Its generation here comes
+            // from the interrupted run, whose generation stopped changing.
+            const generation = previous.generation + 1;
+            for (const queue of [queuedFixes, queuedChats])
+              for (const [id, queuedGeneration] of queue) {
+                if (id !== previous.id && queuedGeneration === previous.generation)
+                  queue.set(id, generation);
+              }
+            taskGeneration = generation;
             replaced = true;
           }
         }
         if (chat) {
-          queuedChats.add(event.run_id);
+          if (typeof taskGeneration === 'number') queuedChats.set(event.run_id, taskGeneration);
           break;
         }
         if (pendingPin || job?.role !== 'author' || job.kind !== 'fix') return;
@@ -287,6 +302,7 @@ function legacyConflictFeedback(
         } else if (state !== 'fixing' || (job.firstAttemptId && !replaced)) return;
         if (typeof taskGeneration !== 'number') return;
         queuedFixes.set(event.run_id, taskGeneration);
+        latestFix = event.run_id;
         latestFixAttempt.set(firstAttempt, event.run_id);
         if (!conflict) {
           ordinaryRun = event.run_id;
