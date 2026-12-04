@@ -375,12 +375,20 @@ export class Workspaces {
         );
       }
     }
+    const checkpoint =
+      role === 'author'
+        ? task.fixingMergeConflict
+          ? task.conflictCheckpoint
+          : ordinaryFix && task.obsoleteConflict?.revision.head === task.revision.head
+            ? task.obsoleteConflict.checkpoint
+            : undefined
+        : undefined;
+    let checkpointPreserved = false;
     if (!archived && !existsSync(target)) {
       const candidates = previous.flatMap(({ pin, path }) =>
         this.conflictArchives(path).map((archive) => ({ pin, path: archive })),
       );
       const matching = new Map<string, (typeof candidates)[number]>();
-      const checkpoint = task.fixingMergeConflict ? task.conflictCheckpoint : undefined;
       for (const path of new Set(candidates.map((candidate) => candidate.path))) {
         await this.verifyCopy(path, bare, signal);
         const signature = await this.conflictSignature(path, signal);
@@ -406,7 +414,6 @@ export class Workspaces {
         checkpoint && /^[a-f0-9]{40,64}$/.test(checkpoint)
           ? join(root, 'author-before-conflict-' + checkpoint)
           : undefined;
-      let checkpointPreserved = false;
       if (!matching.size && checkpointCopy && existsSync(checkpointCopy)) {
         await this.verifyCopy(checkpointCopy, bare, signal);
         const signature = await this.conflictSignature(checkpointCopy, signal);
@@ -425,14 +432,10 @@ export class Workspaces {
         );
     }
     if (!existsSync(target)) {
-      const checkpoint = role === 'author' && task.fixingMergeConflict && task.conflictCheckpoint;
       const start =
-        archived?.pin.checkpoint ||
-        (checkpoint &&
-        /^[a-f0-9]{40,64}$/.test(checkpoint) &&
-        existsSync(join(root, 'author-before-conflict-' + checkpoint))
-          ? checkpoint
-          : task.revision.head);
+        archived?.pin.checkpoint ??
+        (checkpointPreserved ? checkpoint : undefined) ??
+        task.revision.head;
       if (start !== task.revision.head)
         await run(['merge-base', '--is-ancestor', task.revision.head, start], bare);
       await run(['--git-dir', bare, 'worktree', 'add', '--detach', target, start], root);

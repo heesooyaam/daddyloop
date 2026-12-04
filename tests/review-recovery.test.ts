@@ -558,15 +558,34 @@ it.each([
   'modern queued partial recheck with unrelated base and edited finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID',
   'modern queued partial recheck with unrelated base and legacy publication with direct native URL and copied marker',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct marker before early CI twice queued reviewer',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct native URL before early CI twice queued reviewer',
+  'legacy queued partial recheck with unrelated base and legacy publication with direct remembered ID before early CI twice queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct marker before early CI twice queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL before early CI twice queued reviewer',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID before early CI twice queued reviewer',
   'legacy queued partial recheck with unrelated base and legacy publication with direct marker before early CI',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker before early CI',
   'modern queued partial recheck with unrelated base and legacy publication with direct native URL before early CI',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker before early CI queued reviewer',
   'modern queued partial recheck with unrelated base and legacy publication with exact fresh fingerprint',
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition delayed response',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition missing completion',
+  'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition delayed response',
+  'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition missing completion',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition delayed response',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition missing completion',
+  'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read',
+  'modern queued partial recheck with unrelated base and legacy publication with fresh summary and recorded operations',
+  'modern queued partial recheck with unrelated base and legacy publication with direct remembered ID missing publication',
+  'modern queued partial recheck with unrelated base and legacy publication with direct native URL missing publication',
+  'modern queued partial recheck with unrelated base and legacy publication with wrong handle after 503',
   'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition',
   'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files before creation ordinary after recheck from checkpoint',
+  'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files after creation ordinary after recheck from checkpoint',
   'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files before creation from checkpoint',
   'edited partial finding with unchanged base after local merge and child with second transfer at newer checkpoint preserved files after creation from checkpoint',
   'legacy checkpoint carried with profile change during author chat after repeated provider read with pause after 503 from checkpoint',
@@ -1057,13 +1076,19 @@ it.each([
     const deletedFinding = variant.includes('and deleted finding');
     const oldPublication = variant.includes('legacy publication');
     const directIdentity = variant.includes('with direct ');
-    const directHandle = variant.endsWith('direct remembered ID');
+    const directHandle = variant.includes('direct remembered ID');
     const directUrl = variant.includes('direct native URL');
     const earlyCI = variant.includes('before early CI');
     const exactFresh = variant.endsWith('exact fresh fingerprint');
-    const exactCached = variant.endsWith('exact cached fingerprint');
-    const overlappingEdition = variant.endsWith('overlapping edition');
+    const exactCached = variant.includes('exact cached fingerprint');
+    const overlappingEdition = variant.includes('overlapping edition');
+    const ordinaryAfterRecheck = variant.includes('ordinary after recheck');
     const checkpointFiles = variant.includes('checkpoint preserved files');
+    const lostPublication = variant.endsWith('missing publication');
+    const wrongHandleAfterRetry = variant.endsWith('wrong handle after 503');
+    const freshSummary = variant.endsWith('fresh summary and recorded operations');
+    const missingEditCompletion = variant.endsWith('missing completion') && overlappingEdition;
+    const delayedResponse = variant.endsWith('delayed response') || missingEditCompletion;
     const wrongHandleAfterCI = variant.endsWith('wrong handle after CI');
     const draftOnlyAfterCI = variant.includes('only draft after CI');
     const hasConfirmedDraftReplacement =
@@ -1072,7 +1097,8 @@ it.each([
     const fullMarkerless = variant.endsWith('markerless full review') || directHandle;
     const ambiguousIdentity =
       (variant.includes('ambiguous identity') && !variant.endsWith('saved marker')) ||
-      wrongHandleAfterCI;
+      wrongHandleAfterCI ||
+      wrongHandleAfterRetry;
     const staleDraftDuringCI = variant.endsWith('stale draft during CI');
     const freshTextAfterCI = variant.endsWith('fresh text after CI');
     const staleTextDuringCI = variant.endsWith('stale text during CI') || freshTextAfterCI;
@@ -1770,8 +1796,53 @@ it.each([
           });
           await runWorkerTurn();
           expect(current().state).toBe('needs_input');
-          await f.engine.action(task.id, 'resume');
+          if (!ordinaryAfterRecheck) await f.engine.action(task.id, 'resume');
           authorCalls++;
+          if (ordinaryAfterRecheck) {
+            reviewedBase = await command(
+              'commit-tree',
+              reviewedBase + '^{tree}',
+              '-p',
+              reviewedBase,
+              '-m',
+              'Advance after moving checkpoint',
+            );
+            update({
+              base: reviewedBase,
+              start: reviewedBase,
+              mergeConflict: false,
+              mergeable: true,
+            });
+            const review = current().conflictFeedback!;
+            const snapshot = f.store.setting<typeof review.snapshot>(
+              'demo-review:' + review.reviewId,
+            )!;
+            snapshot.comments[0].body = 'Finding changed again after moving Q';
+            f.store.setSetting('demo-review:' + review.reviewId, snapshot);
+            f.store.saveTask({
+              ...current(),
+              resumeState: 'fixing',
+              reason:
+                'AppError: The PR changed before the queued job started. Reconcile and review the new revision.',
+            });
+            await f.engine.reconcile(task.id);
+            f.agentRuntime.run.mockImplementationOnce(publishNextFinding);
+            await runWorkerTurn();
+            if (current().state !== 'awaiting_publication') {
+              await f.engine.review(task.id);
+              await runWorkerTurn();
+            }
+            expect(current().state, current().reason).toBe('awaiting_publication');
+            await f.daddy.settings(group.id, { autoMerge: false });
+            const reopen = new Store(join(f.dir, 'state.sqlite'));
+            try {
+              await new Engine(reopen, () => new DemoProvider(reopen)).publish(task.id);
+              expect(reopen.getTask(task.id).obsoleteConflict?.checkpoint).toBe(finalCheckpoint);
+            } finally {
+              reopen.close();
+            }
+            authorCalls++;
+          }
         }
         if (interruptedRecheck) {
           f.agentRuntime.run.mockImplementationOnce(async (input) => {
@@ -1820,6 +1891,7 @@ it.each([
           );
           expect(mergeHead).toBe(
             targetClearsConflict ||
+              ordinaryAfterRecheck ||
               (interruptedTwice && !secondChild) ||
               (sameBasePolicyCase && committedOldMerge && !localMergeChild)
               ? undefined
@@ -1922,7 +1994,7 @@ it.each([
           ),
         ).toBe(
           (finalCheckpoint ?? savedCheckpoint ?? originalHead) +
-            (targetClearsConflict ? '' : ' ' + reviewedBase),
+            (targetClearsConflict || ordinaryAfterRecheck ? '' : ' ' + reviewedBase),
         );
         if (interruptedRecheck)
           expect(
@@ -1958,7 +2030,7 @@ it.each([
                 'from the newer checkpoint\n',
               );
               expect(await git(['show', '-s', '--format=%P', 'HEAD'], input.cwd)).toBe(
-                finalCheckpoint + ' ' + reviewedBase,
+                finalCheckpoint + (ordinaryAfterRecheck ? '' : ' ' + reviewedBase),
               );
             }
             expect(readFileSync(join(input.cwd, 'checkpoint-change'), 'utf8')).toBe(
@@ -2464,16 +2536,23 @@ it.each([
               const delayed = vi
                 .spyOn(DemoProvider.prototype, 'updateComment')
                 .mockImplementation(async function (this: DemoProvider, ...args) {
-                  if (args[2] === id && args[3].startsWith(finalText)) {
+                  if (
+                    args[2] === id &&
+                    args[3].startsWith(delayedResponse ? 'Intermediate text' : finalText)
+                  ) {
+                    const written = delayedResponse
+                      ? await updateNative.call(this, ...args)
+                      : undefined;
                     started();
                     await wait;
+                    if (written) return written;
                   }
                   return updateNative.call(this, ...args);
                 });
               const final = f.engine.broker.call(
                 input.job,
                 'edit_comment',
-                { id, body: finalText },
+                { id, body: delayedResponse ? 'Intermediate text' : finalText },
                 'delayed-final',
               );
               try {
@@ -2481,13 +2560,21 @@ it.each([
                 await f.engine.broker.call(
                   input.job,
                   'edit_comment',
-                  { id, body: 'Intermediate text' },
+                  { id, body: delayedResponse ? finalText : 'Intermediate text' },
                   'temporary',
                 );
               } finally {
                 release();
                 await final;
                 delayed.mockRestore();
+              }
+              if (missingEditCompletion) {
+                const removed = f.store.db
+                  .prepare(
+                    "DELETE FROM events WHERE task_id=? AND type='operation.completed' AND json_extract(data,'$.operationId') GLOB ?",
+                  )
+                  .run(task.id, '*:' + input.job.id + ':edit_comment:temporary:*');
+                expect(removed.changes).toBe(1);
               }
               const native = await provider.getReview(ref, current().review!);
               expect(native.comments.find((comment) => comment.id === id)?.body).toContain(
@@ -2668,6 +2755,7 @@ it.each([
               directHandle ||
               directUrl ||
               exactFresh ||
+              freshSummary ||
               (draftOnlyAfterCI && !variant.endsWith('and original summary'))
             )
               snapshot.body = 'Externally edited summary';
@@ -2708,6 +2796,16 @@ it.each([
                 );
               }
               if (directIdentity) {
+                if (legacyPartialQueued && directHandle) {
+                  old.feedbackRecheck = true;
+                  reopen.event(task.id, 'task.state', {
+                    state: 'queued',
+                    head: old.revision!.head,
+                    generation: old.generation,
+                    reason:
+                      'Published findings changed. Independent review will check the current evidence.',
+                  });
+                }
                 const earlier = reopen.events(task.id).findLast((event) => {
                   const snapshot = (event.data as { snapshot?: typeof old.feedback }).snapshot;
                   return (
@@ -2751,6 +2849,12 @@ it.each([
                   )
                   .run(task.id, old.generation);
               }
+              if (lostPublication)
+                reopen.db
+                  .prepare(
+                    "DELETE FROM events WHERE task_id=? AND type IN ('review.published','review.findings_published') AND json_extract(data,'$.reviewId')=?",
+                  )
+                  .run(task.id, directUrl ? '10006' : reviewId!);
               if (exactCached) {
                 old.feedback = originalPublication;
                 reopen.db
@@ -2763,6 +2867,16 @@ it.each([
             reopen.close();
           }
           if (exactFresh) f.store.setSetting('demo-review:' + reviewId, originalPublication);
+          if (freshSummary || (exactCached && pendingDuringAdmission))
+            f.store.setSetting('demo-review:' + reviewId, {
+              ...originalPublication!,
+              comments: freshSummary
+                ? []
+                : originalPublication!.comments.map((comment) => ({
+                    ...comment,
+                    body: 'Edited after base divergence',
+                  })),
+            });
           if (exactFresh || exactCached) {
             const review = current().feedbackRecheckReview!;
             const { head, base } = review.revision;
@@ -2867,6 +2981,42 @@ it.each([
               });
             restoreReviewRead = () => mockedRead.mockRestore();
           }
+          if (wrongHandleAfterRetry) {
+            await f.engine.review(task.id);
+            const [job] = f.store.activeJobs(task.id);
+            const read = vi
+              .spyOn(f.engine, 'refreshFeedbackForReview')
+              .mockImplementationOnce(async () => {
+                const old = current();
+                const earlier = f.store
+                  .events(task.id)
+                  .findLast(
+                    (event) =>
+                      event.type === 'review.published' &&
+                      (event.data as { snapshot?: typeof old.feedback }).snapshot?.revision.base ===
+                        old.feedback?.revision.base,
+                  )!;
+                const { reviewId: id, snapshot } = earlier.data as {
+                  reviewId: string;
+                  snapshot: NonNullable<typeof old.feedback>;
+                };
+                old.feedback = snapshot;
+                old.feedbackRecheckReview = { id, revision: snapshot.revision, marker: '' };
+                f.store.saveTask(old);
+                throw new GitHubRetryError(
+                  'github_read_unavailable',
+                  'GitHub read failed (HTTP 503).',
+                  Date.now() - 1,
+                  false,
+                  503,
+                );
+              });
+            await runWorkerTurn();
+            read.mockRestore();
+            expect(f.store.activeJobs(task.id)).toMatchObject([{ id: job.id, status: 'queued' }]);
+            const reopened = new Store(join(f.dir, 'state.sqlite'));
+            reopened.close();
+          }
           await runWorkerTurn();
           if (changeHeadDuringRead || changeTargetDuringRead) {
             expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
@@ -2929,10 +3079,28 @@ it.each([
             vi.mocked(DemoProvider.prototype.getReview).mockRestore?.();
             update({ checks: 'passing' });
             await f.engine.review(task.id);
+            if (variant.includes('early CI twice')) {
+              update({ checks: 'pending' });
+              await runWorkerTurn();
+              expect(current().state).toBe('awaiting_review_checks');
+              const reopened = new Store(join(f.dir, 'state.sqlite'));
+              try {
+                expect(
+                  reopened
+                    .events(task.id)
+                    .filter((event) => event.type === 'review.checks_before_feedback'),
+                ).toHaveLength(2);
+              } finally {
+                reopened.close();
+              }
+              update({ checks: 'passing' });
+              await f.engine.review(task.id);
+            }
             await runWorkerTurn();
           }
           if (
             ambiguousIdentity ||
+            lostPublication ||
             mismatchedFingerprint ||
             (draftOnlyAfterCI && !hasConfirmedDraftReplacement)
           ) {
@@ -2941,7 +3109,8 @@ it.each([
             return;
           }
           if (checkAccountability) {
-            if (verifyLegacyFinding) expect(current().state).toBe('awaiting_publication');
+            if (verifyLegacyFinding)
+              expect(current().state, current().reason).toBe('awaiting_publication');
             else {
               expect(current().state).toBe('needs_input');
               expect(current().reason).toContain('previously published findings');
@@ -2974,7 +3143,7 @@ it.each([
             expect(next?.task.revision?.base).toBe(pr.base);
             if (untrustedBase)
               expect(next?.prompt).toContain(
-                editedDivergence || freshTextAfterCI
+                editedDivergence || freshTextAfterCI || (exactCached && pendingDuringAdmission)
                   ? 'Edited after base divergence'
                   : 'New partial finding',
               );

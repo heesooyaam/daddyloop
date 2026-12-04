@@ -37,7 +37,7 @@ import {
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
-import { Broker, draftFingerprint } from './broker.js';
+import { Broker } from './broker.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -51,6 +51,7 @@ import {
   type Revision,
   type ReviewGroup,
   type ReviewHandle,
+  type ReviewComment,
   type ReviewRecovery,
   type ReviewSnapshot,
   type TicketSource,
@@ -521,7 +522,13 @@ export class Engine {
       return this.deferReviewForChecks(task, job, pr, true);
     });
   }
-  private deferReviewForChecks(task: Task, job: Job, pr: PullRequest, beforeFeedback = false) {
+  private deferReviewForChecks(
+    task: Task,
+    job: Job,
+    pr: PullRequest,
+    beforeFeedback = false,
+    confirmed?: { review: ReviewHandle; comments: ReviewComment[] },
+  ) {
     if (!needsReviewChecks(task, pr)) return false;
     this.store.transaction(() => {
       if (sameRevision(task.revision, pr)) task.pr = pr;
@@ -537,6 +544,17 @@ export class Engine {
           {
             generation: task.generation,
             target: reviewTarget(task),
+          },
+          job.id,
+        );
+      if (confirmed)
+        this.store.event(
+          task.id,
+          'review.checks_after_feedback',
+          {
+            generation: task.generation,
+            target: reviewTarget(task),
+            ...confirmed,
           },
           job.id,
         );
@@ -2834,12 +2852,8 @@ export class Engine {
         );
       const confirmedComments =
         recorded?.comments ??
-        (recorded?.fingerprint &&
-        snapshot?.status === 'published' &&
-        sameRevision(snapshot.revision, review?.revision) &&
-        snapshot.comments.length === recorded.count &&
-        draftFingerprint(snapshot) === recorded.fingerprint
-          ? snapshot.comments
+        (snapshot?.status === 'published' && sameRevision(snapshot.revision, review?.revision)
+          ? recorded?.recoverComments?.(snapshot)
           : undefined);
       if (confirmedComments && task.feedback)
         task.feedback = { ...task.feedback, comments: confirmedComments };
@@ -2863,7 +2877,18 @@ export class Engine {
         this.updateRecheckFeedback(task, snapshot);
         task.feedbackRecheckReview = review;
       }
-      if (this.deferReviewForChecks(task, job, current)) return;
+      if (
+        this.deferReviewForChecks(
+          task,
+          job,
+          current,
+          false,
+          recorded && confirmedComments
+            ? { review: recorded.review, comments: confirmedComments }
+            : undefined,
+        )
+      )
+        return;
       if (
         (publication && 'ambiguous' in publication) ||
         (recorded?.count !== undefined && recorded.count > 0 && !confirmedComments)
