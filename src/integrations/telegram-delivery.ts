@@ -187,7 +187,9 @@ export class TelegramDelivery {
     // old creation time has no bearing on the edit's retry.
     return (
       (!value.messages.some(Boolean) && value.createdAt < this.rateLimitUntil) ||
-      (value.revision > 1 && value.nextAttemptAt <= this.rateLimitUntil) ||
+      (value.messages.some(Boolean) &&
+        value.revision > 1 &&
+        value.nextAttemptAt <= this.rateLimitUntil) ||
       (value.createdAt < this.rateLimitUntil &&
         value.nextAttemptAt === this.rateLimitUntil &&
         value.messages.filter(Boolean).length < splitTelegramText(value.content).length) ||
@@ -220,7 +222,7 @@ export class TelegramDelivery {
       const migrated = new Set<string>();
       const replacements = new Set<string>();
       const standalone = new Set<string>();
-      const questions = new Map<string, Delivery>();
+      const questions = new Map<string, { value: Delivery; position: number }>();
       const ordinaryFinals = new Set<string>();
       for (const row of rows) {
         const delivery = JSON.parse(String(row.value)) as Delivery;
@@ -230,17 +232,17 @@ export class TelegramDelivery {
         if (!options.key?.startsWith('turn:')) {
           standalone.add(id);
           if (id.endsWith(':final') && this.legacyReplyHeading(delivery.content) > 0)
-            questions.set(id, delivery);
+            questions.set(id, { value: delivery, position: Number(row.position) });
         } else if (id.endsWith(':final')) ordinaryFinals.add(id);
       }
       // A newer reply can replace the run slot before the old question is sent.
-      for (const [notice, question] of questions) {
+      for (const [notice, { value: question, position }] of questions) {
         const id = notice.match(legacyDialog)?.[1];
         const groupId = question.options.groupId;
         if (!id || !groupId) continue;
         const message = this.store.messageById(groupId, id);
         if (message?.needsReply && message.questionStartedEvent === undefined)
-          this.adoptLegacyQuestionStart(question, message, question, ordinaryFinals.has(notice));
+          this.adoptLegacyQuestionStart(question, message, position, ordinaryFinals.has(notice));
       }
       const slots = this.legacyReplySlots(rows, standalone, ordinaryFinals);
       for (const row of rows) {
@@ -363,7 +365,7 @@ export class TelegramDelivery {
   private adoptLegacyQuestionStart(
     value: Delivery,
     message: Message,
-    question?: Delivery,
+    questionPosition?: number,
     ordinaryFinal = false,
   ) {
     // The ordinary final occupied the turn slot before the same reply became a question.
@@ -380,14 +382,39 @@ export class TelegramDelivery {
       .all(message.taskId, message.id);
     // The standalone delivery records the opening, even when later events
     // reuse the same message ID. Prefer the first compatible event at its time.
-    const earliest = Number(!!progress) + Number(!question || ordinaryFinal);
-    const recorded = question && new Date(question.createdAt).toISOString();
+    const earliest = Number(!!progress) + Number(questionPosition === undefined || ordinaryFinal);
+    const recorded =
+      questionPosition === undefined ? undefined : new Date(value.createdAt).toISOString();
     const matching = recorded
       ? candidates.slice(Number(!!progress)).filter(({ at }) => at === recorded)
       : [];
+    const ownerReplies =
+      matching.length > 1
+        ? this.store.db
+            .prepare(
+              `SELECT s.rowid AS slot,e.id FROM settings s JOIN events e ON e.task_id=?
+           AND e.type='daddy.message' AND e.at=? AND json_extract(e.data,'$.sender')='user'
+           AND json_extract(s.value,'$.options.notificationId')=?
+             ||json_extract(e.data,'$.messageId')
+           WHERE s.key GLOB 'telegram.delivery:*' AND json_extract(s.value,'$.bot')=?
+           AND json_extract(s.value,'$.ownerId') IS ?`,
+            )
+            .all(
+              message.taskId,
+              recorded!,
+              this.legacyDialogId(value, message, undefined).slice(0, -message.id.length),
+              this.bot,
+              value.ownerId ?? null,
+            )
+        : [];
+    const bounded = matching.filter(({ id }) =>
+      ownerReplies.every(({ slot, id: reply }) =>
+        Number(slot) < questionPosition! ? Number(reply) < Number(id) : Number(id) < Number(reply),
+      ),
+    );
     const event =
-      matching.length === 1
-        ? matching[0]
+      bounded.length === 1 || (bounded.length && bounded.length < matching.length)
+        ? bounded[0]
         : recorded
           ? candidates
               .slice(earliest)
@@ -459,8 +486,16 @@ export class TelegramDelivery {
       0,
     );
     const commandEvents = pending.length
-      ? this.legacyEvents(new Date(latestCreatedAt).toISOString()).filter(
-          ({ type }) => type === 'daddy.renamed' || type === 'daddy.worker_configured',
+      ? this.legacyEvents(new Date(latestCreatedAt).toISOString()).filter(({ type }) =>
+          [
+            'daddy.renamed',
+            'daddy.worker_configured',
+            'preferences.changed',
+            'daddy.settings',
+            'daddy.paused',
+            'daddy.resumed',
+            'ticket.imported',
+          ].includes(type),
         )
       : [];
     const topics = new Map(
@@ -472,18 +507,35 @@ export class TelegramDelivery {
           return [digest({ chatId, threadId }), String(row.group_id)];
         }),
     );
+    const groups = this.store.groups().filter((group) => group.orchestrated);
     const commandPositions = new Map(
       pending.flatMap(({ key, value }) => {
-        const choices = this.legacyConfirmationEvents(
-          value,
-          commandEvents,
-          () =>
-            value.options.groupId ??
-            (value.destination.threadId === undefined
-              ? undefined
-              : topics.get(digest(value.destination))),
-        );
-        return choices.length === 1 ? [[key, choices[0].earliest] as const] : [];
+        const scope =
+          value.options.groupId ??
+          (value.destination.threadId === undefined
+            ? undefined
+            : topics.get(digest(value.destination)));
+        const subjectOf = () => scope;
+        const choices = this.legacyConfirmationEvents(value, commandEvents, subjectOf);
+        if (choices.length === 1) {
+          const event = commandEvents.find(({ id }) => id === choices[0].earliest);
+          if (event) return [[key, event] as const];
+        }
+        const observed = this.legacyObservation(value, scope ?? groups[0]?.id ?? '', subjectOf);
+        if (!observed) return [];
+        const at = new Date(value.createdAt).toISOString();
+        const matches = commandEvents.filter((event) => {
+          if (event.subject !== observed.subject || event.at !== at) return false;
+          if (observed.field === 'pool')
+            return (
+              event.type === 'daddy.settings' &&
+              (event.data.requestedWorkerLimit ?? event.data.workerLimit) === observed.value
+            );
+          if (observed.field === 'paused')
+            return event.type === (observed.value ? 'daddy.paused' : 'daddy.resumed');
+          return observed.field.startsWith('instructions:') && event.type === 'daddy.settings';
+        });
+        return matches.length === 1 ? [[key, matches[0]] as const] : [];
       }),
     );
     const positions = pending.map(({ value, rowPosition }) => ({
@@ -513,9 +565,19 @@ export class TelegramDelivery {
           )
             continue;
           const command = commandPositions.get(other.key);
-          if (command !== undefined) {
-            if (command < reply.event) lower = index + 1;
-            if (command > reply.event) upper = Math.min(upper, index);
+          // A visible setting alone can come from either a view or a change.
+          // Leave same-time snapshots to the evidence used by legacyReplacementOrder.
+          const explicitConfirmation =
+            command?.type === 'daddy.renamed' ||
+            command?.type === 'daddy.worker_configured' ||
+            command?.type === 'ticket.imported';
+          if (
+            command &&
+            (explicitConfirmation || other.value.createdAt !== delivery.value.createdAt) &&
+            command.at === new Date(other.value.createdAt).toISOString()
+          ) {
+            if (command.id < reply.event) lower = index + 1;
+            if (command.id > reply.event) upper = Math.min(upper, index);
           }
           if (!neighbor || neighbor.id === reply.id) continue;
           if (neighbor.notice < reply.notice && neighbor.event < reply.event) lower = index + 1;
@@ -1165,9 +1227,19 @@ export class TelegramDelivery {
     const repository = buttons.some(({ callback_data }) =>
       /^dad:repo:[A-Za-z0-9_-]+:(use|browse|mode|copies|show)$/.test(callback_data ?? ''),
     );
-    const { text } = menu.content;
+    const { text, entities } = menu.content;
     const locale = (['en', 'ru'] as const).find((locale) => {
       const t = translator(locale);
+      const errorHeading = '⚠️ ' + t('Could not complete the action');
+      if (
+        !buttons.length &&
+        text.startsWith(errorHeading + '\n\n') &&
+        entities.some(
+          ({ offset, length, type }) =>
+            offset === 0 && length === errorHeading.length && type === 'bold',
+        )
+      )
+        return true;
       if (modules) return text.startsWith('🧩 ' + t('Modules on this server') + '\n');
       if (picker) return text === t('Choose a repository');
       if (reset) return text.startsWith('↻ ' + t('Use a reset') + '\n\n');
@@ -1391,7 +1463,17 @@ export class TelegramDelivery {
       if (type !== 'code') return [];
       const reference = /^DADDY-([0-9a-f]{8})$/i.exec(text.slice(offset, offset + length))?.[1];
       if (!reference) return [];
-      const [tail, nextLine] = text.slice(offset + length).split('\n', 2);
+      const title =
+        layout === 'details'
+          ? entities.find(
+              (entity) =>
+                entity.type === 'bold' &&
+                entity.offset >= offset + length &&
+                /^ *$/.test(text.slice(offset + length, entity.offset)),
+            )
+          : undefined;
+      const bodyStart = title ? title.offset + title.length : offset + length;
+      const [tail, nextLine] = text.slice(bodyStart).split('\n', 2);
       const label =
         layout === 'queue'
           ? tail.split(' · ')[1]
@@ -1421,7 +1503,7 @@ export class TelegramDelivery {
         state.push({ subject, field: 'taskImplementation', value: true });
       if (label === t('Waiting for your answer')) {
         state.push({ subject, field: 'taskInput', value: true });
-        const endOfRow = text.indexOf('\n\n', offset + length);
+        const endOfRow = text.indexOf('\n\n', bodyStart);
         const detail =
           layout === 'queue'
             ? entities.find(
