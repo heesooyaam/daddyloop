@@ -14,6 +14,13 @@ const resumedWindow = mode.startsWith('window-resume-');
 const checkpointProducer = mode.startsWith('window-checkpoint-a');
 const checkpointConsumer = mode.startsWith('window-checkpoint-b');
 const knownZero = mode.includes(':known-zero:');
+const refineReset = mode.includes(':refine-reset:');
+const repeatRefinement = refineReset && mode.includes(':repeat:');
+const refineWindow = (id) => {
+  fullWindow(id);
+  windowUsage(id, 1);
+  windowUsage(id, 2);
+};
 const lateWindow = mode.includes(':boundary-reclassify:');
 const oldWindowTail = mode.includes(':old-window-tail:');
 const splitWindow = mode.includes(':split-window:');
@@ -144,6 +151,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
     }
     if (m.method === 'thread/resume' && checkpointConsumer) {
+      if (refineReset && mode.includes(':before:')) usage('turn-fixture', 3);
       if (knownZero || lateWindow || windowGap || oldWindowTail || splitWindow) return;
       if (equalWindowTotals) windowUsage('turn-fixture', 1);
       if (mode.endsWith(':reverse') || zeroMarkerFirst) fullWindow('turn-fixture');
@@ -189,7 +197,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
       if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
-      if (compactHandoff) {
+      if (compactHandoff && refineReset) {
+        if (!repeatRefinement) usage(id, 3);
+        else if (mode.endsWith(':before')) refineWindow(id);
+      } else if (compactHandoff) {
         if (!lateWindow && !windowGap && !splitWindow && !directAfterMarker) {
           if (!sharedWindowPoint && !sharedZero) {
             windowUsage(id, 1);
@@ -228,6 +239,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (mode.endsWith(':middle')) fullWindow(turnId);
         windowUsage(turnId, 2);
         windowUsage(turnId, 1);
+      } else if (mode.includes(':split-gap:')) {
+        if (mode.endsWith(':first')) fullWindow(turnId);
+        for (const n of [5, 4, 2, 1]) windowUsage(turnId, n);
+        if (mode.endsWith(':last')) fullWindow(turnId);
       } else {
         if (mode.includes(':maximum')) usage(turnId, 12);
         usage(turnId, 7);
@@ -485,7 +500,33 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage(id, first);
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
-        if (oldWindowTail && mode.includes(':unproven-reset:')) {
+        if (refineReset) {
+          if (repeatRefinement) {
+            if (mode.endsWith(':request')) refineWindow('compact-turn');
+            fullWindow(id);
+            windowUsage(id, 3);
+            windowUsage(id, 4);
+          } else {
+            if (mode.endsWith(':first')) fullWindow(id);
+            usage(id, 4);
+            if (mode.endsWith(':last')) fullWindow(id);
+            if (mode.includes(':after:')) {
+              send({ id: m.id, result: { turn: { id } } });
+              setTimeout(() => {
+                usage('turn-fixture', 3);
+                complete(id);
+              }, 25);
+              return;
+            }
+          }
+        } else if (oldWindowTail && mode.includes(':incompatible-breakdown:')) {
+          usage(id, 100);
+          if (mode.endsWith(':late')) fullWindow(id);
+          sendUsage(id, { total: counts(64, 8601), last: counts(1) });
+          sendUsage(id, { total: counts(63, 8470), last: counts(1) });
+          if (mode.endsWith(':early')) fullWindow(id);
+          for (const n of [1, 2, 3]) windowUsage(id, n);
+        } else if (oldWindowTail && mode.includes(':unproven-reset:')) {
           if (mode.endsWith(':first')) fullWindow(id);
           usage(id, 7);
           if (mode.endsWith(':middle')) fullWindow(id);

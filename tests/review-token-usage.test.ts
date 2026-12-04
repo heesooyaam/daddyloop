@@ -35,42 +35,47 @@ const runtime = (mode: string, usageStore?: Store) =>
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
-it.each(['pair', 'maximum', 'maximum:repeat', 'leading-reset:first', 'leading-reset:middle'])(
-  'retains a directly measured interval when cancelled (%s)',
-  async (order) => {
-    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
-    const path = join(dir, 'daddyloop.sqlite');
-    const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
-    const agent = registry(f.store, runtime('direct-usage:' + order));
-    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+it.each([
+  'pair',
+  'maximum',
+  'maximum:repeat',
+  'leading-reset:first',
+  'leading-reset:middle',
+  'split-gap:first',
+  'split-gap:last',
+])('retains a directly measured interval when cancelled (%s)', async (order) => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
+  const path = join(dir, 'daddyloop.sqlite');
+  const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
+  const agent = registry(f.store, runtime('direct-usage:' + order));
+  const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+  try {
+    await worker.tick();
+    const { id } = f.store.jobs(f.task.id)[0];
+    await vi.waitFor(() =>
+      expect(f.store.events(f.task.id).some((event) => event.type === 'runtime.text')).toBe(true),
+    );
+    const expected = {
+      turn_id: 'turn-fixture',
+      ...measurement(order.startsWith('leading-reset:') ? 1 : 2),
+    };
+    expect(f.store.db.prepare(query).get(id)).toMatchObject({ ...expected, status: 'running' });
+    await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
+    await worker.stop();
+    const copyPath = join(dir, 'copy.sqlite');
+    await backup(f.store.db, copyPath);
+    const copy = new DatabaseSync(copyPath, { readOnly: true });
     try {
-      await worker.tick();
-      const { id } = f.store.jobs(f.task.id)[0];
-      await vi.waitFor(() =>
-        expect(f.store.events(f.task.id).some((event) => event.type === 'runtime.text')).toBe(true),
-      );
-      const expected = {
-        turn_id: 'turn-fixture',
-        ...measurement(order.startsWith('leading-reset:') ? 1 : 2),
-      };
-      expect(f.store.db.prepare(query).get(id)).toMatchObject({ ...expected, status: 'running' });
-      await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
-      await worker.stop();
-      const copyPath = join(dir, 'copy.sqlite');
-      await backup(f.store.db, copyPath);
-      const copy = new DatabaseSync(copyPath, { readOnly: true });
-      try {
-        expect(copy.prepare(query).get(id)).toMatchObject({ ...expected, status: 'cancelled' });
-      } finally {
-        copy.close();
-      }
+      expect(copy.prepare(query).get(id)).toMatchObject({ ...expected, status: 'cancelled' });
     } finally {
-      await worker.stop();
-      f.store.close();
-      rmSync(dir, { recursive: true, force: true });
+      copy.close();
     }
-  },
-);
+  } finally {
+    await worker.stop();
+    f.store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 const windowOrders = ['012', '210', '201', '102', '120', '021'];
 
@@ -400,6 +405,10 @@ it.each([
   ...['pair', 'extra', 'repeat'].map(
     (order) => `compact-usage-window-handoff:split-window:${order}`,
   ),
+  ...['first', 'last'].map((order) => `compact-usage-window-handoff:refine-reset:plain:${order}`),
+  ...['before', 'request'].map(
+    (order) => `compact-usage-window-handoff:refine-reset:repeat:${order}`,
+  ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
   ...[
@@ -501,6 +510,8 @@ function measurement(calls: number, coverage = 'partial') {
 }
 
 function windowEvidenceMeasurement(mode: string) {
+  if (mode.includes(':refine-reset:'))
+    return mode.includes(':repeat:') ? measurement(2, 'complete') : measurement(1);
   if (mode.includes(':old-window-tail:'))
     return measurement(mode.includes(':unproven-reset:') ? 1 : 3);
   if (mode.includes(':split-window:')) return measurement(mode.endsWith(':extra') ? 3 : 2);
@@ -573,6 +584,12 @@ it.each([
     (order) => `known-zero:positive:marker-first:${order}`,
   ),
   ...['first', 'middle'].map((order) => `crash-before:old-window-tail:unproven-reset:${order}`),
+  ...['before', 'after'].flatMap((delivery) =>
+    ['first', 'last'].map((order) => `known-zero:refine-reset:${delivery}:${order}`),
+  ),
+  ...['early', 'late'].map(
+    (order) => `crash-before:old-window-tail:incompatible-breakdown:${order}`,
+  ),
   ...['early', 'late'].map((order) => `crash-before:old-window-tail:cross-origin:${order}`),
   ...['early', 'late'].map((order) => `crash-before:old-window-tail:gap:${order}`),
   ...['early', 'late'].map((order) => `crash-before:old-window-tail:${order}`),

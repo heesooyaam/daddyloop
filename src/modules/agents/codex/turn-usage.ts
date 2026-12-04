@@ -187,6 +187,7 @@ interface ResetEvidence {
   increments: UsageIncrements;
   forward: UsageInterval[];
   afterMarker: Map<string, Counts>;
+  before: Set<string>;
   end?: UsageSnapshot;
 }
 
@@ -197,10 +198,14 @@ function pointsBeforeReset(
   after: Map<string, UsageSnapshot>,
 ) {
   const before = new Set([...evidence.points.keys()].filter((key) => !after.has(key)));
-  // Totals in the new series, including the start of a call, cannot fall
-  // below the marker. An inferred start identifies the series only.
+  const newSeries = [...after.values()];
+  // Both ends of a call must fit the cumulative ordering of the new series.
+  // An inferred start identifies the series without establishing usage.
+  const excludesNewSeries = (point: Counts) =>
+    countsRegressed(point, evidence.marker) ||
+    newSeries.some(({ total }) => countsRegressed(point, total) && countsRegressed(total, point));
   for (const [key, sample] of observed) {
-    if (sample.total.totalTokens < evidence.marker.totalTokens) before.add(key);
+    if (!after.has(key) && excludesNewSeries(sample.total)) before.add(key);
   }
   const neighbors = new Map<string, Set<string>>();
   const connect = (from: string, to: string) => {
@@ -213,7 +218,7 @@ function pointsBeforeReset(
     for (const [to, sample] of targets) {
       if (!observed.has(to) || after.has(to)) continue;
       const previous = previousCounts(sample);
-      if (previous && previous.totalTokens < evidence.marker.totalTokens) before.add(to);
+      if (previous && excludesNewSeries(previous)) before.add(to);
       if (!observed.has(from) && !evidence.points.has(from)) continue;
       connect(from, to);
       connect(to, from);
@@ -261,14 +266,18 @@ function measuredGrowth(
       previous.end = interval.end;
   }
   if (!disjoint.length) return;
+  return { counts: sumIntervals(disjoint), end: disjoint.at(-1)!.end, intervals: disjoint };
+}
+
+function sumIntervals(intervals: UsageInterval[]): Counts {
   const result = { ...zero };
-  for (const { start, end } of disjoint) {
+  for (const { start, end } of intervals) {
     result.inputTokens += end.inputTokens - start.inputTokens;
     result.cachedInputTokens += end.cachedInputTokens - start.cachedInputTokens;
     result.outputTokens += end.outputTokens - start.outputTokens;
     result.totalTokens += end.totalTokens - start.totalTokens;
   }
-  return { counts: result, end: disjoint.at(-1)!.end };
+  return result;
 }
 
 export function ambiguousWindowBoundary(
@@ -422,6 +431,7 @@ export function trackUsage(
   const recomputeAroundReset = (evidence: ResetEvidence): RunTurnUsage | undefined => {
     const later = reachableUsage(evidence.increments, [countsKey(evidence.marker)]);
     const before = pointsBeforeReset(evidence, workSamples, later);
+    evidence.before = before;
     const earlierPoints = new Map<string, Counts>();
     const laterPoints = new Map<string, Counts>();
     let end: UsageSnapshot | undefined;
@@ -464,21 +474,22 @@ export function trackUsage(
     const earlierGrowth = measuredGrowth(earlierPoints, evidence.increments, beforeWindow);
     const laterGrowth = measuredGrowth(laterPoints, evidence.increments, []);
     if (laterGrowth) {
-      // Add only intervals whose series is known. An unclassified interval
-      // can still establish a lower bound without being charged a second time.
+      // Add proven usage in each series and any interval that is disjoint
+      // from both, even if its series is still unknown.
       const provedEarlier = new Map([...earlierPoints].filter(([key]) => before.has(key)));
       const provedIntervals = beforeWindow.filter(
         ({ start, end }) => before.has(countsKey(start)) && before.has(countsKey(end)),
       );
       const provedGrowth = measuredGrowth(provedEarlier, evidence.increments, provedIntervals);
-      const old = provedGrowth?.counts ?? zero;
-      const next = laterGrowth.counts;
-      const combined = {
-        inputTokens: old.inputTokens + next.inputTokens,
-        cachedInputTokens: old.cachedInputTokens + next.cachedInputTokens,
-        outputTokens: old.outputTokens + next.outputTokens,
-        totalTokens: old.totalTokens + next.totalTokens,
-      };
+      const accounted = [...(provedGrowth?.intervals ?? []), ...laterGrowth.intervals];
+      const additional = earlierGrowth?.intervals.filter((interval) =>
+        accounted.every(
+          (known) =>
+            !countsRegressed(interval.start, known.end) ||
+            !countsRegressed(known.start, interval.end),
+        ),
+      );
+      const combined = sumIntervals([...accounted, ...(additional ?? [])]);
       return record(
         earlierGrowth && earlierGrowth.counts.totalTokens > combined.totalTokens
           ? earlierGrowth.counts
@@ -535,6 +546,7 @@ export function trackUsage(
           increments: new Map(workIncrements),
           forward: [...forward],
           afterMarker: new Map(),
+          before: new Set(),
         };
         coveredFromStart = false;
         baseline = undefined;
@@ -551,6 +563,7 @@ export function trackUsage(
       if (beforeReset) return recomputeAroundReset(beforeReset);
     },
     crossedReset: () => beforeReset !== undefined,
+    isBeforeReset: (sample: UsageSnapshot) => beforeReset?.before.has(countsKey(sample.total)),
     boundary(): UsageBoundary | undefined {
       const measuredEnd =
         provedEnd && (!latest || !countsRegressed(provedEnd.total, latest.total))
