@@ -50,6 +50,9 @@ it.each([
   ...['control', 'before', 'after'].map((order) => `repeat-point:${order}`),
   'disjoint-breakdown:high',
   'disjoint-breakdown:low',
+  'disjoint-breakdown:input-gap',
+  'disjoint-breakdown:input-touch',
+  ...['control', 'middle', 'shift'].map((order) => `interleaved-intervals:${order}`),
   ...['touch', 'shift', 'cross'].map((order) => `disjoint-breakdown:${order}`),
 ])('retains a directly measured interval when cancelled (%s)', async (order) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
@@ -71,7 +74,7 @@ it.each([
           : 2;
     const expected = {
       turn_id: 'turn-fixture',
-      ...measurement(calls),
+      ...(windowEvidenceMeasurement(order) ?? measurement(calls)),
     };
     expect
       .soft(f.store.db.prepare(query).get(id))
@@ -438,6 +441,15 @@ it.each([
   ...['marker', 'plain', 'own', 'zero'].map(
     (order) => `compact-usage-window-handoff:live-copies:${order}`,
   ),
+  ...['control', 'middle', 'shift'].map(
+    (order) => `compact-usage-window-handoff:interleaved-intervals:${order}`,
+  ),
+  ...['before', 'after'].map(
+    (order) => `compact-usage-window-handoff:predecessor-window:marker-only:${order}`,
+  ),
+  ...['control', 'extend'].map(
+    (order) => `compact-usage-window-handoff:predecessor-window:rejoin:${order}`,
+  ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
   ...[
@@ -539,11 +551,32 @@ function measurement(calls: number, coverage = 'partial') {
 }
 
 function windowEvidenceMeasurement(mode: string) {
+  if (mode.includes('interleaved-intervals:')) {
+    return mode.endsWith(':control')
+      ? { ...measurement(4), total_tokens: 541 }
+      : {
+          ...measurement(4),
+          input_tokens: 405,
+          cached_input_tokens: 101,
+          output_tokens: 122,
+          total_tokens: 548,
+        };
+  }
+  if (mode.includes('stored-copies:')) return unknown;
+  if (mode.includes('seen-call:'))
+    return measurement(
+      mode.endsWith(':echo') ? 1 : 2,
+      mode.includes(':cancel-') ? 'partial' : 'complete',
+    );
+  if (mode.includes('predecessor-window:stored:')) return measurement(4, 'complete');
+  if (mode.includes('predecessor-window:rejoin:'))
+    return mode.endsWith(':extend') ? measurement(1) : measurement(2, 'complete');
   if (mode.includes(':repeat-point:')) return measurement(1);
   if (mode.includes('predecessor-window:')) return measurement(3, 'complete');
   if (mode.includes('terminal-path:saved:'))
     return mode.endsWith(':fork') ? measurement(1) : measurement(2, 'complete');
-  if (mode.includes(':terminal-path:')) return measurement(mode.includes(':rejoin:') ? 4 : 3);
+  if (mode.includes(':terminal-path:'))
+    return measurement(mode.endsWith(':extend') ? 5 : mode.includes(':rejoin:') ? 4 : 3);
   if (mode.includes('history-copy:'))
     return mode.includes(':cancel-') ? measurement(1) : measurement(1, 'complete');
   if (mode.includes(':live-copies:')) {
@@ -648,6 +681,15 @@ it.each([
   ...['chain', 'fork'].map((order) => `crash-before:terminal-path:${order}`),
   ...['chain', 'fork'].map((order) => `crash-before:terminal-path:late:${order}`),
   ...['chain', 'fork'].map((order) => `terminal-path:saved:${order}`),
+  ...['control', 'early', 'late', 'live', 'cancel-late'].map(
+    (order) => `known-zero:history-copy:inferred:${order}`,
+  ),
+  ...['control', 'copies', 'live', 'marker'].map((order) => `stored-copies:${order}`),
+  ...['control', 'new', 'echo', 'cancel-new'].map((order) => `seen-call:${order}`),
+  ...['control', 'repeat'].map((order) => `predecessor-window:stored:${order}`),
+  ...['before', 'after'].map((order) => `crash-before:predecessor-window:marker-only:${order}`),
+  ...['control', 'extend'].map((order) => `crash-before:predecessor-window:rejoin:${order}`),
+  ...['control', 'extend'].map((order) => `crash-before:terminal-path:rejoin:next:${order}`),
   ...['forward', 'reverse'].map((order) => `crash-before:terminal-path:rejoin:${order}`),
   ...['control', 'early', 'late', 'live', 'cancel-control', 'cancel-late'].map(
     (order) => `known-zero:history-copy:${order}`,
@@ -739,7 +781,7 @@ it.each([
           expect(copy.prepare(query).get(id)).toMatchObject({
             turn_id: 'turn-second',
             status: 'cancelled',
-            ...measurement(1),
+            ...(windowEvidenceMeasurement(mode) ?? measurement(1)),
           });
         } finally {
           copy.close();
@@ -791,18 +833,20 @@ async function verifySuccessorUsage(
     mode.endsWith('high-replay') ||
     mode.endsWith(':window-gap:middle') ||
     unprovenReset ||
-    (mode.includes(':terminal-path:') && mode.endsWith(':fork'));
-  const suffix = mode.includes(':rejoin:')
-    ? ':rejoined'
-    : unprovenReset
-      ? ':unproven-reset'
-      : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
-        ? ':zero'
-        : mode.includes('high-') || mode.includes(':window-gap:')
-          ? ':high'
-          : mode.includes(':zero-proof:')
-            ? ':zero'
-            : '';
+    (mode.includes(':terminal-path:') && (mode.endsWith(':fork') || mode.endsWith(':extend')));
+  const suffix = mode.includes(':rejoin:next:')
+    ? ':rejoin-next'
+    : mode.includes(':rejoin:')
+      ? ':rejoined'
+      : unprovenReset
+        ? ':unproven-reset'
+        : mode.includes(':boundary-reclassify:') || mode.includes(':old-window-tail:')
+          ? ':zero'
+          : mode.includes('high-') || mode.includes(':window-gap:')
+            ? ':high'
+            : mode.includes(':zero-proof:')
+              ? ':zero'
+              : '';
   const agent = registry(store, runtime('window-checkpoint-c' + suffix, store));
   const worker = new Worker(engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
@@ -815,7 +859,7 @@ async function verifySuccessorUsage(
     await worker.tick();
     await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
     expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
-      ...(ambiguous ? measurement(1) : measurement(2, 'complete')),
+      ...(ambiguous ? measurement(1) : measurement(suffix === ':rejoin-next' ? 3 : 2, 'complete')),
       turn_id: 'turn-third',
     });
     if (ambiguous) expect(saved).toBeFalsy();
@@ -826,7 +870,7 @@ async function verifySuccessorUsage(
           latest: {
             total: {
               totalTokens:
-                suffix === ':rejoined'
+                suffix === ':rejoined' || suffix === ':rejoin-next'
                   ? 8847
                   : suffix === ':high'
                     ? 8978

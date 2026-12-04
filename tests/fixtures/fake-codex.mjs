@@ -98,7 +98,53 @@ const insidePair = (id, sharedTotals = false) => {
     last: counts(1),
   });
 };
+const rejoinCalls = (id) => {
+  refineWindow(id);
+  windowUsage(id, 3);
+  windowUsage(id, 4, 3);
+  windowUsage(id, 5, 2);
+  windowUsage(id, 5);
+  if (mode.endsWith(':extend')) windowUsage(id, 6);
+};
+const interleavedUsage = (id) => {
+  windowUsage(id, 10);
+  windowUsage(id, 12, 0);
+  fullWindow(id);
+  sendUsage(id, { total: counts(13, 9912), last: counts(2) });
+  sendUsage(id, { total: counts(11, 9650), last: counts(0) });
+  if (!mode.endsWith(':control')) {
+    const total = mode.endsWith(':shift') ? 9490 : 9504;
+    sendUsage(id, {
+      total: {
+        inputTokens: 990,
+        cachedInputTokens: 246,
+        outputTokens: 297,
+        totalTokens: total + 7,
+      },
+      last: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2, totalTokens: 7 },
+    });
+    sendUsage(id, {
+      total: { inputTokens: 985, cachedInputTokens: 245, outputTokens: 295, totalTokens: total },
+      last: counts(0),
+    });
+  }
+  windowUsage(id, 1);
+  windowUsage(id, 2);
+};
+const oldWindowPoint = (id) => sendUsage(id, { total: counts(1, 8253), last: counts(1) });
+const previousCall = (id) =>
+  sendUsage(id, {
+    total: counts(4, 8716),
+    last: { inputTokens: 50, cachedInputTokens: 10, outputTokens: 20, totalTokens: 71 },
+  });
 const predecessorWindow = (id) => {
+  if (mode.includes(':rejoin:')) return rejoinCalls(id);
+  if (mode.includes(':marker-only:')) {
+    if (mode.endsWith(':before')) oldWindowPoint(id);
+    fullWindow(id);
+    if (mode.endsWith(':after')) oldWindowPoint(id);
+    return;
+  }
   if (mode.endsWith(':with-old')) insidePair(id);
   refineWindow(id);
   windowUsage(id, 3);
@@ -187,7 +233,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage('turn-fixture', 2);
         windowUsage('turn-fixture', 3);
         windowUsage('turn-fixture', 4, mode.endsWith(':fork') ? 3 : 1);
-      } else if (mode.includes(':history-copy:live')) usage('turn-fixture', 1);
+      } else if (mode.includes(':predecessor-window:stored:')) {
+        if (mode.endsWith(':repeat')) insidePair('turn-fixture');
+        sendUsage('turn-fixture', {
+          total: { inputTokens: 410, cachedInputTokens: 102, outputTokens: 122, totalTokens: 8732 },
+          last: counts(1),
+        });
+      } else if (mode.includes(':stored-copies:live')) insidePair('turn-fixture');
+      else if (mode.endsWith(':live') && mode.includes(':history-copy:')) usage('turn-fixture', 1);
       else if (mode.includes(':live-copies:')) {
         usage('turn-fixture', 3);
         usage('turn-fixture', 4);
@@ -205,6 +258,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         splitWindow ||
         mode.includes(':predecessor-window:') ||
         mode.includes(':history-copy:') ||
+        mode.includes(':stored-copies:') ||
+        mode.includes(':seen-call:') ||
         mode.includes(':live-copies:') ||
         mode.includes(':terminal-path:')
       )
@@ -267,7 +322,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           !windowGap &&
           !splitWindow &&
           !directAfterMarker &&
-          !mode.includes(':repeat-point:')
+          !mode.includes(':repeat-point:') &&
+          !mode.includes(':interleaved-intervals:')
         ) {
           if (!sharedWindowPoint && !sharedZero) {
             windowUsage(id, 1);
@@ -313,23 +369,36 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (mode.endsWith(':last')) fullWindow(turnId);
       } else if (mode.includes(':repeat-point:')) {
         repeatWorkPoint(turnId);
+      } else if (mode.includes(':interleaved-intervals:')) {
+        interleavedUsage(turnId);
       } else if (mode.includes(':disjoint-breakdown:')) {
-        const input = mode.endsWith(':high') ? 1400 : 400;
+        const input = mode.endsWith(':high')
+          ? 1400
+          : mode.endsWith(':input-touch')
+            ? 900
+            : mode.endsWith(':input-gap')
+              ? 899
+              : 400;
+        const upper = mode.includes(':input-') ? { cachedInputTokens: 275, outputTokens: 350 } : {};
+        const lower = mode.includes(':input-') ? { cachedInputTokens: 250, outputTokens: 320 } : {};
         const start = mode.endsWith(':touch')
           ? 9764
           : mode.endsWith(':shift')
             ? 9765
-            : mode.endsWith(':cross')
+            : mode.endsWith(':cross') || mode.includes(':input-')
               ? 9700
               : 10000;
         windowUsage(turnId, 10);
         windowUsage(turnId, 12, 2);
         fullWindow(turnId);
         sendUsage(turnId, {
-          total: { ...counts(15, start + 131), inputTokens: input + 100 },
+          total: { ...counts(15, start + 131), ...upper, inputTokens: input + 100 },
           last: counts(1),
         });
-        sendUsage(turnId, { total: { ...counts(14, start), inputTokens: input }, last: counts(1) });
+        sendUsage(turnId, {
+          total: { ...counts(14, start), ...lower, inputTokens: input },
+          last: counts(1),
+        });
         windowUsage(turnId, 1);
         windowUsage(turnId, 2);
       } else if (mode.includes(':overlap:')) {
@@ -576,11 +645,23 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (mode.includes(':terminal-path:saved:')) {
           fullWindow(id);
           windowUsage(id, 1);
+        } else if (
+          mode.includes(':stored-copies:') ||
+          mode.includes(':predecessor-window:stored:')
+        ) {
+          insidePair(id);
+          refineWindow(id);
+          windowUsage(id, 3);
+        } else if (mode.includes(':seen-call:')) {
+          if (!mode.includes(':control')) previousCall(id);
+          refineWindow(id);
         } else if (knownZero) {
-          usage(id, 1);
+          if (!mode.includes(':inferred:')) usage(id, 1);
           sendUsage(id, {
             total: counts(2),
-            ...(mode.includes(':missing:') ? {} : { last: counts(0) }),
+            ...(mode.includes(':missing:')
+              ? {}
+              : { last: counts(mode.includes(':inferred:') ? 1 : 0) }),
           });
         } else {
           if (highBoundary) {
@@ -595,15 +676,17 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         }
       }
       if (checkpointSuccessor) {
-        const first = mode.endsWith(':rejoined')
-          ? 6
-          : mode.endsWith(':unproven-reset')
-            ? 10
-            : mode.endsWith(':high')
-              ? 7
-              : mode.endsWith(':zero')
-                ? 4
-                : 5;
+        const first = mode.endsWith(':rejoin-next')
+          ? 7
+          : mode.endsWith(':rejoined')
+            ? 6
+            : mode.endsWith(':unproven-reset')
+              ? 10
+              : mode.endsWith(':high')
+                ? 7
+                : mode.endsWith(':zero')
+                  ? 4
+                  : 5;
         windowUsage(id, first);
         windowUsage(id, first + 1);
       } else if (checkpointConsumer || compactHandoff) {
@@ -618,18 +701,47 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           if (mode.includes(':rejoin:')) {
             for (const last of mode.endsWith(':reverse') ? [1, 2] : [2, 1])
               windowUsage(id, 5, last);
+            if (mode.endsWith(':extend')) windowUsage(id, 6);
           }
           if (mode.includes(':late:')) fullWindow(id);
         } else if (mode.includes(':predecessor-window:')) {
           fullWindow(id);
-          windowUsage(id, 5);
-          windowUsage(id, 6);
+          const first =
+            mode.includes(':stored:') || mode.includes(':rejoin:')
+              ? 6
+              : mode.includes(':marker-only:')
+                ? 2
+                : 5;
+          windowUsage(id, first);
+          windowUsage(id, first + 1);
           if (mode.endsWith(':after-start')) {
             send({ id: m.id, result: { turn: { id } } });
             setTimeout(() => {
               insidePair(checkpointConsumer ? 'turn-fixture' : 'compact-turn');
               complete(id);
             }, 25);
+            return;
+          }
+        } else if (mode.includes(':interleaved-intervals:')) {
+          interleavedUsage(id);
+        } else if (mode.includes(':stored-copies:')) {
+          if (mode.endsWith(':marker'))
+            sendUsage(id, {
+              modelContextWindow: 16384,
+              total: counts(0, 16384),
+              last: counts(0, 16384),
+            });
+          if (!mode.endsWith(':control')) insidePair(id);
+        } else if (mode.includes(':seen-call:')) {
+          windowUsage(id, 3);
+          if (mode.endsWith(':echo')) previousCall(id);
+          else windowUsage(id, 4);
+          if (mode.includes(':cancel-')) {
+            send({ id: m.id, result: { turn: { id } } });
+            send({
+              method: 'item/agentMessage/delta',
+              params: { threadId, turnId: id, delta: 'samples sent' },
+            });
             return;
           }
         } else if (mode.includes(':history-copy:')) {

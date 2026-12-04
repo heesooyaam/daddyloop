@@ -20,6 +20,7 @@ import type { Store } from '../../../core/store.js';
 import {
   advanceUsageBaseline,
   boundarySaw,
+  countsKey,
   countsRegressed,
   parseUsage,
   restoreUsageBoundary,
@@ -249,7 +250,9 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         preceding.some((prior) => sameCounts(prior.total, snapshot.total))
       ) {
         if (crossedReset) return;
-        const latest = foldBoundary(candidates)?.baseline.latest.total;
+        const selected = foldBoundary(candidates);
+        if (selected?.before?.has(countsKey(snapshot.total))) return;
+        const latest = selected?.baseline.latest.total;
         if (
           latest &&
           !sameCounts(latest, snapshot.total) &&
