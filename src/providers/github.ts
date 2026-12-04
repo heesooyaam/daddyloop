@@ -271,7 +271,10 @@ export class GitHubProvider implements ReviewProvider {
       for (const review of page) {
         if (String(review.user?.id) !== owner) continue;
         occupied ||= review.state === 'PENDING';
-        if (String(review.id) !== knownId && !(review.body ?? '').trimEnd().endsWith(tag(marker)))
+        if (
+          String(review.id) !== (knownId ?? match?.id) &&
+          !(review.body ?? '').trimEnd().endsWith(tag(marker))
+        )
           continue;
         if (match && match.id !== String(review.id))
           throw new AppError(

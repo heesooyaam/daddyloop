@@ -212,8 +212,8 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
           if (pr.head !== revision.head)
             return record('waiting', 'GitHub merged a different revision');
           if (!(await engine.acceptObservedMerge(task, pr))) return;
-          if (pr.mergeCommit && store.db.prepare('SELECT 1 FROM operations WHERE id=?').get(key)) {
-            const commit = pr.mergeCommit;
+          const commit = task.pr.mergeCommit;
+          if (commit && store.db.prepare('SELECT 1 FROM operations WHERE id=?').get(key)) {
             await engine.broker.outbox.perform(
               task.id,
               key,
@@ -223,7 +223,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             );
           }
           store.transaction(() => {
-            record('merged', 'Merged on GitHub', pr.mergeCommit);
+            record('merged', 'Merged on GitHub', commit);
             engine.finishReviewedTask(task, 'Merged on GitHub');
           });
           return;

@@ -109,11 +109,11 @@ function couldMaskReviewBody(recorded: string, actual: string) {
   const end = actual.length - suffix.length;
   let offset = prefix.length;
   for (const fragment of rest) {
-    const found = actual.indexOf(fragment, offset);
+    const found = actual.indexOf(fragment, offset + 1);
     if (found < 0 || found + fragment.length > end) return false;
     offset = found + fragment.length;
   }
-  return offset <= end;
+  return offset < end;
 }
 
 const draftFingerprint = (s: ReviewSnapshot) =>
@@ -195,6 +195,9 @@ export class Broker {
          EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id
            AND type IN ('operation.recovered','operation.uncertain')
            AND json_extract(data, '$.operationId')=op.id)
+         OR (SELECT SUM(CASE type WHEN 'operation.started' THEN 1 ELSE -1 END)
+           FROM events WHERE task_id=op.task_id AND type IN ('operation.started','operation.refused')
+           AND json_extract(data, '$.operationId')=op.id) > 1
          OR NOT EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id AND type='operation.completed'
            AND json_extract(data, '$.operationId')=op.id)
        )`,
@@ -915,31 +918,56 @@ export class Broker {
       if (relevant[0]?.id !== key || !relevant[1]) return false;
       const laterReads = this.store.db
         .prepare(
-          `SELECT type,json_extract(data,'$.result') AS snapshot FROM events
-         WHERE task_id=? AND id>? AND type IN ('tool.completed','tool.failed')
-         AND json_extract(data,'$.tool')='read_review'`,
+          `SELECT run_id,type,data FROM events WHERE task_id=? AND id>?
+           AND type IN ('tool.started','tool.completed','tool.failed')
+           AND json_extract(data,'$.tool') IN ('read_review','add_comment','edit_comment','remove_comment','set_summary')
+           ORDER BY id`,
         )
         .all(task.id, relevant[0].sequence);
-      if (
-        laterReads.some((row) => {
-          // Older failures may have persisted the header or a page before the
-          // rest of the response failed, with no sequence attached to that evidence.
-          if (row.type === 'tool.failed') return true;
-          const mayBePrevious = (body: string) => couldMaskReviewBody(body, previous);
-          const snapshot = JSON.parse(String(row.snapshot ?? 'null')) as ReviewSnapshot | null;
-          return (
-            snapshot?.status === 'draft' &&
-            snapshot.authorId === handle.authorId &&
-            sameRevision(snapshot.revision, handle.revision) &&
-            (commentId
-              ? snapshot.comments.some(
-                  (comment) => comment.id === commentId && mayBePrevious(comment.body),
-                )
-              : mayBePrevious(snapshot.body))
-          );
-        })
-      )
-        return false;
+      const reviewGet =
+        'GET /repos/' + ref.repo + '/pulls/' + ref.number + '/reviews/' + handle.id + ': HTTP ';
+      const pendingReads = new Map<string, number>();
+      for (const row of laterReads) {
+        const {
+          tool: name,
+          result,
+          error,
+        } = JSON.parse(String(row.data)) as {
+          tool: string;
+          result?: ReviewSnapshot;
+          error?: string;
+        };
+        // These calls also read the draft before performing their own write.
+        const readKey = JSON.stringify([row.run_id, name]);
+        const pending = pendingReads.get(readKey) ?? 0;
+        if (name === tool && row.type !== 'tool.started' && !pending) continue;
+        if (row.type === 'tool.started') {
+          pendingReads.set(readKey, pending + 1);
+          continue;
+        }
+        if (pending === 1) pendingReads.delete(readKey);
+        else if (pending > 1) pendingReads.set(readKey, pending - 1);
+        // A failure on the review GET itself occurs before header or comment callbacks.
+        if (row.type === 'tool.failed') {
+          if (!error?.startsWith('AppError: ' + reviewGet)) return false;
+          continue;
+        }
+        // Older write tools did not return the draft they read before writing.
+        if (name !== 'read_review') return false;
+        const matchesPrevious = (body: string) => couldMaskReviewBody(body, previous);
+        if (
+          result?.status === 'draft' &&
+          result.authorId === handle.authorId &&
+          sameRevision(result.revision, handle.revision) &&
+          (commentId
+            ? result.comments.some(
+                (comment) => comment.id === commentId && matchesPrevious(comment.body),
+              )
+            : matchesPrevious(result.body))
+        )
+          return false;
+      }
+      if (pendingReads.size) return false;
       return commentId
         ? JSON.parse(String(relevant[1].result))?.body === previous
         : relevant[1].request ===

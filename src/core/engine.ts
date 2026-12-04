@@ -2271,7 +2271,10 @@ export class Engine {
     if (
       !sameReviewTarget(observed, pr) ||
       !sameRevision(observed, pr) ||
-      (!merged && (pr.state !== observed.state || pr.mergeCommit !== observed.mergeCommit)) ||
+      (!merged &&
+        (pr.state !== observed.state ||
+          (pr.mergeCommit !== observed.mergeCommit &&
+            !(observed.state === 'merged' && !observed.mergeCommit && pr.mergeCommit)))) ||
       pr.state === 'closed' ||
       pr.draft
     )
@@ -2379,7 +2382,8 @@ export class Engine {
       !sameReviewTarget(observed, latest) ||
       !sameRevision(observed, latest) ||
       observed.state !== latest.state ||
-      observed.mergeCommit !== latest.mergeCommit ||
+      (observed.mergeCommit !== latest.mergeCommit &&
+        !(observed.state === 'merged' && !observed.mergeCommit && latest.mergeCommit)) ||
       latest.draft
     )
       throw new AppError('draft_changed', draftInspectionRequired);
@@ -2416,6 +2420,7 @@ export class Engine {
     const sourceKey = (read: SourceRead) =>
       JSON.stringify([read.publication, read.commentId, !!read.list]);
     const pending = new Map<string, { offset: number; count: number; ambiguous: boolean }>();
+    let unassignedFailures = 0;
     const pages = new Map<string, Map<number, SourceRead>>();
     for (const row of rows) {
       const event = JSON.parse(String(row.data)) as { arguments?: SourceRead; result?: SourceRead };
@@ -2433,19 +2438,25 @@ export class Engine {
         // has ended. Concurrent failures cannot safely be assigned to a source.
         if (pending.size === 1) {
           for (const [key, call] of pending) if (--call.count === 0) pending.delete(key);
-        } else {
-          for (const call of pending.values()) call.ambiguous = true;
-        }
+        } else if (pending.size > 1) unassignedFailures++;
       } else if (row.type === 'tool.completed' && event.result) {
         const markdown = typeof event.result.markdown === 'string';
         const key = sourceKey({ ...event.result, list: !markdown });
         const call = pending.get(key);
         if (!call) continue;
         if (--call.count === 0) pending.delete(key);
-        if (!markdown || call.ambiguous) continue;
-        const chunks = pages.get(key) ?? new Map<number, SourceRead>();
-        chunks.set(call.offset, event.result);
-        pages.set(key, chunks);
+        if (markdown && !call.ambiguous) {
+          const chunks = pages.get(key) ?? new Map<number, SourceRead>();
+          chunks.set(call.offset, event.result);
+          pages.set(key, chunks);
+        }
+      }
+      if (
+        unassignedFailures &&
+        [...pending.values()].reduce((total, call) => total + call.count, 0) === unassignedFailures
+      ) {
+        pending.clear();
+        unassignedFailures = 0;
       }
     }
     const matches = (key: string, body: string, location?: unknown) => {
@@ -2518,7 +2529,7 @@ export class Engine {
         ));
     const previous = await this.readPreviousPublication(task, pr);
     const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
-    const checked = tracked ? await this.recheckReviewPR(task, pr) : pr;
+    const checked = tracked ? await this.recheckReviewPR(task, earlier.pr) : pr;
     const sameSources = missingReviewedSource
       ? !!previous && this.reviewedLegacySources(task, [...earlier.snapshots, previous.snapshot])
       : (!previous || isDeepStrictEqual(baseline, JSON.parse(JSON.stringify(previous.snapshot)))) &&
@@ -4563,10 +4574,12 @@ export class Engine {
   private rememberClarification(task: Task, text: string) {
     const answer = text.trim();
     const previous = task.latestClarification;
+    const blocker = this.coordinationBlocker(task);
     task.latestClarification = {
       text: answer,
       question:
         task.openReviewQuestion?.text ??
+        (blocker?.head === task.revision?.head ? blocker?.question : undefined) ??
         (task.inputRequest?.role === 'author' ? task.reason : undefined) ??
         (previous?.text === answer ? previous.question : undefined),
     };
