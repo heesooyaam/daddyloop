@@ -11,6 +11,9 @@ const resumedWithoutBaseline = mode.startsWith('resumed-usage-no-baseline-');
 const reviewCompaction = mode.startsWith('compact-usage-') || mode === 'compact-success';
 const windowWithoutBaseline = mode.startsWith('compact-usage-window-no-baseline');
 const resumedWindow = mode.startsWith('window-resume-');
+const checkpointProducer = mode.startsWith('window-checkpoint-a');
+const checkpointConsumer = mode.startsWith('window-checkpoint-b');
+const compactHandoff = mode.startsWith('compact-usage-window-handoff:');
 const windowOrder = mode.split(':')[1];
 const interveningTurn = sharedOrder === 'intervening';
 const replayAfterWindowGrowth = mode === 'compact-usage-window-reset-repeat';
@@ -18,7 +21,7 @@ const threadId = 'thread-fixture',
   turnId =
     mode === 'shared-usage-intervening'
       ? 'turn-intervening'
-      : sharedAbort || resumedUsage || resumedWindow
+      : sharedAbort || resumedUsage || resumedWindow || checkpointConsumer
         ? 'turn-second'
         : 'turn-fixture';
 const counts = (n, totalTokens = 131 * n) => ({
@@ -74,12 +77,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         ...(m.method === 'thread/resume' && m.params.initialTurnsPage && !mode.endsWith(':no-page')
           ? {
               initialTurnsPage: {
-                data: [
-                  {
-                    id: interveningTurn ? 'turn-intervening' : 'turn-fixture',
-                    status: 'completed',
-                  },
-                ],
+                data: checkpointProducer
+                  ? []
+                  : [
+                      {
+                        id: interveningTurn ? 'turn-intervening' : 'turn-fixture',
+                        status: 'completed',
+                      },
+                    ],
               },
             }
           : {}),
@@ -102,6 +107,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         usage('turn-fixture', 2);
       if (interveningTurn) usage('turn-intervening', 3);
       if (sharedOrder === 'refined') usage('turn-fixture', 3);
+      if (sharedOrder === 'incompatible-before-request') usage('turn-fixture', 9);
     }
     if (m.method === 'thread/resume' && mode === 'shared-usage-intervening')
       usage('turn-fixture', 2);
@@ -112,6 +118,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         windowUsage('turn-fixture', 1);
         if (mode === 'window-resume-reverse') fullWindow('turn-fixture');
       }
+    }
+    if (m.method === 'thread/resume' && checkpointConsumer) {
+      windowUsage('turn-fixture', 3);
+      if (mode.endsWith(':late')) fullWindow('turn-fixture');
     }
   }
   if (m.method === 'thread/inject_items')
@@ -139,7 +149,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         params: { threadId, turnId: id, item: { type: 'contextCompaction' } },
       });
       if (mode.startsWith('compact-usage-window-reset')) usage(id, 100);
-      if (mode.startsWith('compact-usage-window') && windowOrder) windowSequence(id);
+      if (compactHandoff) {
+        windowUsage(id, 1);
+        windowUsage(id, 2);
+        windowUsage(id, 3);
+        if (windowOrder === 'before') fullWindow(id);
+      } else if (mode.startsWith('compact-usage-window') && windowOrder) windowSequence(id);
       else if (mode.startsWith('compact-usage-window')) {
         if (!windowWithoutBaseline) fullWindow(id);
         if (mode === 'compact-usage-window-reset-old-replay') usage(id, 100);
@@ -155,16 +170,26 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   if (m.method === 'turn/start') {
     if (sharedAbort) {
       if (sharedOrder) {
+        const reversedWork = sharedOrder === 'incompatible-reversed-work';
         if (sharedOrder === 'in-flight') usage('turn-fixture', 2);
+        if (sharedOrder === 'incompatible-before-first') usage('turn-fixture', 9);
+        if (reversedWork) usage('turn-fixture', 4);
         usage(
           turnId,
-          mode.includes(':echo:') ? 2 : interveningTurn || sharedOrder === 'refined' ? 4 : 3,
+          reversedWork
+            ? 5
+            : mode.includes(':echo:')
+              ? 2
+              : interveningTurn || sharedOrder === 'refined'
+                ? 4
+                : 3,
         );
         if (sharedOrder === 'after-sample') usage('turn-fixture', 2);
         send({ id: m.id, result: { turn: { id: turnId } } });
-        usage('turn-fixture', 9);
+        if (!sharedOrder.startsWith('incompatible-') || sharedOrder === 'incompatible-after-first')
+          usage('turn-fixture', 9);
         usage('unrelated-turn', 3);
-        if (!mode.includes(':echo:')) usage(turnId, 5);
+        if (!mode.includes(':echo:')) usage(turnId, reversedWork ? 3 : 5);
         const signalSamplesSent = () =>
           send({
             method: 'item/agentMessage/delta',
@@ -296,14 +321,25 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     } else {
       // Notifications may be delivered before the turn/start response.
       const id = reviewCompaction ? 'turn-after-compact' : turnId;
+      if (checkpointProducer) {
+        windowUsage(id, 1);
+        windowUsage(id, 2);
+        windowUsage(id, 3);
+        if (mode.endsWith(':before')) fullWindow(id);
+      }
+      if (checkpointConsumer || compactHandoff) {
+        windowUsage(id, 4);
+        if (compactHandoff && windowOrder === 'late') fullWindow(id);
+        windowUsage(id, 5);
+      }
       if (resumedWindow) {
         windowUsage(id, windowOrder ? 3 : 2);
         windowUsage(id, windowOrder ? 4 : 3);
       }
-      if (mode.startsWith('compact-usage-window') && windowOrder) {
+      if (!compactHandoff && mode.startsWith('compact-usage-window') && windowOrder) {
         windowUsage(id, 3);
         windowUsage(id, 4);
-      } else if (mode.startsWith('compact-usage-window')) {
+      } else if (!compactHandoff && mode.startsWith('compact-usage-window')) {
         if (mode.endsWith('-repeat')) fullWindow(id);
         if (!replayAfterWindowGrowth) windowUsage(id, 1);
         if (
@@ -314,7 +350,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (mode.startsWith('compact-usage-window-reset') || windowWithoutBaseline)
           windowUsage(id, 2);
         if (mode === 'compact-usage-window-no-baseline-late-more') windowUsage(id, 3);
-      } else if (reviewCompaction && mode !== 'compact-usage-only-first') usage(id, 6);
+      } else if (!compactHandoff && reviewCompaction && mode !== 'compact-usage-only-first')
+        usage(id, 6);
       complete(id);
       send({ id: m.id, result: { turn: { id } } });
     }

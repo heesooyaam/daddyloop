@@ -56,12 +56,20 @@ export const countsRegressed = (received: Counts, previous: Counts) =>
   received.cachedInputTokens < previous.cachedInputTokens ||
   received.outputTokens < previous.outputTokens;
 
-export interface UsageBaseline {
+interface UsageBoundaryTotals {
   latest: UsageSnapshot;
   first?: UsageSnapshot;
   reset?: Counts;
-  seen?: Set<string>;
-  increments?: UsageIncrements;
+}
+
+export interface UsageBoundary extends UsageBoundaryTotals {
+  seen?: string[];
+  increments?: UsageSnapshot[];
+}
+
+export interface UsageBaseline extends UsageBoundaryTotals {
+  seen: Set<string>;
+  increments: UsageIncrements;
 }
 
 const countsKey = (counts: Counts) =>
@@ -95,6 +103,34 @@ function rememberIncrement(increments: UsageIncrements, sample: UsageSnapshot) {
   increments.set(key, targets);
 }
 
+export function restoreUsageBoundary(boundary: UsageBoundary): UsageBaseline {
+  const increments: UsageIncrements = new Map();
+  for (const sample of boundary.increments ?? []) rememberIncrement(increments, sample);
+  rememberIncrement(increments, boundary.latest);
+  if (boundary.first) rememberIncrement(increments, boundary.first);
+  return {
+    latest: boundary.latest,
+    first: boundary.first,
+    reset: boundary.reset,
+    seen: new Set(boundary.seen),
+    increments,
+  };
+}
+
+export function serializeUsageBoundary(baseline: UsageBaseline): UsageBoundary {
+  const increments: UsageSnapshot[] = [];
+  for (const targets of baseline.increments.values()) {
+    for (const sample of targets.values()) increments.push(sample);
+  }
+  return {
+    latest: baseline.latest,
+    first: baseline.first,
+    reset: baseline.reset,
+    seen: [...baseline.seen],
+    increments,
+  };
+}
+
 function linkedUsage(increments: UsageIncrements, reset: Counts) {
   const pending = [countsKey(reset)];
   const visited = new Set(pending);
@@ -116,10 +152,6 @@ export function advanceUsageBaseline(
 ): UsageBaseline {
   const seen = previous?.seen ?? new Set<string>();
   const increments = previous?.increments ?? new Map();
-  if (previous && !previous.increments) {
-    rememberIncrement(increments, previous.latest);
-    if (previous.first) rememberIncrement(increments, previous.first);
-  }
   if (received.contextFull) {
     // Codex assigns the window size on overflow, even if the old total was higher.
     // Replaying the same reset must not discard growth since it was observed.
@@ -146,16 +178,17 @@ export function advanceUsageBaseline(
     !countsRegressed(linked.total, latest.total)
   )
     latest = linked;
-  if (previous?.latest === latest && previous.increments) return previous;
+  if (previous?.latest === latest) return previous;
   return { latest, first: previous?.first ?? received, reset: previous?.reset, seen, increments };
 }
 
 export function trackUsage(
   threadId: string,
   turnId: string,
-  startingUsage: UsageBaseline | undefined,
+  boundary: UsageBoundary | undefined,
   fresh: boolean,
 ) {
+  const startingUsage = boundary && restoreUsageBoundary(boundary);
   let baseline = fresh ? zero : startingUsage?.latest.total;
   let coveredFromStart = baseline !== undefined;
   let latest = startingUsage?.latest;
@@ -164,11 +197,7 @@ export function trackUsage(
   let snapshot: TurnUsage | undefined;
   let closed = false;
   const measured = new Set<string>();
-  const increments: UsageIncrements = new Map();
-  if (startingUsage) {
-    rememberIncrement(increments, startingUsage.latest);
-    if (startingUsage.first) rememberIncrement(increments, startingUsage.first);
-  }
+  const increments = startingUsage?.increments ?? new Map();
   return {
     observe(received: UsageSnapshot): TurnUsage | undefined {
       if (closed) return;
@@ -191,7 +220,7 @@ export function trackUsage(
       const key = countsKey(total);
       if (inheritedReset) {
         if (measured.has(key) && (!latest || !sameCounts(total, latest.total))) return;
-        if (startingUsage?.seen?.has(key) && !sameCounts(total, startingUsage.latest.total)) return;
+        if (startingUsage?.seen.has(key) && !sameCounts(total, startingUsage.latest.total)) return;
       }
       measured.add(key);
       if (!baseline) {
@@ -220,8 +249,15 @@ export function trackUsage(
       snapshot = observed;
       return snapshot;
     },
-    boundary(): UsageBaseline | undefined {
-      if (firstMeasured && latest) return { latest, first: firstMeasured, reset: inheritedReset };
+    boundary(): UsageBoundary | undefined {
+      if (firstMeasured && latest)
+        return serializeUsageBoundary({
+          latest,
+          first: firstMeasured,
+          reset: inheritedReset,
+          seen: new Set([...(startingUsage?.seen ?? []), ...measured]),
+          increments,
+        });
     },
     finish(completed: boolean): TurnUsage | undefined {
       const final =

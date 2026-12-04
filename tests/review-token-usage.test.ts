@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
 import { Store } from '../src/core/store.js';
+import { Engine } from '../src/core/engine.js';
+import { DemoProvider } from '../src/providers/demo.js';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { codexModule } from '../src/modules/agents/codex/index.js';
 import { AgentRegistry } from '../src/modules/agents/registry.js';
@@ -52,6 +54,10 @@ it.each([
   'shared-usage-abort:refined',
   'shared-usage-abort:intervening:old',
   'shared-usage-abort:intervening:new',
+  'shared-usage-abort:incompatible-before-request',
+  'shared-usage-abort:incompatible-before-first',
+  'shared-usage-abort:incompatible-after-first',
+  'shared-usage-abort:incompatible-reversed-work',
 ])(
   'keeps cancelled usage by run in a database copy when a shared reviewer switches tasks (%s)',
   async (mode) => {
@@ -155,7 +161,13 @@ it.each([
                 }),
           },
         ]);
-        expect(copy.prepare(query).get(first.id)).toMatchObject({ total_tokens: 262 });
+        expect(copy.prepare(query).get(first.id)).toMatchObject({
+          input_tokens: 200,
+          cached_input_tokens: 50,
+          output_tokens: 60,
+          total_tokens: 262,
+          coverage: 'complete',
+        });
       } finally {
         copy.close();
       }
@@ -253,6 +265,8 @@ it.each([
   'compact-usage-only-first',
   'compact-usage-only-second',
   ...windowOrders.map((order) => `compact-usage-window-chain:${order}`),
+  'compact-usage-window-handoff:before',
+  'compact-usage-window-handoff:late',
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
   const f = await fixture();
   const agent = registry(f.store, runtime(mode));
@@ -266,7 +280,9 @@ it.each([
         'compact-usage-window-reset',
         'compact-usage-window-reset-old-replay',
         'compact-usage-window-no-baseline-late-more',
-      ].includes(mode) || mode.startsWith('compact-usage-window-chain:')
+      ].includes(mode) ||
+      mode.startsWith('compact-usage-window-chain:') ||
+      mode.startsWith('compact-usage-window-handoff:')
         ? {
             input_tokens: 200,
             cached_input_tokens: 50,
@@ -293,6 +309,67 @@ it.each([
     f.store.close();
   }
 });
+
+it.each(['before', 'late', 'legacy:late'])(
+  'retains the window chain after reopening SQLite (%s)',
+  async (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-usage-chain-'));
+    const path = join(dir, 'daddyloop.sqlite');
+    try {
+      const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
+      const a = registry(f.store, runtime('window-checkpoint-a:' + mode, f.store));
+      const first = new Worker(f.engine, new Workspaces('/tmp'), a, a, healthy, 0);
+      try {
+        await first.tick();
+        await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
+        if (mode.startsWith('legacy:')) {
+          const key = 'codex.reviewUsage:thread-fixture';
+          const checkpoint = f.store.setting<{ turnId: string; baseline: Record<string, unknown> }>(
+            key,
+          )!;
+          const { latest, first, reset } = checkpoint.baseline;
+          f.store.setSetting(key, {
+            turnId: checkpoint.turnId,
+            baseline: { latest, first, reset },
+          });
+        }
+      } finally {
+        await first.stop();
+        f.store.close();
+      }
+      const store = new Store(path);
+      const engine = new Engine(store, () => new DemoProvider(store));
+      const b = registry(store, runtime('window-checkpoint-b:' + mode, store));
+      const second = new Worker(engine, new Workspaces('/tmp'), b, b, healthy, 0);
+      try {
+        const task = await engine.create({
+          ...f.task,
+          ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
+        });
+        store.saveTask({ ...task, reviewerThreadId: store.getTask(f.task.id).reviewerThreadId });
+        await second.tick();
+        await vi.waitFor(() => expect(store.jobs(task.id)[0].status).toBe('completed'));
+        expect(store.db.prepare(query).get(store.jobs(task.id)[0].id)).toMatchObject({
+          turn_id: 'turn-second',
+          ...(mode.startsWith('legacy:')
+            ? { ...measured, coverage: 'partial' }
+            : {
+                input_tokens: 200,
+                cached_input_tokens: 50,
+                output_tokens: 60,
+                total_tokens: 262,
+                coverage: 'complete',
+              }),
+        });
+      } finally {
+        await second.stop();
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it.each(['forward', 'reverse', ...windowOrders.map((order) => `chain:${order}`)])(
   'reports the same spend for a resumed window (%s)',

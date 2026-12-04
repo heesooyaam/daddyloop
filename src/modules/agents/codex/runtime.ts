@@ -21,14 +21,16 @@ import {
   advanceUsageBaseline,
   countsRegressed,
   parseUsage,
+  restoreUsageBoundary,
+  serializeUsageBoundary,
   trackUsage,
-  type UsageBaseline,
+  type UsageBoundary,
   type UsageSnapshot,
 } from './turn-usage.js';
 
 interface UsageCheckpoint {
   turnId: string;
-  baseline: UsageBaseline;
+  baseline: UsageBoundary;
 }
 interface ResumeTurnPage {
   data: { id: string; status: string }[];
@@ -165,32 +167,67 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       threadId && !compacting
         ? usageStore?.setting<UsageCheckpoint | null>(checkpointKey(threadId))
         : undefined;
-    let usageBaseline: UsageBaseline | undefined;
+    let confirmedBoundary: UsageBoundary | undefined;
     let baselineTurnId: string | undefined;
     let resumePage: ResumeTurnPage | null | undefined;
     let startingTurn = false;
-    const precedingUsage = new Map<string, UsageBaseline>();
-    const replayedTurns = new Set<string>();
-    if (checkpoint) precedingUsage.set(checkpoint.turnId, checkpoint.baseline);
+    const precedingUsage = new Map<string, UsageSnapshot[]>();
     const earlyUsage: { turnId: string; snapshot: UsageSnapshot }[] = [];
     const workUsage: UsageSnapshot[] = [];
+    let boundaryLimit: UsageSnapshot['total'] | undefined;
+    let sawWorkReset = false;
+    let candidates: UsageSnapshot[] = [];
     let usage: ReturnType<typeof trackUsage> | undefined;
+    const foldBoundary = (samples: UsageSnapshot[]) =>
+      samples.reduce(
+        advanceUsageBaseline,
+        confirmedBoundary && restoreUsageBoundary(confirmedBoundary),
+      );
+    const reconcileUsage = (id: string, activeThread: string, limit: UsageSnapshot['total']) => {
+      let baseline = foldBoundary(candidates);
+      if (baseline && countsRegressed(limit, baseline.latest.total))
+        baseline = foldBoundary(
+          candidates.filter((candidate) => !countsRegressed(limit, candidate.total)),
+        );
+      if (
+        baseline &&
+        (countsRegressed(limit, baseline.latest.total) ||
+          (confirmedBoundary &&
+            !countsRegressed(limit, confirmedBoundary.latest.total) &&
+            countsRegressed(baseline.latest.total, confirmedBoundary.latest.total)))
+      )
+        // The observed work can follow either series. Only its measured growth is attributable.
+        baseline = undefined;
+      usage = trackUsage(
+        activeThread,
+        id,
+        baseline && serializeUsageBoundary(baseline),
+        !input.threadId,
+      );
+      let updated;
+      for (const sample of workUsage) updated = usage.observe(sample) ?? updated;
+      return updated ?? { threadId: activeThread, turnId: id, coverage: 'unknown' as const };
+    };
     const observeUsage = (id: string, snapshot: UsageSnapshot): RunTurnUsage | undefined => {
       if (!usage || !turnId || !threadId) return;
       if (id === turnId) {
         workUsage.push(snapshot);
+        if (snapshot.contextFull) {
+          sawWorkReset ||= boundaryLimit !== undefined;
+        } else if (
+          !boundaryLimit ||
+          (!sawWorkReset &&
+            countsRegressed(snapshot.total, boundaryLimit) &&
+            !countsRegressed(boundaryLimit, snapshot.total))
+        ) {
+          boundaryLimit = snapshot.total;
+          return reconcileUsage(turnId, threadId, boundaryLimit);
+        }
         return usage.observe(snapshot);
       }
       if (id !== baselineTurnId) return;
-      const firstMeasured = workUsage.find((item) => !item.contextFull);
-      if (firstMeasured && countsRegressed(firstMeasured.total, snapshot.total)) return;
-      const next = advanceUsageBaseline(usageBaseline, snapshot);
-      if (next === usageBaseline) return;
-      usageBaseline = next;
-      usage = trackUsage(threadId, turnId, usageBaseline, !input.threadId);
-      let updated;
-      for (const sample of workUsage) updated = usage.observe(sample) ?? updated;
-      return updated ?? { threadId, turnId, coverage: 'unknown' };
+      candidates.push(snapshot);
+      if (boundaryLimit) return reconcileUsage(turnId, threadId, boundaryLimit);
     };
     let final = '',
       completed = false;
@@ -273,11 +310,9 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         const snapshot = parseUsage(params.tokenUsage);
         if (!snapshot) return;
         if (compacting || (!startingTurn && input.threadId)) {
-          replayedTurns.add(params.turnId);
-          precedingUsage.set(
-            params.turnId,
-            advanceUsageBaseline(precedingUsage.get(params.turnId), snapshot),
-          );
+          const samples = precedingUsage.get(params.turnId) ?? [];
+          samples.push(snapshot);
+          precedingUsage.set(params.turnId, samples);
         } else if (turnId && !turnEnded) {
           try {
             const observation = observeUsage(params.turnId, snapshot);
@@ -469,10 +504,12 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         // checkpoint can survive an intervening turn from an older adapter.
         const previous = resumePage?.data?.[0];
         if (previous && previous.status !== 'inProgress') baselineTurnId = previous.id;
-        else if (!resumePage && replayedTurns.size === 1)
-          baselineTurnId = replayedTurns.values().next().value;
+        else if (!resumePage && precedingUsage.size === 1)
+          baselineTurnId = precedingUsage.keys().next().value;
       }
-      if (baselineTurnId) usageBaseline = precedingUsage.get(baselineTurnId);
+      if (checkpoint && baselineTurnId === checkpoint.turnId)
+        confirmedBoundary = checkpoint.baseline;
+      if (baselineTurnId) candidates = precedingUsage.get(baselineTurnId) ?? [];
       startingTurn = true;
       // A turn may mutate the stream even if its start response is lost. Reuse
       // the preceding boundary only in this execution until a new one is confirmed.
@@ -503,7 +540,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       turnId = response.turn.id;
       const earlyCompletion = earlyCompletions.get(turnId);
       if (input.onTurnUsage && !input.signal.aborted) {
-        usage = trackUsage(threadId!, turnId, usageBaseline, !input.threadId);
+        usage = trackUsage(threadId!, turnId, confirmedBoundary, !input.threadId);
         let initialUsage;
         for (const observation of earlyUsage)
           initialUsage = observeUsage(observation.turnId, observation.snapshot) ?? initialUsage;
