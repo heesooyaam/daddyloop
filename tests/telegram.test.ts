@@ -1039,7 +1039,9 @@ it.each([
   'legacy interrupted then rename button',
   'legacy interrupted then navigation',
   'legacy interrupted then navigation from earlier menu',
+  'legacy interrupted then rename button interrupted before reply acknowledged',
   'legacy interrupted then rename button interrupted before reply',
+  'legacy interrupted then navigation after web pause from earlier menu pruned action',
   'legacy interrupted then refresh pause button from unused earlier menu pruned action',
   'legacy interrupted then rename button pruned before upgrade',
   'legacy interrupted then rename button delayed response',
@@ -1105,7 +1107,7 @@ it.each([
     );
     await bot.handle(message(10, '/session ' + a.id));
     const earlyMenu = scenario.includes('earlier menu');
-    const interruptedRename = scenario.endsWith('interrupted before reply');
+    const interruptedRename = scenario.includes('interrupted before reply');
     const unusedInvitation = scenario.endsWith('unused invitation');
     const resumeButton = scenario.includes('resume button');
     const refreshButton = scenario.includes('button from unused earlier menu');
@@ -1260,6 +1262,10 @@ it.each([
                 ownerId: 7,
               });
               vi.mocked(api.send).mockRestore();
+              if (scenario.endsWith('acknowledged')) {
+                await bot.handle(choose);
+                expect(f.store.setting('telegram.operationResult:14')).toBeUndefined();
+              }
             } else await bot.handle(choose);
           } finally {
             if (delayedRename) vi.useRealTimers();

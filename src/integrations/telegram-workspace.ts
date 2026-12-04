@@ -72,7 +72,7 @@ import { findPreset, selectPreset, presetLines } from '../client/presets.js';
 import { isGitAddress, parseGitSource } from '../modules/repositories/git-source.js';
 import { clipTitle } from '../core/session-title.js';
 import { moduleCatalogue } from '../modules/catalogue.js';
-import { deliveryStatus } from './telegram-delivery.js';
+import { deliveryStatus, selectedRepositoryMatches } from './telegram-delivery.js';
 import { autoMergeSettings, githubActivityStatus, sessionAutoMerge } from '../core/auto-merge.js';
 import {
   canResumeAfterReviewLimit,
@@ -2291,7 +2291,7 @@ export class TelegramWorkspace {
             json_extract(value,'$.destination.threadId') AS threadId,
             coalesce(json_extract(value,'$.input.path'),json_extract(value,'$.workspace.repoPath')) AS repoPath,
             coalesce(json_extract(value,'$.input.scope'),
-              CASE WHEN json_extract(value,'$.input.path') IS NULL THEN json_extract(value,'$.workspace.scope') END,'') AS scope
+              CASE WHEN json_extract(value,'$.input.path') IS NULL THEN json_extract(value,'$.workspace.scope') END) AS scope
             FROM settings
           WHERE key GLOB 'telegram.repo:*' AND key<>?
             AND json_extract(value,'$.creationExpiresAt') IS NOT NULL
@@ -2313,14 +2313,15 @@ export class TelegramWorkspace {
           group.createdAt,
         )
         .some((other) => {
-          if (typeof other.repoPath !== 'string' || typeof other.scope !== 'string') return true;
+          if (typeof other.repoPath !== 'string') return true;
           try {
-            const sourcePath = isGitAddress(other.repoPath)
-              ? parseGitSource(other.repoPath).url
-              : other.repoPath;
             return (
-              sourcePath === selected.repoPath &&
-              workspaceScope(other.scope) === selected.scope &&
+              selectedRepositoryMatches(
+                other.repoPath,
+                typeof other.scope === 'string' ? workspaceScope(other.scope) : undefined,
+                selected.repoPath,
+                selected.scope,
+              ) &&
               !this.api.delivery?.hasCreationResetAfter(
                 String(other.key),
                 {
@@ -2493,9 +2494,7 @@ export class TelegramWorkspace {
           destination,
           match[1]!,
           messageId,
-          this.update.getStore()?.legacyCreationSelection
-            ? this.store.setting<string>('telegram.currentDaddy')
-            : undefined,
+          !!this.update.getStore()?.legacyCreationSelection,
         );
         if (recovered) {
           const group = this.daddy.group(recovered);
@@ -2791,6 +2790,7 @@ export class TelegramWorkspace {
       destination,
       pending.id,
       pending.expiresAt,
+      prefix,
     );
     const sameGoal = text !== undefined && text === pending.text;
     return (
