@@ -1033,6 +1033,10 @@ it.each([
   'legacy interrupted b833',
   'legacy interrupted then task button',
   'legacy interrupted then task text',
+  'legacy interrupted then task button after prune',
+  'legacy interrupted then task text after prune',
+  'legacy interrupted then rename button',
+  'legacy interrupted then navigation',
   'legacy interrupted then refresh resume',
   'legacy interrupted then refresh pause',
   'legacy interrupted 12157',
@@ -1125,14 +1129,26 @@ it.each([
     const same = scenario.endsWith('explicit same');
     const later = same ? a : c;
     const taskChoice = scenario.includes('then task');
+    const renameChoice = scenario.includes('then rename');
+    const navigation = scenario.endsWith('navigation');
+    const explicit = taskChoice || renameChoice || navigation;
     if (legacyInterruption) {
       f.store.setSetting('telegram.sessionReply:telegram:bot:fixture_bot:7:7:0:12', {
         groupId: b.id,
       });
-      if (taskChoice) {
+      if (explicit) {
         f.store.setSetting('telegram.currentDaddy', null);
-        await bot.handle(message(13, '/task --no-plan -- Pick C'));
-        if (scenario.endsWith('button')) {
+        await bot.handle(
+          message(
+            13,
+            navigation
+              ? '/sessions'
+              : renameChoice
+                ? '/rename Pick C'
+                : '/task --no-plan -- Pick C',
+          ),
+        );
+        if (navigation || scenario.includes('button')) {
           const menu = sent.filter(({ method }) => method === 'sendMessage').at(-1)?.body
             .reply_markup as {
             inline_keyboard: { text: string; callback_data: string }[][];
@@ -1148,6 +1164,10 @@ it.each([
         await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
       }
       stripVersion();
+      if (navigation)
+        f.store.db
+          .prepare("DELETE FROM settings WHERE key GLOB 'telegram.selectionCallback:*'")
+          .run();
     } else if (refresh)
       await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
     else if (scenario.includes('button') && scenario !== 'sessions button')
@@ -1168,15 +1188,30 @@ it.each([
       stripVersion();
     }
     expect(f.store.setting('telegram.currentDaddy')).toBe(
-      refresh || (legacyInterruption && !taskChoice) ? a.id : later.id,
+      refresh || (legacyInterruption && !explicit) ? a.id : later.id,
     );
     await bot.stop();
     ({ bot, sent } = open());
+    if (scenario.endsWith('after prune')) {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60000);
+      try {
+        await bot.handle(message(48, '/resume'));
+        expect(
+          f.store.db
+            .prepare(
+              "SELECT count(*) AS count FROM bot_actions WHERE json_extract(data,'$.kind')='choose-session'",
+            )
+            .get()?.count,
+        ).toBe(0);
+      } finally {
+        clock.mockRestore();
+      }
+    }
     await bot.handle({ ...first, update_id: 50 });
     await bot.handle(message(51, '/task --no-plan -- Following'));
     expect(
       f.store
-        .tasks((refresh || (legacyInterruption && !taskChoice) ? b : later).id)
+        .tasks((refresh || (legacyInterruption && !explicit) ? b : later).id)
         .map(({ requirements }) => requirements),
     ).toContain('Following');
     if (!refresh && !legacyInterruption) expect(f.store.tasks(b.id)).toHaveLength(0);

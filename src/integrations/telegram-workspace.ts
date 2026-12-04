@@ -121,8 +121,24 @@ type RepoChoice = {
   expiresAt: string;
   creationExpiresAt?: string;
   creationId?: string;
+  creationBot?: string | number;
 };
-type SessionCreation = { text?: string; workspaceId?: string; expiresAt: string; id?: string };
+type SessionCreation = {
+  text?: string;
+  workspaceId?: string;
+  expiresAt: string;
+  id?: string;
+  messageId?: number;
+  bot?: string | number;
+};
+
+type CreationPicker = {
+  kind: 'creation-picker';
+  bot: string | number;
+  request: string | null;
+  latest: string | null;
+  workspaceIds: string[];
+};
 function telegramReply(message: Update['message']): TelegramReply | undefined {
   if (!message) return;
   const parent = message.reply_to_message;
@@ -637,10 +653,13 @@ export class TelegramWorkspace {
     const callbackKey = this.update.getStore()?.selectionCallback;
     if (callbackKey && this.store.setting(callbackKey)) return;
     this.store.setSetting('telegram.currentDaddy', groupId);
-    this.store.setSetting(
-      this.selectionVersionKey,
-      (this.store.setting<number>(this.selectionVersionKey) ?? 0) + 1,
-    );
+    const version = (this.store.setting<number>(this.selectionVersionKey) ?? 0) + 1;
+    this.store.setSetting(this.selectionVersionKey, version);
+    // Keep the latest explicit choice ordered against interrupted requests in old databases.
+    this.store.db
+      .prepare('DELETE FROM settings WHERE key=?')
+      .run(this.selectionVersionKey + ':latest');
+    this.store.setSetting(this.selectionVersionKey + ':latest', groupId);
     if (callbackKey) this.store.setSetting(callbackKey, { groupId, board });
   }
 
@@ -655,7 +674,11 @@ export class TelegramWorkspace {
     if (selection && destination.chatId === this.pair()?.chatId) {
       this.store.transaction(() => {
         this.selectCurrentSession(group.id, true);
-        this.store.setSetting(this.creationKey(destination), null);
+        const key = this.creationKey(destination);
+        const pending = this.store.setting<SessionCreation>(key);
+        if (pending && !pending.id)
+          this.store.setSetting(this.displacedCreationKey(destination, pending.expiresAt), pending);
+        this.store.setSetting(key, null);
         selection.onCommit?.();
       });
       deliveryKey ??= this.update.getStore()?.selectionCallback;
@@ -842,6 +865,14 @@ export class TelegramWorkspace {
         if (choice.ownerId !== this.pair()?.userId) continue;
         if (choice.update?.message?.from?.id === choice.ownerId)
           this.store.setSetting(this.sessionChoiceKey(choice.update), true);
+        if (
+          row.consumed &&
+          choice.destination?.chatId === this.pair()?.chatId &&
+          choice.update?.message?.from?.id === choice.ownerId
+        ) {
+          const key = 'telegram.sessionChoiceSelection:' + this.taskQueueKey(choice.update);
+          this.store.setSetting(key, choice.groupId);
+        }
         const key = this.choiceResultKey(String(row.id));
         if (this.store.setting(key)) continue;
         let task: Task | undefined;
@@ -1567,8 +1598,7 @@ export class TelegramWorkspace {
         (previous.selectionVersion !== undefined
           ? previous.selectionVersion !== version
           : current !== previous.groupId &&
-            (version > 0 ||
-              this.api.delivery?.hasSessionBoardAfter(key, destination, previous.groupId) ||
+            (this.api.delivery?.hasSessionBoardAfter(key, destination, previous.groupId) ||
               (current && this.hasLaterSessionChoice(key, destination, current))));
       if (
         previous?.completed ||
@@ -1606,44 +1636,91 @@ export class TelegramWorkspace {
   }
 
   private hasLaterSessionChoice(key: string, source: Destination, groupId: string) {
-    const prefix = key.slice(0, key.lastIndexOf(':') + 1);
-    // Standalone replies and completed invitation choices carry intent. A board
-    // refresh in the current session does not record either one.
+    const owner = this.pair()!.userId;
+    const route = `telegram:bot:${this.botIdentity}:${owner}:${source.chatId}:${source.threadId ?? 0}:`;
+    const callbackScope =
+      JSON.stringify([this.botIdentity, owner, source.chatId, source.threadId]).slice(0, -1) + ',';
     if (
       this.store.db
         .prepare(
           `SELECT 1 FROM settings
-      WHERE key GLOB ? AND rowid > (SELECT rowid FROM settings WHERE key=?)
-      AND json_extract(value,'$.groupId')=? AND json_extract(value,'$.requestId') IS NULL
+      WHERE rowid > (SELECT rowid FROM settings WHERE key=?)
+      AND ((key=? AND value=json_quote(?))
+        OR (key GLOB ? AND json_extract(value,'$.groupId')=?)
+        OR (substr(key,1,?)=? AND json_extract(value,'$.groupId')=?))
       LIMIT 1`,
         )
-        .get(prefix + '*', key, groupId)
+        .get(
+          key,
+          this.selectionVersionKey + ':latest',
+          groupId,
+          'telegram.sessionReply:' + route + '*',
+          groupId,
+          ('telegram.selectionCallback:' + callbackScope).length,
+          'telegram.selectionCallback:' + callbackScope,
+          groupId,
+        )
     )
       return true;
-    const queuePrefix = 'task.queue:' + prefix.slice('telegram.sessionReply:'.length);
-    return !!this.store.db
-      .prepare(
-        `SELECT 1 FROM settings AS receipt
+
+    // Legacy invitation and task receipts outlive their expiring buttons.
+    if (
+      this.store.db
+        .prepare(
+          `SELECT 1 FROM settings AS receipt
       JOIN tasks ON receipt.value=json_quote(tasks.id)
-      JOIN bot_actions AS button
-        ON receipt.key=? || coalesce(json_extract(button.data,'$.update.message.message_id'),
-          json_extract(button.data,'$.update.update_id'))
+      JOIN settings AS invitation
+        ON invitation.key='telegram.sessionChoice:' || substr(receipt.key, length('task.queue:')+1)
       WHERE receipt.rowid > (SELECT rowid FROM settings WHERE key=?)
-        AND json_extract(tasks.data,'$.groupId')=?
+        AND receipt.key GLOB ? AND json_extract(tasks.data,'$.groupId')=?
+        AND invitation.rowid > (SELECT rowid FROM settings WHERE key=?)
+      LIMIT 1`,
+        )
+        .get(key, 'task.queue:' + route + '*', groupId, key)
+    )
+      return true;
+
+    if (
+      this.store.db
+        .prepare(
+          `SELECT 1 FROM settings AS invitation
+      JOIN settings AS chosen ON chosen.key='telegram.sessionChoiceSelection:' ||
+        substr(invitation.key, length('telegram.sessionChoice:')+1)
+      WHERE invitation.key GLOB ? AND chosen.value=json_quote(?)
+        AND invitation.rowid > (SELECT rowid FROM settings WHERE key=?) LIMIT 1`,
+        )
+        .get('telegram.sessionChoice:' + route + '*', groupId, key)
+    )
+      return true;
+
+    // Before selection receipts, a consumed command invitation recorded the
+    // target even for commands such as rename that create no task.
+    if (
+      this.store.db
+        .prepare(
+          `SELECT 1 FROM bot_actions AS button
+      JOIN settings AS invitation ON invitation.key=? || coalesce(
+        json_extract(button.data,'$.update.message.message_id'), json_extract(button.data,'$.update.update_id'))
+      WHERE invitation.rowid > (SELECT rowid FROM settings WHERE key=?)
         AND json_extract(button.data,'$.kind')='choose-session'
         AND json_extract(button.data,'$.pendingKey')=?
         AND json_extract(button.data,'$.ownerId')=?
-        AND json_extract(button.data,'$.groupId')=?
+        AND json_extract(button.data,'$.groupId')=? AND button.consumed=1
       LIMIT 1`,
-      )
-      .get(
-        queuePrefix,
-        key,
-        groupId,
-        this.creationKey(source) + ':command',
-        this.pair()!.userId,
-        groupId,
-      );
+        )
+        .get(
+          'telegram.sessionChoice:' + route,
+          key,
+          this.creationKey(source) + ':command',
+          owner,
+          groupId,
+        )
+    )
+      return true;
+
+    return !!this.api.delivery?.hasSessionBoardAfter(key, source, groupId, {
+      fromSessionMenu: true,
+    });
   }
 
   private async runSelected(
@@ -1748,7 +1825,11 @@ export class TelegramWorkspace {
   }
 
   private async home(destination: Destination) {
-    this.store.setSetting(this.creationKey(destination), null);
+    const creation = this.creationKey(destination);
+    this.store.transaction(() => {
+      this.store.setSetting(creation, null);
+      this.store.setSetting(creation + ':latest', randomUUID());
+    });
     const groups = this.daddy.sessions();
     if (destination.chatId === this.pair()?.chatId) {
       await this.api.send(
@@ -1951,13 +2032,28 @@ export class TelegramWorkspace {
   private registrationKey(destination: Destination) {
     return `telegram.addWorkspace:${this.pair()!.userId}:${destination.chatId}:${destination.threadId ?? 0}`;
   }
-  private async repository(choice: RepoChoice, browse = false, copies = false) {
+  private async repository(
+    choice: RepoChoice,
+    browse = false,
+    copies = false,
+    deliveryKey?: string,
+  ) {
+    if (choice.creationId) choice = { ...choice, creationBot: this.botIdentity };
     if (choice.groupId) this.authorize(choice.destination, choice.groupId);
+    if (deliveryKey && this.api.delivery?.resumeMenu(choice.destination, deliveryKey)) return;
     this.store.db
       .prepare(
-        "DELETE FROM settings WHERE key LIKE 'telegram.repo:%' AND (value='null' OR json_extract(value,'$.expiresAt') <= ?)",
+        `DELETE FROM settings WHERE key GLOB 'telegram.repo:*' AND (
+          value='null' OR (
+            json_extract(value,'$.expiresAt') <= ?
+            AND (json_extract(value,'$.creationExpiresAt') IS NULL
+              OR json_extract(value,'$.creationId') IS NOT NULL
+              OR json_extract(value,'$.expiresAt') <= ?)
+          )
+        )`,
       )
-      .run(now());
+      // Old wizard choices identify competing sessions until every overlapping card expires.
+      .run(now(), new Date(Date.now() - taskChoiceLifetime).toISOString());
     const button = (
       text: string,
       next: RepoChoice,
@@ -2070,13 +2166,23 @@ export class TelegramWorkspace {
     } else buttons.push([button(this.t('Browse server folders'), choice, 'browse')]);
     if (!choice.groupId && choice.workspace.vcs === 'arcadia')
       buttons.push([button('⚙️ ' + this.t('Working copy settings'), choice, 'copies')]);
-    await this.api.send(choice.destination, { ...title, buttons });
+    await this.api.send(
+      choice.destination,
+      { ...title, buttons },
+      undefined,
+      deliveryKey ? { key: deliveryKey } : undefined,
+    );
   }
+  private displacedCreationKey(destination: Destination, expiresAt: string) {
+    return this.creationKey(destination) + ':displaced:' + expiresAt;
+  }
+
   private matchesSessionCreation(pending: SessionCreation | null | undefined, choice: RepoChoice) {
     return (
       !!pending &&
       pending.expiresAt > now() &&
       pending.expiresAt === choice.creationExpiresAt &&
+      (!pending.bot || pending.bot === this.botIdentity) &&
       pending.id === choice.creationId &&
       pending.workspaceId === choice.workspace.id
     );
@@ -2120,12 +2226,10 @@ export class TelegramWorkspace {
         alreadyRecorded.get(group.id, JSON.stringify(group.id))
       )
         return false;
-      const first = this.store.messages(group.id).find((message) => message.sender === 'user');
-      if (!first) {
-        if (!group.requirements && !pending) return false;
-        const competingWizard = this.store.db
-          .prepare(
-            `SELECT 1 FROM settings
+      if (this.api.delivery?.hasCreationResetAfter(key, choice.destination, created)) return false;
+      const competingWizard = this.store.db
+        .prepare(
+          `SELECT 1 FROM settings
           WHERE key GLOB 'telegram.repo:*' AND key<>?
             AND json_extract(value,'$.creationExpiresAt') IS NOT NULL
             AND json_extract(value,'$.workspace.id')=?
@@ -2135,20 +2239,20 @@ export class TelegramWorkspace {
             AND julianday(json_extract(value,'$.creationExpiresAt')) BETWEEN
                 julianday(?) AND julianday(?, '+10 minutes')
           LIMIT 1`,
-          )
-          .get(
-            key,
-            choice.workspace.id,
-            choice.destination.chatId,
-            choice.destination.threadId ?? 0,
-            creationExpiresAt,
-            group.createdAt,
-            group.createdAt,
-          );
-        if (competingWizard)
-          throw new Error(this.t('This selection expired. Start a new session again.'));
-        return true;
-      }
+        )
+        .get(
+          key,
+          choice.workspace.id,
+          choice.destination.chatId,
+          choice.destination.threadId ?? 0,
+          creationExpiresAt,
+          group.createdAt,
+          group.createdAt,
+        );
+      if (competingWizard && !pending)
+        throw new Error(this.t('This selection expired. Start a new session again.'));
+      const first = this.store.messages(group.id).find((message) => message.sender === 'user');
+      if (!first) return !!(pending || group.requirements) && !competingWizard;
       return (
         first.text === group.requirements &&
         first.origin?.channel === 'telegram' &&
@@ -2171,9 +2275,20 @@ export class TelegramWorkspace {
     const pendingKey = this.creationKey(destination);
     const pending = this.store.setting<SessionCreation | null>(pendingKey);
     const matches = this.matchesSessionCreation(pending, choice);
-    if (choice.ownerId !== this.pair()?.userId || (!matches && pending !== null))
+    const displaced =
+      !choice.creationId && choice.creationExpiresAt
+        ? this.store.setting<SessionCreation>(
+            this.displacedCreationKey(destination, choice.creationExpiresAt),
+          )
+        : undefined;
+    if (choice.ownerId !== this.pair()?.userId || (!matches && pending !== null && !displaced))
       throw new Error(this.t('This selection expired. Start a new session again.'));
-    const recovered = this.legacyCreatedSession(choice, selected, matches ? pending! : null, key);
+    const recovered = this.legacyCreatedSession(
+      choice,
+      selected,
+      matches ? pending! : (displaced ?? null),
+      key,
+    );
     const remember = (group: ReviewGroup) => {
       this.store.setSetting(resultKey, group.id);
       if (matches) this.store.setSetting(pendingKey, null);
@@ -2188,7 +2303,7 @@ export class TelegramWorkspace {
           matches &&
           destination.chatId === this.pair()?.chatId &&
           current !== recovered.id &&
-          (!current || !this.api.delivery?.hasSessionBoardAfter(key, destination, current))
+          (!current || !this.hasLaterSessionChoice(key, destination, current))
         )
           this.selectCurrentSession(recovered.id);
       };
@@ -2208,7 +2323,8 @@ export class TelegramWorkspace {
       await this.showCreatedSession(recovered, destination, resultKey);
       return;
     }
-    if (!matches) throw new Error(this.t('This selection expired. Start a new session again.'));
+    if (!matches || this.update.getStore()?.callbackExpired)
+      throw new Error(this.t('This selection expired. Start a new session again.'));
     const group = this.daddy.create(
       {
         workspaceId: choice.workspace.id,
@@ -2243,7 +2359,7 @@ export class TelegramWorkspace {
     if (!match) return false;
     const key = `telegram.repo:${match[1]}`;
     const resultKey = this.sessionCreationResultKey(destination, match[1]!);
-    return this.daddy.engine.lock(this.creationKey(destination) + ':repository', async () => {
+    return this.daddy.engine.lock(this.creationLock(destination), async () => {
       const created = match[2] === 'use' && this.store.setting<string>(resultKey);
       if (created) {
         await this.showCreatedSession(this.daddy.group(created), destination, resultKey);
@@ -2254,6 +2370,7 @@ export class TelegramWorkspace {
         !choice ||
         choice.expiresAt <= now() ||
         choice.ownerId !== this.pair()?.userId ||
+        (choice.creationBot && choice.creationBot !== this.botIdentity) ||
         choice.destination.chatId !== destination.chatId ||
         choice.destination.threadId !== destination.threadId
       )
@@ -2273,6 +2390,8 @@ export class TelegramWorkspace {
         const selected = await this.daddy.workspaces.selection(choice.workspace, choice.input);
         const groupId = choice.groupId;
         if (groupId) {
+          if (this.update.getStore()?.callbackExpired)
+            throw new Error(this.t('This action expired. Open a fresh card.'));
           this.authorize(destination, groupId);
           this.mutate(() => {
             this.store.setSetting(key, null);
@@ -2443,28 +2562,154 @@ export class TelegramWorkspace {
       ],
     });
   }
-  private async beginSessionCreation(destination: Destination, key: string, text?: string) {
-    const previous = this.store.setting<string | true>(key);
+  private creationLock(destination: Destination) {
+    return this.creationKey(destination) + ':repository';
+  }
+
+  private liveCreation(destination: Destination) {
     const pending = this.store.setting<SessionCreation>(this.creationKey(destination));
-    if (previous && (previous !== pending?.id || pending.expiresAt <= now())) return;
-    const id = typeof previous === 'string' ? previous : randomBytes(12).toString('base64url');
-    if (!previous)
-      this.store.transaction(() => {
-        this.store.setSetting(this.creationKey(destination), {
-          id,
-          text,
-          expiresAt: new Date(Date.now() + 10 * 60000).toISOString(),
+    return pending &&
+      (!pending.bot || pending.bot === this.botIdentity) &&
+      pending.expiresAt > now()
+      ? pending
+      : undefined;
+  }
+
+  private async showWorkspacePicker(
+    destination: Destination,
+    workspaces = this.daddy.workspaces.list(),
+    deliveryKey?: string,
+  ) {
+    if (deliveryKey && this.api.delivery?.resumeMenu(destination, deliveryKey)) return;
+    const pending = this.liveCreation(destination);
+    const key = this.actionKey<CreationPicker>(
+      destination,
+      {
+        kind: 'creation-picker',
+        bot: this.botIdentity,
+        request: pending ? (pending.id ?? pending.expiresAt) : null,
+        latest: this.store.setting<string>(this.creationKey(destination) + ':latest') ?? null,
+        workspaceIds: workspaces.slice(0, 20).map(({ id }) => id),
+      },
+      true,
+    );
+    await this.api.send(
+      destination,
+      workspacePicker(this.locale(), workspaces, key),
+      undefined,
+      deliveryKey ? { key: deliveryKey } : undefined,
+    );
+  }
+
+  private creationMessageId(destination: Destination, pending: SessionCreation) {
+    if (pending.messageId !== undefined || !pending.id) return pending.messageId;
+    // 3b21299b already stored the source message for /new, outside the wizard.
+    const prefix =
+      'telegram.newSessionInput:' +
+      [
+        'telegram',
+        'bot',
+        this.botIdentity,
+        this.pair()!.userId,
+        destination.chatId,
+        destination.threadId ?? 0,
+        '',
+      ].join(':');
+    const receipt = this.store.db
+      .prepare('SELECT key FROM settings WHERE substr(key,1,?)=? AND value=json_quote(?) LIMIT 1')
+      .get(prefix.length, prefix, pending.id);
+    return receipt ? Number(String(receipt.key).slice(prefix.length)) : undefined;
+  }
+
+  private async beginSessionCreation(destination: Destination, key: string, text?: string) {
+    await this.daddy.engine.lock(this.creationLock(destination), async () => {
+      const previous = this.store.setting<string | true>(key);
+      const pending = this.liveCreation(destination);
+      if (previous && previous !== pending?.id) return;
+      const messageId = this.update.getStore()?.inputMessageId;
+      const currentMessage = pending && this.creationMessageId(destination, pending);
+      if (
+        !previous &&
+        messageId !== undefined &&
+        currentMessage !== undefined &&
+        messageId <= currentMessage
+      )
+        return;
+      const id = typeof previous === 'string' ? previous : randomBytes(12).toString('base64url');
+      if (!previous)
+        this.store.transaction(() => {
+          const route = this.creationKey(destination);
+          this.store.setSetting(route, {
+            id,
+            text,
+            messageId,
+            bot: this.botIdentity,
+            expiresAt: new Date(Date.now() + taskChoiceLifetime).toISOString(),
+          });
+          this.store.setSetting(route + ':latest', id);
+          this.store.setSetting(key, id);
         });
-        this.store.setSetting(key, id);
+      await this.showWorkspacePicker(destination, undefined, 'session-creation-picker:' + id);
+    });
+  }
+
+  private async chooseWorkspace(destination: Destination, workspaceId: string, pickerId?: string) {
+    await this.daddy.engine.lock(this.creationLock(destination), async () => {
+      const route = this.creationKey(destination);
+      const prior = this.liveCreation(destination);
+      const callback = this.update.getStore()?.selectionCallback;
+      const key = callback && 'telegram.creationWorkspace:' + callback;
+      const previous = key && this.store.setting<string>(key);
+      if (previous && (prior?.id !== previous || prior.workspaceId !== workspaceId)) return;
+      const expired = () => new Error(this.t('This selection expired. Open Workspaces again.'));
+      let pending = prior;
+      if (!previous) {
+        if (!pickerId) throw expired();
+        // Pre-upgrade /new pickers carry their original request ID.
+        if (
+          pickerId !== prior?.id ||
+          this.store.db.prepare('SELECT 1 FROM bot_actions WHERE id=?').get(pickerId)
+        ) {
+          const picker = this.readAction<CreationPicker>(pickerId, destination);
+          const request = prior ? (prior.id ?? prior.expiresAt) : null;
+          if (
+            picker.kind !== 'creation-picker' ||
+            picker.bot !== this.botIdentity ||
+            !picker.workspaceIds.includes(workspaceId) ||
+            (prior?.id !== pickerId &&
+              (picker.request !== request ||
+                picker.latest !== (this.store.setting<string>(route + ':latest') ?? null)))
+          )
+            throw expired();
+          pending ??= {
+            id: pickerId,
+            bot: this.botIdentity,
+            messageId: this.update.getStore()?.inputMessageId,
+            expiresAt: new Date(picker.expiresAt).toISOString(),
+          };
+        }
+      }
+      if (!pending || (!previous && this.update.getStore()?.callbackExpired)) throw expired();
+      const workspace = this.daddy.workspaces.get(workspaceId);
+      this.store.transaction(() => {
+        this.store.setSetting(route, { ...pending, workspaceId });
+        if (pending.id) this.store.setSetting(route + ':latest', pending.id);
+        if (key && pending.id) this.store.setSetting(key, pending.id);
       });
-    const deliveryKey = 'session-creation-picker:' + id;
-    if (!this.api.delivery?.resumeMenu(destination, deliveryKey))
-      await this.api.send(
-        destination,
-        workspacePicker(this.locale(), this.daddy.workspaces.list(), id),
-        undefined,
-        { key: deliveryKey },
+      await this.repository(
+        {
+          destination,
+          workspace,
+          ownerId: this.pair()!.userId,
+          expiresAt: pending.expiresAt,
+          creationExpiresAt: pending.expiresAt,
+          creationId: pending.id,
+        },
+        false,
+        false,
+        key || undefined,
       );
+    });
   }
 
   private creationKey(destination: Destination) {
@@ -2750,7 +2995,7 @@ export class TelegramWorkspace {
         path: action.path,
       });
       this.store.db.prepare('UPDATE bot_actions SET consumed=1 WHERE id=?').run(data);
-      await this.api.send(destination, workspacePicker(this.locale(), [workspace]));
+      await this.showWorkspacePicker(destination, [workspace]);
       return true;
     }
     if (!data.startsWith('dad:')) return false;
@@ -2846,16 +3091,7 @@ export class TelegramWorkspace {
             ? 'telegram.newSessionInput:' + callback
             : 'telegram.newSessionInput:' + randomUUID(),
         );
-      } else {
-        await this.api.send(
-          destination,
-          workspacePicker(
-            this.locale(),
-            this.daddy.workspaces.list(),
-            this.store.setting<SessionCreation>(this.creationKey(destination))?.id,
-          ),
-        );
-      }
+      } else await this.showWorkspacePicker(destination);
       return true;
     }
     const force = /^dad:force:([A-Za-z0-9_-]{16})$/.exec(data);
@@ -3045,32 +3281,7 @@ export class TelegramWorkspace {
     if (!match) throw new Error('Unknown daddy action');
     const [, action, id, limit] = match;
     if (action === 'new') {
-      const prior = this.store.setting<SessionCreation>(this.creationKey(destination));
-      const callback = this.update.getStore()?.selectionCallback;
-      const key = callback && 'telegram.creationWorkspace:' + callback;
-      const previous = key && this.store.setting<string>(key);
-      if (previous && (prior?.id !== previous || prior.workspaceId !== id)) return true;
-      if (limit && (prior?.id !== limit || prior.expiresAt <= now()))
-        throw new Error(this.t('This selection expired. Start a new session again.'));
-      const pending =
-        prior && prior.expiresAt > now()
-          ? prior
-          : {
-              id: randomBytes(12).toString('base64url'),
-              expiresAt: new Date(Date.now() + 10 * 60000).toISOString(),
-            };
-      this.store.transaction(() => {
-        this.store.setSetting(this.creationKey(destination), { ...pending, workspaceId: id });
-        if (key && pending.id) this.store.setSetting(key, pending.id);
-      });
-      await this.repository({
-        destination,
-        workspace: this.daddy.workspaces.get(id),
-        ownerId: this.pair()!.userId,
-        expiresAt: pending.expiresAt,
-        creationExpiresAt: pending.expiresAt,
-        creationId: pending.id,
-      });
+      await this.chooseWorkspace(destination, id, limit);
       return true;
     }
     if (
@@ -3131,6 +3342,8 @@ export class TelegramWorkspace {
     commandKey?: string;
     selectionCallback?: string;
     legacyCreationSelection?: boolean;
+    callbackExpired?: boolean;
+    inputMessageId?: number;
   }>();
 
   private receipt = () => {
@@ -3165,7 +3378,11 @@ export class TelegramWorkspace {
 
   async handle(update: Update): Promise<boolean> {
     return this.update.run(
-      { id: update.update_id, destination: operationDestination(update) },
+      {
+        id: update.update_id,
+        destination: operationDestination(update),
+        inputMessageId: update.message?.message_id ?? update.callback_query?.message?.message_id,
+      },
       () => this.handleMessage(update),
     );
   }
@@ -3236,8 +3453,14 @@ export class TelegramWorkspace {
           savedTask.ownerId === pair.userId &&
           savedTask.destination.chatId === destination.chatId &&
           savedTask.destination.threadId === destination.threadId;
-        const completedCreation =
-          repoUse && this.store.setting(this.sessionCreationResultKey(destination, repoUse[1]!));
+        const creationStep = /^dad:new(?::|$)/.test(callback.data ?? '');
+        const savedCreationStep =
+          creationStep &&
+          this.store.setting(
+            (callback.data === 'dad:new'
+              ? 'telegram.newSessionInput:'
+              : 'telegram.creationWorkspace:') + selectionCallback,
+          );
         if (repoUse && privateChat) {
           const prefix =
             'telegram.selectionCallback:' + JSON.stringify(selectionScope).slice(0, -1) + ',';
@@ -3290,9 +3513,10 @@ export class TelegramWorkspace {
           } catch (error) {
             if (
               (error as { telegramStatus?: number }).telegramStatus !== 400 ||
-              !(completedCreation || completedTaskChoice || (repoUse && selected === true))
+              !(repoUse || completedTaskChoice || savedCreationStep)
             )
               throw error;
+            this.update.getStore()!.callbackExpired = true;
           }
           const operation = /^dad:private:([A-Za-z0-9_-]{16})$/.exec(callback.data!);
           if (operation && privateChat)
@@ -3683,10 +3907,7 @@ export class TelegramWorkspace {
         if (registration.expiresAt <= now() || /^\/[a-z]+(?:\s|$)/i.test(text)) {
           this.store.setSetting(registrationKey, null);
           if (text === '/cancel') {
-            await this.api.send(
-              destination,
-              workspacePicker(this.locale(), this.daddy.workspaces.list()),
-            );
+            await this.showWorkspacePicker(destination);
             return true;
           }
         } else if (!registration.path) {
@@ -3708,7 +3929,7 @@ export class TelegramWorkspace {
             provider: registration.provider,
           });
           this.store.setSetting(registrationKey, null);
-          await this.api.send(destination, workspacePicker(this.locale(), [workspace]));
+          await this.showWorkspacePicker(destination, [workspace]);
           return true;
         }
       }

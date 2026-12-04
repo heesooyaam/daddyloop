@@ -1,5 +1,6 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
-import type { Nodes } from 'mdast';
+import { gfmFromMarkdown } from 'mdast-util-gfm';
+import { gfm } from 'micromark-extension-gfm';
 import { GitHubRetryError } from '../providers/github-quota.js';
 import type { Engine } from './engine.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -33,46 +34,54 @@ function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'pro
   const candidates = text.matchAll(
     /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)[ \t]*$/gim,
   );
-  const literalRanges: { start: number; end: number }[] = [];
-  const visit = (node: Nodes, offset: number) => {
-    if (
-      [
-        'code',
-        'inlineCode',
-        'blockquote',
-        'list',
-        'html',
-        'link',
-        'definition',
-        'image',
-        'linkReference',
-        'imageReference',
-      ].includes(node.type) &&
-      node.position
-    ) {
-      const start = offset + node.position.start.offset!;
-      const end = offset + node.position.end.offset!;
-      // CommonMark can absorb following text into the same raw HTML block.
-      // A standalone line break or horizontal rule ends at its own line.
+  const plainText: { start: number; end: number }[] = [];
+  const syntax = { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] };
+  const visit = (source: string, offset: number) => {
+    for (const block of fromMarkdown(source, syntax).children) {
+      if (block.type === 'paragraph') {
+        let current: (typeof plainText)[number] | undefined;
+        for (const inline of block.children) {
+          const start = inline.position?.start.offset;
+          const end = inline.position?.end.offset;
+          // GFM wraps a bare URL in a link even when there is no link markup.
+          const bareUrl = inline.type === 'link' && source.slice(start, end) === inline.url;
+          if (
+            start === undefined ||
+            end === undefined ||
+            (inline.type !== 'text' && inline.type !== 'break' && !bareUrl)
+          ) {
+            current = undefined;
+            continue;
+          }
+          if (current) current.end = offset + end;
+          else if (inline.type === 'text') {
+            current = { start: offset + start, end: offset + end };
+            plainText.push(current);
+          }
+        }
+      }
+      if (block.type !== 'html' || !block.position) continue;
+      const start = block.position.start.offset!;
+      const end = block.position.end.offset!;
+      // CommonMark can absorb subsequent text into a raw HTML block.
+      // Resume at the next line after standalone line breaks and rules.
       const transparent =
-        node.type === 'html' &&
         /^(?: {0,3}<(?:br|hr)(?:[ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n"'=<>`]+))?)*[ \t\r\n]*\/?>[ \t]*(?:\r\n|\r|\n))+/i.exec(
-          text.slice(start, end),
+          source.slice(start, end),
         );
       if (transparent) {
         const next = start + transparent[0].length;
-        literalRanges.push({ start, end: next });
-        visit(fromMarkdown(text.slice(next, end)), next);
-      } else literalRanges.push({ start, end });
-    } else if ('children' in node) node.children.forEach((child) => visit(child, offset));
+        visit(source.slice(next, end), offset + next);
+      }
+    }
   };
-  visit(fromMarkdown(text), 0);
-  const declared = [...candidates].find(
-    (match) =>
-      !literalRanges.some(
-        ({ start, end }) => match.index! < end && match.index! + match[0].length > start,
-      ),
-  );
+  visit(text, 0);
+  const declared = [...candidates].find((match) => {
+    // The parser positions exclude indentation and may omit trailing spaces.
+    const start = match.index! + match[0].length - match[0].trimStart().length;
+    const end = match.index! + match[0].trimEnd().length;
+    return plainText.some((range) => range.start <= start && end <= range.end);
+  });
   const url = declared?.[1] ?? text.trim().match(/^['"]?(https:\/\/[^\s'"]+)['"]?$/)?.[1];
   if (!url) return;
   try {

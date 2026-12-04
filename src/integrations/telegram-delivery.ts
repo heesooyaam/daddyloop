@@ -291,7 +291,40 @@ export class TelegramDelivery {
     };
   }
 
-  hasSessionBoardAfter(key: string, destination: TelegramDestination, groupId: string) {
+  hasCreationResetAfter(key: string, destination: TelegramDestination, created: number) {
+    // Older wizards cleared their input without a receipt when the user exited
+    // to the session list. Its delivered menu can rule out a later group.
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM settings AS delivery
+      WHERE delivery.key GLOB 'telegram.delivery:*'
+        AND delivery.rowid > (SELECT rowid FROM settings WHERE key=?)
+        AND json_extract(delivery.value,'$.createdAt')<=?
+        AND json_extract(delivery.value,'$.bot')=?
+        AND json_extract(delivery.value,'$.ownerId')=?
+        AND json_extract(delivery.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(delivery.value,'$.destination.threadId'),0)=?
+        AND json_extract(delivery.value,'$.options.requestedMenu')=1
+        AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row,
+          json_each(row.value) button WHERE json_extract(button.value,'$.callback_data')='dad:new')
+      LIMIT 1`,
+      )
+      .get(
+        key,
+        created,
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+      );
+  }
+
+  hasSessionBoardAfter(
+    key: string,
+    destination: TelegramDestination,
+    groupId: string,
+    options?: { fromSessionMenu: boolean },
+  ) {
     return !!this.store.db
       .prepare(
         `SELECT 1 FROM settings AS delivery
@@ -306,6 +339,16 @@ export class TelegramDelivery {
           json_each(row.value) button WHERE json_extract(button.value,'$.callback_data')=?)
         AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row,
           json_each(row.value) button WHERE json_extract(button.value,'$.callback_data')=?)
+        AND (?=0 OR EXISTS(SELECT 1 FROM settings AS menu, json_each(menu.value,'$.content.buttons') row,
+          json_each(row.value) button
+          WHERE menu.key GLOB 'telegram.delivery:*'
+            AND menu.rowid BETWEEN (SELECT rowid FROM settings WHERE key=?) AND delivery.rowid-1
+            AND json_extract(menu.value,'$.bot')=json_extract(delivery.value,'$.bot')
+            AND json_extract(menu.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+            AND json_extract(menu.value,'$.destination')=json_extract(delivery.value,'$.destination')
+            AND json_extract(menu.value,'$.status')='sent'
+            AND json_extract(button.value,'$.callback_data')=?
+            AND json_extract(button.value,'$.text') NOT LIKE '✓ %'))
       LIMIT 1`,
       )
       .get(
@@ -316,6 +359,9 @@ export class TelegramDelivery {
         destination.threadId ?? 0,
         'dad:settings:' + groupId,
         'dad:home',
+        options?.fromSessionMenu ? 1 : 0,
+        key,
+        'dad:open:' + groupId,
       );
   }
 
