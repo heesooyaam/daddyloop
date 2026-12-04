@@ -1039,6 +1039,10 @@ it.each([
   'legacy interrupted then navigation',
   'legacy interrupted then navigation from earlier menu',
   'legacy interrupted then rename button pruned before upgrade',
+  'legacy interrupted then rename button with new locale',
+  'legacy interrupted then rename button with new title',
+  'legacy interrupted then refresh pause from unused earlier menu',
+  'legacy interrupted then refresh rename from unused invitation',
   'legacy interrupted then refresh resume',
   'legacy interrupted then refresh pause',
   'legacy interrupted 12157',
@@ -1085,6 +1089,13 @@ it.each([
     );
     await bot.handle(message(10, '/session ' + a.id));
     const earlyMenu = scenario.endsWith('earlier menu');
+    const unusedInvitation = scenario.endsWith('unused invitation');
+    const ordinaryAfterEarlierMenu = scenario.includes('unused earlier') || unusedInvitation;
+    if (unusedInvitation) {
+      f.store.setSetting('telegram.currentDaddy', null);
+      await bot.handle(message(11, '/task --no-plan -- Old invitation'));
+      f.store.setSetting('telegram.newSession:7:7:0:command', null);
+    }
     if (earlyMenu) {
       await bot.handle(message(11, '/sessions'));
       await vi.waitFor(() =>
@@ -1093,6 +1104,7 @@ it.each([
         ).toBe(true),
       );
     }
+    if (ordinaryAfterEarlierMenu) await bot.handle(message(46, '/session ' + c.id));
     let first = message(12, '/session ' + b.id);
     if (scenario === 'sessions button' || scenario === 'models back') {
       await bot.handle(message(11, scenario === 'models back' ? '/models' : '/sessions'));
@@ -1175,14 +1187,18 @@ it.each([
             .find(({ text }) => text === c.title)!.callback_data;
           await bot.handle(choose);
         } else await bot.handle(message(14, '/session ' + c.id));
+      } else if (ordinaryAfterEarlierMenu) {
+        await bot.handle(message(14, unusedInvitation ? '/rename Pick C' : '/pause'));
       } else if (refresh) {
         if (scenario.endsWith('resume')) await f.daddy.pause(a.id);
         await bot.handle(message(14, scenario.endsWith('resume') ? '/resume' : '/pause'));
       }
-      if (scenario.endsWith('pruned before upgrade'))
+      if (scenario.endsWith('pruned before upgrade') || scenario.includes('rename button with'))
         f.store.db
           .prepare("DELETE FROM bot_actions WHERE json_extract(data,'$.kind')='choose-session'")
           .run();
+      if (scenario.endsWith('new locale')) await bot.handle(message(18, '/language en'));
+      if (scenario.endsWith('new title')) f.daddy.rename(c.id, 'Another title');
       stripVersion();
       if (navigation)
         f.store.db
@@ -1208,7 +1224,7 @@ it.each([
       stripVersion();
     }
     expect(f.store.setting('telegram.currentDaddy')).toBe(
-      refresh || (legacyInterruption && !explicit) ? a.id : later.id,
+      (refresh || (legacyInterruption && !explicit)) && !ordinaryAfterEarlierMenu ? a.id : later.id,
     );
     await bot.stop();
     ({ bot, sent } = open());

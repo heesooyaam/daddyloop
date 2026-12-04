@@ -1386,6 +1386,13 @@ it.each(
     ['group', 'message', 'card'].flatMap((cut) =>
       [false, true].flatMap((legacy) => [
         { topic, cut, legacy, later: '', expired: false },
+        ...(legacy && cut === 'group'
+          ? [
+              'workspace view before group',
+              'workspace view before click',
+              'workspace view after upgrade',
+            ].map((later) => ({ topic, cut, legacy, later, expired: false }))
+          : []),
         ...(legacy && !topic && cut === 'message'
           ? [{ topic, cut, legacy, later: 'same creation time', expired: false }]
           : []),
@@ -1460,6 +1467,21 @@ it.each(
         call: vi.fn(async () => ({ message_thread_id: 44 })),
         replaceCard: async (_callback: unknown, action: () => Promise<unknown>) => action(),
       } as unknown as TelegramApi;
+      if (later.startsWith('workspace view')) {
+        api.delivery = new TelegramDelivery(
+          fixture.store,
+          {
+            call: async () => ({ message_id: 50 }) as never,
+          },
+          'fixture_bot',
+        );
+        vi.mocked(api.send).mockImplementation(async (destination, card) => {
+          if (typeof destination !== 'number' && typeof card !== 'string')
+            await api.delivery!.send(destination, card, { requestedMenu: true });
+          sent.push(typeof card === 'string' ? { text: card } : card);
+          return { message_id: sent.length };
+        });
+      }
       return {
         workspace: new TelegramWorkspace(fixture.daddy, api, 'fixture_bot', () => 'en'),
         sent,
@@ -1489,13 +1511,22 @@ it.each(
         const choice =
           'telegram.repo:' + /^dad:repo:([^:]+):use$/.exec(start.callback_query!.data!)![1];
         f.store.setSetting(pending, { ...f.store.setting<object>(pending), id: undefined });
-        f.store.setSetting(choice, { ...f.store.setting<object>(choice), creationId: undefined });
-        // The old writer committed the group, cleared the wizard, and wrote the first message separately.
-        const group = f.daddy.create({
-          workspaceId: f.workspace.id,
-          requirements: 'Separate feature',
+        f.store.setSetting(choice, {
+          ...f.store.setting<object>(choice),
+          creationId: undefined,
+          creationBot: undefined,
         });
-        if (cut !== 'group') {
+        if (later === 'workspace view before group' || later === 'workspace view before click')
+          await workspace.handle(message(13, '/workspaces'));
+        // The old writer committed the group, cleared the wizard, and wrote the first message separately.
+        const group =
+          later === 'workspace view before click' || later === 'workspace view after upgrade'
+            ? undefined
+            : f.daddy.create({
+                workspaceId: f.workspace.id,
+                requirements: 'Separate feature',
+              });
+        if (group && cut !== 'group') {
           f.store.setSetting(pending, null);
           if (!topic) {
             f.store.setSetting('telegram.currentDaddy', group.id);
@@ -1507,7 +1538,7 @@ it.each(
             f.store.setSetting('telegram.selectionVersion:fixture_bot:7', 1);
           }
         }
-        if (cut === 'card')
+        if (group && cut === 'card')
           f.daddy.chat(group.id, 'Separate feature', undefined, undefined, {
             channel: 'telegram',
             chatId: chat.id,
@@ -1532,7 +1563,14 @@ it.each(
       try {
         const previous = restored.daddy.sessions().find(({ id }) => id !== old?.id);
         let laterGroup: ReviewGroup | undefined;
-        if (later && later !== 'after deadline' && !sameCreationTime) {
+        if (later === 'workspace view after upgrade')
+          await reopened.workspace.handle(message(20, '/workspaces'));
+        if (
+          later &&
+          later !== 'after deadline' &&
+          !sameCreationTime &&
+          !later.startsWith('workspace view')
+        ) {
           laterGroup = restored.daddy.create({
             workspaceId: f.workspace.id,
             title: 'Later session',
@@ -1612,11 +1650,13 @@ it.each(
         }
       } finally {
         await reopened.workspace.stop();
+        await reopened.api.delivery?.stop();
         await restored.close();
       }
     } finally {
       if (sameCreationTime) vi.useRealTimers();
       await workspace.stop();
+      await api.delivery?.stop();
       await f.close();
     }
   },
@@ -1639,6 +1679,9 @@ it.each(
       'legacy new button before split goal',
       'legacy plain text before split goal',
       'legacy completed plain text',
+      'legacy completed plain text dd52',
+      'legacy two plain goals after one new',
+      'legacy two plain goals with new button',
       'fresh workspace picker near expiry',
     ].map((scenario) => ({ topic, scenario })),
   ),
@@ -1663,16 +1706,21 @@ it.each(
       'fixture_bot',
     );
     api.delivery = delivery;
-    if (scenario === 'legacy completed plain text') {
-      vi.mocked(api.send).mockImplementation(async (destination, card) => {
+    if (scenario.startsWith('legacy completed plain text')) {
+      vi.mocked(api.send).mockImplementation(async (destination, card, _buttons, options) => {
         if (
           typeof destination !== 'number' &&
           typeof card !== 'string' &&
-          card.buttons
-            ?.flat()
-            .some(({ callback_data }) => /^dad:repo:.*:use$/.test(callback_data ?? ''))
+          (options?.notificationId?.startsWith('telegram:daddy-intro:') ||
+            card.buttons
+              ?.flat()
+              .some(
+                ({ callback_data, url }) =>
+                  /^dad:repo:.*:use$/.test(callback_data ?? '') ||
+                  !!url?.startsWith('https://t.me/c/'),
+              ))
         )
-          await delivery.send(destination, card);
+          await delivery.send(destination, card, options);
         sent.push(typeof card === 'string' ? {} : card);
         return { message_id: sent.length };
       });
@@ -1731,6 +1779,75 @@ it.each(
         await workspace.handle(cb(13, freshPick));
         await workspace.handle(cb(14, buttonFor('dad:repo:')!));
         expect(f.daddy.sessions()).toMatchObject([{ workspaceId: second.id }]);
+        return;
+      }
+
+      if (scenario.startsWith('legacy two plain goals')) {
+        const route = 'telegram.newSession:7:' + chat.id + ':' + (topic ? 19 : 0);
+        const first = msg(10, 'Separate feature');
+        await workspace.handle(msg(1, '/new'));
+        await workspace.handle(first);
+        const picker = sent.at(-1)!;
+        const oldRequest = f.store.setting<{ id: string }>(route)!.id;
+        const legacyPicker = (card: typeof picker, request: string) => ({
+          ...card,
+          buttons: card.buttons!.map((row) =>
+            row.map((button) => ({
+              ...button,
+              callback_data: button.callback_data?.replace(
+                /^(dad:new:[a-f0-9-]{36}):.*/,
+                '$1:' + request,
+              ),
+            })),
+          ),
+        });
+        // The Bot API's message IDs interleave incoming texts and outgoing cards.
+        let outgoing = 11;
+        const historicalDelivery = new TelegramDelivery(
+          f.store,
+          {
+            call: async () => ({ message_id: outgoing }) as never,
+          },
+          'fixture_bot',
+        );
+        try {
+          await historicalDelivery.send(
+            { chatId: chat.id, threadId: meta.message_thread_id },
+            legacyPicker(picker, oldRequest) as never,
+          );
+          const viaButton = scenario.endsWith('new button');
+          if (viaButton) await workspace.handle(cb(12, 'dad:new'));
+          const goalMessageId = viaButton ? 14 : 12;
+          await workspace.handle(msg(goalMessageId, 'New goal'));
+          const pending = f.store.setting<Record<string, unknown>>(route)!;
+          outgoing = goalMessageId + 1;
+          await historicalDelivery.send(
+            { chatId: chat.id, threadId: meta.message_thread_id },
+            legacyPicker(sent.at(-1)!, String(pending.id)) as never,
+          );
+          await workspace.handle(cb(16, buttonFor('dad:new:' + second.id)!));
+          const confirm = buttonFor('dad:repo:')!;
+          f.store.setSetting(route, {
+            ...f.store.setting<object>(route),
+            messageId: undefined,
+            bot: undefined,
+          });
+          f.store.db
+            .prepare(
+              "DELETE FROM settings WHERE key GLOB 'telegram.newSessionInput:*:10' OR key GLOB ?",
+            )
+            .run('telegram.newSessionInput:*:' + goalMessageId);
+          await workspace.handle({ ...first, update_id: 17 });
+          await workspace.handle(cb(18, confirm));
+          const [created] = f.daddy.sessions();
+          expect(f.daddy.sessions()).toMatchObject([
+            { requirements: 'New goal', workspaceId: second.id },
+          ]);
+          expect(f.store.messages(created.id)).toMatchObject([{ text: 'New goal' }]);
+          expect(f.store.daddyJobs(created.id)).toHaveLength(1);
+        } finally {
+          await historicalDelivery.stop();
+        }
         return;
       }
 
@@ -1801,7 +1918,7 @@ it.each(
           return;
         }
         if (scenario !== 'same time') clock.mockReturnValue(started + 1);
-        if (scenario === 'legacy completed plain text') {
+        if (scenario.startsWith('legacy completed plain text')) {
           const original = topic
             ? f.daddy.create({ workspaceId: f.workspace.id, title: 'Original' })
             : undefined;
@@ -1811,6 +1928,12 @@ it.each(
           expect(f.store.messages(created.id).map(({ text }) => text)).toEqual([
             'Separate feature',
           ]);
+          if (scenario.endsWith('dd52'))
+            f.store.db
+              .prepare("DELETE FROM settings WHERE key GLOB 'telegram.sessionCreate:*'")
+              .run();
+          const unrelated = f.daddy.create({ workspaceId: f.workspace.id, title: 'Unrelated' });
+          const readHistories = vi.spyOn(f.store, 'messages');
           await workspace.stop();
           workspace = new TelegramWorkspace(f.daddy, api, 'fixture_bot', () => 'en');
           await workspace.handle({ ...old, update_id: 15 });
@@ -1819,7 +1942,10 @@ it.each(
           ]);
           expect(f.store.daddyJobs(created.id)).toHaveLength(1);
           if (original) expect(f.store.messages(original.id)).toHaveLength(0);
+          readHistories.mockClear();
           await workspace.handle(msg(51, 'Separate feature'));
+          expect(readHistories).not.toHaveBeenCalledWith(unrelated.id);
+          if (original) expect(readHistories).not.toHaveBeenCalledWith(created.id);
           expect(f.store.messages(original?.id ?? created.id).at(-1)?.text).toBe(
             'Separate feature',
           );
@@ -1886,6 +2012,14 @@ it.each(
         ? [
             { topic, firstMessage, cleanup: true, sameTopic: false, oldCleanup: false, extra: '' },
             { topic, firstMessage, cleanup: true, sameTopic: false, oldCleanup: true, extra: '' },
+            {
+              topic,
+              firstMessage,
+              cleanup: true,
+              sameTopic: false,
+              oldCleanup: true,
+              extra: 'same goal both active',
+            },
           ]
         : []),
     ]),
@@ -1918,9 +2052,15 @@ it.each(
           typeof card !== 'string' &&
           card.buttons
             ?.flat()
-            .some(({ callback_data }) => /^dad:new(?::|$)/.test(callback_data ?? ''))
+            .some(({ callback_data }) =>
+              /^dad:(?:new(?::|$)|repo:.*:use$)/.test(callback_data ?? ''),
+            )
         )
-          await delivery.send(destination, card, { requestedMenu: !oldCleanup });
+          await delivery.send(destination, card, {
+            requestedMenu:
+              !oldCleanup &&
+              card.buttons?.flat().some(({ callback_data }) => callback_data === 'dad:new'),
+          });
         sent.push(typeof card === 'string' ? {} : card);
         return { message_id: sent.length };
       });
@@ -1952,7 +2092,11 @@ it.each(
       await workspace.handle(cb(id + 1, thread, sent.at(-1)!.buttons![0][0].callback_data!));
       const data = sent.at(-1)!.buttons![0][0].callback_data!;
       const choice = 'telegram.repo:' + /^dad:repo:([^:]+):use$/.exec(data)![1];
-      f.store.setSetting(choice, { ...f.store.setting<object>(choice), creationId: undefined });
+      f.store.setSetting(choice, {
+        ...f.store.setting<object>(choice),
+        creationId: undefined,
+        creationBot: undefined,
+      });
       if (extra) {
         const route = 'telegram.newSession:7:' + chat.id + ':' + (topic ? thread : 0);
         f.store.setSetting(route, { ...f.store.setting<object>(route), id: undefined });
@@ -1964,6 +2108,39 @@ it.each(
       if (topic)
         f.store.setSetting('telegram.group', { chatId: chat.id, ownerId: 7, title: 'Topic' });
       const started = Date.now();
+      if (extra === 'same goal both active') {
+        vi.setSystemTime(started);
+        await legacyWizard(20, 10, 'Independent');
+        vi.setSystemTime(started + 60_000);
+        const local = await legacyWizard(19, 12, 'Independent');
+        vi.setSystemTime(started + 120_000);
+        const group = f.daddy.create({ workspaceId: f.workspace.id, requirements: 'Independent' });
+        f.store.setSetting('telegram.newSession:7:-10042:20', null);
+        if (firstMessage)
+          f.daddy.chat(group.id, 'Independent', undefined, undefined, {
+            channel: 'telegram',
+            chatId: chat.id,
+            threadId: 20,
+          });
+        vi.setSystemTime(started + 600_001);
+        f.store.db
+          .prepare(
+            "DELETE FROM settings WHERE key GLOB 'telegram.repo:*' AND json_extract(value,'$.destination.threadId')=20",
+          )
+          .run();
+        await workspace.handle(cb(14, 19, local));
+        expect(f.store.messages(group.id).map(({ origin }) => origin?.threadId)).toEqual(
+          firstMessage ? [20] : [],
+        );
+        expect(f.store.daddyJobs(group.id)).toHaveLength(firstMessage ? 1 : 0);
+        const [created] = f.daddy.sessions().filter(({ id }) => id !== group.id);
+        expect(f.daddy.sessions()).toHaveLength(2);
+        expect(f.store.messages(created.id)).toMatchObject([
+          { text: 'Independent', origin: { channel: 'telegram', chatId: chat.id, threadId: 19 } },
+        ]);
+        expect(f.store.daddyJobs(created.id)).toHaveLength(1);
+        return;
+      }
       if (cleanup) vi.setSystemTime(started + 60_000);
       if (extra) vi.setSystemTime(started);
       const first = await legacyWizard(19, 10, extra === 'web' ? '' : 'Separate feature');

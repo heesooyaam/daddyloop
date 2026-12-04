@@ -1718,14 +1718,10 @@ export class TelegramWorkspace {
       return true;
 
     const delivery = this.api.delivery;
+    const commandPrefix = 'telegram.sessionCommand:' + route;
     return !!(
-      delivery?.hasSessionBoardAfter(key, source, groupId, { fromSessionMenu: true }) ||
-      delivery?.hasRenameChoiceAfter(
-        key,
-        source,
-        groupId,
-        this.t('Session renamed: {title}', { title: this.daddy.group(groupId).title }),
-      )
+      delivery?.hasSessionBoardAfter(key, source, groupId, { commandPrefix }) ||
+      delivery?.hasRenameChoiceAfter(key, source, groupId, commandPrefix)
     );
   }
 
@@ -2314,7 +2310,11 @@ export class TelegramWorkspace {
           ambiguousEmptySession = true;
           return false;
         }
-        return !competingWizard;
+        const path = selected.repoPath + (selected.scope ? '/' + selected.scope : '');
+        return (
+          !competingWizard &&
+          !this.api.delivery?.hasLegacyCompetingCreation(choice.destination, path, created)
+        );
       }
       return (
         first.text === group.requirements &&
@@ -2708,29 +2708,9 @@ export class TelegramWorkspace {
       .get(prefix.length, prefix, pending.id);
     // Previous plain-text input replaced the wizard ID. The originating /new
     // receipt still provides a lower bound for messages belonging to that wizard.
-    return receipt ? Number(String(receipt.key).slice(prefix.length)) : undefined;
-  }
-
-  private alreadyCreatedFromLegacyText(destination: Destination, messageId: number, text: string) {
-    const delivery = this.api.delivery;
-    if (!delivery) return false;
-    const prefix = this.sessionCreationResultKey(destination, '').slice(0, -2);
-    const rows = this.store.db
-      .prepare('SELECT key,value FROM settings WHERE substr(key,1,?)=?')
-      .all(prefix.length, prefix);
-    return rows.some(({ key, value }) => {
-      const groupId = JSON.parse(String(value)) as string;
-      const first = this.store.messages(groupId).find(({ sender }) => sender === 'user');
-      if (
-        first?.text !== text ||
-        first.origin?.channel !== 'telegram' ||
-        first.origin.chatId !== destination.chatId ||
-        first.origin.threadId !== destination.threadId
-      )
-        return false;
-      const choiceId = JSON.parse(String(key).slice('telegram.sessionCreate:'.length)).at(-1);
-      return delivery.creationConfirmationAfter(destination, choiceId, messageId);
-    });
+    const commandId = receipt ? Number(String(receipt.key).slice(prefix.length)) : 0;
+    const previousPicker = this.api.delivery?.legacyCreationInputFloor(destination, pending.id);
+    return Math.max(commandId, previousPicker ?? 0) || undefined;
   }
 
   private async beginSessionCreation(destination: Destination, key: string, text?: string) {
@@ -4417,7 +4397,12 @@ export class TelegramWorkspace {
       const creationInput = 'telegram.newSessionInput:' + this.taskQueueKey(update);
       if (
         message?.message_id &&
-        this.alreadyCreatedFromLegacyText(destination, message.message_id, text)
+        this.api.delivery?.legacyCreationInputSeen(
+          destination,
+          message.message_id,
+          text,
+          this.sessionCreationResultKey(destination, '').slice(0, -2),
+        )
       )
         return true;
       if (
