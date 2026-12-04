@@ -165,9 +165,16 @@ export class TelegramDelivery {
       .all()
       .map((row) => ({ key: String(row.key), value: JSON.parse(String(row.value)) as Delivery }))
       .filter(({ value }) => value?.bot === bot && ['queued', 'sending'].includes(value.status));
+    const awaitingFloodRetry = pending.some(
+      ({ value }) =>
+        !isIndependent(value) && value.attempts > 0 && value.nextAttemptAt === this.rateLimitUntil,
+    );
     const recoveringRoutes = new Set(
       pending
-        .filter(({ value }) => value.floodRecovery ?? this.legacyFloodPredecessor(value))
+        .filter(
+          ({ value }) =>
+            value.floodRecovery ?? this.legacyFloodPredecessor(value, awaitingFloodRetry),
+        )
         .map(({ value }) => digest(value.destination)),
     );
     for (const { key: sourceKey, value } of pending) {
@@ -181,7 +188,7 @@ export class TelegramDelivery {
       this.save(key, value);
     }
   }
-  private legacyFloodPredecessor(value: Delivery) {
+  private legacyFloodPredecessor(value: Delivery, awaitingFloodRetry: boolean) {
     if (isIndependent(value) || !this.rateLimitUntil || value.createdAt > this.rateLimitUntil)
       return false;
     // A confirmed message can be undergoing a new edit after the pause. Its
@@ -191,7 +198,7 @@ export class TelegramDelivery {
       (value.createdAt < this.rateLimitUntil &&
         (!confirmed ||
           (value.revision > 1 && value.nextAttemptAt < this.rateLimitUntil) ||
-          (value.revision === 1 &&
+          ((value.revision === 1 || awaitingFloodRetry) &&
             value.nextAttemptAt === this.rateLimitUntil &&
             confirmed < splitTelegramText(value.content).length))) ||
       (value.attempts > 0 &&
@@ -445,7 +452,7 @@ export class TelegramDelivery {
   ) {
     // The ordinary final occupied the turn slot before the same reply became a question.
     const receipt = this.store.db.prepare(
-      'SELECT rowid AS position,status FROM notifications WHERE id=?',
+      'SELECT rowid AS position,status,at FROM notifications WHERE id=?',
     );
     const progressReceipt = receipt.get(this.legacyDialogId(value, message, 'progress'));
     const progress = ['queued', 'sent', 'superseded'].includes(String(progressReceipt?.status));
@@ -458,17 +465,21 @@ export class TelegramDelivery {
     // The standalone delivery records the opening, even when later events
     // reuse the same message ID. Prefer the first compatible event at its time.
     const earliest = Number(!!progress) + Number(questionPosition === undefined || ordinaryFinal);
-    const recorded =
-      questionPosition === undefined ? undefined : new Date(value.createdAt).toISOString();
-    const matching = recorded
-      ? candidates.slice(Number(!!progress)).filter(({ at }) => at === recorded)
-      : [];
-    // When the old turn still contains progress, the final notification
-    // reserved the question before a retry could write its delivery row.
+    // The reservation is written on the first attempt, before the row can
+    // be enqueued. A successful send can overwrite the notification time.
     const reservation =
       !ordinaryFinal && progressReceipt?.status !== 'superseded'
         ? receipt.get(this.legacyDialogId(value, message, 'final'))
         : undefined;
+    const recorded =
+      questionPosition === undefined
+        ? undefined
+        : reservation?.status === 'queued' || reservation?.status === 'pending'
+          ? String(reservation.at)
+          : new Date(value.createdAt).toISOString();
+    const matching = recorded
+      ? candidates.slice(Number(progress)).filter(({ at }) => at === recorded)
+      : [];
     const bounded = matching.filter(({ id }) =>
       anchors.every((anchor) => {
         if (anchor.messageId === message.id) return true;
@@ -529,6 +540,7 @@ export class TelegramDelivery {
       `SELECT id,at FROM events WHERE task_id=? AND type='daddy.message'
        AND json_extract(data,'$.messageId')=? ORDER BY id LIMIT 1`,
     );
+    const noticeTime = this.store.db.prepare('SELECT at FROM notifications WHERE id=?');
     const firstDeliveries = new Map(
       pending.flatMap(({ key, value }) => {
         const id = value.options.notificationId?.match(legacyDialog)?.[1];
@@ -536,20 +548,24 @@ export class TelegramDelivery {
         if (!id || !groupId) return [];
         const message = this.store.messageById(groupId, id);
         if (message?.sender !== 'agent') return [];
-        const noticePosition = Math.min(
-          ...(['progress', 'final', undefined] as const).map(
-            (phase) => noticeOrder.get(this.legacyDialogId(value, message, phase)) ?? Infinity,
-          ),
-        );
+        const firstNotice = (['progress', 'final', undefined] as const)
+          .map((phase) => this.legacyDialogId(value, message, phase))
+          .reduce<{ id: string; position: number } | undefined>((first, id) => {
+            const position = noticeOrder.get(id);
+            return position !== undefined && (!first || position < first.position)
+              ? { id, position }
+              : first;
+          }, undefined);
         const event = firstEvent.get(groupId, id);
-        return Number.isFinite(noticePosition) && event?.id != null
+        return firstNotice && event?.id != null
           ? [
               [
                 key,
                 {
                   groupId,
                   id,
-                  notice: noticePosition,
+                  notice: firstNotice.position,
+                  queuedAt: noticeTime.get(firstNotice.id)?.at,
                   event: Number(event.id),
                   at: String(event.at),
                 },
@@ -586,6 +602,10 @@ export class TelegramDelivery {
         }),
     );
     const groups = this.store.groups().filter((group) => group.orchestrated);
+    const receiptTimes = this.store.db
+      .prepare('SELECT DISTINCT at FROM bot_receipts ORDER BY at')
+      .all()
+      .map(({ at }) => String(at));
     const commandPositions = new Map(
       pending.flatMap(({ key, value }) => {
         const scope =
@@ -602,15 +622,18 @@ export class TelegramDelivery {
         const observed = this.legacyObservation(value, scope ?? groups[0]?.id ?? '', subjectOf);
         if (!observed) return [];
         const at = new Date(value.createdAt).toISOString();
+        const receivedAt = receiptTimes.findLast((receipt) => receipt <= at);
         const matches = commandEvents.filter((event) => {
           if (event.subject !== observed.subject || event.at > at) return false;
+          // The released poller records an update before handling a setting
+          // change. A later update can instead be a view of that setting.
+          if (event.at !== at && event.at !== receivedAt) return false;
           if (observed.field === 'locale')
             return event.type === 'preferences.changed' && event.data.locale === observed.value;
           if (observed.field === 'autoMerge')
             return event.type === 'daddy.settings' && event.data.autoMerge === observed.value;
           if (observed.field === 'mode')
             return event.type === 'automerge.setting' && event.data.mode === observed.value;
-          if (event.at !== at) return false;
           if (observed.field === 'pool')
             return (
               event.type === 'daddy.settings' &&
@@ -663,8 +686,11 @@ export class TelegramDelivery {
             (explicitConfirmation || other.value.createdAt !== delivery.value.createdAt)
           ) {
             const sameTick = command.at === new Date(other.value.createdAt).toISOString();
+            // When the notification was queued later, the message event
+            // only dates its creation. Use the actual enqueue timestamps.
             const rollback =
-              command.id < reply.event ? command.at > reply.at : command.at < reply.at;
+              reply.queuedAt === reply.at &&
+              (command.id < reply.event ? command.at > reply.at : command.at < reply.at);
             const comparableQueueTimes = other.value.createdAt !== delivery.value.createdAt;
             if (
               rollback ||
