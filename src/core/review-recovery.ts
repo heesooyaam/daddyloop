@@ -239,30 +239,43 @@ function earlierStrategy(
 }
 
 export function recoveryEvidence(store: Store, task: Task, recovery: ReviewRecovery) {
+  const attempts = recovery.attempts.map((attempt) => ({
+    attempt,
+    review: releasedFeedback(store, task.id, attempt),
+  }));
+  // The cooldown decides which criteria can trigger a paid plan. Other criteria
+  // can still be failing in the same three publications and belong in that plan.
+  const keys = (snapshot?: ReviewSnapshot) =>
+    new Set(snapshot?.comments.map((comment) => findingKey(task.id, comment)));
+  const previous = attempts.map(({ review }) => keys(review));
+  const current = keys(task.feedback);
+  const alsoRecurring =
+    previous.length === 2 && recovery.criteria.every((key) => current.has(key))
+      ? [...current].filter(
+          (key): key is string =>
+            !!key && !recovery.criteria.includes(key) && previous.every((set) => set.has(key)),
+        )
+      : [];
+  const sample = [...recovery.criteria, ...alsoRecurring].slice(0, 8);
   // Keep all source references in the journal. Share a compact sample per revision in this turn.
-  const excerptSize = Math.min(
-    740,
-    Math.floor(2100 / Math.max(1, Math.min(recovery.criteria.length, 8))),
-  );
+  const excerptSize = Math.min(740, Math.floor(2100 / Math.max(1, sample.length)));
   const findings = (snapshot: ReviewSnapshot | undefined) =>
-    snapshot?.comments
-      .flatMap((c) => {
-        const key = findingKey(task.id, c);
-        return key && recovery.criteria.includes(key)
-          ? [{ key, id: c.id, url: c.url, body: c.body.slice(0, excerptSize) }]
-          : [];
-      })
-      .slice(0, 8);
+    sample.flatMap((key) => {
+      const comment = snapshot?.comments.find((c) => findingKey(task.id, c) === key);
+      return comment
+        ? [{ key, id: comment.id, url: comment.url, body: comment.body.slice(0, excerptSize) }]
+        : [];
+    });
   return {
     criteria: recovery.criteria,
-    fixes: recovery.attempts.map((a) => {
-      const review = releasedFeedback(store, task.id, a);
+    alsoRecurring: alsoRecurring.length ? alsoRecurring.slice(0, 8) : undefined,
+    fixes: attempts.map(({ attempt: a, review }) => {
       return {
         from: a.before.head,
         to: a.after,
         review: review?.url,
         findings: findings(review),
-        previousStrategy: review && earlierStrategy(store, task, a, review, recovery.criteria),
+        previousStrategy: review && earlierStrategy(store, task, a, review, sample),
         workerReport: store.messageById(task.id, a.runId)?.text.slice(0, 1200),
       };
     }),
