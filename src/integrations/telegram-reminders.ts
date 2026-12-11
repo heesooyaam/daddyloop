@@ -32,12 +32,30 @@ export function taskRequestKey(store: Store, task: Task) {
     return request.reviewDispute === 'owner' ? 'dispute:' + request.runId : request.runId;
 }
 
+// A released Telegram process can stop after a stored final but before
+// handling its event. A prior progress receipt still identifies the first
+// event as progress, even without a queued final or a final receipt.
+const legacyFinalEvent = (group: string, message: string) => `COALESCE(
+  (SELECT e.id FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
+     AND json_extract(e.data,'$.messageId')=${message}
+     AND json_extract(e.data,'$.finalized')=1 ORDER BY e.id LIMIT 1),
+  (SELECT e.id FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
+     AND json_extract(e.data,'$.messageId')=${message}
+     AND EXISTS (
+       SELECT 1 FROM notifications n WHERE n.id GLOB 'telegram:dialog:*:'||${message}||':progress'
+         AND n.status IN ('queued','sent','superseded')
+     )
+     ORDER BY e.id LIMIT 1 OFFSET 1),
+  (SELECT MIN(e.id) FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
+     AND json_extract(e.data,'$.messageId')=${message})
+)`;
+
 function questionEvent(store: Store, message: Message) {
   if (message.questionStartedEvent !== undefined) return message.questionStartedEvent;
   const row = store.db
     .prepare(
-      `SELECT MIN(id) AS id FROM events WHERE task_id=? AND type='daddy.message'
-       AND json_extract(data,'$.messageId')=?`,
+      `SELECT ${legacyFinalEvent('m.task_id', 'm.id')} AS id
+       FROM messages m WHERE m.task_id=? AND m.id=?`,
     )
     .get(message.taskId, message.id);
   return row?.id == null ? undefined : Number(row.id);
@@ -46,26 +64,36 @@ function questionEvent(store: Store, message: Message) {
 export function latestDialogQuestionId(store: Store, groupId: string) {
   const questions = store.db
     .prepare(
-      `SELECT id, json_extract(data,'$.questionStartedEvent') AS started FROM messages
-       WHERE task_id=? AND json_extract(data,'$.sender')='agent'
-         AND json_extract(data,'$.phase')='final' AND json_extract(data,'$.needsReply')=1
-       ORDER BY rowid DESC`,
+      `SELECT m.id, json_extract(m.data,'$.questionStartedEvent') AS started FROM messages m
+       WHERE m.task_id=? AND json_extract(m.data,'$.sender')='agent'
+         AND json_extract(m.data,'$.phase')='final' AND json_extract(m.data,'$.needsReply')=1
+       ORDER BY m.rowid DESC`,
     )
     .all(groupId);
   if (questions.length <= 1) return questions[0]?.id as string | undefined;
-  const firstEvents = new Map(
+  const events = new Map(
     store.db
       .prepare(
-        `SELECT json_extract(data,'$.messageId') AS messageId, MIN(id) AS id
-       FROM events WHERE task_id=? AND type='daddy.message' GROUP BY json_extract(data,'$.messageId')`,
+        `SELECT json_extract(data,'$.messageId') AS messageId, MIN(id) AS first,
+           MIN(CASE WHEN json_extract(data,'$.finalized')=1 THEN id END) AS finalized,
+           COUNT(*) AS count
+         FROM events WHERE task_id=? AND type='daddy.message'
+         GROUP BY json_extract(data,'$.messageId')`,
       )
       .all(groupId)
-      .map(({ messageId, id }) => [messageId, Number(id)]),
+      .map((row) => [row.messageId, row]),
   );
+  const legacyStart = store.db.prepare(`SELECT ${legacyFinalEvent('$group', '$message')} AS id`);
   let latest = questions[0];
   let latestEvent = -Infinity;
   for (const question of questions) {
-    const event = question.started ?? firstEvents.get(question.id);
+    const history = events.get(question.id);
+    const event =
+      question.started ??
+      history?.finalized ??
+      (Number(history?.count) > 1
+        ? legacyStart.get({ $group: groupId, $message: String(question.id) })?.id
+        : history?.first);
     if (event != null && Number(event) > latestEvent) {
       latest = question;
       latestEvent = Number(event);
@@ -86,21 +114,8 @@ export function hasReplyAfterQuestion(store: Store, message: Message) {
              json_extract(m.data,'$.sender')='user'
              OR json_extract(m.data,'$.questionStartedEvent')>?
              OR CASE json_extract(m.data,'$.phase') WHEN 'final' THEN
-                 COALESCE(json_extract(e.data,'$.finalized'), e.id=COALESCE(
-                   (SELECT older.id FROM events older WHERE older.task_id=e.task_id
-                    AND older.type='daddy.message' AND json_extract(older.data,'$.messageId')=m.id
-                    AND EXISTS (
-                      SELECT 1 FROM notifications final
-                      JOIN notifications progress ON progress.id=substr(final.id,1,length(final.id)-5)||'progress'
-                      WHERE final.id GLOB 'telegram:dialog:*:'||m.id||':final'
-                      AND final.status IN ('queued','sent','superseded')
-                      AND progress.status IN ('queued','sent','superseded')
-                    )
-                    ORDER BY older.id LIMIT 1 OFFSET 1),
-                   (SELECT MIN(earlier.id) FROM events earlier WHERE earlier.task_id=e.task_id
-                    AND earlier.type='daddy.message'
-                    AND json_extract(earlier.data,'$.messageId')=m.id)
-                 ))
+                 COALESCE(json_extract(e.data,'$.finalized'),
+                   e.id=${legacyFinalEvent('m.task_id', 'm.id')})
                ELSE 0 END
            ) LIMIT 1`,
       )

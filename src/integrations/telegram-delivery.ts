@@ -186,19 +186,30 @@ export class TelegramDelivery {
       return false;
     // A confirmed message can be undergoing a new edit after the pause. Its
     // old creation time has no bearing on the edit's retry.
+    if (
+      value.attempts > 0 &&
+      (value.nextAttemptAt === this.rateLimitUntil ||
+        /429|flood|too many requests/i.test(value.error ?? ''))
+    )
+      return true;
+    if (value.createdAt >= this.rateLimitUntil) return false;
     const confirmed = value.messages.filter(Boolean).length;
+    if (!confirmed || (value.revision > 1 && value.nextAttemptAt < this.rateLimitUntil))
+      return true;
+    if (value.nextAttemptAt !== this.rateLimitUntil) return false;
+    const chunks = splitTelegramText(value.content);
+    if (confirmed >= chunks.length) return false;
+    if (value.revision === 1) return true;
+    // Both a parked tail and a fresh edit can be queued at this deadline.
+    // A parked tail already has confirmations for the current text.
     return (
-      (value.createdAt < this.rateLimitUntil &&
-        (!confirmed ||
-          (value.revision > 1 && value.nextAttemptAt < this.rateLimitUntil) ||
-          // An edit parked between parts is still queued after a different
-          // chat confirms its retry. A fresh edit is in flight instead.
-          ((value.revision === 1 || value.status === 'queued') &&
-            value.nextAttemptAt === this.rateLimitUntil &&
-            confirmed < splitTelegramText(value.content).length))) ||
-      (value.attempts > 0 &&
-        (value.nextAttemptAt === this.rateLimitUntil ||
-          /429|flood|too many requests/i.test(value.error ?? '')))
+      value.status === 'queued' &&
+      value.messages.every(
+        (part, index) =>
+          !part ||
+          (index < chunks.length &&
+            part.fingerprint === digest(partBody(value.destination, value.content, chunks, index))),
+      )
     );
   }
   private migrateDialogDeliveries() {
@@ -547,7 +558,7 @@ export class TelegramDelivery {
         const groupId = value.options.groupId;
         if (!id || !groupId) return [];
         const message = this.store.messageById(groupId, id);
-        if (message?.sender !== 'agent') return [];
+        if (!message) return [];
         const firstNotice = (['progress', 'final', undefined] as const)
           .map((phase) => this.legacyDialogId(value, message, phase))
           .reduce<{ id: string; position: number } | undefined>((first, id) => {
@@ -606,6 +617,23 @@ export class TelegramDelivery {
       .prepare('SELECT id,at FROM bot_receipts ORDER BY id')
       .all()
       .map(({ id, at }) => ({ id: Number(id), at: String(at) }));
+    // A subsequent update can have the same timestamp as the preceding card.
+    // Walk persisted responses in reverse insertion order so that the later
+    // response claims its own same-time receipt before the earlier one.
+    const responseReceipts = new Map<string, (typeof receipts)[number]>();
+    const claimedByTime = new Map<number, Set<number>>();
+    for (const { key, value } of [...pending].sort((a, b) => b.rowPosition - a.rowPosition)) {
+      if (value.options.key || isIndependent(value)) continue;
+      const at = new Date(value.createdAt).toISOString();
+      const claimed = claimedByTime.get(value.createdAt) ?? new Set<number>();
+      const receipt = receipts.findLast(
+        ({ id, at: received }) => received <= at && !claimed.has(id),
+      );
+      if (!receipt) continue;
+      claimed.add(receipt.id);
+      claimedByTime.set(value.createdAt, claimed);
+      responseReceipts.set(key, receipt);
+    }
     const commandPositions = new Map(
       pending.flatMap(({ key, value }) => {
         const scope =
@@ -622,7 +650,7 @@ export class TelegramDelivery {
         const observed = this.legacyObservation(value, scope ?? groups[0]?.id ?? '', subjectOf);
         if (!observed) return [];
         const at = new Date(value.createdAt).toISOString();
-        const received = receipts.findLast((receipt) => receipt.at <= at);
+        const received = responseReceipts.get(key);
         const matches = commandEvents.filter((event) => {
           if (event.subject !== observed.subject || event.at > at) return false;
           // The released poller records an update before handling a setting
@@ -651,11 +679,17 @@ export class TelegramDelivery {
     // The released sender wakes every queued row on this route when
     // enqueuing a new delivery. Use the wake only when it identifies a
     // single enqueue. A rewritten turn keeps its old rowid and createdAt.
-    const enqueue = pending.map(({ key, value }) => ({
-      key,
-      route: JSON.stringify([value.ownerId, value.destination.chatId, value.destination.threadId]),
-      at: Date.parse(String(firstDeliveries.get(key)?.queuedAt ?? '')) || value.createdAt,
-    }));
+    const enqueue = pending
+      .filter(({ value }) => !isIndependent(value))
+      .map(({ key, value }) => ({
+        key,
+        route: JSON.stringify([
+          value.ownerId,
+          value.destination.chatId,
+          value.destination.threadId,
+        ]),
+        at: Date.parse(String(firstDeliveries.get(key)?.queuedAt ?? '')) || value.createdAt,
+      }));
     const byKey = new Map(enqueue.map((entry) => [entry.key, entry]));
     const atRoute = new Map<string, number>();
     for (const { route, at } of enqueue) {
@@ -681,13 +715,22 @@ export class TelegramDelivery {
       if (reply) {
         let lower = 0;
         let upper = sorted.length;
+        let noticeLower = 0;
+        let noticeUpper = sorted.length;
         for (const [index, other] of sorted.entries()) {
           const neighbor = firstDeliveries.get(other.key);
           if (
+            isIndependent(other.value) ||
             other.value.ownerId !== delivery.value.ownerId ||
             !sameDestination(other.value.destination, delivery.value.destination)
           )
             continue;
+          if (neighbor?.groupId === reply.groupId && neighbor.id !== reply.id) {
+            if (neighbor.notice < reply.notice && neighbor.event < reply.event)
+              noticeLower = index + 1;
+            if (neighbor.notice > reply.notice && neighbor.event > reply.event)
+              noticeUpper = Math.min(noticeUpper, index);
+          }
           const enqueueReply = byKey.get(delivery.key)!;
           const enqueueOther = byKey.get(other.key)!;
           const wake = delivery.value.nextAttemptAt;
@@ -696,7 +739,6 @@ export class TelegramDelivery {
             other.value.status === 'queued' &&
             !delivery.value.attempts &&
             !other.value.attempts &&
-            !isIndependent(other.value) &&
             wake === other.value.nextAttemptAt &&
             enqueueReply.at !== enqueueOther.at &&
             atRoute.get(JSON.stringify([enqueueReply.route, wake])) === 1
@@ -740,12 +782,10 @@ export class TelegramDelivery {
               if (command.id > reply.event) upper = Math.min(upper, index);
             }
           }
-          if (!neighbor || neighbor.id === reply.id) continue;
-          if (neighbor.notice < reply.notice && neighbor.event < reply.event) lower = index + 1;
-          if (neighbor.notice > reply.notice && neighbor.event > reply.event)
-            upper = Math.min(upper, index);
         }
         if (lower <= upper) target = Math.max(lower, Math.min(upper, target));
+        if (noticeLower <= noticeUpper)
+          target = Math.max(noticeLower, Math.min(noticeUpper, target));
       }
       sorted.splice(target, 0, delivery);
     }

@@ -402,6 +402,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         message_thread_id: privateChat ? undefined : thread,
       };
       const commands = {
+        continue: 'Please continue',
         rename: '/rename Recovered title',
         help: '/help',
         helpTask: '/help task',
@@ -475,7 +476,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       const data =
         action === kind && (scenario === 'language' || scenario === 'two languages')
           ? 'language:ru'
-          : !command.startsWith('/')
+          : action !== 'continue' && !command.startsWith('/')
             ? command
             : undefined;
       await bot.handle(
@@ -561,9 +562,12 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             if (!defer) await notify(event);
             return event;
           },
-          ownerReply: async () => {
-            store.daddyMessage(group, 'user', 'Web reply');
-            await notify(store.events(group).at(-1));
+          ownerReply: async (throughChat = false) => {
+            if (throughChat) {
+              daddy.resources = () => ({ ok: true });
+              daddy.chat(group, 'Web reply');
+            } else store.daddyMessage(group, 'user', 'Web reply');
+            await notify(store.events(group).findLast(({ type }) => type === 'daddy.message'));
           },
           drain: () => api.delivery.flush(),
           claimChat: (kind = 'chat') => store.claim((job) => job.kind === kind),
@@ -2241,6 +2245,125 @@ try {
             command === 'task merge' ? prepare(false) : undefined,
             { reopen: true },
           );
+      for (const [command, label] of [
+        ['worker', '/worker'],
+        ['task', '/task'],
+        ['rename', '/rename'],
+      ])
+        for (const delay of [1, 0])
+          await runCase(
+            '4895024595',
+            'confirmation-followed-by-reaction-' + command + '-' + menuFirst + '-' + delay,
+            async ({ reply, menu, tick, beforeNextSend, notify, daddy }) => {
+              daddy.resources = () => ({ ok: true });
+              await reply('C', 'Reply C', 'final', null);
+              tick(6);
+              const event = await reply('B', 'Reply B', 'final', 'turn', false, true);
+              if (!menuFirst) {
+                tick(1);
+                await notify(event);
+                tick(-4);
+              } else tick(-3);
+              beforeNextSend(() => tick(1));
+              await menu(command);
+              if (menuFirst) {
+                tick(1);
+                await notify(event);
+              }
+              tick(delay);
+              await menu('continue');
+            },
+            ['C', ...(menuFirst ? [label, 'B'] : ['B', label])],
+            undefined,
+            {
+              reopen: true,
+              beforeMigration: (legacy) =>
+                assert.ok(
+                  legacy.settings.some(({ value }) => value?.options?.operation === 'reaction'),
+                ),
+            },
+          );
+      for (const [command, label] of [
+        ['pool button', 'pool'],
+        ['pause button', 'pause'],
+        ['languageRu', 'language:ru'],
+        ['session merge', 'session merge'],
+        ['task merge', 'task merge'],
+        ['instructions', 'instructions'],
+      ])
+        for (const delay of [4, 0])
+          await runCase(
+            '4895024874',
+            'setting-followed-by-help-' + command + '-' + menuFirst + '-' + delay,
+            async ({ daddy, store, reply, menu, tick, beforeNextSend, delayCallback }) => {
+              if (command === 'languageRu') setLocale(store, 'en');
+              await reply('C', 'Reply C', 'final', null);
+              tick(3);
+              if (!menuFirst) {
+                await b(reply);
+                tick(-3);
+              }
+              if (command === 'instructions') {
+                const settings = daddy.settings.bind(daddy);
+                daddy.settings = (...args) => {
+                  daddy.settings = settings;
+                  tick(1);
+                  return settings(...args);
+                };
+              } else delayCallback(1);
+              beforeNextSend(() => tick(1));
+              await menu(command);
+              tick(delay);
+              await menu('help');
+              if (menuFirst) {
+                tick(-1);
+                await b(reply);
+              }
+            },
+            ['C', ...(menuFirst ? [label, '/status', 'B'] : ['B', label, '/status'])],
+            command === 'task merge' ? prepare(false) : undefined,
+            { reopen: true },
+          );
+      for (const [view, label] of [
+        ['settings', 'session merge'],
+        ['languageView', 'language:ru'],
+        ['taskDetails', 'task merge'],
+      ])
+        for (const [inputAt, count] of [
+          [6, 1],
+          [2, 1],
+          [3, 1],
+          [2, 2],
+        ])
+          await runCase(
+            '4895025140',
+            'owner-setting-order-' + view + '-' + menuFirst + '-' + inputAt + '-' + count,
+            async ({ daddy, store, reply, menu, ownerReply, tick }) => {
+              await reply('C', 'Reply C', 'final', null);
+              tick(5);
+              if (!menuFirst) await b(reply);
+              tick(inputAt - 6);
+              for (let i = 0; i < count; i++) await ownerReply(true);
+              if (view === 'settings') await daddy.settings(group, { autoMerge: true });
+              if (view === 'languageView') setLocale(store, 'ru');
+              if (view === 'taskDetails') daddy.taskAutoMerge(group, taskId, 'on');
+              if (menuFirst) {
+                tick(6 - inputAt);
+                await b(reply);
+                tick(1);
+              } else tick(Math.max(0, 3 - inputAt));
+              await menu(view);
+            },
+            [
+              'C',
+              ...(menuFirst
+                ? [...Array(count).fill('owner'), 'B']
+                : ['B', ...Array(count).fill('owner')]),
+              label,
+            ],
+            view === 'taskDetails' ? prepare(false) : undefined,
+            { reopen: true },
+          );
       for (const [view, label] of [
         ['settings', 'session merge'],
         ['languageView', 'language:ru'],
@@ -3180,6 +3303,105 @@ try {
           name,
         );
       }
+    for (const stage of ['journal', 'pending', 'queued'])
+      for (const ownerFirst of [true, false]) {
+        const name = 'question-before-telegram-' + stage + '-' + ownerFirst;
+        if (!matches('4895042115', name)) continue;
+        const path = join(directory, name + '-' + privateChat);
+        await run(path, false, 0, 'recorded history', {
+          privateChat,
+          async history({ store, reply, promote, ownerReply, beforeNextSend, tick }) {
+            await reply('C', 'Reply C', 'progress', 'next');
+            tick(1);
+            if (ownerFirst) await ownerReply();
+            tick(1);
+            if (stage === 'pending')
+              beforeNextSend(() => {
+                throw new Error('Interrupted after notifying');
+              });
+            await promote(stage === 'journal');
+            if (!ownerFirst) {
+              tick(1);
+              await ownerReply();
+            }
+            store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+          },
+        });
+        const calls = [];
+        await replay(path, 'A', true, false, {
+          reopen: true,
+          afterDeadline: true,
+          replay: true,
+          reminder: true,
+          onCall: (method, body) => calls.push({ method, body }),
+        });
+        const reminders = mentions(calls).filter(({ body }) =>
+          /Reminder:|Напоминание/.test(body.text),
+        );
+        const initialMentions = mentions(calls).filter((call) => !reminders.includes(call));
+        assert.equal(initialMentions.length, ownerFirst ? 1 : 0, name + ' initial mention');
+        assert.deepEqual(
+          reminders.map(({ body }) => body.text.split('\n').at(-1)),
+          ownerFirst ? ['Reply C'] : [],
+          name + ' reminder',
+        );
+        assert.ok(
+          calls.some(
+            ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply C'),
+          ),
+          name,
+        );
+      }
+    for (const stage of ['progress', 'journal', 'pending', 'queued']) {
+      const name = 'question-before-run-completion-' + stage;
+      if (!matches('4895090991', name)) continue;
+      const path = join(directory, name + '-' + privateChat);
+      await run(path, false, 0, 'recorded history', {
+        privateChat,
+        async history({ store, reply, notify, beforeNextSend, tick }) {
+          await reply('D', 'Reply D', 'progress', 'older-run');
+          tick(1);
+          await reply('C', 'Reply C', 'final', null, true);
+          store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+          if (stage === 'progress') return;
+          tick(1);
+          store.finishDaddyReply(group, 'Reply D', 'older-run');
+          const finalized = store.events(group).at(-1);
+          store.event(
+            group,
+            'daddy.finished',
+            { status: 'completed', trigger: 'user' },
+            'older-run',
+          );
+          if (stage === 'journal') return;
+          if (stage === 'pending')
+            beforeNextSend(() => {
+              throw new Error('Interrupted after notifying');
+            });
+          await notify(finalized);
+        },
+      });
+      const calls = [];
+      await replay(path, 'A', true, false, {
+        reopen: true,
+        afterDeadline: true,
+        replay: true,
+        reminder: true,
+        onCall: (method, body) => calls.push({ method, body }),
+      });
+      assert.equal(
+        mentions(calls).filter(({ body }) => body.text.endsWith('Reply C')).length,
+        stage === 'progress' ? 2 : 0,
+        name,
+      );
+      for (const reply of ['C', 'D'])
+        assert.ok(
+          calls.some(
+            ({ method, body }) => method === 'sendMessage' && body.text.endsWith('Reply ' + reply),
+          ),
+          name,
+        );
+    }
     for (const sent of [false, true])
       for (const input of ['between', 'earlier', 'later']) {
         const name = 'question-owner-input-' + sent + '-' + input;
@@ -3762,7 +3984,8 @@ try {
   }
   if (
     !selected ||
-    /^479(3997277|4473091|5059445|5447059|5770037|6286205|6571240|6858334)/.test(selected)
+    /^479(3997277|4473091|5059445|5447059|5770037|6286205|6571240|6858334)/.test(selected) ||
+    /^4895047647/.test(selected)
   ) {
     const { TelegramDelivery: Writer } = await import(
       pinned('src/integrations/telegram-delivery.ts', recoveryWriters[0])
@@ -3786,6 +4009,7 @@ try {
         editBefore,
         splitEdit,
         peerState,
+        beforeFirstEdit,
       ] of [
         [false, false],
         [false, true],
@@ -3803,6 +4027,8 @@ try {
         [false, true, false, true, true, true, true],
         [false, true, false, true, true, true, true, 'sent'],
         [false, true, false, true, true, false, true, '503'],
+        [false, true, false, true, true, false, true, 'sent', true],
+        [false, true, false, true, true, false, true, '503', true],
       ]) {
         const name =
           'tail-' +
@@ -3815,24 +4041,27 @@ try {
           (preconfirmed ? '-previously-sent' : '') +
           (editBefore ? '-waited-edit' : '') +
           (splitEdit ? '-split-edit' : '') +
-          (peerState ? '-' + peerState : '');
+          (peerState ? '-' + peerState : '') +
+          (beforeFirstEdit ? '-before-first-edit' : '');
         if (
           !matches(
-            peerState
-              ? '4796858334'
-              : splitEdit
-                ? '4796571240'
-                : preconfirmed
-                  ? '4796286205'
-                  : edited
-                    ? unconfirmed
-                      ? '4795447059'
-                      : '4795770037'
-                    : unconfirmed
-                      ? '4795059445'
-                      : boundary
-                        ? '4794473091'
-                        : '4793997277',
+            beforeFirstEdit
+              ? '4895047647'
+              : peerState
+                ? '4796858334'
+                : splitEdit
+                  ? '4796571240'
+                  : preconfirmed
+                    ? '4796286205'
+                    : edited
+                      ? unconfirmed
+                        ? '4795447059'
+                        : '4795770037'
+                      : unconfirmed
+                        ? '4795059445'
+                        : boundary
+                          ? '4794473091'
+                          : '4793997277',
             name,
           )
         )
@@ -3939,6 +4168,17 @@ try {
               )
               .get();
             assert.equal(JSON.parse(peerReceipt.value).status, 'sent', name);
+            if (beforeFirstEdit) {
+              const setSetting = old.setSetting.bind(old);
+              old.setSetting = (key, value) => {
+                setSetting(key, value);
+                if (value?.options?.key !== 'reply' || value.status !== 'queued') return;
+                old.setSetting = setSetting;
+                assert.equal(value.messages[0].id, 101);
+                assert.equal(value.nextAttemptAt, deadline);
+                old.db.prepare('VACUUM INTO ?').run(upgraded);
+              };
+            }
             if (!editBefore) inFlight = change();
           } else if (splitEdit && editBefore) {
             await inFlight;
@@ -3982,7 +4222,7 @@ try {
                   ? deadline
                   : deadline + Number(!boundary),
           );
-          old.db.prepare('VACUUM INTO ?').run(upgraded);
+          if (!beforeFirstEdit) old.db.prepare('VACUUM INTO ?').run(upgraded);
         } finally {
           finishFirst();
           await writer.stop();
@@ -4029,8 +4269,13 @@ try {
               JSON.stringify({ ...route, ownerId: 7, groupId: group, title: 'Session' }),
             );
         const api = new ReaderApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, init) => {
-          assert.ok(String(url).endsWith('/sendMessage'));
           const body = JSON.parse(String(init.body));
+          if (String(url).endsWith('/editMessageText') && beforeFirstEdit) {
+            assert.equal(body.message_id, 101);
+            assert.equal(body.text.length, 3800);
+            return Response.json({ ok: true, result: true });
+          }
+          assert.ok(String(url).endsWith('/sendMessage'));
           if (['/help', 'wake peer', 'unrelated menu'].includes(body.text))
             return Response.json({ ok: true, result: { message_id: 50 } });
           const menu = /^(Task queue|Очередь задач)\n/.test(body.text);
@@ -4070,7 +4315,7 @@ try {
           assert.deepEqual(
             calls,
             waited || editBefore ? [] : [['/queue', 102]],
-            '4793997277 ' + name,
+            (beforeFirstEdit ? '4895047647 ' : '4793997277 ') + name,
           );
           releaseTail();
           await reader.flush();
