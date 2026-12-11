@@ -108,6 +108,15 @@ function couldMaskReviewBody(recorded: string, actual: string) {
   const mask = '[REDACTED]';
   const fragments = recorded.split(mask);
   if (!actual.startsWith(fragments[0]) || !actual.endsWith(fragments.at(-1)!)) return false;
+  // Every visible fragment must survive the historical masking in the same order.
+  let visibleEnd = fragments[0].length;
+  const suffixStart = actual.length - fragments.at(-1)!.length;
+  for (const fragment of fragments.slice(1, -1)) {
+    const next = actual.indexOf(fragment, visibleEnd);
+    if (next < 0 || next + fragment.length > suffixStart) return false;
+    visibleEnd = next + fragment.length;
+  }
+  if (visibleEnd > suffixStart) return false;
   // The old process inserted remembered masks before applying credential patterns.
   // Stop searching conservatively when the historical inputs cannot be narrowed down.
   let remaining = 4096;
@@ -704,8 +713,12 @@ export class Broker {
         evidence.publishedBody = handle.observedBody;
       } else if (!handle.observedState && handle.observedBody !== undefined) {
         const superseded = new Set(evidence.superseded);
-        if (superseded.has(reviewCommentDigest(handle.observedBody))) return;
+        const digest = reviewCommentDigest(handle.observedBody);
         const previous = evidence.draftBody ?? discovered?.observedBody;
+        // An older transfer could record the original template over an observed empty body.
+        if (superseded.has(digest) && !(handle.observedBody === '' && previous === placeholder))
+          return;
+        superseded.delete(digest);
         if (previous !== undefined && previous !== handle.observedBody) {
           superseded.add(reviewCommentDigest(previous));
           evidence.observedAfter = this.observationSequence(task.id);
@@ -990,6 +1003,7 @@ export class Broker {
         .all(task.id);
       const reviewGet =
         'GET /repos/' + ref.repo + '/pulls/' + ref.number + '/reviews/' + handle.id + ': HTTP ';
+      const jobs = new Map(this.store.jobs(task.id).map((run) => [run.id, run]));
       const pendingReads = new Map<string, number>();
       const addMarkers = new Map<string, string>();
       const readStarts = new Map<string, number>();
@@ -1017,6 +1031,14 @@ export class Broker {
         const pending = pendingReads.get(readKey) ?? 0;
         if (name === tool && row.type !== 'tool.started' && !pending) continue;
         if (row.type === 'tool.started') {
+          const run = jobs.get(String(row.run_id));
+          if (
+            Number(row.id) <= Number(relevant[0].sequence) &&
+            run &&
+            run.generation < job.generation &&
+            run.status === 'cancelled'
+          )
+            continue;
           pendingReads.set(readKey, pending + 1);
           if (name === 'add_comment' && args?.key && !pending)
             addMarkers.set(readKey, handle.marker + ':comment:' + args.key);

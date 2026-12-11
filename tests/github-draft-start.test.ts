@@ -3141,6 +3141,12 @@ it.each([
   ['clean', 'legacy parallel paginated duplicate sequential after 503'],
   ['findings', 'legacy parallel paginated duplicate overlap after 503'],
   ['findings', 'legacy parallel paginated duplicate sequential after 503'],
+  ['clean', 'legacy parallel invalid arguments error first after 503'],
+  ['clean', 'legacy parallel invalid arguments success first after 503'],
+  ['clean', 'legacy parallel invalid arguments sequential after 503'],
+  ['findings', 'legacy parallel invalid arguments error first after 503'],
+  ['findings', 'legacy parallel invalid arguments success first after 503'],
+  ['findings', 'legacy parallel invalid arguments sequential after 503'],
   ['clean', 'legacy parallel range error first with 456 after 503'],
   ['clean', 'legacy parallel range success first with 456 after 503'],
   ['findings', 'legacy parallel range error first with 456 after 503'],
@@ -3231,7 +3237,7 @@ it.each([
             }
             if (
               publication === 2 &&
-              /parallel (same offset|full and suffix|suffix only|range|paginated duplicate)/.test(
+              /parallel (same offset|full and suffix|suffix only|range|paginated duplicate|invalid arguments)/.test(
                 timing,
               )
             )
@@ -3241,7 +3247,39 @@ it.each([
               const result = await input.onTool('read_source_review', args);
               input.onEvent('tool.completed', { tool: 'read_source_review', result });
             }
-            if (publication === 2 && timing.includes('paginated duplicate')) {
+            if (publication === 2 && timing.includes('invalid arguments')) {
+              const args = { publication, commentId, offset: 0 };
+              const invalid = { ...args, limit: 32 };
+              const start = (inputArgs: typeof args) =>
+                input.onEvent('tool.started', { tool: 'read_source_review', arguments: inputArgs });
+              const fail = async () => {
+                await input.onTool('read_source_review', invalid).then(
+                  () => expect.unreachable('Unknown field must fail'),
+                  (error) => {
+                    expect(String(error)).toContain('limit');
+                    input.onEvent('tool.failed', {
+                      tool: 'read_source_review',
+                      error: String(error),
+                    });
+                  },
+                );
+              };
+              const complete = async () => {
+                const result = await input.onTool('read_source_review', args);
+                input.onEvent('tool.completed', { tool: 'read_source_review', result });
+              };
+              start(invalid);
+              const sequential = timing.includes('sequential');
+              if (!sequential) start(args);
+              if (timing.includes('success first')) {
+                await complete();
+                await fail();
+              } else {
+                await fail();
+                if (sequential) start(args);
+                await complete();
+              }
+            } else if (publication === 2 && timing.includes('paginated duplicate')) {
               const args = { publication, commentId, offset: 0 };
               const rest = { ...args, offset: 16000 };
               const start = (arguments_: typeof args) =>
@@ -3787,7 +3825,10 @@ it.each([
         expect(input.task.review?.id).toBe('124');
         expect(input.prompt).toContain(question);
         expect(input.prompt).toContain(answer);
-        expect(f.store.getTask(f.task.id).latestClarification).toEqual({ text: answer, question });
+        expect(f.store.getTask(f.task.id).latestClarification).toMatchObject({
+          text: answer,
+          question,
+        });
         expect(f.posts).toHaveLength(2);
       } finally {
         await next.worker.stop();
@@ -3799,6 +3840,16 @@ it.each([
 );
 
 it.each([
+  ['empty draft', 'claude', 'reviewer', 'deferred question'],
+  ['empty draft', 'codex', 'author', 'error'],
+  ['empty draft', 'codex', 'author', 'question'],
+  ['empty draft', 'codex', 'reviewer', 'error'],
+  ['empty draft', 'codex', 'reviewer', 'question'],
+  ['empty draft', 'claude', 'author', 'error'],
+  ['empty draft', 'claude', 'author', 'question'],
+  ['empty draft', 'claude', 'reviewer', 'error'],
+  ['empty draft', 'claude', 'reviewer', 'question'],
+  ['empty draft', 'claude', 'author', 'legacy error'],
   ['empty draft', 'codex', 'author'],
   ['empty draft', 'codex', 'reviewer'],
   ['empty draft', 'claude', 'author'],
@@ -3810,8 +3861,8 @@ it.each([
   ['empty draft', 'claude'],
   ['published summary', 'claude'],
 ] as const)(
-  'binds identical retry answers to the question of the current reviewer (%s, %s, %s)',
-  async (state, engine, chatRole?) => {
+  'binds identical retry answers to the question of the current reviewer (%s, %s, %s, %s)',
+  async (state, engine, chatRole?, outcome?) => {
     const f = await reviewFixture();
     try {
       f.enableAutoMerge();
@@ -3827,8 +3878,12 @@ it.each([
         state === 'masked empty draft'
           ? 'Should I check ROTATED_QUESTION_FIXTURE or normalized data?'
           : 'Should I check the original or normalized data?';
-      const visibleQuestion = question.replace('ROTATED_QUESTION_FIXTURE', '[REDACTED]');
+      const chatQuestion = 'Should I check cold or warm storage?';
+      const visibleQuestion = outcome?.endsWith('question')
+        ? chatQuestion
+        : question.replace('ROTATED_QUESTION_FIXTURE', '[REDACTED]');
       const answer = 'The first one.';
+      let questionRun: string | undefined;
       for (const [currentQuestion, publish] of [
         [oldQuestion, true],
         [question, state === 'published summary'],
@@ -3889,6 +3944,7 @@ it.each([
         }
         if (publish) await f.engine.publish(f.task.id);
         const completed = f.store.getTask(f.task.id);
+        if (currentQuestion === question) questionRun = completed.inputRequest?.runId;
         if (!publish && engine === 'claude') expect(completed.reason).toBe(currentQuestion);
         else expect(f.engine.coordinationBlocker(completed)?.question).toBe(currentQuestion);
         if (currentQuestion === question && state === 'legacy empty draft') {
@@ -3905,6 +3961,23 @@ it.each([
               checkedHead: f.remote.head,
               summary: 'Progress only',
             });
+            if (outcome?.endsWith('error'))
+              chat.run.mockRejectedValue(new Error('Progress unavailable'));
+            if (outcome?.endsWith('question'))
+              chat.run.mockImplementation(async (input) => {
+                const result = {
+                  status: 'needs_input' as const,
+                  checkedHead: f.remote.head,
+                  summary: 'Storage needs clarification',
+                  question: chatQuestion,
+                };
+                input.onEvent('runtime.item', {
+                  type: 'agentMessage',
+                  phase: 'final_answer',
+                  text: JSON.stringify(result),
+                });
+                return result;
+              });
             await f.engine.chat(f.task.id, chatRole, 'Report progress only.');
             try {
               await chat.worker.tick();
@@ -3914,6 +3987,20 @@ it.each([
               });
             } finally {
               await chat.worker.stop();
+            }
+            const chatJob = f.store.jobs(f.task.id).at(-1)!;
+            expect(chatJob).toMatchObject({
+              kind: 'chat',
+              status: outcome?.endsWith('error') ? 'failed' : 'completed',
+            });
+            if (outcome?.endsWith('question')) questionRun = chatJob.id;
+            if (outcome === 'legacy error') {
+              const saved = f.store.getTask(f.task.id);
+              delete saved.inputRequest;
+              delete saved.openReviewQuestion?.runId;
+              saved.resumeState = 'needs_input';
+              saved.reason = 'Error: Progress unavailable';
+              f.store.saveTask(saved);
             }
             f.restart();
           }
@@ -3939,13 +4026,20 @@ it.each([
           };
           const signal = new AbortController().signal;
           const taskId = f.task.id;
-          expect(await daddy.call(job, 'read_task', { taskId }, 'read', signal)).toMatchObject({
+          const blocker = await daddy.call(job, 'read_task', { taskId }, 'read', signal);
+          expect(blocker).toMatchObject({
             task: { blocker: { question: visibleQuestion } },
           });
           await expect(
             daddy.call(job, 'retry_review', { taskId }, 'without-answer', signal),
           ).rejects.toMatchObject({ code: 'review_clarification_required' });
           expect(f.store.activeJobs(taskId)).toHaveLength(0);
+          if (outcome)
+            expect.soft(blocker).toMatchObject({ task: { blocker: { runId: questionRun } } });
+          if (outcome === 'deferred question')
+            vi.mocked(f.github.getPR).mockRejectedValueOnce(
+              new AppError('provider_503', 'PR temporarily unavailable'),
+            );
           await daddy.call(
             job,
             'retry_review',
@@ -3953,6 +4047,11 @@ it.each([
             'with-answer',
             signal,
           );
+          if (outcome === 'deferred question') {
+            f.restart();
+            f.due();
+            await f.engine.review(f.task.id);
+          }
         } else await f.engine.review(f.task.id, true, answer);
       }
       const next = reviewer(f);
@@ -3962,7 +4061,11 @@ it.each([
         const input = next.run.mock.calls[0][0];
         expect(input.prompt).toContain(visibleQuestion);
         expect(input.prompt).toContain(answer);
-        expect(input.task.latestClarification).toEqual({ text: answer, question: visibleQuestion });
+        expect(input.task.latestClarification).toMatchObject({
+          text: answer,
+          question: visibleQuestion,
+        });
+        if (outcome) expect(input.task.latestClarification?.runId).toBe(questionRun);
         expect(input.task.review?.id).toBe(state.endsWith('empty draft') ? '124' : '125');
       } finally {
         await next.worker.stop();
@@ -4253,6 +4356,8 @@ it.each([
   'receipt',
   'saved header',
   'legacy receipt',
+  'legacy cancelled read',
+  'legacy cancelled completed read',
   'legacy owner edit',
   'legacy masked owner edit',
   'legacy failed owner edit',
@@ -4323,6 +4428,30 @@ it.each([
       });
       run.mockImplementationOnce(async (input) => {
         job = input.job;
+        if (checkpoint.startsWith('legacy cancelled')) {
+          const cancelled = {
+            ...job,
+            id: 'previous-review',
+            generation: job.generation - 1,
+            status: 'cancelled' as const,
+          };
+          f.store.saveJob(cancelled);
+          f.store.event(
+            f.task.id,
+            'tool.started',
+            { tool: 'read_review', arguments: {} },
+            cancelled.id,
+          );
+          if (checkpoint.includes('completed')) {
+            const result = await input.onTool('read_review', {}, 'previous-read');
+            f.store.event(
+              f.task.id,
+              'tool.completed',
+              { tool: 'read_review', result },
+              cancelled.id,
+            );
+          }
+        }
         if (checkpoint.includes('owner edit lookup'))
           f.comments.push({ id: 789, body: 'Neighbor', html_url: f.task.ref.url });
         await input.onTool('read_review', {}, 'read');
@@ -4554,6 +4683,8 @@ it.each([
   'receipt',
   'saved comment',
   'legacy receipt',
+  'legacy cancelled read',
+  'legacy cancelled completed read',
   'legacy owner edit',
   'legacy masked owner edit',
   'legacy failed owner edit',
@@ -4574,6 +4705,8 @@ it.each([
   'legacy owner edit lookup remove_comment',
   'legacy failed masked owner edit',
   'legacy masked replay',
+  'legacy masked replay with 60 repeats',
+  'legacy masked replay with 6 repeats',
   'legacy masked replay with empty previous value',
   'legacy masked replay with short previous value',
   'legacy masked owner edit both plausible',
@@ -4581,8 +4714,9 @@ it.each([
   'replays the confirmed A B A comment edit after restarting at the %s',
   async (checkpoint) => {
     const f = await reviewFixture();
-    const textB =
-      checkpoint === 'legacy ordered masked owner edit'
+    const textB = checkpoint.includes(' repeats')
+      ? 'Archive ' + 'x, '.repeat(checkpoint.includes('60 repeats') ? 60 : 6) + 'x.'
+      : checkpoint === 'legacy ordered masked owner edit'
         ? 'Archive HISTORICAL_ONLY_api_key: x and api_key: y'
         : checkpoint === 'legacy compound masked owner edit'
           ? 'Archive (ONLY_OLD) api_key: x'
@@ -4597,8 +4731,9 @@ it.each([
                   : checkpoint.includes('short previous')
                     ? 'Archive (x)'
                     : 'B';
-    const textA =
-      checkpoint.startsWith('legacy masked replay') || checkpoint.endsWith('both plausible')
+    const textA = checkpoint.includes(' repeats')
+      ? 'Archive ' + 'DEMO_ONLY, '.repeat(5) + 'DEMO_ONLY visible DEMO_ONLY.'
+      : checkpoint.startsWith('legacy masked replay') || checkpoint.endsWith('both plausible')
         ? 'Archive (DEMO_ONLY)'
         : 'A';
     if (textA.startsWith('Archive')) rememberSecret('DEMO_ONLY');
@@ -4645,6 +4780,30 @@ it.each([
       });
       run.mockImplementationOnce(async (input) => {
         job = input.job;
+        if (checkpoint.startsWith('legacy cancelled')) {
+          const cancelled = {
+            ...job,
+            id: 'previous-review',
+            generation: job.generation - 1,
+            status: 'cancelled' as const,
+          };
+          f.store.saveJob(cancelled);
+          f.store.event(
+            f.task.id,
+            'tool.started',
+            { tool: 'read_review', arguments: {} },
+            cancelled.id,
+          );
+          if (checkpoint.includes('completed')) {
+            const result = await input.onTool('read_review', {}, 'previous-read');
+            f.store.event(
+              f.task.id,
+              'tool.completed',
+              { tool: 'read_review', result },
+              cancelled.id,
+            );
+          }
+        }
         f.comments.push({ id: 456, body: 'Original', html_url: f.task.ref.url });
         if (checkpoint.includes('owner edit lookup'))
           f.comments.push({ id: 789, body: 'Neighbor', html_url: f.task.ref.url });
@@ -5503,6 +5662,12 @@ it.each([
   'external CI second ancestry fails poll',
   'external CI second ancestry fails reconcile',
   'external CI second ancestry fails after pause reconcile',
+  'external CI saved B ancestry fails poll',
+  'external CI saved B ancestry fails reconcile',
+  'external CI saved B ancestry fails retry',
+  'external CI saved B ancestry fails verify',
+  'external CI legacy SHA first ancestry fails reconcile',
+  'external CI legacy SHA last ancestry fails reconcile',
   'external CI ancestry fails poll',
   'external CI ancestry fails after pause poll',
   'external CI ancestry fails reconcile',
@@ -5618,8 +5783,35 @@ it.each([
       vi.spyOn(f.github, 'prepareMerge').mockResolvedValue(send);
       if (change.includes('ancestry fails')) {
         const original = { ...f.remote, state: 'open' as const, mergeCommit: undefined };
+        if (change.includes('saved B')) {
+          f.remote.checks = 'pending';
+          await f.engine.reconcile(f.task.id);
+          expect(f.store.getTask(f.task.id).pr).toMatchObject({
+            state: 'merged',
+            mergeCommit: 'f'.repeat(40),
+          });
+          f.remote.checks = 'passing';
+        }
         f.remote.base = f.remote.start = 'e'.repeat(40);
         const compare = vi.mocked(f.github.targetAdvanced).mockClear();
+        if (change.includes('legacy SHA')) {
+          const base = { ...f.remote };
+          const first = change.includes('SHA first');
+          f.store.setSetting('merge.observed:' + f.task.id + ':1', {
+            ...base,
+            mergeCommit: first ? base.mergeCommit : undefined,
+          });
+          f.store.setSetting('merge.observed:' + f.task.id + ':2', {
+            ...base,
+            mergeCommit: first ? undefined : base.mergeCommit,
+          });
+          f.restart();
+          f.remote.mergeCommit = 'd'.repeat(40);
+          await f.engine.review(f.task.id, true);
+          expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+          f.remote.mergeCommit = 'f'.repeat(40);
+        }
         const second = change.includes('second ancestry');
         if (second) compare.mockResolvedValueOnce(true);
         compare.mockRejectedValueOnce(new AppError('provider_503', 'Unavailable comparison'));
@@ -6615,15 +6807,65 @@ it.each([
   },
 );
 
-it.each(['Owner **edited** the draft', ''])(
+it.each(['Owner **edited** the draft', '', 'legacy empty', 'legacy overwritten'])(
   'holds a draft edited before the page carrying its marker (%j)',
-  async (body) => {
+  async (version) => {
+    const body = version.startsWith('legacy') ? '' : version;
     const f = await reviewFixture();
     try {
       await f.engine.review(f.task.id);
       f.options.hidden = false;
       f.options.terminalFirstPage = true;
       f.options.nextPageReview = { ...f.reviews[0], body };
+      if (version.startsWith('legacy')) {
+        const task = f.store.getTask(f.task.id);
+        const intent = task.draftStart!;
+        const ref = prRef(task);
+        const blank = {
+          id: '123',
+          marker: intent.marker,
+          authorId: '12',
+          revision: intent.revision,
+          observedBody: '',
+        };
+        const overwritten = version.endsWith('overwritten');
+        f.store.setSetting('review.discovery:' + intent.marker, {
+          ...blank,
+          observedBody: overwritten ? f.posts[0] : '',
+        });
+        f.store.setSetting(
+          'review.candidates:' +
+            JSON.stringify([intent.marker, ref, '12', intent.revision.head]) +
+            ':123',
+          [blank],
+        );
+        f.store.setSetting(
+          'review.header:review.observation:' +
+            JSON.stringify([
+              task.id,
+              ref.provider,
+              ref.host,
+              ref.repo,
+              ref.number,
+              blank.id,
+              blank.marker,
+              blank.authorId,
+              blank.revision.head,
+              blank.revision.base,
+              blank.revision.start,
+              blank.revision.revisionId,
+            ]),
+          {
+            draftBody: overwritten ? f.posts[0] : '',
+            superseded: [
+              createHash('sha256')
+                .update(overwritten ? '' : f.posts[0])
+                .digest('hex'),
+            ],
+          },
+        );
+        f.restart();
+      }
       f.due();
       await f.engine.review(f.task.id);
       f.restart();

@@ -280,8 +280,8 @@ export interface Task {
   revision?: Revision;
   pr?: PullRequest;
   review?: ReviewHandle;
-  latestClarification?: { text: string; question?: string };
-  openReviewQuestion?: { head: string; text: string };
+  latestClarification?: { text: string; question?: string; runId?: string };
+  openReviewQuestion?: { head: string; text: string; runId?: string; revision?: Revision };
   partialReview?: {
     reviewId: string;
     runId: string;

@@ -273,7 +273,7 @@ export class Engine {
       head: task.revision?.head,
     });
   }
-  async review(id: string, retry = false, clarification?: string) {
+  async review(id: string, retry = false, clarification?: string, requireClarification = false) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
       let entryGeneration = task.generation;
@@ -288,6 +288,16 @@ export class Engine {
       if (task.draftStart && !this.currentReviewStart(task)) return task;
       if (task.partialReview && task.state === 'awaiting_publication')
         throw new AppError('publication_pending', 'The recorded findings are being published.');
+      if (
+        requireClarification &&
+        task.state === 'needs_input' &&
+        !clarification?.trim() &&
+        this.coordinationBlocker(task)?.question
+      )
+        throw new AppError(
+          'review_clarification_required',
+          'Read the actual question in read_task.blocker and supply the clarification before repeating this review.',
+        );
       if (isTicket(task)) {
         if (
           !sameRevision(task.workerReport?.revision, task.revision) ||
@@ -319,6 +329,12 @@ export class Engine {
         return task;
       if (pendingVerification?.kind === 'resume') return this.resumeMergeVerification(task);
       clarification ??= pendingVerification?.clarification;
+      const answeredReviewQuestion =
+        requireClarification &&
+        !!clarification?.trim() &&
+        !!this.coordinationBlocker(task)?.question;
+      if (answeredReviewQuestion) this.rememberClarification(task, clarification!);
+
       if (task.draftStart) {
         if (retry) task.draftStart.retry = true;
         if (clarification !== undefined) task.draftStart.clarification = clarification;
@@ -338,7 +354,11 @@ export class Engine {
       const heldMerge = this.heldMergeReviewId(task);
       const request =
         pendingVerification?.kind ??
-        (retry && (task.reviewAdmission || heldMerge || task.mergeVerificationActive)
+        (retry &&
+        (task.reviewAdmission ||
+          heldMerge ||
+          task.mergeVerificationActive ||
+          (answeredReviewQuestion && task.ref.provider === 'github'))
           ? 'retry'
           : undefined);
       const observed = await this.readReviewRoutingPR(task, provider, request, clarification);
@@ -1572,17 +1592,58 @@ export class Engine {
         head: task.reviewRecovery.revision.head,
       };
     if (task.draftStart && task.state === 'queued') return;
+    const request = task.inputRequest;
+    const jobs = task.state === 'needs_input' ? this.store.jobs(task.id) : [];
+    const job = request ? jobs.find((entry) => entry.id === request.runId) : jobs.at(-1);
+    const open = task.openReviewQuestion;
+    const applicable =
+      open &&
+      open.head === task.revision?.head &&
+      (!open.revision || sameRevision(open.revision, task.revision));
+    if (
+      applicable &&
+      open.runId &&
+      request?.runId === open.runId &&
+      !request.reviewDispute &&
+      request.generation === task.generation &&
+      job?.generation === task.generation
+    )
+      return { question: redact(open.text), head: open.head, runId: open.runId };
     if (
       task.partialReview?.question &&
       (task.state === 'needs_input' || task.snapshot?.status === 'published')
     )
-      return { question: redact(task.partialReview.question), head: task.review?.revision.head };
-    if (task.openReviewQuestion && task.state !== 'needs_input' && task.state !== 'complete')
-      return { question: redact(task.openReviewQuestion.text), head: task.openReviewQuestion.head };
+      return {
+        question: redact(task.partialReview.question),
+        head: task.review?.revision.head,
+        runId: task.partialReview.runId,
+      };
+    if (applicable && task.state !== 'needs_input' && task.state !== 'complete')
+      return { question: redact(open.text), head: open.head, runId: open.runId };
     if (task.state !== 'needs_input') return;
-    const request = task.inputRequest;
-    const jobs = this.store.jobs(task.id);
-    const job = request ? jobs.find((entry) => entry.id === request.runId) : jobs.at(-1);
+    // Older versions replaced an open review request with the failure of a separate chat.
+    if (applicable && !open.runId && !request && task.resumeState === 'needs_input') {
+      const failedChat = jobs.findLast(
+        (entry) =>
+          entry.kind === 'chat' &&
+          entry.status === 'failed' &&
+          entry.generation === task.generation &&
+          entry.error === task.reason,
+      );
+      const originalReview =
+        failedChat &&
+        jobs
+          .slice(0, jobs.indexOf(failedChat))
+          .findLast(
+            (entry) =>
+              entry.kind === 'review' &&
+              entry.generation === task.generation &&
+              entry.nativeReviewMarker === task.review?.marker &&
+              entry.status === 'completed',
+          );
+      if (originalReview)
+        return { question: redact(open.text), head: open.head, runId: originalReview.id };
+    }
     if (
       request?.role === 'reviewer' &&
       request.generation === task.generation &&
@@ -1593,7 +1654,7 @@ export class Engine {
       !task.reviewFinished &&
       task.revision
     )
-      return { question: redact(task.reason.trim()), head: task.revision.head };
+      return { question: redact(task.reason.trim()), head: task.revision.head, runId: job.id };
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
       return { reason: redact(task.reason) };
     if (!job) return { step: 'review', head: task.revision?.head };
@@ -1603,7 +1664,7 @@ export class Engine {
       result?.question?.trim() &&
       result.question.trim() === task.reason.trim()
     )
-      return { question: redact(result.question), head: result.checkedHead };
+      return { question: redact(result.question), head: result.checkedHead, runId: job.id };
     return {
       step: job.kind,
       status: result?.status ?? job.status,
@@ -2445,7 +2506,12 @@ export class Engine {
     let unassignedRangeFailures = 0;
     const pages = new Map<string, Map<number, SourceRead>>();
     const accountForRanges = (key: string, call: PendingRead) => {
-      if (!call.replies.length || call.replies.length + call.rangeFailures !== call.offsets.length)
+      const sameOffset = call.offsets.every((offset) => offset === call.offsets[0]);
+      // A failure cannot make the offset ambiguous when every request used the same offset.
+      if (
+        !call.replies.length ||
+        (!sameOffset && call.replies.length + call.rangeFailures !== call.offsets.length)
+      )
         return;
       const { publication, commentId } = call.replies[0];
       const snapshot = publications[publication - 1];
@@ -2466,7 +2532,7 @@ export class Engine {
         paired.set(offset, reply);
       }
       // A range failure at an otherwise valid offset cannot explain this set of replies.
-      if (offsets.some((offset) => offset <= body.length)) return;
+      if (!sameOffset && offsets.some((offset) => offset <= body.length)) return;
       const chunks = pages.get(key) ?? new Map<number, SourceRead>();
       for (const [offset, reply] of paired) chunks.set(offset, reply);
       pages.set(key, chunks);
@@ -2515,11 +2581,9 @@ export class Engine {
         unassignedFailures &&
         [...pending.values()].reduce((total, call) => total + call.count, 0) === unassignedFailures
       ) {
-        if (unassignedFailures === unassignedRangeFailures) {
-          for (const [key, call] of pending) {
-            call.rangeFailures += call.count;
-            accountForRanges(key, call);
-          }
+        for (const [key, call] of pending) {
+          if (unassignedFailures === unassignedRangeFailures) call.rangeFailures += call.count;
+          accountForRanges(key, call);
         }
         pending.clear();
         unassignedFailures = unassignedRangeFailures = 0;
@@ -2642,18 +2706,25 @@ export class Engine {
         saved.head,
       ]);
     const evidence = this.store.setting<{ observed: PullRequest; confirmed?: PullRequest }>(key);
-    const legacy =
-      !evidence &&
-      this.store.db
-        .prepare(
-          'SELECT value FROM settings WHERE key GLOB ? ORDER BY CAST(substr(key, ?) AS INTEGER) DESC',
-        )
-        .all('merge.observed:' + task.id + ':*', ('merge.observed:' + task.id + ':').length + 1)
-        .map((row) => JSON.parse(String(row.value)) as PullRequest)
-        .find((observed) => sameReviewTarget(saved, observed) && observed.head === saved.head);
-    const candidate = evidence?.observed || legacy || undefined;
-    const knownCommit =
-      (saved.state === 'merged' ? saved.mergeCommit : undefined) ?? candidate?.mergeCommit;
+    const legacy = evidence
+      ? []
+      : this.store.db
+          .prepare(
+            'SELECT value FROM settings WHERE key GLOB ? ORDER BY CAST(substr(key, ?) AS INTEGER) DESC',
+          )
+          .all('merge.observed:' + task.id + ':*', ('merge.observed:' + task.id + ':').length + 1)
+          .map((row) => JSON.parse(String(row.value)) as PullRequest)
+          .filter((observed) => sameReviewTarget(saved, observed) && observed.head === saved.head);
+    const candidate = evidence?.observed ?? legacy[0];
+    const commits = new Set(
+      [
+        saved.state === 'merged' ? saved.mergeCommit : undefined,
+        candidate?.mergeCommit,
+        ...legacy.map((observed) => observed.mergeCommit),
+      ].filter(Boolean),
+    );
+    if (commits.size > 1) return true;
+    const knownCommit = commits.values().next().value;
     if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
       return saved.state === 'merged' || !!candidate;
     if (knownCommit && knownCommit !== pr.mergeCommit) return true;
@@ -2663,7 +2734,12 @@ export class Engine {
     if (confirmed && sameRevision(confirmed, pr)) return false;
     if (confirmed && sameRevision(saved, pr)) return true;
     if (candidate && !sameRevision(candidate, baseline) && sameRevision(baseline, pr)) return true;
-    if (!candidate || (!candidate.mergeCommit && pr.mergeCommit))
+    if (
+      !evidence ||
+      !candidate ||
+      (!candidate.mergeCommit && pr.mergeCommit) ||
+      (sameRevision(candidate, baseline) && !sameRevision(baseline, pr))
+    )
       this.store.setSetting(key, { observed: pr, confirmed });
     if (sameRevision(baseline, pr)) return false;
     if (
@@ -4697,16 +4773,21 @@ export class Engine {
     const previous = task.latestClarification;
     const request = task.inputRequest;
     const blocker = this.coordinationBlocker(task);
-    task.latestClarification = {
-      text: answer,
-      question:
-        (task.openReviewQuestion && redact(task.openReviewQuestion.text)) ??
-        (blocker?.head === task.revision?.head ? blocker?.question : undefined) ??
-        (request?.generation === task.generation && task.state === 'needs_input'
-          ? redact(task.reason)
-          : undefined) ??
-        (previous?.text === answer ? previous.question : undefined),
-    };
+    const currentQuestion = blocker?.head === task.revision?.head ? blocker : undefined;
+    const open = task.openReviewQuestion;
+    const question =
+      currentQuestion?.question ??
+      (open && open.head === task.revision?.head ? redact(open.text) : undefined) ??
+      (request?.generation === task.generation && task.state === 'needs_input'
+        ? redact(task.reason)
+        : undefined);
+    const runId = currentQuestion?.runId ?? (question && (open?.runId ?? request?.runId));
+    task.latestClarification =
+      !open &&
+      previous?.text === answer &&
+      (!question || (runId === previous.runId && question === previous.question))
+        ? previous
+        : { text: answer, question, ...(runId ? { runId } : {}) };
     delete task.openReviewQuestion;
     if (task.partialReview) delete task.partialReview.question;
   }
@@ -5075,15 +5156,24 @@ export class Engine {
           (entry) => entry.id !== job.actionId,
         );
       if (result.status !== 'completed') {
-        task.resumeState = task.state;
+        const pendingQuestion = job.kind === 'chat' && !!this.coordinationBlocker(task)?.question;
+        if (
+          pendingQuestion &&
+          task.state === 'needs_input' &&
+          (!result.question?.trim() || result.checkedHead !== task.revision?.head)
+        )
+          return;
+        if (!pendingQuestion || task.state !== 'needs_input') task.resumeState = task.state;
         if (job.role === 'reviewer') task.reviewFinished = false;
         if (
-          job.kind === 'review' &&
+          (job.kind === 'review' || pendingQuestion) &&
           result.question?.trim() &&
           result.checkedHead === task.revision?.head
         )
           task.openReviewQuestion = {
             head: result.checkedHead,
+            runId: job.id,
+            revision: task.revision,
             text: redact(result.question.trim()),
           };
         this.state(
@@ -5821,6 +5911,14 @@ export class Engine {
   failJob(job: Job, error: unknown) {
     const task = this.store.getTask(job.taskId);
     if (task.generation !== job.generation || task.state === 'paused') return;
+    if (
+      job.kind === 'chat' &&
+      task.state === 'needs_input' &&
+      this.coordinationBlocker(task)?.question
+    ) {
+      this.store.event(task.id, 'job.failed', { error: redact(String(error)) }, job.id);
+      return;
+    }
     task.resumeState = task.state;
     if (job.role === 'reviewer') task.reviewFinished = false;
     const reason = redact(String(error));
