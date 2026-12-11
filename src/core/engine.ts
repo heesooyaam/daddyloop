@@ -5,6 +5,7 @@ import {
   legacyConflictFeedback,
   recordedRecheckPublication,
   canResumeInterruptedReviewWait,
+  profileGenerationContinues,
   legacyRemovalIds,
   legacySavedFixReceipt,
   restoreFeedbackRecheck,
@@ -1854,6 +1855,50 @@ export class Engine {
     }
   }
 
+  private restoreProfileQuestion(task: Task) {
+    const request = task.inputRequest;
+    if (
+      !request ||
+      request.generation >= task.generation ||
+      !task.feedbackRecheck ||
+      !task.reviewAfterChecks ||
+      !task.revision ||
+      (task.state !== 'needs_input' &&
+        !(task.state === 'paused' && request.pausedQuestion !== undefined))
+    )
+      return;
+    const history = this.store.db
+      .prepare(
+        `SELECT type,data FROM events WHERE task_id=?
+        AND type IN ('task.state','job.interrupted','agents.updated','job.queued',
+          'revision.changed','ticket.pr_connected') ORDER BY id DESC`,
+      )
+      .iterate(task.id);
+    let generation = task.generation;
+    for (const event of history) {
+      const { type } = event;
+      const data = JSON.parse(String(event.data));
+      if (profileGenerationContinues(type, data, generation - 1)) {
+        generation--;
+        continue;
+      }
+      const sameRequest =
+        data.generation === generation &&
+        ((type === 'task.state' &&
+          data.head === task.revision.head &&
+          data.inputRunId === request.runId &&
+          (data.state === 'needs_input' || data.state === 'paused')) ||
+          (type === 'job.interrupted' && data.preservedRequest === request.runId));
+      if (sameRequest && generation === request.generation) {
+        request.generation = task.generation;
+        this.store.saveTask(task);
+        return;
+      }
+      if (sameRequest && type === 'task.state' && data.previousState === 'paused') continue;
+      if (type !== 'job.queued' || data.replaces) return;
+    }
+  }
+
   private restoreInterruptedQuestion(task: Task) {
     if (
       task.inputRequest ||
@@ -1914,12 +1959,15 @@ export class Engine {
     const job = jobs.find((job) => job.id === answer?.run_id);
     if (job?.status !== 'completed' || job.generation !== requested.generation) return;
     const result = this.recordedAgentResult(task.id, job.id);
+    const recorded = result && (result.question || result.summary);
+    // Worker redacts the final-answer protocol text while the question is still JSON-encoded.
     if (
       result &&
       requestsHumanInput(result) &&
       result.checkedHead === head &&
-      ((result.question || result.summary) === requested.reason ||
-        (result.question || result.summary) === redact(requested.reason))
+      (recorded === requested.reason ||
+        recorded === redact(requested.reason) ||
+        JSON.stringify(recorded) === redact(JSON.stringify(requested.reason)))
     )
       this.store.transaction(() => {
         this.state(task, 'needs_input', requested.reason, job);
@@ -4309,6 +4357,7 @@ export class Engine {
           'Checking GitHub for the result of the previous PR creation',
         );
       }
+      this.restoreProfileQuestion(task);
       this.restoreInterruptedQuestion(task);
       if (task.state !== 'needs_input' || task.inputRequest) continue;
       const job = this.store.jobs(task.id).at(-1);
@@ -4379,7 +4428,7 @@ export class Engine {
           if (
             job.kind === 'chat' &&
             task.state === 'needs_input' &&
-            task.inputRequest &&
+            task.inputRequest?.generation === task.generation &&
             task.inputRequest.runId !== job.id
           ) {
             task.generation++;
@@ -4578,6 +4627,13 @@ export class Engine {
     task.agents = { ...agents, worker: profile };
   }
 
+  private advanceProfileGeneration(task: Task) {
+    const request =
+      task.inputRequest?.generation === task.generation ? task.inputRequest : undefined;
+    task.generation++;
+    if (request) request.generation = task.generation;
+  }
+
   /** Called under the task lock and in the same transaction as the slot update. */
   reconfigureTaskRuns(
     task: Task,
@@ -4595,7 +4651,7 @@ export class Engine {
         !sameAgentProfile(job.profile, profile),
     );
     const previousGeneration = task.generation;
-    if (previous) task.generation++;
+    if (previous) this.advanceProfileGeneration(task);
     if (role === 'author') {
       this.applyAuthorProfile(task, profile);
       if (task.workerRequest?.profile) task.workerRequest.profile = profile;
@@ -4703,7 +4759,7 @@ export class Engine {
               task.agents = { ...agents, daddy: profile };
             }
             task.contextVersion++;
-            task.generation++;
+            this.advanceProfileGeneration(task);
             this.store.saveTask(task);
           }
           this.store.event(id, 'agents.updated', {

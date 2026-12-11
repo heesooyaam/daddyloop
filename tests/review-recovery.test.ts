@@ -1,7 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { git } from '../src/runtime/git.js';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
+import type { SessionInput } from '../src/runtime/agent.js';
+import { redact } from '../src/core/security.js';
 import { daddyFixture } from './daddy-fixture.js';
 import { draftFingerprint } from '../src/core/broker.js';
 import { DemoProvider } from '../src/providers/demo.js';
@@ -509,6 +512,30 @@ it.each([true, false])(
   },
 );
 
+const questionRecoveryCases = ['author', 'reviewer'].flatMap((role) => {
+  const prefix =
+    'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read';
+  const base = `${prefix} ${role} chat interrupted after proof twice ordinary resume with intervening question coordinator retry`;
+  return [
+    ...[
+      'unchanged',
+      'before',
+      'during',
+      'after',
+      'twice during',
+      'during without evidence',
+      'saved stale request during',
+      'saved stale request during without evidence',
+    ].map((order) => `${base} task pause question profile ${order} without verification`),
+    ...['one', 'two'].flatMap((count) =>
+      ['single', 'multiline'].map(
+        (layout) =>
+          `${base} legacy restart${count === 'two' ? ' twice' : ''} redacted codex rollback ${layout} without verification`,
+      ),
+    ),
+  ];
+});
+
 it.each([
   'confirmed merge',
   'legacy merge',
@@ -603,6 +630,7 @@ it.each([
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing both removal events with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing both removal events deferred with another finding',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary with withdrawn draft beside B missing both removal events rejected with another finding',
+  ...questionRecoveryCases,
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question without verification',
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question coordinator retry without verification',
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice ordinary resume with intervening question coordinator retry task pause without verification',
@@ -4278,23 +4306,48 @@ it.each([
                 : variant.includes('after proof twice')
                   ? 2
                   : 1;
-              const question = variant.includes('redacted')
-                ? 'Which authorization rule should I verify?'
-                : 'Which correction should I verify?';
+              const codexRollback = variant.includes('codex rollback');
+              const question = variant.includes('rollback multiline')
+                ? 'Which authorization rule\nshould I verify?'
+                : variant.includes('redacted')
+                  ? 'Which authorization rule should I verify?'
+                  : 'Which correction should I verify?';
+              const chatRole = variant.includes('reviewer chat') ? 'reviewer' : 'author';
+              const profileOrder = variant.match(
+                /question profile (.*?) without verification/,
+              )?.[1];
+              const missingProfileEvidence = profileOrder?.endsWith('without evidence');
+              const staleProfileRequest = profileOrder?.startsWith('saved stale request');
+              if (profileOrder?.includes('during') || profileOrder === 'unchanged') {
+                // Exercise the held admission receipt independently of the direct source.
+                f.store.db
+                  .prepare("DELETE FROM events WHERE task_id=? AND type='review.recheck_source'")
+                  .run(task.id);
+              }
+              const coordinate = async (
+                control: (tool: SessionInput['onTool']) => Promise<void>,
+              ) => {
+                f.daddy.chat(group.id, 'Manage the paused review');
+                f.runtime.runSession.mockImplementationOnce(async ({ onTool }) => {
+                  await control(onTool);
+                  return { status: 'completed', summary: 'Updated', checkedHead: '' };
+                });
+                await f.daddy.tick();
+                await vi.waitFor(() =>
+                  expect(f.store.daddyJobs(group.id).at(-1)?.status).toBe('completed'),
+                );
+              };
               let requestKey: string | undefined;
               let questionRun: string | undefined;
               for (let i = 0; i < interruptions; i++) {
-                await f.engine.chat(
-                  task.id,
-                  variant.includes('reviewer chat') ? 'reviewer' : 'author',
-                  'Explain the saved work',
-                );
+                await f.engine.chat(task.id, chatRole, 'Explain the saved work');
                 expect(
                   f.store.claim((job) => job.taskId === task.id && job.kind === 'chat'),
                 ).toBeTruthy();
                 const opened = new Store(join(f.dir, 'state.sqlite'));
                 try {
                   if (i > 0 && variant.includes('legacy restart')) {
+                    // Reproduce the supported main rollback's committed interruption transaction.
                     const previous = opened.getTask(task.id);
                     const interrupted = opened.jobs(task.id).at(-1)!;
                     const reason =
@@ -4305,13 +4358,15 @@ it.each([
                         status: 'failed',
                         error: reason,
                         errorCode: 'server_restarted',
+                        finishedAt: new Date().toISOString(),
                       });
+                      opened.cancelJobs(task.id);
                       opened.saveTask({
                         ...previous,
                         inputRequest: undefined,
                         reason,
                         generation: previous.generation + 1,
-                        resumeState: 'awaiting_review_checks',
+                        resumeState: codexRollback ? previous.state : 'awaiting_review_checks',
                       });
                       opened.event(task.id, 'task.state', {
                         state: 'needs_input',
@@ -4329,7 +4384,11 @@ it.each([
                   opened.close();
                 }
                 if (i === 0 && variant.includes('intervening question')) {
-                  await f.engine.chat(task.id, 'author', 'Ask the human');
+                  await f.engine.chat(
+                    task.id,
+                    profileOrder || codexRollback ? chatRole : 'author',
+                    'Ask the human',
+                  );
                   const queuedQuestion = f.store
                     .activeJobs(task.id)
                     .find((job) => job.kind === 'chat')!;
@@ -4340,7 +4399,22 @@ it.each([
                       checkedHead: pr.head,
                       summary: 'Question pending',
                       question,
+                      verifiedCommentIds: [],
+                      disputedCommentIds: [],
                     };
+                    if (codexRollback) {
+                      const runtime = new CodexRuntime({
+                        executable: process.execPath,
+                        args: [
+                          resolve('tests/fixtures/fake-codex.mjs'),
+                          'question',
+                          '',
+                          JSON.stringify(result),
+                        ],
+                        timeoutMs: 5000,
+                      });
+                      return runtime.run(input);
+                    }
                     input.onEvent('runtime.item', {
                       type: 'agentMessage',
                       phase: 'final_answer',
@@ -4349,7 +4423,7 @@ it.each([
                     return result;
                   });
                   await runWorkerTurn();
-                  expect(current().inputRequest?.runId).toBe(queuedQuestion.id);
+                  expect(current().inputRequest?.runId, current().reason).toBe(queuedQuestion.id);
                   if (variant.includes('redacted')) {
                     const event = f.store
                       .events(task.id)
@@ -4372,12 +4446,56 @@ it.each([
                   }
                 }
               }
-              if (questionRun && variant.includes('task pause'))
+              if (profileOrder) {
+                await coordinate(async (tool) => {
+                  const setProfile = (effort: 'medium' | 'max') =>
+                    tool(
+                      'set_worker_model',
+                      {
+                        taskId: task.id,
+                        profile: { engine: 'codex', model: 'gpt-5.6-sol', effort },
+                      },
+                      `profile-${effort}`,
+                    );
+                  if (profileOrder === 'before') await setProfile('medium');
+                  await tool(
+                    'pause_task',
+                    { taskId: task.id, reason: 'Pausing this review' },
+                    'pause',
+                  );
+                  if (profileOrder.includes('during')) await setProfile('medium');
+                  if (profileOrder === 'twice during') await setProfile('max');
+                  await tool('resume_task', { taskId: task.id }, 'resume');
+                  if (profileOrder === 'after') await setProfile('medium');
+                });
+                if (staleProfileRequest) {
+                  // The old setter advanced the task while saving the previous request generation.
+                  const saved = current();
+                  expect(saved.inputRequest?.runId).toBe(questionRun);
+                  saved.inputRequest!.generation = saved.generation - 1;
+                  f.store.saveTask(saved);
+                }
+                if (missingProfileEvidence)
+                  f.store.db
+                    .prepare("DELETE FROM events WHERE task_id=? AND type='agents.updated'")
+                    .run(task.id);
+                const reopened = new Store(join(f.dir, 'state.sqlite'));
+                try {
+                  new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
+                  if (staleProfileRequest && missingProfileEvidence) {
+                    expect(taskRequestKey(reopened, reopened.getTask(task.id))).toBeUndefined();
+                    return;
+                  }
+                  expect(taskRequestKey(reopened, reopened.getTask(task.id))).toBe(requestKey);
+                } finally {
+                  reopened.close();
+                }
+              } else if (questionRun && variant.includes('task pause'))
                 await f.engine.action(task.id, 'pause');
-              if (questionRun && variant.includes('session pause')) {
+              if (!profileOrder && questionRun && variant.includes('session pause')) {
                 await f.daddy.pause(group.id);
                 await f.daddy.resume(group.id);
-              } else await f.engine.action(task.id, 'resume');
+              } else if (!profileOrder) await f.engine.action(task.id, 'resume');
               if (questionRun) {
                 expect(current().inputRequest?.runId).toBe(questionRun);
                 expect(taskRequestKey(f.store, current())).toBe(requestKey);
@@ -4391,9 +4509,11 @@ it.each([
                 (f.worker as unknown as { lastPoll: number }).lastPoll = 0;
                 await runWorkerTurn();
                 expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
-                const question = variant.includes('redacted')
-                  ? 'Which authorization rule should I verify?'
-                  : 'Which correction should I verify?';
+                const question = variant.includes('rollback multiline')
+                  ? 'Which authorization rule\nshould I verify?'
+                  : variant.includes('redacted')
+                    ? 'Which authorization rule should I verify?'
+                    : 'Which correction should I verify?';
                 expect(current()).toMatchObject({ state: 'needs_input', reason: question });
                 expect(current().inputRequest).toBeTruthy();
                 if (variant.includes('coordinator retry')) {
@@ -4405,9 +4525,7 @@ it.each([
                     ).toMatchObject({
                       task: {
                         blocker: {
-                          question: variant.includes('redacted')
-                            ? 'Which authorization [REDACTED] should I verify?'
-                            : question,
+                          question: redact(question),
                         },
                       },
                     });
@@ -4427,6 +4545,12 @@ it.each([
                   });
                   await f.daddy.tick();
                   await vi.waitFor(() => expect(f.store.activeJobs(task.id)).toHaveLength(1));
+                  if (variant.includes('during without evidence')) {
+                    await runWorkerTurn();
+                    expect(f.agentRuntime.run).not.toHaveBeenCalled();
+                    expect(current().state).toBe('needs_input');
+                    return;
+                  }
                   f.agentRuntime.run.mockImplementationOnce(async (input) => {
                     expect(input.task.feedback?.comments).toEqual([
                       expect.objectContaining({

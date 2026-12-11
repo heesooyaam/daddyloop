@@ -1114,6 +1114,18 @@ export async function recordedRecheckPublication(
   if (matches.size || legacyWait || priorReviewer) return { ambiguous: true } as const;
 }
 
+export function profileGenerationContinues(
+  type: unknown,
+  data: { replaces?: unknown; previousGeneration?: unknown; generation?: unknown },
+  generation: number,
+) {
+  return (
+    (type === 'agents.updated' || (type === 'job.queued' && typeof data.replaces === 'string')) &&
+    data.previousGeneration === generation &&
+    data.generation === generation + 1
+  );
+}
+
 // A receipt is scoped to the current recheck and an unbroken generation history.
 function feedbackReceiptContinues(store: Store, task: Task, after: number, generation: number) {
   if (generation === task.generation) return true;
@@ -1146,18 +1158,18 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
     const { data } = event;
     if (event.type !== 'task.state') {
       if (
-        (event.type === 'agents.updated' ||
-          (event.type === 'job.queued' && data.replaces) ||
-          (event.type === 'job.interrupted' &&
-            typeof data.preservedRequest === 'string' &&
-            event.job?.kind === 'chat' &&
-            event.job.errorCode === 'server_restarted' &&
-            event.job.generation === generation)) &&
-        ((data.previousGeneration === generation && data.generation === generation + 1) ||
-          (event.type === 'agents.updated' &&
-            data.role === 'author' &&
-            data.previousGeneration === undefined &&
-            data.generation === undefined))
+        profileGenerationContinues(event.type, data, generation) ||
+        (event.type === 'job.interrupted' &&
+          typeof data.preservedRequest === 'string' &&
+          event.job?.kind === 'chat' &&
+          event.job.errorCode === 'server_restarted' &&
+          event.job.generation === generation &&
+          data.previousGeneration === generation &&
+          data.generation === generation + 1) ||
+        (event.type === 'agents.updated' &&
+          data.role === 'author' &&
+          data.previousGeneration === undefined &&
+          data.generation === undefined)
       )
         generation++;
       continue;
@@ -1184,7 +1196,13 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
           restoredInterruptions.has(next.id))) &&
       next.job?.generation === generation &&
       next.job.errorCode === 'server_restarted';
-    const restored = transitions.slice(index + 1).find((event) => event.type === 'task.state');
+    let restoredGeneration = data.generation;
+    const restored = transitions.slice(index + 1).find((event) => {
+      if (event.type === 'task.state') return true;
+      if (profileGenerationContinues(event.type, event.data, restoredGeneration))
+        restoredGeneration++;
+      return false;
+    });
     const resumed =
       data.state === 'paused' &&
       (data.previousState === 'awaiting_review_checks' ||
@@ -1196,7 +1214,7 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
           restored?.data.state === 'needs_input' &&
           restored.data.previousState === 'paused' &&
           restored.data.head === data.head &&
-          restored.data.generation === data.generation &&
+          restored.data.generation === restoredGeneration &&
           restored.data.inputRunId === data.inputRunId) ||
         (data.reason === 'Paused with the session' &&
           restored !== undefined &&

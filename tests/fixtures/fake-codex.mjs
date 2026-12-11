@@ -91,6 +91,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       verifiedCommentIds: [],
       disputedCommentIds: [],
     });
+    if (mode === 'question') result = process.argv[4];
     if (mode === 'malformed') result = 'Agent said done, but no valid structured result';
     if (mode === 'review-history') {
       try {
