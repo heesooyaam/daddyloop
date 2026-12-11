@@ -298,7 +298,10 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       // Dynamic schemas are persisted in Codex rollouts. Configure the read-only
       // MCP tool on both start and resume so older threads can discover it.
       if (tools.some(isHistoryTool)) history = await startReviewHistory(input);
+      const compactAt = Number(process.env.DADDYLOOP_CODEX_COMPACT_AT);
       const config = {
+        ...(Number.isSafeInteger(compactAt) &&
+          compactAt > 0 && { model_auto_compact_token_limit: compactAt }),
         'features.apps': false,
         'features.multi_agent': false,
         mcp_servers: history?.config ?? {},

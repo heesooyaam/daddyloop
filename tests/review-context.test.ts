@@ -748,71 +748,88 @@ it('keeps linked task context and published findings on a correction without rep
   }
 });
 
-it('fits two large published reviews into a Codex turn and provides their exact findings through history', async () => {
-  const f = await fixture();
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-published-input-limit-'));
-  try {
-    const task = f.task;
-    const job = f.job();
-    task.reviewerThreadId = 'thread-fixture';
-    const publications = ['earlier', 'latest'].map((label) => ({
-      status: 'published' as const,
-      revision: task.revision!,
-      body: label + ' summary',
-      url: 'https://demo.local/review/' + label,
-      comments: Array.from({ length: 9 }, (_, index) => ({
-        id: `${label}-${index}`,
-        body:
-          label +
-          ' [reference](https://demo.local/)\n```ts\n' +
-          'x'.repeat(60_000) +
-          '\n``` — 🧪\r\n',
-        url: '',
-      })),
-    }));
-    for (const publication of publications) {
-      task.feedback = publication;
-      expect(buildContext(f.store, task, job, [], [publication])).not.toContain(
-        'publishedReviewHistory',
-      );
-    }
-    const suffix = 'Service-supplied workspace and revision instructions.';
-    const prompt = buildContext(f.store, task, job, [suffix], publications);
-    expect(prompt.endsWith(suffix)).toBe(true);
-    expect(prompt.length).toBeLessThanOrEqual(codexInputLimit);
-    expect(prompt).toContain('publishedReviewHistory');
-    const runtime = new CodexRuntime({
-      executable: process.execPath,
-      args: [resolve('tests/fixtures/fake-codex.mjs'), 'published-review-history'],
-      timeoutMs: 15_000,
-    });
-    const result = await runtime.run({
-      task,
-      job,
-      cwd: dir,
-      prompt,
-      signal: new AbortController().signal,
-      tools: [...dynamicTools, reviewDecisionTool, publishedReviewTool],
-      onEvent: () => {},
-      onSession: () => {},
-      onTool: async (name, args) => {
-        expect(name).toBe(publishedReviewTool.name);
-        return readPublishedReview(publications, args);
-      },
-    });
-    expect(JSON.parse(result.summary)).toEqual(
-      publications.flatMap((publication) =>
-        publication.comments.map((comment) => ({
-          id: comment.id,
-          digest: createHash('sha256').update(comment.body).digest('hex'),
+it.each(['start', 'resume'] as const)(
+  'pages exact published findings in a Codex thread with earlier compaction (%s)',
+  async (threadAction) => {
+    const f = await fixture();
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-published-input-limit-'));
+    vi.stubEnv('DADDYLOOP_CODEX_COMPACT_AT', '110000');
+    try {
+      const trace = join(dir, 'requests.jsonl');
+      const task = f.task;
+      const job = f.job();
+      if (threadAction === 'resume') task.reviewerThreadId = 'thread-fixture';
+      const publications = ['earlier', 'latest'].map((label) => ({
+        status: 'published' as const,
+        revision: task.revision!,
+        body: label + ' summary',
+        url: 'https://demo.local/review/' + label,
+        comments: Array.from({ length: 9 }, (_, index) => ({
+          id: `${label}-${index}`,
+          body:
+            label +
+            ' [reference](https://demo.local/)\n```ts\n' +
+            'x'.repeat(60_000) +
+            '\n``` — 🧪\r\n',
+          url: '',
         })),
-      ),
-    );
-  } finally {
-    f.store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+      }));
+      for (const publication of publications) {
+        task.feedback = publication;
+        expect(buildContext(f.store, task, job, [], [publication])).not.toContain(
+          'publishedReviewHistory',
+        );
+      }
+      const suffix = 'Service-supplied workspace and revision instructions.';
+      const prompt = buildContext(f.store, task, job, [suffix], publications);
+      expect(prompt.endsWith(suffix)).toBe(true);
+      expect(prompt.length).toBeLessThanOrEqual(codexInputLimit);
+      expect(prompt).toContain('publishedReviewHistory');
+      const runtime = new CodexRuntime({
+        executable: process.execPath,
+        args: [resolve('tests/fixtures/fake-codex.mjs'), 'published-review-history', trace],
+        timeoutMs: 15_000,
+      });
+      const result = await runtime.run({
+        task,
+        job,
+        cwd: dir,
+        prompt,
+        signal: new AbortController().signal,
+        tools: [publishedReviewTool],
+        onEvent: () => {},
+        onSession: () => {},
+        onTool: async (name, args) => {
+          expect(name).toBe(publishedReviewTool.name);
+          return readPublishedReview(publications, args);
+        },
+      });
+      expect(JSON.parse(result.summary)).toEqual(
+        publications.flatMap((publication) =>
+          publication.comments.map((comment) => ({
+            id: comment.id,
+            digest: createHash('sha256').update(comment.body).digest('hex'),
+          })),
+        ),
+      );
+      const packets = readFileSync(trace, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      const thread = packets.find((packet) => packet.method === `thread/${threadAction}`);
+      expect(thread.params.config.model_auto_compact_token_limit).toBe(110000);
+      expect(thread.params.config).not.toHaveProperty('model_context_window');
+      expect(thread.params.config.mcp_servers.daddyloop_history.url).toMatch(
+        /^http:\/\/127\.0\.0\.1:/,
+      );
+      if (threadAction === 'start') expect(thread.params.dynamicTools).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      f.store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it('routes a missing behavior test to the worker and reviews its correction on the next pinned head', async () => {
   const f = await fixture();
