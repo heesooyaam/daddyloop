@@ -696,7 +696,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (process.argv[4]) {
           while (!existsSync(process.argv[4]))
             await new Promise((resolve) => setTimeout(resolve, 10));
-          paddingCall(turnId);
+          const swapped = mode.includes('-swapped');
+          paddingCall(turnId, swapped);
           if (mode.includes(':five-two-')) {
             send({
               method: 'item/agentMessage/delta',
@@ -704,7 +705,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
             });
             while (!existsSync(process.argv[4] + '-second'))
               await new Promise((resolve) => setTimeout(resolve, 10));
-            paddingCall(turnId, true);
+            paddingCall(turnId, !swapped);
           }
         }
       } else if (mode.includes(':overlap:')) {

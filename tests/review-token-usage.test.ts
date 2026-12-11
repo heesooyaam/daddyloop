@@ -91,6 +91,8 @@ it.each([
     'pad-last:extra-span-cross-padding:five-inside-reverse',
     'pad-last:extra-span-cross-padding:five-outside-reverse',
     ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
+    ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
+    'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
     'pad-last:extra-call-cross-padding',
@@ -110,18 +112,21 @@ it.each([
   const path = join(dir, 'daddyloop.sqlite');
   const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
   const resumeFile =
-    order.includes(':five-') && !order.endsWith('-reverse') && !order.endsWith('-swapped')
-      ? join(dir, 'resume')
-      : undefined;
+    order.includes(':five-') && !order.endsWith('-reverse') ? join(dir, 'resume') : undefined;
   const agent = registry(f.store, runtime('direct-usage:' + order, undefined, resumeFile));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
     await worker.tick();
     const { id } = f.store.jobs(f.task.id)[0];
     if (resumeFile) {
+      const beforeCalls = windowEvidenceMeasurement(
+        order.includes(':partial-padding')
+          ? 'disjoint-breakdown:nested:pad-last:extra-span:partial-padding'
+          : 'disjoint-breakdown:nested:pad-last:extra-span',
+      );
       await vi.waitFor(() =>
         expect(f.store.db.prepare(query).get(id)).toMatchObject({
-          ...windowEvidenceMeasurement('disjoint-breakdown:nested:pad-last:extra-span'),
+          ...beforeCalls,
           status: 'running',
         }),
       );
@@ -139,7 +144,7 @@ it.each([
           ).toBe(true),
         );
         expect.soft(f.store.db.prepare(query).get(id)).toMatchObject({
-          ...windowEvidenceMeasurement('disjoint-breakdown:nested:pad-last:extra-span'),
+          ...beforeCalls,
           status: 'running',
         });
         writeFileSync(resumeFile + '-second', '');
@@ -569,6 +574,8 @@ it.each([
     'pad-last:extra-span-cross-padding:five-inside-reverse',
     'pad-last:extra-span-cross-padding:five-outside-reverse',
     ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
+    ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
+    'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
     'pad-last:extra-call-cross-padding',
@@ -767,14 +774,16 @@ function windowEvidenceMeasurement(mode: string) {
       ? measurement(4, mode.includes(':cancel-') ? 'partial' : 'complete')
       : measurement(mode.endsWith('-extend') ? 6 : 5);
   if (mode.includes(':isolated:own-zero:')) return measurement(mode.includes(':positive-') ? 2 : 0);
-  if (mode.endsWith(':partial-padding'))
+  if (mode.includes(':partial-padding')) {
+    const outside = Number(mode.includes(':five-two-outside'));
     return {
       ...measurement(4),
-      input_tokens: 439,
-      cached_input_tokens: 109,
-      output_tokens: 131,
-      total_tokens: 575,
+      input_tokens: 439 + 4 * outside,
+      cached_input_tokens: 109 + outside,
+      output_tokens: 131 + outside,
+      total_tokens: 575 + 5 * outside,
     };
+  }
   if (mode.includes(':five-outside') || mode.includes(':five-two-outside'))
     return {
       ...measurement(4),

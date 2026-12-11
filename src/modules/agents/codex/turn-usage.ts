@@ -550,16 +550,14 @@ function measuredGrowth(
       );
       if (!overlapping.length || (allowSpanResiduals && compatible)) {
         compatibleSpans.push(span);
-      } else if (
-        allowSpanResiduals &&
-        overlapping.every(
+      } else if (allowSpanResiduals) {
+        const covered = overlapping.filter(
           (call) =>
             !countsRegressed(call.start, span.start) && !countsRegressed(span.end, call.end),
-        )
-      ) {
-        // This span proves its own amount even when the calls it covers
-        // overlap. Compare the two coverings without adding both amounts.
-        coveringSpans.push({ span, covered: new Set(overlapping) });
+        );
+        // The span can replace the calls it contains. Union keeps the other
+        // calls and clips the span at their comparable boundaries.
+        if (covered.length) coveringSpans.push({ span, covered: new Set(covered) });
       }
     }
     const calls = union([...modelCalls, ...compatibleSpans]);
