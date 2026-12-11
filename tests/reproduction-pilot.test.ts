@@ -830,13 +830,22 @@ it.each([
         (role) => `session-chat-pause-lineage-${role}-receipt-same-millisecond` as const,
       ),
       'session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-format-same-altered',
-      ...['before-queue', 'after-queue', 'confirmed', 'fresh'].map(
+      ...[
+        'before-queue',
+        'after-queue',
+        'confirmed',
+        'fresh',
+        'tied-before-queue',
+        'tied-after-queue',
+      ].map(
         (side) =>
           `session-chat-pause-lineage-reviewer-receipt-round21-codex-carry-same-legacy-same-id-deferred-delivery-${side}` as const,
       ),
       ...['before', 'after'].flatMap((side) =>
         ['original', 'exchanged'].flatMap((ids) => [
           `session-profile-reviewer-chat-error-tied-retry-cut-${side}-legacy-stale-silent-old-tool-${ids}` as const,
+          `session-profile-reviewer-chat-error-tied-retry-cut-${side}-legacy-stale-silent-old-tool-twice-${ids}` as const,
+          `session-profile-reviewer-chat-error-tied-deferred-once-retry-cut-${side}-claim-cursor-${ids}` as const,
           `session-profile-reviewer-chat-error-tied-deferred-once-tool-retry-cut-${side}-tool-then-attach-${ids}` as const,
           `session-profile-reviewer-chat-error-tied-deferred-once-tool-retry-cut-${side}-attach-then-tool-${ids}` as const,
         ]),
@@ -950,7 +959,7 @@ it.each([
         (pause.includes('-round20-') && /-(tampered|missing)$/.test(pause)) ||
         (pause.includes('-round21-') && /-(tampered|altered)(-no-receipt)?$/.test(pause)) ||
         pause.includes('-legacy-stale-silent-') ||
-        /legacy-same-id-deferred-delivery-(before|after)-queue$/.test(pause) ||
+        /legacy-same-id-deferred-delivery-(tied-)?(before|after)-queue$/.test(pause) ||
         /(?:tool-then-attach|attach-then-tool)-exchanged$/.test(pause) ||
         /-round17-.*-missing$/.test(pause) ||
         pause.includes('-neighbor-late-') ||
@@ -1557,7 +1566,7 @@ it.each([
             const second = f.store
               .activeJobs(task.id)
               .find(({ kind, id }) => kind === 'chat' && id !== first.id)!;
-            f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            const rateLimited = async (input: Parameters<typeof f.agentRuntime.run>[0]) => {
               expect(input.job.id).toBe(second.id);
               input.onSession('pilot-thread', 'initial-' + second.id);
               if (pause.includes('-silent-old-tool-'))
@@ -1572,13 +1581,21 @@ it.each([
               if (!deferredRetry) throw error;
               vi.spyOn(provider, 'getPR').mockRejectedValueOnce(error);
               return result('The deferred answer');
-            });
+            };
+            f.agentRuntime.run.mockImplementationOnce(rateLimited);
             await f.worker.tick();
             await f.worker.waitForGroup(group.id);
             expect(f.store.jobs(task.id).find(({ id }) => id === second.id)).toMatchObject({
               status: 'queued',
               errorCode: 'github_read_unavailable',
             });
+            if (pause.includes('-old-tool-twice-')) {
+              const retry = f.store.activeJobs(task.id).find(({ id }) => id === second.id)!;
+              f.store.saveJob({ ...retry, notBefore: undefined });
+              f.agentRuntime.run.mockImplementationOnce(rateLimited);
+              await f.worker.tick();
+              await f.worker.waitForGroup(group.id);
+            }
             if (cutRetry) {
               const retry = f.store
                 .events(task.id)
@@ -1598,7 +1615,7 @@ it.each([
                 retryStore.activeJobs(task.id).find(({ id }) => id === second.id)?.status,
               ).toBe('queued');
             }
-            if (pause.includes('-silent-old-tool-')) vi.setSystemTime(Date.now() + 10);
+            if (pause.includes('-old-tool-twice-')) vi.setSystemTime(Date.now() + 10);
             f.store.saveJob({ ...first, notBefore: undefined });
           }
           await finishChat(replacementChatId, outcome);
@@ -1678,7 +1695,8 @@ it.each([
             ({ type, runId }) => type === 'job.queued' && runId === second.id,
           );
           expect(queued.length).toBe(
-            pause.includes('-cut-before-') ? 1 : deferredRetry && !singleDeferral ? 3 : 2,
+            (pause.includes('-cut-before-') ? 1 : deferredRetry && !singleDeferral ? 3 : 2) +
+              Number(pause.includes('-old-tool-twice-')),
           );
           if (queued[1]) expect(initial.id).toBeLessThan(queued[1].id);
           const retryStart =
@@ -1714,6 +1732,23 @@ it.each([
           expect(secondStart.runId).toBe(secondJob.id);
           expect(secondStart.id).toBeGreaterThan(failure[1].id);
           expect(secondStart.id).toBeLessThan(secondFailure.id);
+        }
+        if (pause.includes('-claim-cursor-')) {
+          const transition = f.store
+            .events(task.id)
+            .findLast(
+              ({ id, type, data }) =>
+                id < failure[0].id &&
+                type === 'task.state' &&
+                (data as { state: string }).state === 'needs_input',
+            )!;
+          expect(firstJob.chatClaimEventId).toBeLessThan(transition.id);
+          expect(secondJob.chatClaimEventId).toBeGreaterThan(failure[1].id);
+          const claims = f.store.events(task.id).filter(({ type }) => type === 'job.chat_claimed');
+          for (const job of [firstJob, secondJob])
+            expect(claims).toContainEqual(
+              expect.objectContaining({ id: job.chatClaimEventId, runId: job.id }),
+            );
         }
         if (pause.endsWith('-exchanged'))
           f.store.db
@@ -2033,7 +2068,19 @@ it.each([
           } else if (round17) {
             resumedOutcomeId = chat.id;
             deferReply = pause.includes('-carry-');
-            await finishChat(chat.id, pause.includes('-incomplete-') ? 'incomplete' : 'completed');
+            const tiedDelivery = pause.includes('-delivery-tied-');
+            if (tiedDelivery) {
+              f.store.saveJob({ ...chat, firstStartedAt: undefined });
+              vi.useFakeTimers({ toFake: ['Date'] });
+            }
+            try {
+              await finishChat(
+                chat.id,
+                pause.includes('-incomplete-') ? 'incomplete' : 'completed',
+              );
+            } finally {
+              if (tiedDelivery) vi.useRealTimers();
+            }
             if (deferReply) {
               let deferred = f.store.activeJobs(task.id).find(({ id }) => id === chat.id)!;
               expect(deferred).toMatchObject({
@@ -2077,11 +2124,14 @@ it.each([
               const fresh = legacyDelivery && pause.endsWith('-fresh');
               const deliveredHead =
                 pause.includes('-tampered') || unconfirmedLegacy ? versions.base : reviewedHead;
+              let replyTime: string | undefined;
               if (legacyDelivery) {
                 const old = f.store
                   .events(task.id)
                   .findLast(({ runId, type }) => runId === deferred.id && type === 'runtime.item')!;
-                await vi.waitFor(() => expect(new Date().toISOString() > old.at).toBe(true));
+                replyTime = old.at;
+                if (!tiedDelivery)
+                  await vi.waitFor(() => expect(new Date().toISOString() > old.at).toBe(true));
                 if (pause.endsWith('-before-queue')) {
                   f.store.db
                     .prepare(
@@ -2128,8 +2178,16 @@ it.each([
               const worker = retryWorker ?? f.worker;
               const deliver = vi.spyOn(deliveryEngine, 'completeJob');
               const calls = f.agentRuntime.run.mock.calls.length;
-              await worker.tick();
-              await worker.waitForGroup(group.id);
+              if (tiedDelivery) {
+                vi.useFakeTimers({ toFake: ['Date'] });
+                vi.setSystemTime(new Date(replyTime!));
+              }
+              try {
+                await worker.tick();
+                await worker.waitForGroup(group.id);
+              } finally {
+                if (tiedDelivery) vi.useRealTimers();
+              }
               expect(f.agentRuntime.run.mock.calls).toHaveLength(calls + Number(fresh));
               expect(
                 deliver.mock.calls.findLast(([job]) => job.id === deferred.id)?.[1].checkedHead,
@@ -2140,12 +2198,14 @@ it.each([
               if (unconfirmedLegacy) {
                 // Recreate a job row from before claims had a durable event ID.
                 f.store.saveJob({ ...chat, chatClaimEventId: undefined });
-                expect(chat.firstStartedAt! < chat.startedAt!).toBe(true);
+                if (tiedDelivery) expect(chat.firstStartedAt).toBe(chat.startedAt);
+                else expect(chat.firstStartedAt! < chat.startedAt!).toBe(true);
                 const accepted = f.store
                   .events(task.id)
                   .findLast(({ runId, type }) => runId === chat.id && type === 'runtime.item')!;
                 expect(accepted.id).toBeGreaterThan(0);
-                expect(accepted.at < chat.startedAt!).toBe(true);
+                if (tiedDelivery) expect(accepted.at).toBe(chat.startedAt);
+                else expect(accepted.at < chat.startedAt!).toBe(true);
               }
               if (unconfirmedLegacy || pause.endsWith('-no-receipt'))
                 f.store.db
@@ -2603,12 +2663,17 @@ it.each([
         if (
           (!cutRetry && (!legacyDelivery || /-(before|after)-queue$/.test(pause))) ||
           pause.includes('-legacy-stale-') ||
+          (pause.includes('-claim-cursor-') && pause.includes('-cut-before-')) ||
           /-cut-(before|after)-(tool-then-attach|attach-then-tool)-/.test(pause) ||
           pause.includes('-cut-before-legacy-')
         )
           f.store.db
             .prepare("DELETE FROM events WHERE type='job.chat_claimed' AND task_id=?")
             .run(task.id);
+        if (pause.includes('-legacy-stale-silent-') || pause.endsWith('-unattached')) {
+          for (const chat of f.store.jobs(task.id).filter(({ kind }) => kind === 'chat'))
+            f.store.saveJob({ ...chat, chatClaimEventId: undefined });
+        }
         reopened = new Store(join(f.dir, 'state.sqlite'));
         reviewEngine = new Engine(reopened, () =>
           Object.assign(new DemoProvider(reopened!), {
@@ -2743,7 +2808,7 @@ it.each([
       expect(input.prompt).toContain(other.id);
       if (noReport) {
         expect(input.task.feedback?.revision.head).toBe(reviewedHead);
-        expect(input.prompt).not.toContain('"correctionReport"');
+        expect(input.prompt, pause).not.toContain('"correctionReport"');
       } else {
         expect(input.prompt).toContain(`"correctionReport": ${JSON.stringify(evidence.get(head))}`);
       }

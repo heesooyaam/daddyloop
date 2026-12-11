@@ -186,6 +186,9 @@ function legacyConflictFeedback(
   const lastFailure = store.db.prepare(
     "SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.failed' AND id>? AND id<? ORDER BY id DESC LIMIT 1",
   );
+  const nextTransition = store.db.prepare(
+    "SELECT id FROM events WHERE task_id=? AND type='task.state' AND id>? AND id<? ORDER BY id LIMIT 1",
+  );
   const lastQueue = store.db.prepare(
     "SELECT id FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND id>? AND id<? ORDER BY id DESC LIMIT 1",
   );
@@ -203,10 +206,6 @@ function legacyConflictFeedback(
   const chatMessage = store.db.prepare(
     `SELECT id,at FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
      AND type='message.created' AND json_extract(data,'$.messageId')=run_id ORDER BY id DESC LIMIT 1`,
-  );
-  const deferredDelivery = store.db.prepare(
-    `SELECT data FROM events WHERE task_id=? AND run_id=? AND type='chat.deferred_delivered'
-     AND id>? AND id<? AND json_extract(data,'$.generation')=? ORDER BY id DESC LIMIT 1`,
   );
   const readJob = (id: string) => {
     const row = jobRecord.get(taskId, id);
@@ -263,10 +262,15 @@ function legacyConflictFeedback(
     const attempt = lastQueue.get(taskId, job.id, publishedAt, Number(terminal.id));
     if (!attempt || Number(attempt.id) >= stateEvent) return;
     const claimed = lastClaim.get(taskId, job.id, Number(attempt.id), saveEventId, job.generation);
-    if (claimed)
-      return Number(claimed.id) < stateEvent
+    const claimId = Math.max(Number(claimed?.id ?? 0), job.chatClaimEventId ?? 0);
+    if (claimId > Number(attempt.id)) {
+      // The claimed run must also have ended in this transition's interval.
+      // An exchanged failure pair may otherwise attest a different transition.
+      const next = nextTransition.get(taskId, stateEvent, Number(terminal.id));
+      return claimId < stateEvent && !next
         ? { terminalId: terminal.id, observedStart: true }
         : undefined;
+    }
     // A replay of deferredResult never starts a model turn during this attempt.
     if (job.deferredResult)
       return {
@@ -279,12 +283,11 @@ function legacyConflictFeedback(
     // rules out that candidate instead of lending it an earlier turn's start.
     const activity = chatActivity.all(taskId, job.id, Number(attempt.id), saveEventId);
     if (activity.some(({ id }) => Number(id) >= stateEvent)) return;
-    const queuedAgain = lastQueue.get(taskId, job.id, publishedAt, Number(attempt.id));
-    const missingBoundary =
-      !queuedAgain && job.firstStartedAt && job.startedAt && job.firstStartedAt < job.startedAt;
-    const currentActivity = missingBoundary
-      ? activity.filter(({ at }) => String(at) > job.startedAt!)
-      : activity;
+    // A retained queue event may belong to an earlier retry. Only work
+    // strictly after the recorded start can distinguish attempts without a claim.
+    const currentActivity = activity.filter(
+      ({ at }) => job.startedAt && String(at) > job.startedAt,
+    );
     return {
       terminalId: terminal.id,
       observedStart: currentActivity.some(({ type }) => type !== 'session.attached'),
@@ -333,18 +336,12 @@ function legacyConflictFeedback(
     const source = acceptedReply(id, before);
     if (!source) return;
     const carried = carriedReplies.get(id);
-    const row = deferredDelivery.get(taskId, id, publishedAt, before, queuedChats.get(id) ?? -1);
-    if (!row) {
-      const job = readJob(id);
-      return carried || !job || store.chatReplyPredatesAttempt(job, source, before)
-        ? undefined
-        : source;
-    }
-    const delivered = {
-      result: (JSON.parse(String(row.data)) as { result: AgentResult }).result,
-      structured: true,
-    };
-    if (!delivered.result) return;
+    const job = readJob(id);
+    if (!job || job.generation !== queuedChats.get(id)) return;
+    const delivered = store.recordedDelivery(job, before, publishedAt);
+    if (!delivered)
+      return carried || store.replyPredatesAttempt(job, source, before) ? undefined : source;
+    if (!delivered.result || store.replyPredatesAttempt(job, delivered, before)) return;
     if (carried || source.structured)
       return sameReply(carried?.saved ?? source.result, delivered) ? delivered : undefined;
     if (

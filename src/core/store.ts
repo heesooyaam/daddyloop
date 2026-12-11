@@ -528,25 +528,47 @@ export class Store {
     }
   }
 
-  chatReplyPredatesAttempt(job: Job, reply: { at: string; eventId: number }, before: number) {
+  recordedDelivery(job: Job, before: number, after = 0) {
+    const row = this.db
+      .prepare(
+        `SELECT id, at, data FROM events WHERE task_id=? AND run_id=? AND type=? AND id>? AND id<?
+         AND json_extract(data,'$.generation')=? ORDER BY id DESC LIMIT 1`,
+      )
+      .get(
+        job.taskId,
+        job.id,
+        job.kind === 'chat' ? 'chat.deferred_delivered' : 'job.deferred_delivered',
+        after,
+        before,
+        job.generation,
+      );
+    if (row)
+      return {
+        eventId: Number(row.id),
+        at: String(row.at),
+        result: (JSON.parse(String(row.data)) as { result: AgentResult }).result,
+        structured: true,
+      };
+  }
+
+  replyPredatesAttempt(job: Job, reply: { at: string; eventId: number }, before: number) {
     const boundary = this.db
       .prepare(
-        `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND id>? AND id<?
-       AND (type='job.queued' OR (type='job.chat_claimed' AND json_extract(data,'$.generation')=?))
-       LIMIT 1`,
+        `SELECT id FROM events WHERE task_id=? AND run_id=? AND id<?
+         AND (type='job.queued' OR (type='job.chat_claimed' AND json_extract(data,'$.generation')=?))
+         ORDER BY id DESC LIMIT 1`,
       )
-      .get(job.taskId, job.id, reply.eventId, before, job.generation);
-    if (boundary) return true;
-    // The row and event commit together. The cursor still orders two records
-    // in the same millisecond if the claim itself is missing from the journal.
+      .get(job.taskId, job.id, before, job.generation);
+    if (Number(boundary?.id ?? 0) > reply.eventId) return true;
+    // The row and event commit together. The cursor orders records whose
+    // timestamps coincide, even if the journal has lost the claim event.
     if (job.chatClaimEventId !== undefined) return reply.eventId <= job.chatClaimEventId;
     if (job.startedAt && reply.at < job.startedAt) return true;
-    if (job.startedAt !== reply.at || !job.firstStartedAt || job.firstStartedAt >= reply.at)
-      return false;
+    if (job.kind !== 'chat' || job.startedAt !== reply.at) return false;
     return !this.db
       .prepare(
         `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND id<?
-       AND type='job.chat_claimed' AND at=? AND json_extract(data,'$.generation')=? LIMIT 1`,
+         AND type='job.chat_claimed' AND at=? AND json_extract(data,'$.generation')=? LIMIT 1`,
       )
       .get(job.taskId, job.id, reply.eventId, job.startedAt, job.generation);
   }

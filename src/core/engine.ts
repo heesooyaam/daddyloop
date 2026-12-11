@@ -1361,18 +1361,24 @@ export class Engine {
           );
         return;
       }
+      const producer =
+        task.inputRequest?.generation === task.generation
+          ? this.store.jobs(id).find(({ id }) => id === task.inputRequest?.runId)
+          : job;
       if (
-        job.kind === 'review' &&
-        job.generation === task.generation &&
+        producer?.kind === 'review' &&
+        producer.groupGeneration === group.generation &&
+        producer.generation === task.generation &&
+        (!producer.nativeReviewMarker || producer.nativeReviewMarker === task.review?.marker) &&
         task.resumeState === 'reviewing'
       ) {
         const reply =
-          job.status === 'completed'
-            ? this.store.recordedAgentReply(id, job.id, Number.MAX_SAFE_INTEGER)
-            : job.status === 'failed' &&
-                job.error === task.reason &&
+          producer.status === 'completed'
+            ? this.recordedInputReply(task, producer)
+            : producer.status === 'failed' &&
+                producer.error === task.reason &&
                 task.revision &&
-                !['stale_revision', 'run_cancelled'].includes(job.errorCode ?? '')
+                !['stale_revision', 'run_cancelled'].includes(producer.errorCode ?? '')
               ? {
                   structured: true,
                   result: {
@@ -1396,7 +1402,7 @@ export class Engine {
           ) &&
           (await this.stageReviewFindings(
             task,
-            job,
+            producer,
             result,
             await this.provider(prRef(task)).getPR(prRef(task)),
           ))
@@ -1782,7 +1788,7 @@ export class Engine {
           previous.generation !== task.generation
         )
           return;
-        const result = this.store.recordedAgentResult(id, previous.id);
+        const result = this.recordedInputReply(task, previous)?.result;
         if (
           !result ||
           !requestsHumanInput(result) ||
@@ -1866,7 +1872,7 @@ export class Engine {
         return;
       }
       if (job.status !== 'completed' || !autoMergeEnabled(this.store, task)) return;
-      const reply = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
+      const reply = this.recordedInputReply(task, job);
       const result = reply?.result;
       if (
         !reply ||
@@ -3268,12 +3274,21 @@ export class Engine {
       if (result.status !== 'completed') {
         task.resumeState = task.state;
         if (job.role === 'reviewer') task.reviewFinished = false;
-        this.state(
-          task,
-          'needs_input',
-          result.question || result.summary || 'Agent did not complete its work',
-          requestsHumanInput(result) ? job : undefined,
-        );
+        this.store.transaction(() => {
+          if (job.deferredResult && (job.kind === 'fix' || job.kind === 'review'))
+            this.store.event(
+              task.id,
+              'job.deferred_delivered',
+              redactEvent({ generation: job.generation, result }),
+              job.id,
+            );
+          this.state(
+            task,
+            'needs_input',
+            result.question || result.summary || 'Agent did not complete its work',
+            requestsHumanInput(result) ? job : undefined,
+          );
+        });
         return;
       }
       if (job.kind === 'review') {
@@ -3610,78 +3625,63 @@ export class Engine {
   }
   private recordedInputReply(task: Task, job: Job, before = Number.MAX_SAFE_INTEGER) {
     if (job.generation !== task.generation) return;
-    const accepted = this.store.recordedAgentReply(task.id, job.id, before);
-    if (job.kind !== 'chat')
-      return accepted?.result.checkedHead === task.revision?.head ? accepted : undefined;
+    const delivery = this.store.recordedDelivery(job, before);
+    const accepted = this.store.recordedAgentReply(task.id, job.id, delivery?.eventId ?? before);
     const message = this.store.messageById(task.id, job.id);
-    if (message?.runId !== job.id || message.sender !== 'agent' || message.role !== job.role)
-      return;
-    const delivery = this.store.db
-      .prepare(
-        `SELECT id,data FROM events WHERE task_id=? AND run_id=? AND type='chat.deferred_delivered'
-       AND id<? AND json_extract(data,'$.generation')=? ORDER BY id DESC LIMIT 1`,
-      )
-      .get(task.id, job.id, before, job.generation);
+    const ownMessage =
+      message?.runId === job.id && message.sender === 'agent' && message.role === job.role;
+    if (job.kind === 'chat' && !ownMessage) return;
     if (!delivery) {
       if (
-        !accepted ||
-        accepted.result.checkedHead !== task.revision?.head ||
-        this.store.chatReplyPredatesAttempt(job, accepted, before)
+        accepted &&
+        accepted.result.checkedHead === task.revision?.head &&
+        !this.store.replyPredatesAttempt(job, accepted, before)
       )
-        return;
-      return accepted;
+        return accepted;
+      return;
     }
-    const result = (JSON.parse(String(delivery.data)) as { result: AgentResult }).result;
+    const result = delivery.result;
     if (
-      result?.checkedHead !== task.revision?.head ||
       !result ||
+      result.checkedHead !== task.revision?.head ||
+      !ownMessage ||
+      this.store.replyPredatesAttempt(job, delivery, before) ||
       !matchesRecordedReplyText(message.text, result.summary, true)
     )
       return;
-    const previous =
-      !accepted &&
-      this.store
-        .jobs(task.id)
-        .findLast(
-          (candidate) =>
-            candidate.id !== job.id &&
-            candidate.status === 'cancelled' &&
-            candidate.kind === 'chat' &&
-            candidate.role === job.role &&
-            candidate.input === job.input &&
-            candidate.generation < job.generation &&
-            !!candidate.deferredResult &&
-            (candidate.firstAttemptId ?? candidate.id) === job.firstAttemptId,
-        );
-    const origin =
-      accepted ||
-      (previous
-        ? this.store.recordedAgentReply(task.id, job.firstAttemptId!, Number(delivery.id))
-        : undefined);
+
     const matches = (reply: AgentResult, structured: boolean) =>
-      origin?.result.checkedHead === reply.checkedHead &&
-      origin.result.status === reply.status &&
-      matchesRecordedReplyText(message.text, origin.result.summary, origin.structured) &&
-      matchesRecordedReplyText(
-        task.reason,
-        origin.result.question || origin.result.summary,
-        origin.structured,
-      ) &&
+      reply.checkedHead === result.checkedHead &&
+      reply.status === result.status &&
+      matchesRecordedReplyText(message.text, reply.summary, structured) &&
       matchesRecordedReplyText(task.reason, reply.question || reply.summary, structured);
-    if (
-      matches(result, true) &&
-      (!previous ||
-        (previous.deferredResult &&
-          matches(previous.deferredResult, true) &&
-          previous.deferredResult.summary === message.text))
-    )
-      return { result, structured: true };
+    if (!matches(result, true)) return;
+    if (accepted) return matches(accepted.result, accepted.structured) ? delivery : undefined;
+    if (!job.firstAttemptId) return;
+
+    // The model can first answer on an intermediate run. Each transfer keeps
+    // the same lineage and the cancelled run retains the response it carried.
+    for (const previous of this.store.jobs(task.id).reverse()) {
+      if (
+        previous.status !== 'cancelled' ||
+        previous.kind !== job.kind ||
+        previous.role !== job.role ||
+        previous.input !== job.input ||
+        previous.generation >= job.generation ||
+        (previous.firstAttemptId ?? previous.id) !== job.firstAttemptId ||
+        !previous.deferredResult
+      )
+        continue;
+      if (!matches(previous.deferredResult, true)) return;
+      const origin = this.store.recordedAgentReply(task.id, previous.id, delivery.eventId);
+      if (origin) return matches(origin.result, origin.structured) ? delivery : undefined;
+    }
   }
 
-  private interruptedInputOwner(task: Task) {
+  private interruptedInputOwner(task: Task, jobs: Job[]) {
     const state = this.store.db
       .prepare(
-        "SELECT id,run_id,data FROM events WHERE task_id=? AND type='task.state' ORDER BY id DESC LIMIT 1",
+        "SELECT id,run_id,data,at FROM events WHERE task_id=? AND type='task.state' ORDER BY id DESC LIMIT 1",
       )
       .get(task.id);
     if (!state) return;
@@ -3693,23 +3693,52 @@ export class Engine {
       (data.head && data.head !== task.revision?.head)
     )
       return;
-    if (typeof state.run_id === 'string')
+
+    const before = Number(state.id);
+    const named = jobs.find(({ id }) => id === state.run_id);
+    const byId = new Map(jobs.map((job) => [job.id, job]));
+    const priorState = this.store.db
+      .prepare("SELECT max(id) AS id FROM events WHERE task_id=? AND type='task.state' AND id<?")
+      .get(task.id, before);
+    const messageEvent = this.store.db.prepare(
+      `SELECT id FROM events WHERE task_id=? AND run_id=? AND type='message.created'
+       AND json_extract(data,'$.messageId')=run_id ORDER BY id DESC LIMIT 1`,
+    );
+    for (const message of this.store.messages(task.id).reverse()) {
+      if (!message.runId || message.id !== message.runId || message.sender !== 'agent') continue;
+      if (message.runId === named?.id) break;
+      const job = byId.get(message.runId);
+      if (
+        job?.status !== 'completed' ||
+        job.role !== message.role ||
+        job.generation !== task.generation
+      )
+        continue;
+      const event = messageEvent.get(task.id, job.id);
+      if (named && (!event || Number(event.id) <= before)) continue;
+      if (event && Number(event.id) <= Number(priorState?.id ?? 0)) continue;
+      const cut =
+        (event && Number(event.id) > before) || message.at > String(state.at)
+          ? Number.MAX_SAFE_INTEGER
+          : before;
+      const reply = this.recordedInputReply(task, job, cut);
+      if (
+        reply &&
+        requestsHumanInput(reply.result) &&
+        matchesRecordedReplyText(
+          task.reason,
+          reply.result.question || reply.result.summary,
+          reply.structured,
+        )
+      )
+        return { job, before: cut };
+    }
+    if (named)
       return {
-        id: state.run_id,
-        before: Number(state.id),
+        job: named,
+        before,
         dispute: data.reviewDispute === 'daddy' ? ('daddy' as const) : undefined,
       };
-    // Older transitions did not name the producer. Use the message preceding
-    // this transition, within the same interval between state changes.
-    const message = this.store.db
-      .prepare(
-        `SELECT run_id FROM events WHERE task_id=? AND type='message.created' AND id<?
-       AND id>coalesce((SELECT max(id) FROM events WHERE task_id=? AND type='task.state' AND id<?),0)
-       ORDER BY id DESC LIMIT 1`,
-      )
-      .get(task.id, state.id, task.id, state.id);
-    if (typeof message?.run_id === 'string')
-      return { id: message.run_id, before: Number(state.id), dispute: undefined };
   }
 
   recoverInterruptedJobs() {
@@ -3789,7 +3818,8 @@ export class Engine {
         );
       }
       if (task.state !== 'needs_input' || task.inputRequest) continue;
-      const job = this.store.jobs(task.id).at(-1);
+      const jobs = this.store.jobs(task.id);
+      const job = jobs.at(-1);
       if (
         job?.status === 'failed' &&
         job.error === task.reason &&
@@ -3798,8 +3828,8 @@ export class Engine {
         this.queueConflictContinuation(task, job)
       )
         continue;
-      const owner = this.interruptedInputOwner(task);
-      const producer = owner ? this.store.jobs(task.id).find(({ id }) => id === owner.id) : job;
+      const owner = this.interruptedInputOwner(task, jobs);
+      const producer = owner?.job ?? job;
       if (!producer || producer.status !== 'completed' || (!owner && producer.kind === 'chat'))
         continue;
       const reply = this.recordedInputReply(task, producer, owner?.before);
