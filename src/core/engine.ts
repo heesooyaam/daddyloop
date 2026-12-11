@@ -949,10 +949,11 @@ export class Engine {
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
       return { reason: redact(task.reason) };
     if (!job) return { step: 'review', head: task.revision?.head };
-    const requestJob =
-      task.inputRequest?.generation === task.generation
-        ? this.store.jobs(task.id).find(({ id }) => id === task.inputRequest?.runId)
-        : job;
+    const request = task.inputRequest;
+    const currentRequest = request?.generation === task.generation ? request : undefined;
+    const requestJob = currentRequest
+      ? this.store.jobs(task.id).find(({ id }) => id === currentRequest.runId)
+      : job;
     const reply = requestJob && this.recordedInputReply(task, requestJob);
     const result = reply?.result;
     if (
@@ -961,6 +962,34 @@ export class Engine {
       matchesRecordedReplyText(task.reason.trim(), result.question.trim(), reply.structured)
     )
       return { question: redact(task.reason), head: result.checkedHead };
+    if (
+      !reply &&
+      currentRequest &&
+      requestJob?.status === 'completed' &&
+      requestJob.role === currentRequest.role &&
+      requestJob.generation === task.generation &&
+      !this.store.recordedDelivery(requestJob, Number.MAX_SAFE_INTEGER)
+    ) {
+      // Older workers persisted the active request when delivering a deferred
+      // answer. Use it to ask for clarification, never to verify delivery.
+      const accepted = this.store.recordedAgentReply(
+        task.id,
+        requestJob.id,
+        Number.MAX_SAFE_INTEGER,
+      );
+      if (
+        accepted &&
+        accepted.result.checkedHead === task.revision?.head &&
+        requestsHumanInput(accepted.result) &&
+        accepted.result.question?.trim() &&
+        matchesRecordedReplyText(
+          task.reason.trim(),
+          accepted.result.question.trim(),
+          accepted.structured,
+        )
+      )
+        return { question: redact(task.reason), head: task.revision?.head };
+    }
     return {
       step: job.kind,
       status: result?.status ?? job.status,
