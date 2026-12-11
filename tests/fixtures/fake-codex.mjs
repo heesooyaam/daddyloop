@@ -167,7 +167,9 @@ const paddingCall = (id, second = false) => {
     : second
       ? mode.includes(':five-two-touch')
         ? { inputTokens: 980, cachedInputTokens: 245, outputTokens: 293, totalTokens: 9475 }
-        : { inputTokens: 986, cachedInputTokens: 246, outputTokens: 295, totalTokens: 9482 }
+        : mode.includes(':five-two-overlap')
+          ? { inputTokens: 978, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9473 }
+          : { inputTokens: 986, cachedInputTokens: 246, outputTokens: 295, totalTokens: 9482 }
       : { inputTokens: 976, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9470 };
   sendUsage(id, { total: start, last: counts(0) });
   sendUsage(id, {
@@ -181,9 +183,9 @@ const paddingCall = (id, second = false) => {
   });
 };
 const paddingCalls = (id) => {
-  if (mode.endsWith('-swapped')) paddingCall(id, true);
+  if (mode.includes('-swapped')) paddingCall(id, true);
   paddingCall(id);
-  if (mode.includes(':five-two-') && !mode.endsWith('-swapped')) paddingCall(id, true);
+  if (mode.includes(':five-two-') && !mode.includes('-swapped')) paddingCall(id, true);
 };
 const secondReplayStart = (id) =>
   sendUsage(id, {
@@ -194,7 +196,7 @@ const replayPredecessor = (id) => {
   if (mode.includes(':legacy-shortcut-') || mode.includes(':legacy-zero-end-')) {
     if (mode.includes(':legacy-zero-end-')) windowUsage(id, 3);
     else windowUsage(id, 3, 0);
-    windowUsage(id, 4);
+    if (!mode.includes('-partial-')) windowUsage(id, 4);
     if (mode.includes(':legacy-shortcut-')) windowUsage(id, 5);
     if (mode.includes('-fork-')) {
       if (mode.includes(':legacy-zero-end-')) oldBranch(id);
@@ -1211,14 +1213,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                     last: counts(1),
                   });
                 };
-                if (mode.includes(':second-first:')) {
-                  second();
-                  first();
-                } else {
-                  first();
-                  second();
-                }
-                if (!mode.includes(':no-tail:'))
+                const tail = () =>
                   sendUsage(id, {
                     total: counts(6, 8978),
                     last: mode.includes(':exact-first:')
@@ -1232,6 +1227,16 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                           }
                         : counts(0),
                   });
+                const secondFirst = mode.includes(':second-first:');
+                const between = mode.includes(':tail-between');
+                (secondFirst ? second : first)();
+                if (between) tail();
+                (secondFirst ? first : second)();
+                if (
+                  !mode.includes(':no-tail:') &&
+                  (!between || mode.includes(':tail-between-repeat'))
+                )
+                  tail();
               } else if (mode.includes(':copy-origin:')) {
                 if (compactHandoff && !mode.includes(':gap-')) windowUsage(id, 2, 0);
                 if (mode.includes(':short-before:')) prefixCall(id);
@@ -1249,6 +1254,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                   });
                 else if (mode.includes(':own-bridge:')) windowUsage(id, 3);
                 else historicalCallPoint(id, 3);
+                if (mode.includes(':interior-early')) windowUsage(id, 5, 0);
                 const positive = () => windowUsage(id, 4, mode.includes(':direct:') ? 2 : 1);
                 if (mode.includes(':positive-first:')) positive();
                 windowUsage(id, 4, 0);
@@ -1257,7 +1263,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                 if (mode.includes(':short-between:')) prefixCall(id);
                 if (mode.includes(':interior-before:')) windowUsage(id, 5, 0);
                 if (mode.includes(':interior-')) windowUsage(id, 7, 0);
-                if (mode.includes(':interior-after:')) windowUsage(id, 5, 0);
+                if (mode.includes(':interior-after:') || mode.includes(':interior-early-repeat:'))
+                  windowUsage(id, 5, 0);
                 if (mode.includes(':extend-cumulative:')) windowUsage(id, 5, 0);
                 if (mode.includes(':extend-exact:')) windowUsage(id, 5);
                 if (mode.includes(':extend-short-')) {

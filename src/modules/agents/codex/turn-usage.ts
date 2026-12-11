@@ -389,24 +389,34 @@ function legacyTurnCalls(
     return calls;
   }
 
-  const bridge = (graph: UsageIncrements) => {
-    const pending = new Set([start]);
-    const predecessors = new Map<string, { from: string; sample: UsageSnapshot }>();
-    for (const point of pending) {
-      if (point === end) break;
-      for (const [next, sample] of graph.get(point) ?? []) {
-        if (pending.has(next) || countsRegressed(beforeLast, sample.total)) continue;
-        predecessors.set(next, { from: point, sample });
-        pending.add(next);
-      }
-    }
-    return pending.has(end) ? predecessors : undefined;
-  };
-  // Prefer a complete path reported by this turn to a shorter archived
-  // path. The historical graph is a fallback for older incomplete records.
-  const predecessors = bridge(repeated) ?? bridge(history);
+  // Every direct call increases the counter vector, so the endpoint order
+  // lets us compare complete bridges while keeping each reported step.
+  const edges = [...history].flatMap(([from, targets]) =>
+    [...targets].map(([to, sample]) => ({ from, to, sample })),
+  );
+  edges.sort(
+    (a, b) => compareCounts(a.sample.total, b.sample.total) || a.from.localeCompare(b.from),
+  );
+  const paths = new Map([[start, { reported: 0, inferred: 0 }]]);
+  const predecessors = new Map<string, { from: string; sample: UsageSnapshot }>();
+  for (const { from, to, sample } of edges) {
+    if (countsRegressed(beforeLast, sample.total)) continue;
+    const prefix = paths.get(from);
+    if (!prefix) continue;
+    const confirmed = repeated.get(from)?.has(to);
+    const reported = prefix.reported + Number(!!confirmed);
+    const inferred = prefix.inferred + Number(!confirmed);
+    const known = paths.get(to);
+    if (
+      known &&
+      (known.reported > reported || (known.reported === reported && known.inferred <= inferred))
+    )
+      continue;
+    paths.set(to, { reported, inferred });
+    predecessors.set(to, { from, sample });
+  }
   for (let point = end; point !== start;) {
-    const edge = predecessors?.get(point);
+    const edge = predecessors.get(point);
     if (!edge) break;
     rememberIncrement(calls, edge.sample);
     point = edge.from;
@@ -521,35 +531,56 @@ function measuredGrowth(
   const alternatives = ranges.map((range) => {
     const mixed = union(range);
     const modelCalls = range.filter((interval) => interval.modelCall);
-    const compatibleSpans = range.filter((span) => {
-      if (span.modelCall) return false;
+    const compatibleSpans: UsageInterval[] = [];
+    const coveringSpans: { span: UsageInterval; covered: Set<UsageInterval> }[] = [];
+    for (const span of range) {
+      if (span.modelCall) continue;
       const overlapping = modelCalls.filter(
         (call) => !endsBefore(span, call) && !endsBefore(call, span),
       );
-      if (!overlapping.length) return true;
-      return (
-        allowSpanResiduals &&
-        overlapping.every((call, index) =>
-          overlapping
-            .slice(index + 1)
-            .every(
-              (other) =>
-                call.component === other.component ||
-                endsBefore(call, other) ||
-                endsBefore(other, call),
-            ),
-        )
+      const compatible = overlapping.every((call, index) =>
+        overlapping
+          .slice(index + 1)
+          .every(
+            (other) =>
+              call.component === other.component ||
+              endsBefore(call, other) ||
+              endsBefore(other, call),
+          ),
       );
-    });
-    // Exact calls can cover parts of a compatible span. Keep its residual
-    // measurements without using a single span to cover independent series.
+      if (!overlapping.length || (allowSpanResiduals && compatible)) {
+        compatibleSpans.push(span);
+      } else if (
+        allowSpanResiduals &&
+        overlapping.every(
+          (call) =>
+            !countsRegressed(call.start, span.start) && !countsRegressed(span.end, call.end),
+        )
+      ) {
+        // This span proves its own amount even when the calls it covers
+        // overlap. Compare the two coverings without adding both amounts.
+        coveringSpans.push({ span, covered: new Set(overlapping) });
+      }
+    }
     const calls = union([...modelCalls, ...compatibleSpans]);
-    disjoint.push(
-      ...(sumIntervals(calls).totalTokens >= sumIntervals(mixed).totalTokens && calls.length
-        ? calls
-        : mixed),
-    );
-    return { mixed, calls };
+    const options = [
+      mixed,
+      calls,
+      ...coveringSpans.map(({ span, covered }) =>
+        union([...modelCalls.filter((call) => !covered.has(call)), span, ...compatibleSpans]),
+      ),
+    ];
+    let best = mixed;
+    let bestTotal = sumIntervals(best).totalTokens;
+    for (const option of options.slice(1)) {
+      const total = sumIntervals(option).totalTokens;
+      if (option.length && total >= bestTotal) {
+        best = option;
+        bestTotal = total;
+      }
+    }
+    disjoint.push(...best);
+    return options;
   });
   const counts = uncoveredGrowth(alternatives, []);
   if (!disjoint.length) return;
@@ -601,10 +632,7 @@ function subtractInterval(interval: UsageInterval, known: UsageInterval): UsageI
   return remainder;
 }
 
-function uncoveredGrowth(
-  ranges: { mixed: UsageInterval[]; calls: UsageInterval[] }[],
-  accounted: UsageInterval[],
-): Counts {
+function uncoveredGrowth(ranges: UsageInterval[][][], accounted: UsageInterval[]): Counts {
   const uncovered = (intervals: UsageInterval[]) =>
     sumIntervals(
       accounted.reduce(
@@ -613,8 +641,11 @@ function uncoveredGrowth(
       ),
     );
   return ranges.reduce(
-    (counts, { mixed, calls }) =>
-      addCounts(counts, strongestCounts(uncovered(mixed), uncovered(calls))),
+    (counts, options) =>
+      addCounts(
+        counts,
+        options.reduce((best, option) => strongestCounts(best, uncovered(option)), zero),
+      ),
     zero,
   );
 }
@@ -1063,8 +1094,11 @@ export function trackUsage(
     const continuations: UsageInterval[] = [];
     const continuationOrigins = new Map<UsageInterval, Set<string>>();
     const continuationCovered = new Set<string>();
-    const tips = new Map<string, Counts>();
-    for (const [key, sample] of workSamples) {
+    const tips = new Map<string, Counts[]>();
+    // Resolve continuations from the complete set of observations. A
+    // delayed lower endpoint can be evidence for an earlier continuation.
+    const samples = [...workSamples].sort(([, a], [, b]) => compareCounts(a.total, b.total));
+    for (const [key, sample] of samples) {
       if (later.has(key) || !before.has(key) || historicalReport(sample)) continue;
       if (!replayOnly(key) && !fromStart?.has(key)) {
         const previous = previousCounts(sample);
@@ -1080,10 +1114,12 @@ export function trackUsage(
           }
           if (!originSet.size) {
             let lowerBound: Counts | undefined;
-            for (const [source, tip] of tips) {
-              if (sameCounts(tip, sample.total) || countsRegressed(limit, tip)) continue;
-              originSet.add(source);
-              lowerBound = lowerBound ? strongestCounts(lowerBound, tip) : tip;
+            for (const [source, endpoints] of tips) {
+              for (const tip of endpoints) {
+                if (sameCounts(tip, sample.total) || countsRegressed(limit, tip)) continue;
+                originSet.add(source);
+                lowerBound = lowerBound ? strongestCounts(lowerBound, tip) : tip;
+              }
             }
             if (lowerBound) {
               // Subtract the largest possible starting value of each
@@ -1103,8 +1139,9 @@ export function trackUsage(
       }
       if (!replayOnly(key) || !measuredFromReplay.has(key)) continue;
       for (const source of origins.get(key) ?? []) {
-        const current = tips.get(source);
-        if (!current || !countsRegressed(sample.total, current)) tips.set(source, sample.total);
+        const endpoints = tips.get(source) ?? [];
+        endpoints.push(sample.total);
+        tips.set(source, endpoints);
       }
     }
     const beforeWindow = evidence.forward.filter(

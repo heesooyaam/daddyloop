@@ -35,16 +35,25 @@ const runtime = (mode: string, usageStore?: Store, resumeFile?: string) =>
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
 
-const interiorOrders = ['before', 'after', 'omitted'];
-const incomparableOrders = ['cumulative', 'exact-first', 'exact-second', 'no-tail'].flatMap(
-  (tail) => ['first-first', 'second-first'].map((order) => `incomparable-${tail}:${tail}:${order}`),
-);
+const interiorOrders = ['early', 'early-repeat', 'before', 'after', 'omitted'];
+const incomparableOrders = ['first-first', 'second-first'].flatMap((order) => [
+  ...['cumulative', 'exact-first', 'exact-second', 'no-tail'].map(
+    (tail) => `incomparable-${tail}:${tail}:${order}`,
+  ),
+  ...['tail-between', 'tail-between-repeat'].map(
+    (delivery) => `incomparable-cumulative:cumulative:${delivery}:${order}`,
+  ),
+]);
 const paddingOrders = [
   'five-two-gap',
   'five-two-touch',
   'five-two-outside',
   'five-two-gap-reverse',
   'five-two-gap-swapped',
+  'five-two-overlap',
+  'five-two-overlap-swapped',
+  'five-two-overlap-reverse',
+  'five-two-overlap-swapped-reverse',
 ];
 
 it.each([
@@ -986,10 +995,14 @@ it.each([
     ...['resume', 'during'].flatMap((when) => [
       `legacy-shortcut-fork-legacy-${when}`,
       `legacy-shortcut-fork-oldest-legacy-${when}`,
+      `legacy-shortcut-fork-partial-legacy-${when}`,
+      `legacy-shortcut-fork-partial-oldest-legacy-${when}`,
       `legacy-zero-end-fork-legacy-${when}`,
       `legacy-zero-end-fork-oldest-legacy-${when}`,
     ]),
     'legacy-shortcut-fork-current-resume',
+    'legacy-shortcut-fork-partial-current-resume',
+    'legacy-shortcut-chain-partial-legacy-resume',
     'legacy-shortcut-fork-plain-legacy-resume',
     'legacy-shortcut-chain-legacy-resume',
     'legacy-zero-end-chain-legacy-resume',
