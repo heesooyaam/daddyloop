@@ -1,4 +1,5 @@
 import * as gitDriver from '../src/runtime/git.js';
+import { execFileSync } from 'node:child_process';
 import { Worker } from '../src/runtime/worker.js';
 import { DemoRuntime } from '../src/runtime/demo.js';
 import {
@@ -270,6 +271,8 @@ it.each([
     `restart with reviewer symlink replaced and core.symlinks=false (${entry})`,
     `restart with reviewer submodule edited and ignore=all (${entry})`,
     `restart with reviewer HEAD moved during status (${entry})`,
+    `restart with reviewer submodule and redirected worktree (${entry})`,
+    `restart with reviewer submodule and non-UTF8 path (${entry})`,
     `restart with reviewer submodule edited and assume-unchanged Cyrillic (${entry})`,
     `restart with reviewer submodule clean with trailing space (${entry})`,
     `restart with reviewer submodule missing metadata (${entry})`,
@@ -280,6 +283,7 @@ it.each([
   'restart with reviewer symlink replaced and core.symlinks=true',
   'restart with reviewer symlink clean and core.symlinks=false',
   'restart with reviewer submodule edited and ignore=none',
+  'restart with reviewer submodule edited and assume-unchanged UTF8 café',
   'restart with reviewer submodule clean and ignore=all',
   'restart with reviewer HEAD moved before status checks',
 ])(
@@ -347,7 +351,12 @@ it.each([
         ? 'библиотека'
         : scenario.includes('trailing space')
           ? 'library '
-          : 'library';
+          : scenario.endsWith('UTF8 café')
+            ? 'café'
+            : 'library';
+      const nonUtf8Module = scenario.includes('non-UTF8 path');
+      const rawModule = (path: string, suffix: string) =>
+        Buffer.concat([Buffer.from(path + '/caf'), Buffer.from([0xe9]), Buffer.from(suffix)]);
       const headRace = scenario.includes('reviewer HEAD');
       const changesDuringStatus = scenario.includes('moved during status');
       if (symlink) symlinkSync('tracked', join(source, 'alias'));
@@ -358,10 +367,22 @@ it.each([
         writeFileSync(join(library, 'file'), 'original library');
         await git(['add', '.'], library);
         await commit(library, 'Library revision');
-        await git(
-          ['-c', 'protocol.file.allow=always', 'submodule', 'add', library, modulePath],
-          source,
-        );
+        if (nonUtf8Module)
+          execFileSync(
+            'bash',
+            [
+              '-c',
+              'git -c protocol.file.allow=always submodule add --name lib "$1" $\'caf\\xe9\'',
+              'fixture',
+              library,
+            ],
+            { cwd: source },
+          );
+        else
+          await git(
+            ['-c', 'protocol.file.allow=always', 'submodule', 'add', library, modulePath],
+            source,
+          );
       }
       const pathCount = Number(/(\d+) long tracked paths/.exec(scenario)?.[1]);
       if (pathCount) {
@@ -567,6 +588,21 @@ it.each([
                 ],
                 path,
               );
+              if (scenario.includes('redirected worktree')) {
+                const alternate = join(root, 'alternate');
+                mkdirSync(alternate);
+                writeFileSync(join(alternate, 'file'), 'original library');
+                await git(['config', 'core.worktree', alternate], join(path, modulePath));
+              }
+              if (nonUtf8Module) {
+                execFileSync(
+                  'bash',
+                  ['-c', "git -C $'caf\\xe9' update-index --assume-unchanged file"],
+                  { cwd: path },
+                );
+                writeFileSync(rawModule(path, '/file'), 'changed library');
+                return pr;
+              }
               const flag = /and (assume-unchanged|skip-worktree)/.exec(scenario)?.[1];
               if (flag) await git(['update-index', '--' + flag, 'file'], join(path, modulePath));
               if (scenario.includes('missing metadata')) unlinkSync(join(path, modulePath, '.git'));
@@ -617,9 +653,14 @@ it.each([
           expect(readFileSync(join(changedCopy!, 'alias'), 'utf8')).toBe('tracked');
         }
         if (submodule)
-          expect(readFileSync(join(changedCopy!, modulePath, 'file'), 'utf8')).toBe(
-            'changed library',
-          );
+          expect(
+            readFileSync(
+              nonUtf8Module
+                ? rawModule(changedCopy!, '/file')
+                : join(changedCopy!, modulePath, 'file'),
+              'utf8',
+            ),
+          ).toBe('changed library');
         if (submodule && /and (assume-unchanged|skip-worktree)/.test(scenario))
           expect(await git(['ls-files', '-v', 'file'], join(changedCopy!, modulePath))).toBe(
             scenario.includes('assume-unchanged') ? 'h file' : 'S file',

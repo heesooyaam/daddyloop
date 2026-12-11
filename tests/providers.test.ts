@@ -837,6 +837,13 @@ async function publicationFixture(provider: string) {
     publishOnRead: 0,
     publishOnEdit: false,
     collision: false,
+    quoteWithOwnMarker: false,
+    stableRemap: false,
+    sameNumberDraft: false,
+    emptyReview: false,
+    createdWithFinding: false,
+    failMetadata: false,
+    extraPageFiller: 0,
     nextPage: undefined as 'failure' | 'success' | undefined,
     publishOnDiscard: 0,
     deletes: 0,
@@ -861,7 +868,7 @@ async function publicationFixture(provider: string) {
       : github || nativeState.published
         ? 10
         : 50;
-    const body =
+    const ownBody =
       index === 0
         ? tag(handle.marker)
         : nativeState.edited &&
@@ -871,8 +878,15 @@ async function publicationFixture(provider: string) {
             : markdown[index - 1]
           : 'Initial wording ' +
             tag(handle.marker + ':comment:' + (nativeState.copyMarker && index === 3 ? 1 : index));
+    const body =
+      index === 3 && nativeState.quoteWithOwnMarker
+        ? 'Earlier wording ' + tag(handle.marker + ':comment:1') + '\n\n' + ownBody
+        : ownBody;
     return {
-      id: nativeState.collision && index === 3 ? 51 : base + index,
+      id:
+        (nativeState.collision && index === 3) || (nativeState.stableRemap && index === 1)
+          ? 51
+          : base + index,
       body,
       content: body,
       author: { id: 7, name: 'worker' },
@@ -888,8 +902,13 @@ async function publicationFixture(provider: string) {
     };
   };
   let nextDraft: ReviewHandle | undefined;
-  vi.spyOn(f.provider as ReviewProvider, 'createReview').mockImplementation(
-    async (_ref, revision, marker) => {
+  const createRequest = vi
+    .spyOn(f.provider as ReviewProvider, 'createReview')
+    .mockImplementation(async (_ref, revision, marker, ...options) => {
+      if (nativeState.createdWithFinding && !(native instanceof GitHubProvider)) {
+        nextDraft = await native.createReview(_ref, revision, marker, ...options);
+        return nextDraft;
+      }
       nextDraft = {
         ...handle,
         id: '30',
@@ -899,8 +918,7 @@ async function publicationFixture(provider: string) {
         baselineNoteId: 12,
       };
       return nextDraft;
-    },
-  );
+    });
   const draftNotes = () =>
     nextDraft
       ? [
@@ -921,9 +939,14 @@ async function publicationFixture(provider: string) {
       { ...note(0), id: 41, body, content: body, is_draft: true },
     ];
   };
-  const readNotes = (indices: number[]) => {
+  const readNotes = (indices: number[], duringCreate = false) => {
     const result = indices
-      .filter((index) => index !== nativeState.omitted && (index !== 3 || nativeState.discovered))
+      .filter(
+        (index) =>
+          index !== nativeState.omitted &&
+          (index === 0 || !nativeState.emptyReview) &&
+          (index !== 3 || nativeState.discovered || duringCreate),
+      )
       .map(note);
     if (nativeState.omitOnce && indices.includes(nativeState.omitted)) nativeState.omitted = -1;
     return result;
@@ -934,20 +957,21 @@ async function publicationFixture(provider: string) {
   });
   const reviewPage = (path: string, rows: ReturnType<typeof note>[]) => {
     if (!nativeState.nextPage) return rows;
-    if (new URLSearchParams(path.split('?')[1]).get('page') === '2') {
-      reachedSecondPage();
-      return nativeState.nextPage === 'failure' ? unavailable() : [];
-    }
-    return [
+    const all = [
       ...rows,
-      ...Array.from({ length: 100 - (github ? 3 : 4) }, (_, i) => ({
+      ...Array.from({ length: 100 - (github ? 3 : 4) + nativeState.extraPageFiller }, (_, i) => ({
         ...note(1),
         id: 100 + i,
         body: 'Additional finding ' + tag(handle.marker + ':comment:page' + i),
       })),
     ];
+    if (new URLSearchParams(path.split('?')[1]).get('page') === '2') {
+      reachedSecondPage();
+      return nativeState.nextPage === 'failure' ? unavailable() : all.slice(100);
+    }
+    return all.slice(0, 100);
   };
-  const http = transport((path, method) => {
+  const http = transport(async (path, method) => {
     if (github) {
       if (method === 'POST' && path.endsWith('/reviews/10/events')) {
         nativeState.sends++;
@@ -969,6 +993,10 @@ async function publicationFixture(provider: string) {
         );
       expect(path).toMatch(/\/reviews\/10$/);
       if (nativeState.failSibling) return unavailable();
+      if (nativeState.failMetadata) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return new Response(null, { status: 503 });
+      }
       if (nativeState.publishOnDiscard && !--nativeState.publishOnDiscard) {
         nativeState.omitted = -1;
         markPublished();
@@ -986,22 +1014,47 @@ async function publicationFixture(provider: string) {
       if (path.endsWith('50/publish')) afterPublish();
       return {};
     }
+    if (nativeState.createdWithFinding) {
+      if (path.startsWith('/user')) return { id: 7 };
+      if (method === 'POST' && path.includes('draft_notes')) return { id: 30 };
+    }
     expect(method).toBe('GET');
     if (path.includes('draft_notes') && nativeState.failSibling) return unavailable();
     if (path.includes('draft_notes') && nativeState.published)
       return [
         ...draftNotes(),
         ...otherDrafts(),
-        ...(nativeState.collision && nativeState.omitted === 1
-          ? [{ ...note(1), id: 51, is_draft: true }]
+        ...((nativeState.collision && nativeState.omitted === 1) || nativeState.sameNumberDraft
+          ? [
+              {
+                ...note(1),
+                id: 51,
+                body: 'Draft ' + tag(handle.marker + ':comment:1'),
+                is_draft: true,
+              },
+            ]
           : []),
         ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
       ];
     if (!path.includes('draft_notes') && !nativeState.published) return [];
-    return reviewPage(path, readNotes(nativeState.summary ? [1, 2, 3] : [0, 1, 2, 3]));
+    return reviewPage(
+      path,
+      readNotes(
+        nativeState.summary ? [1, 2, 3] : [0, 1, 2, 3],
+        nativeState.createdWithFinding && createRequest.mock.calls.length > 0 && !nextDraft,
+      ),
+    );
   });
   const bridge = new ArcBridge();
+  vi.spyOn(bridge, 'metadata').mockImplementation(async () => ({
+    user: 'worker',
+    base: task.revision!.base,
+    pr: { from_id: 'e'.repeat(40) } as Awaited<ReturnType<ArcBridge['metadata']>>['pr'],
+  }));
+  vi.spyOn(bridge, 'activeDiffDetails').mockResolvedValue({ id: '8', head: 'e'.repeat(40) });
   vi.spyOn(bridge, 'api').mockImplementation(async <T>(args: string[]) => {
+    if (args[1] === 'create-comment' && nativeState.createdWithFinding)
+      return { id: 30, author: { name: 'worker' } } as T;
     if (args[0] === 'draft-comment' && args[1] === 'publish') {
       nativeState.sends++;
       expect(args).toContain('--comment-for-review-ids=10,11');
@@ -1023,7 +1076,10 @@ async function publicationFixture(provider: string) {
     return (
       args[0] === 'pr'
         ? [
-            ...readNotes(nativeState.summary ? [1, 3] : [0, 1, 3]),
+            ...readNotes(
+              nativeState.summary ? [1, 3] : [0, 1, 3],
+              nativeState.createdWithFinding && createRequest.mock.calls.length > 0 && !nextDraft,
+            ),
             ...draftNotes(),
             ...otherDrafts(),
             ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
@@ -1083,6 +1139,13 @@ async function publicationFixture(provider: string) {
     worker,
     markPublished,
     releaseSibling,
+    publishWithQuote: (missing: boolean) => {
+      afterPublish = () => {
+        markPublished();
+        nativeState.omitted = missing ? 1 : -1;
+        nativeState.discovered = true;
+      };
+    },
     secondPageRequested,
     editDuringPublication,
     omitDuringPublication,
@@ -2570,6 +2633,8 @@ it.each(
       'record_decision',
       'publication',
       'failed sibling',
+      'legacy chat with no ID journal',
+      ...(provider === 'github' ? ['chained incomplete reads'] : []),
       ...(provider !== 'arcadia' ? ['failed page', 'successful page'] : []),
       ...(provider === 'gitlab'
         ? ['legacy receipt only', 'legacy collision', 'quoted marker']
@@ -2613,14 +2678,20 @@ it.each(
     source.endsWith('read_review') ||
     source === 'failed sibling' ||
     paged ||
-    ['legacy receipt only', 'legacy collision', 'quoted marker'].includes(source) ||
+    [
+      'legacy receipt only',
+      'legacy collision',
+      'quoted marker',
+      'legacy chat with no ID journal',
+      'chained incomplete reads',
+    ].includes(source) ||
     source === 'adapter edit' ||
     copied;
   let verifyDiscovered = false;
   let checkpointTaken = false;
   const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
     const ids = Object.values(input.job.reviewFindingIds ?? {}).flat();
-    if (paged && verifyDiscovered)
+    if ((paged || source === 'legacy chat with no ID journal') && verifyDiscovered)
       expect(input.task.snapshot?.comments).toContainEqual(
         expect.objectContaining({ id: discoveredId, body: 'Updated discovered Markdown' }),
       );
@@ -2662,7 +2733,14 @@ it.each(
       reviewing.state = 'reviewing';
       reviewing.reviewFinished = false;
       store.saveTask(reviewing);
-      store.enqueue(reviewing, 'reviewer', 'review', 'Check the review');
+      store.enqueue(
+        reviewing,
+        'reviewer',
+        source === 'legacy chat with no ID journal' || source === 'chained incomplete reads'
+          ? 'chat'
+          : 'review',
+        'Check the review',
+      );
       const job = store.claim()!;
       if (source !== 'adapter edit') f.markPublished();
       if (source === 'failed sibling' || paged || source === 'quoted marker') {
@@ -2674,7 +2752,21 @@ it.each(
         if (source === 'quoted marker') nativeState.copyMarker = true;
       }
       nativeState.discovered = source !== 'adapter edit';
-      if (source === 'failed sibling' || source === 'failed page') {
+      if (source === 'chained incomplete reads') {
+        nativeState.discovered = false;
+        nativeState.nextPage = 'failure';
+        nativeState.extraPageFiller = 1;
+        // Keep 100 rows on the first attempt without exposing the new ID.
+        nativeState.omitted = -1;
+        const first = expect(engine.broker.call(job, 'read_review', {})).rejects.toThrow();
+        f.releaseSibling();
+        await first;
+        nativeState.nextPage = 'success';
+        nativeState.discovered = true;
+        nativeState.failMetadata = true;
+        await expect(engine.broker.call(job, 'read_review', {})).rejects.toThrow();
+        nativeState.failMetadata = false;
+      } else if (source === 'failed sibling' || source === 'failed page') {
         const failed = expect(engine.broker.call(job, 'read_review', {})).rejects.toThrow();
         try {
           if (paged) await f.secondPageRequested;
@@ -2694,7 +2786,11 @@ it.each(
             body: 'Edited draft',
           }),
         ).resolves.toMatchObject({ id: 'pr:11' });
-      } else if (source === 'legacy receipt only' || source === 'legacy collision') {
+      } else if (
+        source === 'legacy receipt only' ||
+        source === 'legacy collision' ||
+        source === 'legacy chat with no ID journal'
+      ) {
         const result = await engine.broker.call(job, 'read_review', {});
         store.event(task.id, 'tool.completed', { tool: 'read_review', result }, job.id);
         store.db
@@ -2767,7 +2863,7 @@ it.each(
     expect(reopened.getTask(task.id).state).toBe('needs_input');
     nativeState.discovered = true;
     nativeState.omitted = -1;
-    if (paged) {
+    if (paged || source === 'legacy chat with no ID journal') {
       nativeState.edited = true;
       nativeState.editOnly = 3;
     }
@@ -2793,7 +2889,15 @@ it.each(
     [
       'read_review',
       'reconcile',
-      ...(provider === 'gitlab' ? ['legacy tool receipt', 'legacy chat receipt'] : []),
+      ...(provider === 'gitlab'
+        ? [
+            'legacy tool receipt',
+            'legacy chat receipt',
+            'established ID and later draft',
+            'mapping before failed page',
+            'mapping before successful page',
+          ]
+        : []),
       ...(provider === 'arcadia' ? ['interrupted remap', 'complete remap'] : []),
     ].map((first) => ({ provider, first })),
   ),
@@ -2807,7 +2911,12 @@ it.each(
     let reopened: Store | undefined;
     let worker: Worker | undefined;
     const remapped = first.endsWith('remap');
-    const expected = { ...f.expected[0], ...(remapped && { id: 'pr:21' }) };
+    const stableRemap = first === 'established ID and later draft';
+    const mappedPage = first.startsWith('mapping before');
+    const expected = {
+      ...f.expected[0],
+      ...(remapped ? { id: 'pr:21' } : stableRemap ? { id: '51' } : {}),
+    };
     const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
       expect(input.task.snapshot?.comments).toEqual(
         expect.arrayContaining([expect.objectContaining(expected)]),
@@ -2816,12 +2925,13 @@ it.each(
         status: 'completed' as const,
         summary: 'Verified edited finding',
         checkedHead: input.task.revision!.head,
-        verifiedCommentIds: remapped ? ['pr:21', 'diff:22'] : f.expected.map(({ id }) => id),
+        verifiedCommentIds: Object.values(input.job.reviewFindingIds ?? {}).flat(),
       };
     });
     try {
       f.markPublished();
       nativeState.remapArc = remapped;
+      nativeState.stableRemap = stableRemap;
       if (first === 'reconcile') {
         await engine.reconcile(task.id);
         store.cancelJobs(task.id);
@@ -2853,7 +2963,29 @@ it.each(
           )
           .run(task.id);
       }
-      if (first === 'interrupted remap') {
+      if (stableRemap) {
+        await engine.broker.call(job, 'record_decision', {
+          outcome: 'verified',
+          commentId: '51',
+          reason: 'Reviewed the original text',
+        });
+        nativeState.edited = true;
+        nativeState.editOnly = 1;
+        nativeState.sameNumberDraft = true;
+        const result = await engine.broker.call(job, 'read_review', {});
+        expect(result).toMatchObject({ status: 'partial', publishedCommentIds: ['51', '12'] });
+        store.event(task.id, 'tool.completed', { tool: 'read_review', result }, job.id);
+        nativeState.sameNumberDraft = false;
+      } else if (mappedPage) {
+        nativeState.discovered = true;
+        nativeState.nextPage = first.endsWith('failed page') ? 'failure' : 'success';
+        if (nativeState.nextPage === 'failure') {
+          const failed = expect(engine.broker.call(job, 'read_review', {})).rejects.toThrow();
+          f.releaseSibling();
+          await failed;
+        } else await engine.broker.call(job, 'read_review', {});
+        nativeState.nextPage = 'success';
+      } else if (first === 'interrupted remap') {
         nativeState.failSibling = true;
         const failed = expect(engine.broker.call(job, 'read_review', {})).rejects.toThrow();
         f.releaseSibling();
@@ -2862,7 +2994,7 @@ it.each(
       } else if (remapped) await engine.broker.call(job, 'read_review', {});
       nativeState.edited = true;
       nativeState.editOnly = 1;
-      if (!first.startsWith('legacy') && !remapped)
+      if (!first.startsWith('legacy') && !remapped && !stableRemap && !mappedPage)
         await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
           status: 'published',
           comments: expect.arrayContaining([expect.objectContaining(expected)]),
@@ -2891,6 +3023,207 @@ it.each(
       reopened?.close();
       store.close();
       rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(
+  ['gitlab', 'arcadia'].flatMap((provider) =>
+    [false, true].flatMap((manual) =>
+      [false, true].map((missing) => ({ provider, manual, missing })),
+    ),
+  ),
+)(
+  'preserves $provider author findings when a new note quotes a finding (manual=$manual, missing=$missing)',
+  async ({ provider, manual, missing }) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine, nativeState } = f;
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-quoted-finding-'));
+    const path = join(dir, 'state.sqlite');
+    const ids = [...f.expected.map(({ id }) => id), provider === 'arcadia' ? 'pr:13' : '13'];
+    let reopened: Store | undefined;
+    let worker: Worker | undefined;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      expect(input.task.feedback?.comments.map(({ id }) => id)).toEqual(
+        expect.arrayContaining(ids),
+      );
+      expect(await input.onTool('read_review', {})).toMatchObject({
+        comments: expect.arrayContaining(ids.map((id) => expect.objectContaining({ id }))),
+      });
+      return {
+        status: 'needs_input' as const,
+        summary: 'Received all three findings',
+        checkedHead: task.revision!.head,
+      };
+    });
+    const merge = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => ({
+      status: 'completed' as const,
+      summary: 'Checked all findings',
+      checkedHead: input.task.revision!.head,
+      verifiedCommentIds: ids,
+    }));
+    try {
+      nativeState.quoteWithOwnMarker = true;
+      if (manual) {
+        f.markPublished();
+        nativeState.omitted = missing ? 1 : -1;
+        nativeState.discovered = true;
+        await engine.reconcile(task.id);
+      } else {
+        f.publishWithQuote(missing);
+        await engine.publish(task.id);
+      }
+      worker = f.worker(run);
+      await worker.tick();
+      await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+      expect(run).toHaveBeenCalledTimes(missing ? 0 : 1);
+      expect(store.getTask(task.id).state).toBe('needs_input');
+      expect(store.getTask(task.id).snapshot?.comments).toHaveLength(missing ? 2 : 3);
+      await worker.stop();
+      worker = undefined;
+
+      await backup(store.db, path);
+      reopened = new Store(path);
+      const recovered = new Engine(reopened, () => f.provider);
+      nativeState.omitted = 1;
+      store.setSetting('demo-pr:1', { ...task.pr, state: 'merged', mergeCommit: 'merge' });
+      await recovered.reconcile(task.id);
+      worker = f.worker(merge, recovered);
+      const attempt = async () => {
+        await recovered.action(task.id, 'verify-merge');
+        await worker!.tick();
+        await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+      };
+      await attempt();
+      expect(merge).not.toHaveBeenCalled();
+      expect(reopened.getTask(task.id).state).toBe('needs_input');
+      nativeState.omitted = -1;
+      await attempt();
+      expect(merge).toHaveBeenCalledOnce();
+      expect(reopened.getTask(task.id).state).toBe('complete');
+    } finally {
+      await worker?.stop();
+      reopened?.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(
+  ['gitlab', 'arcadia'].flatMap((provider) =>
+    ['before create', 'during create'].map((first) => ({ provider, first })),
+  ),
+)(
+  'retains a $provider finding first seen $first through the next review',
+  async ({ provider, first }) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine, nativeState } = f;
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-create-observation-'));
+    const path = join(dir, 'state.sqlite');
+    const id = provider === 'arcadia' ? 'pr:13' : '13';
+    let reopened: Store | undefined;
+    let worker: Worker | undefined;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => ({
+      status: 'completed' as const,
+      summary: 'Checked all findings',
+      checkedHead: input.task.revision!.head,
+      verifiedCommentIds: Object.values(input.job.reviewFindingIds ?? {}).flat(),
+    }));
+    try {
+      f.markPublished();
+      nativeState.discovered = first === 'before create';
+      await engine.reconcile(task.id);
+      const original = store.claim()!;
+      const head = 'e'.repeat(40);
+      await engine.completeJob(original, f.result(), async () => head);
+      store.saveJob({ ...original, status: 'completed' });
+      nativeState.discovered = false;
+      const next = {
+        ...task.pr,
+        head,
+        checks: 'passing',
+        ...(provider === 'arcadia' && { revisionId: '8', diffHead: head }),
+      };
+      store.setSetting('demo-pr:1', next);
+      await engine.reconcile(task.id);
+      nativeState.createdWithFinding = true;
+      await engine.review(task.id);
+      expect(store.getTask(task.id).review?.id).toBe('30');
+      await backup(store.db, path);
+      reopened = new Store(path);
+      const recovered = new Engine(reopened, () => f.provider);
+      recovered.recoverInterruptedJobs();
+      store.setSetting('demo-pr:1', { ...next, state: 'merged', mergeCommit: 'merge' });
+      await recovered.reconcile(task.id);
+      worker = f.worker(run, recovered);
+      const attempt = async () => {
+        await recovered.action(task.id, 'verify-merge');
+        await worker!.tick();
+        await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+      };
+      await attempt();
+      expect(run).not.toHaveBeenCalled();
+      expect(reopened.getTask(task.id).state).toBe('needs_input');
+      nativeState.discovered = true;
+      await attempt();
+      expect(run).toHaveBeenCalledOnce();
+      expect(Object.values(run.mock.calls[0][0].job.reviewFindingIds ?? {}).flat()).toContain(id);
+      expect(reopened.getTask(task.id).state).toBe('complete');
+    } finally {
+      await worker?.stop();
+      reopened?.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([false, true])(
+  'keeps an empty GitHub publication confirmed across restart (pending=%s)',
+  async (pending) => {
+    const f = await publicationFixture('github');
+    const { task, engine, store, nativeState } = f;
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-empty-publication-'));
+    let reopened: Store | undefined;
+    let worker: Worker | undefined;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => ({
+      status: 'completed' as const,
+      summary: 'Checked the merge',
+      checkedHead: input.task.revision!.head,
+    }));
+    try {
+      store.saveTask({
+        ...task,
+        snapshot: { ...task.snapshot!, comments: [] },
+        state: 'reviewing',
+      });
+      nativeState.emptyReview = true;
+      f.markPublished();
+      store.enqueue(store.getTask(task.id), 'reviewer', 'chat', 'Confirm empty publication');
+      const job = store.claim()!;
+      await expect(engine.broker.call(job, 'read_review', {})).resolves.toMatchObject({
+        status: 'published',
+        comments: [],
+      });
+      const path = join(dir, 'state.sqlite');
+      await backup(store.db, path);
+      reopened = new Store(path);
+      const recovered = new Engine(reopened, () => f.provider);
+      recovered.recoverInterruptedJobs();
+      store.setSetting('demo-pr:1', { ...task.pr, state: 'merged', mergeCommit: 'merge' });
+      nativeState.published = !pending;
+      await recovered.action(task.id, 'verify-merge');
+      worker = f.worker(run, recovered);
+      await worker.tick();
+      await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+      expect(run).toHaveBeenCalledTimes(pending ? 0 : 1);
+      expect(reopened.getTask(task.id).state).toBe(pending ? 'needs_input' : 'complete');
+    } finally {
+      await worker?.stop();
+      reopened?.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   },
 );

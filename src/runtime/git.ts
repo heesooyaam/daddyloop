@@ -23,7 +23,8 @@ export async function git(
     let output = '',
       error = '',
       pending = '';
-    child.stdout.setEncoding('utf8');
+    // Keep NUL-delimited records byte-exact until the caller interprets them.
+    child.stdout.setEncoding(keepRecord ? 'latin1' : 'utf8');
     const timer = setTimeout(() => child.kill('SIGTERM'), 120000);
     child.stdout.on('data', (chunk) => {
       if (keepRecord) {

@@ -171,7 +171,18 @@ export class Workspaces {
       if (!entry) continue;
       const separator = entry.indexOf('\t');
       const target = entry.slice('160000 commit '.length, separator);
-      const relativePath = entry.slice(separator + 1);
+      const pathBytes = Buffer.from(entry.slice(separator + 1), 'latin1');
+      let relativePath: string;
+      try {
+        relativePath = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(pathBytes);
+      } catch {
+        // An empty gitlink can be inspected with a Buffer path. A checkout
+        // inside it would require a child-process cwd that Node cannot represent.
+        const rawPath = Buffer.concat([Buffer.from(cwd + '/'), pathBytes]);
+        const stats = lstatSync(rawPath, { throwIfNoEntry: false });
+        if (!stats || (stats.isDirectory() && readdirSync(rawPath).length === 0)) continue;
+        return false;
+      }
       const path = join(cwd, relativePath);
       const stats = lstatSync(path, { throwIfNoEntry: false });
       if (!stats) continue;
@@ -182,7 +193,14 @@ export class Workspaces {
         continue;
       }
       if (
-        (await git(['rev-parse', '--show-prefix'], path, env, signal)) !== '' ||
+        // The second line preserves any trailing whitespace in the top-level path.
+        (await git(
+          ['rev-parse', '--show-toplevel', '--is-inside-work-tree'],
+          path,
+          env,
+          signal,
+        )) !==
+          realpathSync(path) + '\ntrue' ||
         !(await this.reviewerTreeMatches(path, target, signal))
       )
         return false;

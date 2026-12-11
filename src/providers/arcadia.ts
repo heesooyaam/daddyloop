@@ -9,7 +9,14 @@ import type {
 } from '../core/types.js';
 import { AppError } from '../core/types.js';
 import { ArcBridge } from '../integrations/arcadia.js';
-import { type ReviewProvider, type ReviewReadOptions, tag, assertDraft } from './provider.js';
+import {
+  type PublishedReviewRead,
+  type ReviewProvider,
+  type ReviewReadOptions,
+  findingMarker,
+  tag,
+  assertDraft,
+} from './provider.js';
 type Note = {
   id: number;
   content: string;
@@ -137,7 +144,32 @@ export class ArcadiaProvider implements ReviewProvider {
         : {}),
     };
   }
-  async findReview(ref: PRRef, marker: string) {
+  private observePublishedNotes(
+    ref: PRRef,
+    diffId: string,
+    publications: readonly PublishedReviewRead[],
+  ) {
+    return (notes: Note[], kind: 'pr' | 'diff') => {
+      for (const { handle, options } of publications) {
+        if (kind === 'diff' && handle.nodeId !== diffId) continue;
+        const known = new Set(options.knownCommentIds);
+        options.onPublishedFindings?.(
+          notes
+            .filter(
+              (note) =>
+                !note.deleted_at &&
+                !note.is_draft &&
+                note.author?.name === handle.authorId &&
+                (known.has(`${kind}:${note.id}`) || findingMarker(handle.marker, note.content)),
+            )
+            .map((note) => this.map(ref, note, kind)),
+          'same-kind',
+        );
+      }
+      return notes;
+    };
+  }
+  async findReview(ref: PRRef, marker: string, publications: readonly PublishedReviewRead[] = []) {
     const { pr, user } = await this.bridge.metadata(ref.number);
     const { id: diffId, head } = await this.bridge.activeDiffDetails(ref.number);
     if (head !== pr.from_id)
@@ -146,7 +178,11 @@ export class ArcadiaProvider implements ReviewProvider {
         'Arcanum has not confirmed a diff for the current PR commit',
         503,
       );
-    const [notes] = await this.notes(ref, diffId),
+    const [notes] = await this.notes(
+        ref,
+        diffId,
+        this.observePublishedNotes(ref, diffId, publications),
+      ),
       summary = notes.find(
         (n) => n.author?.name === user && n.content.includes(tag(marker)) && !n.deleted_at,
       );
@@ -160,7 +196,13 @@ export class ArcadiaProvider implements ReviewProvider {
         }
       : undefined;
   }
-  async createReview(ref: PRRef, revision: Revision, marker: string): Promise<ReviewHandle> {
+  async createReview(
+    ref: PRRef,
+    revision: Revision,
+    marker: string,
+    _confirmOwner?: (owner: string) => Promise<void>,
+    publications: readonly PublishedReviewRead[] = [],
+  ): Promise<ReviewHandle> {
     const { pr, user } = await this.bridge.metadata(ref.number);
     const { id: diffId, head } = await this.bridge.activeDiffDetails(ref.number);
     if (head !== pr.from_id || head !== revision.head || diffId !== revision.revisionId)
@@ -169,7 +211,11 @@ export class ArcadiaProvider implements ReviewProvider {
         'Arcanum has not confirmed the pinned diff for this review',
         503,
       );
-    const [notes, inline] = await this.notes(ref, diffId);
+    const [notes, inline] = await this.notes(
+      ref,
+      diffId,
+      this.observePublishedNotes(ref, diffId, publications),
+    );
     if ([...notes, ...inline].some((n) => n.author?.name === user && n.is_draft && !n.deleted_at))
       throw new AppError(
         'existing_drafts',
@@ -202,30 +248,17 @@ export class ArcadiaProvider implements ReviewProvider {
     options?: ReviewReadOptions,
   ): Promise<ReviewSnapshot> {
     const owned = (note: Note) => !note.deleted_at && note.author?.name === review.authorId;
-    const marked = (note: Note) => note.content.includes(`<!-- ${review.marker}:comment:`);
-    const recorded = new Set(options?.knownCommentIds);
-    const observe = (items: Note[], kind: 'pr' | 'diff') => {
-      options?.onPublishedFindings?.(
-        items
-          .filter(
-            (note) =>
-              owned(note) && !note.is_draft && (marked(note) || recorded.has(`${kind}:${note.id}`)),
-          )
-          .map((note) => this.map(ref, note, kind)),
-        'same-kind',
-      );
-      return items;
-    };
-    const [general, inline] = await this.notes(ref, review.nodeId!, observe);
+    const marked = (note: Note) => !!findingMarker(review.marker, note.content);
+    const [general, inline] = await this.notes(
+      ref,
+      review.nodeId!,
+      this.observePublishedNotes(ref, review.nodeId!, options ? [{ handle: review, options }] : []),
+    );
     const summary = general.find((n) => owned(n) && n.content.includes(tag(review.marker)));
     const publishedEvidence = options?.publishedEvidence && summary && !summary.is_draft;
     const known = summary && !summary.is_draft ? new Set(options?.knownCommentIds) : undefined;
     const findings = (items: Note[], kind: 'pr' | 'diff') =>
-      items.filter(
-        (n) =>
-          owned(n) &&
-          (n.content.includes(`<!-- ${review.marker}:comment:`) || known?.has(`${kind}:${n.id}`)),
-      );
+      items.filter((n) => owned(n) && (marked(n) || known?.has(`${kind}:${n.id}`)));
     const generalFindings = findings(general, 'pr');
     const diffFindings = findings(inline, 'diff');
     const published = [

@@ -8,7 +8,13 @@ import {
   type ReviewComment,
   type Location,
 } from '../core/types.js';
-import { type ReviewProvider, type ReviewReadOptions, tag } from './provider.js';
+import {
+  type PublishedReviewRead,
+  type ReviewProvider,
+  type ReviewReadOptions,
+  findingMarker,
+  tag,
+} from './provider.js';
 import { ProviderHttp, type Fetch } from './http.js';
 type Note = {
   id: number;
@@ -128,10 +134,26 @@ export class GitLabProvider implements ReviewProvider {
         : [],
     };
   }
-  async findReview(ref: PRRef, marker: string) {
+  private readPublishedNotes(ref: PRRef, publications: readonly PublishedReviewRead[]) {
+    return this.http.pages<Note>(`${path(ref)}/notes`, (notes) => {
+      for (const { handle, options } of publications) {
+        const known = new Set(options.knownCommentIds);
+        options.onPublishedFindings?.(
+          notes
+            .filter(
+              (note) =>
+                String(note.author_id ?? note.author?.id) === handle.authorId &&
+                (known.has(String(note.id)) || findingMarker(handle.marker, body(note))),
+            )
+            .map((note) => mapComment(ref, note)),
+        );
+      }
+    });
+  }
+  async findReview(ref: PRRef, marker: string, publications: readonly PublishedReviewRead[] = []) {
     const [drafts, notes, user] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.http.pages<Note>(`${path(ref)}/notes`),
+      this.readPublishedNotes(ref, publications),
       this.http.request<{ id: number }>('GET', '/user'),
     ]);
     const item = [...drafts, ...notes].find(
@@ -149,10 +171,16 @@ export class GitLabProvider implements ReviewProvider {
         }
       : undefined;
   }
-  async createReview(ref: PRRef, revision: Revision, marker: string): Promise<ReviewHandle> {
+  async createReview(
+    ref: PRRef,
+    revision: Revision,
+    marker: string,
+    _confirmOwner?: (owner: string) => Promise<void>,
+    publications: readonly PublishedReviewRead[] = [],
+  ): Promise<ReviewHandle> {
     const [drafts, notes, user] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.http.pages<Note>(`${path(ref)}/notes`),
+      this.readPublishedNotes(ref, publications),
       this.http.request<{ id: number }>('GET', '/user'),
     ]);
     const existing = drafts.find((n) => body(n).includes(tag(marker)));
@@ -187,28 +215,11 @@ export class GitLabProvider implements ReviewProvider {
     options?: ReviewReadOptions,
   ): Promise<ReviewSnapshot> {
     const isSummary = (n: Note) => body(n).includes(tag(review.marker));
-    const isComment = (n: Note) => body(n).includes(`<!-- ${review.marker}:comment:`);
+    const isComment = (n: Note) => !!findingMarker(review.marker, body(n));
     const ownAuthor = (n: Note) => String(n.author_id ?? n.author?.id) === review.authorId;
-    const recorded = new Set(options?.knownCommentIds);
-    const observe = options?.onPublishedFindings;
-    const publishedFindings = (notes: Note[]) =>
-      notes.filter((note) => ownAuthor(note) && (isComment(note) || recorded.has(String(note.id))));
     const [drafts, notes] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.http
-        .pages<Note>(
-          `${path(ref)}/notes`,
-          observe &&
-            ((page) =>
-              observe(
-                publishedFindings(page).map((note) => mapComment(ref, note)),
-                false,
-              )),
-        )
-        .then((notes) => {
-          observe?.(publishedFindings(notes).map((note) => mapComment(ref, note)));
-          return notes;
-        }),
+      this.readPublishedNotes(ref, options ? [{ handle: review, options }] : []),
     ]);
     const draft = drafts.find(isSummary);
     const summary = draft ?? notes.find((n) => isSummary(n) && ownAuthor(n));
@@ -310,7 +321,7 @@ export class GitLabProvider implements ReviewProvider {
         'missing_summary',
         'The draft summary disappeared. Reconcile before publication.',
       );
-    const comments = drafts.filter((n) => body(n).includes(`<!-- ${review.marker}:comment:`));
+    const comments = drafts.filter((n) => !!findingMarker(review.marker, body(n)));
     if (comments.length + 1 !== drafts.length)
       throw new AppError(
         'untracked_drafts',

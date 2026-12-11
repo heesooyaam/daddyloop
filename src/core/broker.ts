@@ -20,6 +20,7 @@ import { Outbox } from './outbox.js';
 import { sameOpenTarget } from './pr-routing.js';
 import {
   assertDraft,
+  findingMarker,
   tag,
   type ReviewProvider,
   type ReviewReadOptions,
@@ -105,6 +106,19 @@ export class Broker {
       task.draftStart?.marker ?? `daddyloop:${task.id}:${task.generation}:${task.round}`;
     const provider = this.provider(prRef(task)),
       revision = task.revision!;
+    const previousPublications = () => {
+      if (task.ref.provider !== 'gitlab' && task.ref.provider !== 'arcadia') return undefined;
+      const handles = new Map<string, ReviewHandle>();
+      for (const publication of this.earlierPublications(task)) {
+        const handle = this.publicationHandle(task, publication);
+        if (handle) handles.set(handle.id, handle);
+      }
+      if (task.feedbackReview) handles.set(task.feedbackReview.id, task.feedbackReview);
+      return [...handles.values()].map((handle) => ({
+        handle,
+        options: this.reviewReadOptions(task, handle),
+      }));
+    };
     const create = (replay: boolean) =>
       provider.createReview(
         prRef(task),
@@ -146,6 +160,7 @@ export class Broker {
               }
             }
           : undefined,
+        previousPublications(),
       );
     const review = await this.outbox.perform(
       task.id,
@@ -157,7 +172,7 @@ export class Broker {
         // reuses the marked draft and refuses to touch a different pending review.
         if (task.ref.provider === 'github' && task.draftStart)
           return { found: true, value: await create(true) };
-        const existing = await provider.findReview(prRef(task), marker);
+        const existing = await provider.findReview(prRef(task), marker, previousPublications());
         if (
           task.ref.provider === 'arcadia' &&
           existing &&
@@ -652,10 +667,7 @@ export class Broker {
   }
 
   private hasFindingMarker(handle: ReviewHandle, finding: ReviewComment) {
-    const marker = finding.body
-      .trimEnd()
-      .match(/<!-- daddyloop:[^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/)?.[0];
-    return !!handle.marker && !!marker?.startsWith(`<!-- ${handle.marker}:comment:`);
+    return !!findingMarker(handle.marker, finding.body);
   }
 
   reviewReadOptions(
@@ -668,6 +680,10 @@ export class Broker {
       ...options,
       knownCommentIds: options.knownCommentIds ?? recorded.known,
       publicationConfirmed: recorded.publicationConfirmed,
+      onPublicationConfirmed: () => {
+        if (this.recordedFindings(task, handle).publicationConfirmed) return;
+        this.store.event(task.id, 'review.findings_observed', { handle, ids: [], confirmed: true });
+      },
       onPublishedFindings: (comments: ReviewComment[], matchMarkers = true) => {
         this.rememberPublishedFindings(
           task,
@@ -699,12 +715,6 @@ export class Broker {
     );
     this.rememberPublishedFindings(task, handle, snapshot);
     return snapshot;
-  }
-
-  private draftFindingMarker(handle: ReviewHandle, finding: ReviewComment) {
-    return finding.body
-      ?.match(/<!-- ([^\s]+:comment:[a-zA-Z0-9_-]+) -->/g)
-      ?.find((tag) => tag.startsWith(`<!-- ${handle.marker}:comment:`));
   }
 
   private rememberPublishedFindings(
@@ -747,7 +757,7 @@ export class Broker {
       matchMarkers === 'same-kind'
         ? draft?.comments.map(
             (comment) =>
-              [this.draftFindingMarker(handle, comment), comment.id.split(':')[0]] as const,
+              [findingMarker(handle.marker, comment.body), comment.id.split(':')[0]] as const,
           )
         : [],
     );
@@ -759,7 +769,7 @@ export class Broker {
         duplicates.has(comment.id)
       )
         continue;
-      const marker = this.draftFindingMarker(handle, comment);
+      const marker = findingMarker(handle.marker, comment.body);
       if (
         marker &&
         !recorded.publishedMarkers.has(marker) &&
@@ -903,7 +913,7 @@ export class Broker {
       for (const [marker, id] of markers ?? [])
         if (!publishedMarkers.has(marker)) publishedMarkers.set(marker, id);
     }
-    if (task.ref.provider === 'gitlab' && handle.marker) {
+    if (['github', 'gitlab', 'arcadia'].includes(task.ref.provider)) {
       // Old tool receipts can be the only durable record of a publication.
       const legacy = this.store.db
         .prepare(
@@ -921,27 +931,35 @@ export class Broker {
       const ref = prRef(task);
       for (const row of legacy) {
         const snapshot = JSON.parse(String(row.snapshot)) as ReviewSnapshot;
-        if (!sameRevision(snapshot.revision, handle.revision) || snapshot.url !== ref.url) continue;
+        if (
+          !sameRevision(snapshot.revision, handle.revision) ||
+          this.hasUnmatchedReviewLink(task, snapshot, handle.id) ||
+          (snapshot.authorId && handle.authorId && snapshot.authorId !== handle.authorId)
+        )
+          continue;
         const partial = snapshot.status === 'partial';
         const published = new Set(snapshot.publishedCommentIds);
         const drafts = new Set<string>();
         const notes = snapshot.comments ?? [];
-        // Check the summary or the row marker to bind the tool result to the native review.
-        const markedSummary = snapshot.body?.includes(tag(handle.marker));
+        const linked =
+          ref.provider === 'github' && githubReviewIdFromUrl(ref, snapshot.url) === handle.id;
+        const markedSummary =
+          !!handle.marker && snapshot.body?.trimEnd().endsWith(tag(handle.marker));
+        if (!partial && (linked || markedSummary)) publicationConfirmed = true;
         for (const comment of notes) {
-          const marker = this.draftFindingMarker(handle, comment);
-          if (!marker && !markedSummary) continue;
-          if (partial && comment.url === ref.url) {
+          const marker = findingMarker(handle.marker, comment.body);
+          if (!marker && !markedSummary && !linked) continue;
+          if (ref.provider === 'gitlab' && partial && comment.url === ref.url) {
             if (marker) drafts.add(JSON.stringify([marker, comment.id]));
             continue;
           }
           if (
-            comment.url !== `${ref.url}#note_${comment.id}` ||
-            (partial && !published.has(comment.id))
+            (partial && !published.has(comment.id)) ||
+            !this.matchesLegacyFindingLink(ref, comment, handle)
           )
             continue;
           known.add(comment.id);
-          if (!marker) continue;
+          if (!marker || ref.provider === 'github') continue;
           const ids = candidates.get(marker) ?? new Set<string>();
           ids.add(comment.id);
           candidates.set(marker, ids);
@@ -955,7 +973,8 @@ export class Broker {
                 note.id === id &&
                 note.url === `${ref.url}#note_${id}` &&
                 published.has(id) &&
-                this.draftFindingMarker(handle, note) !== marker,
+                !!findingMarker(handle.marker, note.body) &&
+                findingMarker(handle.marker, note.body) !== marker,
             )
           )
             publishedMarkers.delete(marker);
@@ -966,6 +985,24 @@ export class Broker {
           for (const id of ids) publishedMarkers.set(marker, id);
     }
     return { known: [...known], minimumCount, publishedMarkers, publicationConfirmed };
+  }
+
+  private matchesLegacyFindingLink(ref: PRRef, comment: ReviewComment, handle: ReviewHandle) {
+    if (ref.provider === 'gitlab')
+      return /^\d+$/.test(comment.id) && comment.url === `${ref.url}#note_${comment.id}`;
+    if (ref.provider === 'arcadia') {
+      const match = /^(pr|diff):(\d+)$/.exec(comment.id);
+      return (
+        !!match &&
+        comment.url === `${ref.url}#comment-${match[2]}` &&
+        (!handle.authorId || comment.author === handle.authorId)
+      );
+    }
+    return (
+      ref.provider === 'github' &&
+      /^\d+$/.test(comment.id) &&
+      (comment.url === ref.url || comment.url === `${ref.url}#discussion_r${comment.id}`)
+    );
   }
 
   async readPublishedFindings(
@@ -1071,7 +1108,7 @@ export class Broker {
       );
     };
     if (native.status === 'partial' || native.status === 'missing') {
-      if (nativeIds.size || draftNotes.size) hold();
+      if (recorded.publicationConfirmed || nativeIds.size || draftNotes.size) hold();
       return native;
     }
     if (draftNotes.size) {
@@ -1090,6 +1127,7 @@ export class Broker {
     if (native.status === 'draft') {
       if (
         confirmedPublication ||
+        recorded.publicationConfirmed ||
         nativeIds.size ||
         [...draftNotes.keys()].some((id) => !ids.has(id))
       )
@@ -1107,7 +1145,7 @@ export class Broker {
     // different ID for a draft; an intact marker proves that correspondence.
     const matched = new Set<string>();
     for (const draft of draftNotes.values()) {
-      const key = this.draftFindingMarker(handle, draft);
+      const key = findingMarker(handle.marker, draft.body);
       const publishedId =
         ref.provider !== 'github' && key ? recorded.publishedMarkers.get(key) : undefined;
       const exact = publishedId ?? (ref.provider !== 'gitlab' ? draft.id : undefined);
@@ -1115,7 +1153,7 @@ export class Broker {
       const candidates =
         publishedId || exactMatches.length || ref.provider === 'github' || !key
           ? exactMatches
-          : native.comments.filter((note) => this.draftFindingMarker(handle, note) === key);
+          : native.comments.filter((note) => findingMarker(handle.marker, note.body) === key);
       if (candidates.length !== 1 || matched.has(candidates[0].id)) hold();
       matched.add(candidates[0].id);
     }
