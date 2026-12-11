@@ -76,7 +76,7 @@ function storedScope(scope: unknown) {
   }
 }
 
-export function selectedRepositoryMatches(
+function selectedRepositoryMatches(
   path: string,
   scope: string | undefined,
   root: string,
@@ -95,13 +95,26 @@ export function selectedRepositoryMatches(
   );
 }
 
-function repositoryCardMatches(text: unknown, entities: unknown, path: string, scope: string) {
+function repositoryCardMatches(
+  text: unknown,
+  entities: unknown,
+  path: string,
+  scope: string,
+  resolveDirectory?: (path: string) => string,
+) {
   const repository = repositoryAddress(path);
   if (!repository || typeof text !== 'string' || typeof entities !== 'string') return false;
   const formatting = JSON.parse(entities) as { type: string; offset: number; length: number }[];
   return formatting.some(({ type, offset, length }) => {
     if (type !== 'code') return false;
-    const displayedPath = text.slice(offset, offset + length).trim();
+    let displayedPath = text.slice(offset, offset + length).trim();
+    if (resolveDirectory && isAbsolute(path)) {
+      try {
+        displayedPath = resolveDirectory(displayedPath);
+      } catch {
+        return false;
+      }
+    }
     // Old override cards showed input.path alone, even for an explicit scope.
     return (
       repositoryAddress(displayedPath) === repository ||
@@ -564,6 +577,7 @@ export class TelegramDelivery {
     scope: string,
     groupId: string,
     createdAt: number,
+    resolveDirectory: (path: string) => string,
   ) {
     const cards = this.store.db
       .prepare(
@@ -602,7 +616,7 @@ export class TelegramDelivery {
     return cards.some(
       ({ key, chatId, threadId, text, entities, selectedScope }) =>
         (selectedScope == null || storedScope(selectedScope) === scope) &&
-        repositoryCardMatches(text, entities, workspacePath, scope) &&
+        repositoryCardMatches(text, entities, workspacePath, scope, resolveDirectory) &&
         !this.hasCreationResetAfter(
           String(key),
           {
@@ -619,8 +633,12 @@ export class TelegramDelivery {
     destination: TelegramDestination,
     choiceId: string,
     cardMessageId: number,
-    acceptedPrivateConfirmation = false,
+    acceptedPrivateConfirmation: boolean,
+    resolveDirectory: (path: string) => string,
   ) {
+    // A delivery describes the choice offered to the owner. The first message
+    // describes the session created, but carries no ID of the old confirmation.
+    if (!acceptedPrivateConfirmation) return;
     const cards = this.legacyCreationCards(destination, cardMessageId - 1).filter(
       ({ action, messageId }) =>
         action === 'dad:repo:' + choiceId + ':use' && messageId === cardMessageId,
@@ -639,14 +657,14 @@ export class TelegramDelivery {
       WHERE NOT EXISTS(SELECT 1 FROM settings AS result
         WHERE (result.key GLOB 'telegram.sessionCreate:*' AND result.value=json_quote(groups.id))
            OR (result.key GLOB 'daddy.create:*' AND json_extract(result.value,'$.groupId')=groups.id))
-        AND ((first.rowid IS NULL AND ?=1 AND json_extract(groups.data,'$.requirements')<>'')
+        AND ((first.rowid IS NULL AND json_extract(groups.data,'$.requirements')<>'')
         OR (json_extract(first.data,'$.text')=json_extract(groups.data,'$.requirements')
         AND json_extract(first.data,'$.origin.channel')='telegram'
         AND json_extract(first.data,'$.origin.chatId')=?
         AND coalesce(json_extract(first.data,'$.origin.threadId'),0)=?))
       `,
       )
-      .all(acceptedPrivateConfirmation ? 1 : 0, destination.chatId, destination.threadId ?? 0)
+      .all(destination.chatId, destination.threadId ?? 0)
       .filter(
         ({ id, path, scope, createdAt }) =>
           typeof path === 'string' &&
@@ -655,7 +673,13 @@ export class TelegramDelivery {
             (card) =>
               Date.parse(createdAt) >= Number(card.createdAt) &&
               Date.parse(createdAt) <= Number(card.createdAt) + 600000 &&
-              repositoryCardMatches(card.text, card.entities, path, String(scope ?? '')) &&
+              repositoryCardMatches(
+                card.text,
+                card.entities,
+                path,
+                String(scope ?? ''),
+                resolveDirectory,
+              ) &&
               !this.hasCreationResetAfter(
                 String(card.key),
                 destination,
@@ -674,6 +698,7 @@ export class TelegramDelivery {
         String(candidate.scope ?? ''),
         String(candidate.id),
         Date.parse(String(candidate.createdAt)),
+        resolveDirectory,
       )
     )
       return;

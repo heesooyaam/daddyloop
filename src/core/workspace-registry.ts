@@ -51,7 +51,7 @@ export class WorkspaceRegistry {
   ) {
     this.roots = roots.filter(existsSync).map((root) => realpathSync(root));
   }
-  private path(value: string) {
+  resolveDirectory(value: string) {
     const expanded =
       value === '~' ? homedir() : value.startsWith('~/') ? join(homedir(), value.slice(2)) : value;
     if (!isAbsolute(expanded) || /[\0\r\n]/.test(expanded))
@@ -76,7 +76,7 @@ export class WorkspaceRegistry {
         directories: this.roots.map((path) => ({ name: path, path })),
         truncated: false,
       };
-    const path = this.path(value),
+    const path = this.resolveDirectory(value),
       entries = await readdir(path, { withFileTypes: true });
     const candidates = entries
       .filter(
@@ -85,7 +85,7 @@ export class WorkspaceRegistry {
       .sort((a, b) => a.name.localeCompare(b.name));
     const directories = candidates.slice(0, 150).flatMap((entry) => {
       try {
-        const child = this.path(join(path, entry.name));
+        const child = this.resolveDirectory(join(path, entry.name));
         return [{ name: entry.name, path: child }];
       } catch {
         return [];
@@ -136,7 +136,7 @@ export class WorkspaceRegistry {
         updatedAt: now(),
       };
     }
-    const path = this.path(input.path);
+    const path = this.resolveDirectory(input.path);
     let root = path,
       vcs: Workspace['vcs'] | undefined;
     let gitRoot: string | undefined;
@@ -194,7 +194,7 @@ export class WorkspaceRegistry {
           422,
         );
       root = mount?.path ?? native!.mount;
-      this.path(root);
+      this.resolveDirectory(root);
       host = 'a.yandex-team.ru';
       repo = 'arcadia';
       provider = this.repositories.forRepository(
@@ -203,7 +203,7 @@ export class WorkspaceRegistry {
       ).id;
     } else if (vcs === 'git') {
       root = realpathSync(await git(['rev-parse', '--show-toplevel'], path));
-      this.path(root);
+      this.resolveDirectory(root);
       const remotes = (await git(['remote'], root)).split('\n').filter(Boolean);
       const remote =
         remotes.find((name) => name === 'origin') ??
@@ -274,7 +274,7 @@ export class WorkspaceRegistry {
         isGitAddress(saved) &&
         parseGitSource(value).url === parseGitSource(saved).url
       );
-    const path = this.path(value);
+    const path = this.resolveDirectory(value);
     return path === saved || path.startsWith(saved + sep);
   }
   async selection(workspace: Workspace, input?: RepositorySelection): Promise<Workspace> {
@@ -405,7 +405,7 @@ export class WorkspaceRegistry {
     return [...candidates]
       .filter((path) => {
         try {
-          return !!this.path(path);
+          return !!this.resolveDirectory(path);
         } catch {
           return false;
         }

@@ -2220,10 +2220,18 @@ it.each(
             'Separate feature',
           ]);
           expect(f.store.daddyJobs(created.id)).toHaveLength(1);
-          if (scenario.includes('after '))
-            expect(sent.at(-1)).toMatchObject({
-              text: expect.stringContaining('Separate feature'),
-            });
+          if (scenario.includes('after ')) {
+            const unprovenConfirmation = topic && scenario.includes('after cleanup');
+            expect(sent.at(-1)?.text).toContain(
+              unprovenConfirmation ? 'expired' : 'Separate feature',
+            );
+            if (unprovenConfirmation)
+              expect(
+                f.store.db
+                  .prepare("SELECT key FROM settings WHERE key GLOB 'telegram.sessionCreate:*'")
+                  .all(),
+              ).toHaveLength(0);
+          }
           if (original) expect(f.store.messages(original.id)).toHaveLength(0);
           if (scenario.includes('after ')) vi.useRealTimers();
           await f.daddy.tick();
