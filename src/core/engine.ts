@@ -256,10 +256,17 @@ export class Engine {
     });
     return task;
   }
-  private state(task: Task, state: State, reason: string, request?: Job, reviewDispute?: 'daddy') {
+  private state(
+    task: Task,
+    state: State,
+    reason: string,
+    request?: Job,
+    reviewDispute?: 'daddy',
+    preservedRequest?: Task['inputRequest'],
+  ) {
     task.inputRequest = request
       ? { runId: request.id, role: request.role, generation: task.generation, reviewDispute }
-      : undefined;
+      : preservedRequest;
     const previousState = task.state;
     task.state = state;
     task.reason = reason;
@@ -270,6 +277,7 @@ export class Engine {
       reason,
       generation: task.generation,
       head: task.revision?.head,
+      inputRunId: task.inputRequest?.runId,
     });
   }
   async review(id: string, retry = false, clarification?: string) {
@@ -528,7 +536,7 @@ export class Engine {
     job: Job,
     pr: PullRequest,
     beforeFeedback = false,
-    confirmed?: { review: ReviewHandle; comments: ReviewComment[] },
+    confirmed?: { review: ReviewHandle; comments: ReviewComment[]; recheckEventId: number },
     onCacheWrite?: () => void,
   ) {
     if (!needsReviewChecks(task, pr)) return false;
@@ -1859,36 +1867,40 @@ export class Engine {
       .prepare(
         `SELECT id,type,run_id,data FROM events WHERE task_id=?
         AND type IN ('task.state','job.interrupted','revision.changed','ticket.pr_connected')
-        ORDER BY id DESC LIMIT 3`,
+        ORDER BY id DESC`,
       )
       .all(task.id);
-    const [interruption, restart, question] = history;
-    if (
-      interruption?.type !== 'job.interrupted' ||
-      restart?.type !== 'task.state' ||
-      question?.type !== 'task.state'
-    )
-      return;
-    const restarted = JSON.parse(String(restart.data));
-    const requested = JSON.parse(String(question.data));
-    const head = task.revision?.head;
-    if (
-      restarted.state !== 'needs_input' ||
-      restarted.previousState !== 'needs_input' ||
-      restarted.reason !== interruptedByRestart ||
-      restarted.generation !== task.generation ||
-      requested.state !== 'needs_input' ||
-      requested.generation !== task.generation - 1 ||
-      requested.head !== head ||
-      restarted.head !== head
-    )
-      return;
     const jobs = this.store.jobs(task.id);
-    const interrupted = jobs.find((job) => job.id === interruption.run_id);
+    const head = task.revision?.head;
+    let generation = task.generation;
+    let index = 0;
+    for (; history[index]?.type === 'job.interrupted'; index += 2) {
+      const interruption = history[index];
+      const restart = history[index + 1];
+      if (restart?.type !== 'task.state') return;
+      const restarted = JSON.parse(String(restart.data));
+      const job = jobs.find((entry) => entry.id === interruption.run_id);
+      if (
+        restarted.state !== 'needs_input' ||
+        restarted.previousState !== 'needs_input' ||
+        restarted.reason !== interruptedByRestart ||
+        restarted.generation !== generation ||
+        restarted.head !== head ||
+        job?.kind !== 'chat' ||
+        job.errorCode !== 'server_restarted' ||
+        job.generation !== generation - 1
+      )
+        return;
+      generation--;
+    }
+    const question = history[index];
+    if (!index || question?.type !== 'task.state') return;
+    const requested = JSON.parse(String(question.data));
     if (
-      interrupted?.kind !== 'chat' ||
-      interrupted.errorCode !== 'server_restarted' ||
-      interrupted.generation !== requested.generation
+      requested.state !== 'needs_input' ||
+      requested.generation !== generation ||
+      requested.head !== head ||
+      typeof requested.reason !== 'string'
     )
       return;
     // The question's final answer must predate the transition that displayed it.
@@ -1906,9 +1918,25 @@ export class Engine {
       result &&
       requestsHumanInput(result) &&
       result.checkedHead === head &&
-      (result.question || result.summary) === requested.reason
+      ((result.question || result.summary) === requested.reason ||
+        (result.question || result.summary) === redact(requested.reason))
     )
-      this.store.transaction(() => this.state(task, 'needs_input', requested.reason, job));
+      this.store.transaction(() => {
+        this.state(task, 'needs_input', requested.reason, job);
+        this.store.event(
+          task.id,
+          'review.question_restored',
+          {
+            interruptions: history
+              .slice(0, index)
+              .filter((row) => row.type === 'job.interrupted')
+              .map((row) => Number(row.id)),
+            generation: task.generation,
+            target: reviewTarget(task),
+          },
+          job.id,
+        );
+      });
   }
 
   async recoverInterruptedFix(id: string, checkpoint: (task: Task) => Promise<string>) {
@@ -2995,7 +3023,11 @@ export class Engine {
           current,
           false,
           recorded && confirmedComments
-            ? { review: recorded.review, comments: confirmedComments }
+            ? {
+                review: recorded.review,
+                comments: confirmedComments,
+                recheckEventId: recorded.recheckEventId,
+              }
             : undefined,
           recordCacheWrite,
         )
@@ -3030,6 +3062,7 @@ export class Engine {
               generation: task.generation,
               target: reviewTarget(task),
               review: recorded.review,
+              recheckEventId: recorded.recheckEventId,
               comments: confirmedComments,
               selectionVerified: true,
               publicationEvidence: true,
@@ -4009,11 +4042,14 @@ export class Engine {
         this.store.cancelJobs(id);
         this.onCancel(id);
         this.store.transaction(() => {
-          this.state(task, 'paused', reason || 'Paused by the user');
-          if (request) {
-            task.inputRequest = { ...request, generation: task.generation };
-            this.store.saveTask(task);
-          }
+          this.state(
+            task,
+            'paused',
+            reason || 'Paused by the user',
+            undefined,
+            undefined,
+            request && { ...request, generation: task.generation },
+          );
         });
       } else if (action === 'resume') {
         if (task.state !== 'paused' && task.state !== 'needs_input')
@@ -4022,11 +4058,9 @@ export class Engine {
           throw new AppError('task_busy', 'Wait for the active session to finish');
         if (task.state === 'paused' && task.inputRequest?.pausedQuestion !== undefined) {
           const { pausedQuestion, ...request } = task.inputRequest;
-          this.store.transaction(() => {
-            this.state(task, 'needs_input', pausedQuestion);
-            task.inputRequest = request;
-            this.store.saveTask(task);
-          });
+          this.store.transaction(() =>
+            this.state(task, 'needs_input', pausedQuestion, undefined, undefined, request),
+          );
           return task;
         }
         if (

@@ -412,44 +412,49 @@ function confirmedPartialComments(
           indices[next] = indices[next - 1] + 1;
       }
     };
-    // Keep already reconstructed editions when another visible ID has several candidates.
     const editionsById = new Map(candidates.map((versions) => [versions[0].id, versions]));
-    const sameEdition = (a: ReviewComment, b: ReviewComment) =>
-      a.body === b.body && JSON.stringify(a.location) === JSON.stringify(b.location);
     const present = [...snapshot.comments];
     const changed = present.flatMap((comment, index) => {
       const known = editionsById.get(comment.id);
-      if (!known || known.some((version) => sameEdition(version, comment))) return [];
-      if (known.length === 1) {
-        present[index] = known[0];
-        return [];
-      }
-      return [{ index, versions: known }];
+      if (!known) return [];
+      const alternatives = known.filter(
+        (version) =>
+          version.body !== comment.body ||
+          JSON.stringify(version.location) !== JSON.stringify(comment.location),
+      );
+      return alternatives.length
+        ? [{ index, alternatives, recorded: alternatives.length !== known.length }]
+        : [];
     });
-    const restore = (position: number): ReviewComment[] | undefined => {
+    // Preserve native editions as candidates even when they are absent from the journal.
+    // First explore differences to the journal. Only then substitute matching editions.
+    changed.sort((a, b) => Number(a.recorded) - Number(b.recorded));
+    const restore = (start: number, replacements: number): ReviewComment[] | undefined => {
       if (budget <= 0) return;
-      const choice = changed[position];
-      if (!choice) return supplement(present);
-      for (const version of choice.versions) {
-        present[choice.index] = version;
-        const restored = restore(position + 1);
-        if (restored) return restored;
+      if (!replacements) return supplement(present);
+      for (let index = start; index <= changed.length - replacements && budget > 0; index++) {
+        const { index: slot, alternatives } = changed[index];
+        for (const version of alternatives) {
+          present[slot] = version;
+          const restored = restore(index + 1, replacements - 1);
+          if (restored) return restored;
+        }
+        present[slot] = snapshot.comments[slot];
       }
     };
-    const combined = restore(0);
-    if (combined) return combined;
-    const exact = supplement(snapshot.comments);
-    if (exact) return exact;
-    // A visible edition can also coincide with an older saved edition.
-    for (const [index, comment] of present.entries()) {
-      if (budget <= 0) break;
-      for (const version of editionsById.get(comment.id) ?? []) {
-        if (sameEdition(version, comment)) continue;
-        const alternate = [...present];
-        alternate[index] = version;
-        const restored = supplement(alternate);
-        if (restored) return restored;
-      }
+    const differing = changed.findIndex(({ recorded }) => recorded);
+    const preferred = differing === -1 ? changed.length : differing;
+    // Search editions absent from the journal before spending the budget on
+    // old versions of comments whose live text already matches a recorded edit.
+    const matching = changed.splice(preferred);
+    for (let count = 0; count <= preferred && budget > 0; count++) {
+      const restored = restore(0, count);
+      if (restored) return restored;
+    }
+    changed.push(...matching);
+    for (let count = 1; count <= changed.length && budget > 0; count++) {
+      const restored = restore(0, count);
+      if (restored) return restored;
     }
   }
   if (completed.length === expectedCount && matches(completed)) return completed;
@@ -692,12 +697,19 @@ export async function recordedRecheckPublication(
       generation: number;
       selectionVerified?: boolean;
       publicationEvidence?: boolean;
+      recheckEventId?: number;
       review: ReviewHandle;
       comments: ReviewComment[];
     });
   const proved =
     proof && feedbackReceiptContinues(store, task, Number(receipt?.id), proof.generation)
-      ? proof
+      ? {
+          ...proof,
+          publicationEvidence:
+            proof.publicationEvidence === true &&
+            proof.recheckEventId === Number(queued.id) &&
+            sameRevision(proof.review.revision, snapshot.revision),
+        }
       : undefined;
   const savedMarker = snapshot.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const savedReviewId = snapshot.url.match(/#pullrequestreview-(\d+)$/)?.[1];
@@ -708,6 +720,7 @@ export async function recordedRecheckPublication(
       comments?: ReviewComment[];
       recoverComments?: (snapshot: ReviewSnapshot) => ReviewComment[] | undefined;
       count?: number;
+      recheckEventId: number;
     }
   >();
   const markerMatches = new Set<string>();
@@ -731,7 +744,7 @@ export async function recordedRecheckPublication(
       SELECT ids.id,sent.request,creation.result,
         CASE WHEN attempts.started>coalesce(attempts.refused,0) THEN attempts.started
           WHEN attempts.completed>coalesce(attempts.refused,0) THEN attempts.completed END AS firstEvent,
-        attempts.refused
+        attempts.completed
       FROM ids LEFT JOIN attempts ON attempts.id=ids.id
       LEFT JOIN operations sent ON sent.task_id=$task AND sent.id=ids.id AND sent.status='done'
       LEFT JOIN operations creation ON creation.task_id=$task
@@ -744,7 +757,10 @@ export async function recordedRecheckPublication(
   const observedPublicationIds = new Set(
     observedPublications.map((event) => JSON.parse(String(event.data)).reviewId),
   );
-  const recoveredPublications = new Map<string, { review: ReviewHandle; cutoff: number }>();
+  const recoveredPublications = new Map<
+    string,
+    { review: ReviewHandle; cutoff: number; confirmed: boolean }
+  >();
   let unresolvedSend = false;
   for (const send of sends) {
     const marker = String(send.id).slice(0, -':publish'.length);
@@ -793,7 +809,6 @@ export async function recordedRecheckPublication(
     )
       continue;
     if (observedPublicationIds.has(handle.id) && !knownPublicationIds.has(handle.id)) continue;
-    if (send.refused !== null && send.firstEvent === null && send.request === null) continue;
     if (!knownPublicationIds.has(handle.id)) {
       if (!fingerprint && send.firstEvent === null && send.request === null) continue;
       if (!fingerprint) {
@@ -803,6 +818,7 @@ export async function recordedRecheckPublication(
       recoveredPublications.set(handle.id, {
         review: handle,
         cutoff: Number(send.firstEvent ?? revision.id),
+        confirmed: send.request !== null || send.completed !== null,
       });
       publications.push({
         id: revision.id,
@@ -828,7 +844,9 @@ export async function recordedRecheckPublication(
   const readSourceId =
     sourceReview?.id ??
     (proved?.publicationEvidence ? proved.review.id : undefined) ??
-    (!directConflict ? (savedReviewId ?? originalHandle) : undefined);
+    (!directConflict && (!proved || proved.publicationEvidence)
+      ? (savedReviewId ?? originalHandle)
+      : undefined);
   const unknownOwners = new Set<string>();
   const removals = legacyRemovalIds(store, task.id);
   for (const publication of publications) {
@@ -935,6 +953,7 @@ export async function recordedRecheckPublication(
         (!readSourceId || readSourceId === reviewId)
       ) {
         const native = await readReview(binding.review);
+        if (native.status === 'draft' && recovered && !recovered.confirmed) continue;
         if (
           native.status === 'published' &&
           sameRevision(native.revision, binding.review.revision)
@@ -988,6 +1007,7 @@ export async function recordedRecheckPublication(
       }
       matches.set(reviewId, {
         review: binding.review,
+        recheckEventId: Number(queued.id),
         comments,
         recoverComments,
         count:
@@ -1112,6 +1132,15 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
       data: JSON.parse(String(row.data)),
       job: typeof row.job === 'string' ? (JSON.parse(row.job) as Job) : undefined,
     }));
+  const restoredInterruptions = new Set<number>(
+    store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND id>?
+      AND type='review.question_restored' AND json_extract(data,'$.target')=?`,
+      )
+      .all(task.id, after, reviewTarget(task) ?? '')
+      .flatMap((row) => JSON.parse(String(row.data)).interruptions as number[]),
+  );
   let interruptedWhileWaiting = false;
   for (const [index, event] of transitions.entries()) {
     const { data } = event;
@@ -1148,7 +1177,11 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
     const restarted: boolean =
       data.state === 'needs_input' &&
       next.type === 'job.interrupted' &&
-      ((data.previousState === 'reviewing' && next.job?.kind === 'review') || waitingChat) &&
+      ((data.previousState === 'reviewing' && next.job?.kind === 'review') ||
+        waitingChat ||
+        (next.job?.kind === 'chat' &&
+          data.previousState === 'needs_input' &&
+          restoredInterruptions.has(next.id))) &&
       next.job?.generation === generation &&
       next.job.errorCode === 'server_restarted';
     const restored = transitions.slice(index + 1).find((event) => event.type === 'task.state');
@@ -1157,6 +1190,14 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
       (data.previousState === 'awaiting_review_checks' ||
         data.previousState === 'reviewing' ||
         (interruptedWhileWaiting && data.previousState === 'needs_input') ||
+        (data.previousState === 'needs_input' &&
+          typeof data.inputRunId === 'string' &&
+          data.head === task.revision?.head &&
+          restored?.data.state === 'needs_input' &&
+          restored.data.previousState === 'paused' &&
+          restored.data.head === data.head &&
+          restored.data.generation === data.generation &&
+          restored.data.inputRunId === data.inputRunId) ||
         (data.reason === 'Paused with the session' &&
           restored !== undefined &&
           restored.data.generation === data.generation &&
