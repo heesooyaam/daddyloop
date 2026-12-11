@@ -206,6 +206,38 @@ export function completedArchitectPlan(store: Store, task: Task, recovery: Revie
   return { runId: String(row.runId), text: message.text.trim() as string };
 }
 
+// A past plan is evidence of a failed strategy, never approval for the new head.
+function earlierStrategy(
+  store: Store,
+  task: Task,
+  attempt: ReviewFixAttempt,
+  review: ReviewSnapshot,
+  criteria: string[],
+) {
+  if (!attempt.reviewId) return;
+  const row = store.db
+    .prepare(
+      `SELECT p.run_id, p.data FROM events p
+       JOIN jobs j ON j.id=p.run_id AND j.task_id=p.task_id
+       JOIN events saved ON saved.task_id=p.task_id AND saved.run_id=?
+         AND saved.type='author.fixes_saved' AND saved.id>p.id
+       WHERE p.task_id=? AND p.type='review.architect_planned'
+         AND j.status='completed' AND json_extract(j.data,'$.kind')='plan'
+         AND json_extract(p.data,'$.reviewId')=?
+         AND json_extract(p.data,'$.fingerprint')=?
+       ORDER BY p.id DESC LIMIT 1`,
+    )
+    .get(attempt.runId, task.id, attempt.reviewId, feedbackFingerprint(review));
+  if (typeof row?.run_id !== 'string') return;
+  const receipt = JSON.parse(String(row.data)) as Pick<ReviewRecovery, 'revision' | 'criteria'>;
+  if (!sameRevision(receipt.revision, attempt.before) || !Array.isArray(receipt.criteria)) return;
+  const repeated = criteria.filter((key) => receipt.criteria.includes(key));
+  if (!repeated.length) return;
+  const plan = store.messageById(task.id, row.run_id);
+  if (plan?.runId === row.run_id && plan.role === 'author' && plan.sender === 'agent')
+    return { criteria: repeated.slice(0, 8), text: plan.text.slice(0, 1200) };
+}
+
 export function recoveryEvidence(store: Store, task: Task, recovery: ReviewRecovery) {
   // Keep all source references in the journal. Share a compact sample per revision in this turn.
   const excerptSize = Math.min(
@@ -230,6 +262,7 @@ export function recoveryEvidence(store: Store, task: Task, recovery: ReviewRecov
         to: a.after,
         review: review?.url,
         findings: findings(review),
+        previousStrategy: review && earlierStrategy(store, task, a, review, recovery.criteria),
         workerReport: store.messageById(task.id, a.runId)?.text.slice(0, 1200),
       };
     }),
