@@ -24,6 +24,7 @@ After a crash, systemd retries startup every 30 seconds until it succeeds, inclu
 - Releases: `~/.local/share/daddyloop/releases/`; `current` selects an immutable installation variant.
 - Provider tokens: `~/.tokens/github`, `~/.tokens/gitlab`, `~/.tokens/tracker`, or the corresponding provider environment settings. Token contents never belong in Git.
 - Agent executable overrides: `executables.<module-id>` in config. The Codex module also accepts `DADDYLOOP_CODEX_BIN`.
+- To compact long Codex conversations earlier, set `DADDYLOOP_CODEX_COMPACT_AT=110000` in the service environment and restart daddyloop. This example asks Codex to compact history at 110,000 tokens in new and resumed threads. The model context window stays available. If the value is missing or is not a positive safe integer, Codex uses its own settings.
 
 Root browser access uses the local `access-token`. HTTPS pairing creates separately revocable browser credentials. `daddy devices` lists them; `daddy revoke-device ID` revokes one. `daddy phone` creates a fresh one-use link. See [web access](../web/en.md).
 
