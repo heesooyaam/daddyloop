@@ -1929,7 +1929,9 @@ try {
       const deliveries = await replay(path, 'A', true, false, inspect);
       if (expected)
         assert.deepEqual(
-          deliveries,
+          inspect?.routeOnly
+            ? deliveries.filter((label) => label.startsWith('private ') === privateChat)
+            : deliveries,
           expected.map((value) => (privateChat ? 'private ' + value : value)),
           id + ' ' + name,
         );
@@ -2421,6 +2423,45 @@ try {
             ['C', ...(menuFirst ? [label, '/status', 'B'] : ['B', label, '/status'])],
             command === 'task merge' ? prepare(false) : undefined,
             { reopen: true },
+          );
+      for (const [change, view, label] of [
+        ['session merge', 'settings', 'session merge'],
+        ['languageRu', 'languageView', 'language:ru'],
+        ['task merge', 'taskDetails', 'task merge'],
+      ])
+        for (const help of ['same-tick', 'next-tick', 'other-route', 'none'])
+          await runCase(
+            '4896345443',
+            ['setting-view-after-change', view, menuFirst, help].join('-'),
+            async ({ store, reply, menu, tick }) => {
+              if (change === 'languageRu') setLocale(store, 'en');
+              await reply('C', 'Reply C', 'final', null);
+              tick(5);
+              await menu(change);
+              if (!menuFirst) {
+                tick(-1);
+                await b(reply);
+                tick(1);
+              }
+              tick(1);
+              await menu(view);
+              if (help === 'next-tick') tick(1);
+              if (help !== 'none')
+                await menu('help', help === 'other-route' ? !privateChat : privateChat);
+              if (menuFirst) {
+                tick(help === 'next-tick' ? -3 : -2);
+                await b(reply);
+              }
+            },
+            [
+              'C',
+              label,
+              ...(menuFirst ? [label] : ['B', label]),
+              ...(['same-tick', 'next-tick'].includes(help) ? ['/status'] : []),
+              ...(menuFirst ? ['B'] : []),
+            ],
+            view === 'taskDetails' ? prepare(false) : undefined,
+            { reopen: true, routeOnly: help === 'other-route' },
           );
       for (const [view, label] of [
         ['settings', 'session merge'],
@@ -3424,9 +3465,9 @@ try {
         daddy.catalogue,
         { prepare, release: async () => {} },
       );
-    const runTurn = async (coordinator) => {
+    const runTurn = async (coordinator, groupId = group) => {
       coordinator.tick();
-      const run = coordinator.running.get(group);
+      const run = coordinator.running.get(groupId);
       assert.ok(run);
       await run.done;
     };
@@ -3434,7 +3475,19 @@ try {
       [stage, false],
       [stage, true],
     ]))
-      for (const input of ['between', 'earlier', 'later', 'other-final', 'other-progress']) {
+      for (const input of [
+        'between',
+        'earlier',
+        'later',
+        'other-final',
+        'other-progress',
+        'direct-other',
+        'direct-same',
+        'direct-alone',
+        'direct-later',
+      ]) {
+        const direct = input.startsWith('direct-');
+        if (direct && progress !== 'journal') continue;
         if (interrupted && input === 'other-progress') continue;
         const name = [
           'question-progress-reservation',
@@ -3442,14 +3495,37 @@ try {
           input,
           ...(interrupted ? ['before-finished'] : []),
         ].join('-');
-        if (!matches(interrupted ? '4896103449' : '4895548626', name)) continue;
+        if (!matches(direct ? '4896353892' : interrupted ? '4896103449' : '4895548626', name))
+          continue;
         const path = join(directory, name + '-' + privateChat);
         const otherRun = input.startsWith('other-');
-        const open = input === 'other-progress' || input === 'earlier' || input === 'between';
+        const open =
+          (direct && input !== 'direct-later') ||
+          input === 'other-progress' ||
+          input === 'earlier' ||
+          input === 'between';
         let messageId;
         const old = await run(path, false, 0, 'recorded history', {
           privateChat,
           async history({ daddy, store, createTask, notify, ownerReply, tick }) {
+            if (direct && input !== 'direct-alone') {
+              const priorGroup = input === 'direct-other' ? secondGroup : group;
+              if (priorGroup !== group)
+                store.saveGroup({
+                  ...store.getGroup(group),
+                  id: priorGroup,
+                  title: 'Other session',
+                });
+              const prior = coordinatorFor(
+                daddy,
+                async () => ({ status: 'completed', summary: 'Prior turn' }),
+                () => ({ ok: true }),
+              );
+              prior.chat(priorGroup, 'Start prior');
+              await runTurn(prior, priorGroup);
+              assert.equal(store.events(priorGroup).at(-1)?.type, 'daddy.finished');
+              tick(1);
+            }
             const finishTurn = async (coordinator) => {
               if (!interrupted) {
                 await runTurn(coordinator);
@@ -3464,6 +3540,7 @@ try {
               } finally {
                 store.db.exec('DROP TRIGGER interrupt_finished');
               }
+              if (direct) messageId = store.events(group).at(-1)?.data.messageId;
               assert.equal(
                 store
                   .daddyJobs(group)
@@ -3533,6 +3610,8 @@ try {
               daddy,
               async ({ onAssistantMessage }) => {
                 tick(1);
+                if (direct)
+                  return { status: 'needs_input', summary: 'Reply C', question: 'Reply C' };
                 if (input === 'earlier') await ownerReply(true);
                 tick(1);
                 onAssistantMessage({ id: 'preview', text: 'Reply C' });
@@ -3548,8 +3627,11 @@ try {
             );
             coordinator.chat(group, 'Start C');
             await finishTurn(coordinator);
+            if (direct && !interrupted)
+              messageId = store.events(group).findLast(({ type }) => type === 'daddy.message')
+                ?.data.messageId;
             assert.equal(store.messageById(group, messageId)?.needsReply, true);
-            if (input === 'later') {
+            if (input === 'later' || input === 'direct-later') {
               tick(1);
               await ownerReply(true);
               store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });

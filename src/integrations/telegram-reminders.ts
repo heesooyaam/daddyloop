@@ -54,17 +54,17 @@ export const legacyRunFinalEvent = (group: string, message: string) => `COALESCE
     AND json_extract(e.data,'$.messageId')=${message}
   ORDER BY f.id LIMIT 1
 ), (
-  SELECT e.id FROM messages m
-  JOIN daddy_jobs j ON j.group_id=m.task_id AND j.id=json_extract(m.data,'$.runId')
+  SELECT e.id FROM messages run_message
+  JOIN daddy_jobs j ON j.group_id=run_message.task_id AND j.id=json_extract(run_message.data,'$.runId')
   JOIN events e ON e.id=(
     SELECT last.id FROM events last
     WHERE last.task_id=j.group_id AND last.run_id=j.id AND last.type='daddy.message'
     ORDER BY last.id DESC LIMIT 1
   )
-  WHERE m.task_id=${group} AND m.id=${message}
-    AND json_extract(m.data,'$.phase')='final'
+  WHERE run_message.task_id=${group} AND run_message.id=${message}
+    AND json_extract(run_message.data,'$.phase')='final'
     AND j.status IN ('completed','failed') AND json_extract(j.data,'$.finishedAt') IS NOT NULL
-    AND json_extract(e.data,'$.messageId')=m.id
+    AND json_extract(e.data,'$.messageId')=run_message.id
 ))`;
 
 const legacyFinalEvent = (group: string, message: string) => `COALESCE(
