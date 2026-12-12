@@ -457,7 +457,10 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       let command =
         action === 'browse'
           ? views[browse ?? kind][0]
-          : (commands[action] ?? sessionActions[action]?.[0] ?? '/status');
+          : (commands[action] ??
+            (action.startsWith('continue-') ? commands.continue : undefined) ??
+            sessionActions[action]?.[0] ??
+            '/status');
       if (action === 'repoCopies') {
         command = store.db
           .prepare(
@@ -475,19 +478,49 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         command = lastRepositoryButton;
       }
       const data =
-        action === kind && (scenario === 'language' || scenario === 'two languages')
-          ? 'language:ru'
-          : action !== 'continue' && !command.startsWith('/')
-            ? command
-            : undefined;
-      await bot.handle(
+        action === 'photo'
+          ? undefined
+          : action === kind && (scenario === 'language' || scenario === 'two languages')
+            ? 'language:ru'
+            : !action.startsWith('continue') && !command.startsWith('/')
+              ? command
+              : undefined;
+      const reaction = api.delivery.enqueueReaction;
+      if (action === 'continue-late')
+        api.delivery.enqueueReaction = function (...args) {
+          const result = reaction.apply(this, args);
+          clock++;
+          return result;
+        };
+      if (action === 'continue-unacknowledged')
+        store.db.exec(`CREATE TEMP TRIGGER interrupt_receipt BEFORE INSERT ON bot_receipts
+          WHEN NEW.id=${update_id}
+          BEGIN SELECT RAISE(ABORT, 'Interrupted writing Telegram receipt'); END`);
+      const handling = bot.handle(
         data
           ? {
               update_id,
               callback_query: { id: 'button-' + update_id, data, from, message },
             }
-          : { update_id, message: { ...message, from, text: command } },
+          : {
+              update_id,
+              message: {
+                ...message,
+                from,
+                ...(action === 'photo' ? { photo: [{ file_id: 'photo' }] } : { text: command }),
+              },
+            },
       );
+      try {
+        if (action === 'continue-unacknowledged') {
+          await assert.rejects(handling, /Interrupted writing Telegram receipt/);
+          return;
+        }
+        await handling;
+      } finally {
+        if (action === 'continue-late') api.delivery.enqueueReaction = reaction;
+        if (action === 'continue-unacknowledged') store.db.exec('DROP TRIGGER interrupt_receipt');
+      }
       // Same persisted cursor write as the released getUpdates loop.
       store.transaction(() => {
         store.setSetting('telegram.offset', nextUpdate);
@@ -2296,6 +2329,13 @@ try {
           ['4895024874', ['help'], 4],
           ['4895024874', ['help'], 0],
           ...(command === 'pause button'
+            ? ['photo']
+            : ['continue-late', 'continue-unacknowledged', 'photo']
+          ).flatMap((action) => [
+            ['4896102330', ['help', action], 0],
+            ...(action === 'continue-unacknowledged' ? [] : [['4896102330', [action, 'help'], 0]]),
+          ]),
+          ...(command === 'pause button'
             ? []
             : [
                 ['4895558984', ['help', 'continue'], 0],
@@ -2336,7 +2376,28 @@ try {
               daddy.resources = () => ({ ok: true });
               for (const action of followups) {
                 if (action === 'continue' || finding === '4895024874') tick(shift);
+                const receiptsBefore = store.db
+                  .prepare('SELECT count(*) AS total FROM bot_receipts')
+                  .get().total;
                 await menu(action);
+                if (action === 'continue-unacknowledged')
+                  assert.equal(
+                    store.db.prepare('SELECT count(*) AS total FROM bot_receipts').get().total,
+                    receiptsBefore,
+                  );
+                if (action === 'continue-late') {
+                  const receipt = store.db
+                    .prepare('SELECT at FROM bot_receipts ORDER BY id DESC LIMIT 1')
+                    .get();
+                  const reaction = store.db
+                    .prepare(
+                      `SELECT json_extract(value,'$.createdAt') AS at
+                    FROM settings WHERE key GLOB 'telegram.delivery:*'
+                    AND json_extract(value,'$.options.operation')='reaction' ORDER BY rowid DESC LIMIT 1`,
+                    )
+                    .get();
+                  assert.equal(Date.parse(receipt.at) - reaction.at, 1);
+                }
               }
               if (finding === '4895558984') {
                 const reactions = store.db
@@ -3369,10 +3430,19 @@ try {
       assert.ok(run);
       await run.done;
     };
-    for (const progress of ['pending', 'queued', 'journal'])
+    for (const [progress, interrupted] of ['pending', 'queued', 'journal'].flatMap((stage) => [
+      [stage, false],
+      [stage, true],
+    ]))
       for (const input of ['between', 'earlier', 'later', 'other-final', 'other-progress']) {
-        const name = ['question-progress-reservation', progress, input].join('-');
-        if (!matches('4895548626', name)) continue;
+        if (interrupted && input === 'other-progress') continue;
+        const name = [
+          'question-progress-reservation',
+          progress,
+          input,
+          ...(interrupted ? ['before-finished'] : []),
+        ].join('-');
+        if (!matches(interrupted ? '4896103449' : '4895548626', name)) continue;
         const path = join(directory, name + '-' + privateChat);
         const otherRun = input.startsWith('other-');
         const open = input === 'other-progress' || input === 'earlier' || input === 'between';
@@ -3380,6 +3450,28 @@ try {
         const old = await run(path, false, 0, 'recorded history', {
           privateChat,
           async history({ daddy, store, createTask, notify, ownerReply, tick }) {
+            const finishTurn = async (coordinator) => {
+              if (!interrupted) {
+                await runTurn(coordinator);
+                assert.equal(store.events(group).at(-1)?.type, 'daddy.finished');
+                return;
+              }
+              store.db.exec(`CREATE TEMP TRIGGER interrupt_finished BEFORE INSERT ON events
+                WHEN NEW.type IN ('daddy.finished','daddy.internal_error')
+                BEGIN SELECT RAISE(ABORT, 'Interrupted writing daddy.finished'); END`);
+              try {
+                await assert.rejects(runTurn(coordinator), /Interrupted writing daddy.finished/);
+              } finally {
+                store.db.exec('DROP TRIGGER interrupt_finished');
+              }
+              assert.equal(
+                store
+                  .daddyJobs(group)
+                  .find(({ id }) => id === store.messageById(group, messageId)?.runId)?.status,
+                'completed',
+              );
+              assert.equal(store.events(group).at(-1)?.type, 'daddy.message');
+            };
             if (otherRun) {
               let resourcesOk = true;
               let attempts = 0;
@@ -3432,7 +3524,7 @@ try {
               await notify(question);
               if (input === 'other-final') {
                 tick(31000);
-                await runTurn(coordinator);
+                await finishTurn(coordinator);
                 assert.equal(store.messageById(group, messageId)?.phase, 'final');
               }
               return;
@@ -3455,9 +3547,8 @@ try {
               () => ({ ok: true }),
             );
             coordinator.chat(group, 'Start C');
-            await runTurn(coordinator);
+            await finishTurn(coordinator);
             assert.equal(store.messageById(group, messageId)?.needsReply, true);
-            assert.equal(store.events(group).at(-1)?.type, 'daddy.finished');
             if (input === 'later') {
               tick(1);
               await ownerReply(true);

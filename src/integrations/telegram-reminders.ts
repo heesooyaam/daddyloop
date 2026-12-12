@@ -38,10 +38,10 @@ const legacyProgressStatuses = ['pending', 'queued', 'sent', 'superseded'];
 export const observedLegacyProgress = (status: unknown) =>
   typeof status === 'string' && legacyProgressStatuses.includes(status);
 
-// The terminal event follows finishDaddyReply in the released coordinator.
+// The terminal job and its event both follow finishDaddyReply in the released coordinator.
 // Identify its last conversation event in the same run, even if Telegram
 // never observed the progress or the final. Aborted attempts can be retried.
-export const legacyRunFinalEvent = (group: string, message: string) => `(
+export const legacyRunFinalEvent = (group: string, message: string) => `COALESCE((
   SELECT e.id FROM events f JOIN events e ON e.id=(
     SELECT last.id FROM events last
     WHERE last.task_id=f.task_id AND last.run_id=f.run_id
@@ -53,7 +53,19 @@ export const legacyRunFinalEvent = (group: string, message: string) => `(
     AND json_extract(f.data,'$.status') IN ('completed','failed')
     AND json_extract(e.data,'$.messageId')=${message}
   ORDER BY f.id LIMIT 1
-)`;
+), (
+  SELECT e.id FROM messages m
+  JOIN daddy_jobs j ON j.group_id=m.task_id AND j.id=json_extract(m.data,'$.runId')
+  JOIN events e ON e.id=(
+    SELECT last.id FROM events last
+    WHERE last.task_id=j.group_id AND last.run_id=j.id AND last.type='daddy.message'
+    ORDER BY last.id DESC LIMIT 1
+  )
+  WHERE m.task_id=${group} AND m.id=${message}
+    AND json_extract(m.data,'$.phase')='final'
+    AND j.status IN ('completed','failed') AND json_extract(j.data,'$.finishedAt') IS NOT NULL
+    AND json_extract(e.data,'$.messageId')=m.id
+))`;
 
 const legacyFinalEvent = (group: string, message: string) => `COALESCE(
   (SELECT e.id FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'

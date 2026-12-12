@@ -632,24 +632,29 @@ export class TelegramDelivery {
       .prepare('SELECT id,at FROM bot_receipts ORDER BY id')
       .all()
       .map(({ id, at }) => ({ id: Number(id), at: String(at) }));
-    // The released poller handles updates in order. An accepted text or voice
-    // update writes a reaction and then acknowledges the update, without
-    // creating a card or waking the ordered queue. Include that receipt when
-    // associating surviving responses with same-time updates.
+    // The poller handles updates serially, but a receipt may represent a
+    // silent input. A reaction also survives a missing or delayed receipt.
+    // Use same-time outputs to bound the receipt search without assigning
+    // one receipt to each output.
+    const outputsByTime = new Map<number, number>();
+    for (const { value } of pending) {
+      if (value.options.operation !== 'reaction' && (value.options.key || isIndependent(value)))
+        continue;
+      outputsByTime.set(value.createdAt, (outputsByTime.get(value.createdAt) ?? 0) + 1);
+    }
     const responseReceipts = new Map<string, (typeof receipts)[number]>();
     const claimedByTime = new Map<number, Set<number>>();
     for (const { key, value } of [...pending].sort((a, b) => b.rowPosition - a.rowPosition)) {
-      const reaction = value.options.operation === 'reaction';
-      if (!reaction && (value.options.key || isIndependent(value))) continue;
+      if (value.options.key || isIndependent(value)) continue;
       const at = new Date(value.createdAt).toISOString();
       const claimed = claimedByTime.get(value.createdAt) ?? new Set<number>();
       const receipt = receipts.findLast(
-        ({ id, at: received }) => (reaction ? received === at : received <= at) && !claimed.has(id),
+        ({ id, at: received }) => received <= at && !claimed.has(id),
       );
       if (!receipt) continue;
       claimed.add(receipt.id);
       claimedByTime.set(value.createdAt, claimed);
-      if (!reaction) responseReceipts.set(key, receipt);
+      responseReceipts.set(key, receipt);
     }
     const commandPositions = new Map(
       pending.flatMap(({ key, value }) => {
@@ -668,11 +673,19 @@ export class TelegramDelivery {
         if (!observed) return [];
         const at = new Date(value.createdAt).toISOString();
         const received = responseReceipts.get(key);
+        // A setting can start before a cluster of same-time outputs. The
+        // last receipt before the cluster is a candidate for its first
+        // response even when another input left just a receipt or reaction.
+        const earlier =
+          outputsByTime.get(value.createdAt)! > 1 &&
+          received?.at === at &&
+          receipts.findLast(({ id, at: time }) => id < received.id && time < at);
+        const start = earlier ? earlier.at : received?.at;
         const matches = commandEvents.filter((event) => {
           if (event.subject !== observed.subject || event.at > at) return false;
           // The released poller records an update before handling a setting
           // change. A later update can instead be a view of that setting.
-          if (event.at !== at && (!received || event.at < received.at)) return false;
+          if (event.at !== at && (!start || event.at < start)) return false;
           if (observed.field === 'locale')
             return event.type === 'preferences.changed' && event.data.locale === observed.value;
           if (observed.field === 'autoMerge')
