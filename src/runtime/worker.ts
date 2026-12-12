@@ -583,6 +583,14 @@ export class Worker {
           ? undefined
           : await this.engine.provider(prRef(task)).getPR(prRef(task));
       if (
+        job.kind === 'verify_merge' &&
+        startingPR &&
+        (await this.engine.lock(task.id, () =>
+          this.engine.conflictingObservedMerge(store.getTask(task.id), startingPR),
+        ))
+      )
+        throw new AppError('merge_unconfirmed', 'The merged revision changed before verification');
+      if (
         startingPR &&
         task.pendingAuthorHead &&
         task.pendingAuthorHead !== startingPR.head &&
@@ -1053,6 +1061,8 @@ export class Worker {
           }
         }
       }
+      if (task.pr && ['fix', 'review', 'verify_merge'].includes(job.kind))
+        this.engine.excludeChangedHistoricalFeedback(task, task.pr);
       const publications =
         job.kind === 'verify_merge' ||
         job.kind === 'fix' ||

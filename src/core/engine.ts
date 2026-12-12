@@ -2,7 +2,7 @@ import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
   historicalPublicationChangeKey,
-  savedCorrectionPublication,
+  identifyPublishedFeedback,
   repeatedReviewFindings,
   completedArchitectPlan,
 } from './review-recovery.js';
@@ -1605,28 +1605,58 @@ export class Engine {
       return;
     const rows = this.store.db
       .prepare(
-        "SELECT id,run_id,data FROM events WHERE task_id=? AND type='task.state' ORDER BY id DESC LIMIT 3",
+        "SELECT id,run_id,data FROM events WHERE task_id=? AND type='task.state' ORDER BY id DESC",
       )
-      .all(task.id)
-      .map((row) => ({
-        ...JSON.parse(String(row.data)),
-        eventId: Number(row.id),
-        runId: row.run_id,
-      }));
-    const [pause, before] = task.state === 'paused' ? rows : rows.slice(1);
+      .iterate(task.id);
+    const next = () => {
+      const row = rows.next().value;
+      return (
+        row && {
+          ...JSON.parse(String(row.data)),
+          eventId: Number(row.id),
+          runId: row.run_id,
+        }
+      );
+    };
+    let generation = task.generation;
+    let resumed = task.state === 'needs_input' ? next() : undefined;
+    let pause;
+    let before;
+    try {
+      // A resume carries forward the waiting state, without owning the original
+      // request. Walk only consecutive pause/resume transitions on this revision.
+      for (;;) {
+        pause = next();
+        before = next();
+        if (
+          pause?.state !== 'paused' ||
+          pause.generation !== generation ||
+          pause.runId ||
+          (pause.previousState && pause.previousState !== 'needs_input') ||
+          (pause.head && pause.head !== task.revision.head) ||
+          before?.state !== 'needs_input' ||
+          before.generation !== generation - 1 ||
+          (before.head && before.head !== task.revision.head) ||
+          before.reviewDispute ||
+          typeof before.reason !== 'string' ||
+          (resumed &&
+            (resumed.state !== 'needs_input' ||
+              resumed.generation !== generation ||
+              resumed.runId ||
+              (resumed.head && resumed.head !== task.revision.head) ||
+              (resumed.previousState && resumed.previousState !== 'paused') ||
+              (resumed.reason !== before.reason && resumed.reason !== resumedProviderState)))
+        )
+          return;
+        if (before.runId) break;
+        resumed = before;
+        generation--;
+      }
+    } finally {
+      rows.return?.();
+    }
     if (
-      pause?.state !== 'paused' ||
-      pause.generation !== task.generation ||
-      (pause.head && pause.head !== task.revision.head) ||
-      before?.state !== 'needs_input' ||
-      before.generation !== task.generation - 1 ||
       before.head !== task.revision.head ||
-      before.reviewDispute ||
-      typeof before.reason !== 'string' ||
-      (task.state === 'needs_input' &&
-        (rows[0]?.state !== 'needs_input' ||
-          rows[0].generation !== task.generation ||
-          rows[0].runId)) ||
       (task.inputRequest && task.inputRequest.runId !== before.runId)
     )
       return;
@@ -2518,23 +2548,25 @@ export class Engine {
     return { snapshot: native, pr };
   }
 
-  private excludeChangedHistoricalFeedback(task: Task, pr: PullRequest) {
-    for (const field of ['feedback', 'sourcePublishedFeedback'] as const) {
-      const snapshot = task[field];
-      if (!snapshot || snapshot.revision.head === pr.head) continue;
-      const previous = task.previousPublishedReview;
-      const handle = sameRevision(previous?.revision, snapshot.revision)
-        ? previous
-        : savedCorrectionPublication(this.store, task, snapshot);
+  excludeChangedHistoricalFeedback(task: Task, pr: PullRequest) {
+    const isCurrent = (snapshot: ReviewSnapshot) => {
+      if (snapshot.status !== 'published' || snapshot.revision.head === pr.head) return true;
+      const handle = identifyPublishedFeedback(this.store, task, snapshot);
       if (
-        handle &&
-        this.store.setting(historicalPublicationChangeKey(task, pr, handle, snapshot))
-      ) {
-        const archive = 'review.archive:' + task.id + ':' + handle.id;
-        if (!this.store.setting(archive)) this.store.setSetting(archive, snapshot);
-        delete task[field];
-      }
+        !handle ||
+        !this.store.setting(historicalPublicationChangeKey(task, pr, handle, snapshot))
+      )
+        return true;
+      const archive = 'review.archive:' + task.id + ':' + handle.id;
+      if (!this.store.setting(archive)) this.store.setSetting(archive, snapshot);
+      return false;
+    };
+    for (const field of ['feedback', 'sourcePublishedFeedback', 'snapshot'] as const) {
+      const snapshot = task[field];
+      if (snapshot && !isCurrent(snapshot)) delete task[field];
     }
+    if (task.earlierPublishedFeedback)
+      task.earlierPublishedFeedback = task.earlierPublishedFeedback.filter(isCurrent);
   }
 
   async readPreviousPublication(task: Task, pr: PullRequest, allowMerge = false) {
@@ -2875,7 +2907,8 @@ export class Engine {
 
   async conflictingObservedMerge(task: Task, pr: PullRequest, observeOnly = false) {
     const saved = task.pr;
-    if (task.state !== 'awaiting_merge' || !saved) return false;
+    if (!saved || (task.state !== 'awaiting_merge' && !this.resumingMergeVerification(task)))
+      return false;
     const key =
       'merge.observation:' +
       JSON.stringify([
@@ -2921,7 +2954,8 @@ export class Engine {
       pending.push(pr);
     // Record the new base before any comparison, even if an earlier base still
     // needs reconciliation. Only a response that covers every observation may proceed.
-    this.store.setSetting(key, { observed: pr, confirmed, pending });
+    const observation = { observed: pr, confirmed, pending };
+    this.store.setSetting(key, observation);
     if (observeOnly) return false;
     for (const prior of [baseline, ...pending]) {
       if (!sameRevision(prior, pr) && !(await this.publicationRevisionApplies(task, prior, pr)))
@@ -2929,13 +2963,15 @@ export class Engine {
     }
     if (saved.state === 'merged' && !pr.mergeCommit && !sameRevision(saved, pr)) return true;
 
+    // A worker can record another observation during the ancestry reads.
+    if (!isDeepStrictEqual(this.store.setting(key), JSON.parse(JSON.stringify(observation))))
+      return true;
     this.store.setSetting(key, { observed: pr, confirmed: pr, pending: [] });
     return false;
   }
 
   private async retainObservedMerge(task: Task, observed: PullRequest, pr: PullRequest) {
     if (
-      task.state !== 'awaiting_merge' ||
       pr.state !== 'merged' ||
       pr.draft ||
       !sameReviewTarget(observed, pr) ||
@@ -2943,7 +2979,7 @@ export class Engine {
     )
       return;
     if (await this.conflictingObservedMerge(task, pr, true)) return;
-    if (!sameRevision(observed, pr)) return;
+    if (task.state !== 'awaiting_merge' || !sameRevision(observed, pr)) return;
     task.pr = pr;
     this.store.saveTask(task);
   }
@@ -3291,6 +3327,7 @@ export class Engine {
         'merge_unconfirmed',
         'The provider must confirm the merge of this task head',
       );
+    if (await this.conflictingObservedMerge(task, pr)) return task;
     const intent = task.draftStart;
     if (
       (task.pr && !sameReviewTarget(task.pr, pr)) ||
@@ -4201,7 +4238,10 @@ export class Engine {
       (!task.groupId || this.store.getGroup(task.groupId).generation === groupGeneration);
     try {
       const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      const conflicts = await this.conflictingObservedMerge(task, pr);
       if (!current()) return this.store.getTask(task.id);
+      if (conflicts)
+        throw new AppError('merge_unconfirmed', 'The merged revision changed while paused');
       if (
         pr.state !== 'merged' ||
         !sameReviewTarget(task.pr, pr) ||
@@ -4244,6 +4284,7 @@ export class Engine {
     let current: Awaited<ReturnType<Engine['readMergePublications']>> | undefined;
     try {
       if (
+        !(await this.conflictingObservedMerge(task, observed)) &&
         observed.state === 'merged' &&
         sameRevision(checked, observed) &&
         checked?.mergeCommit === observed.mergeCommit
@@ -5246,7 +5287,9 @@ export class Engine {
         return;
       }
       if (job.kind === 'verify_merge') {
+        this.excludeChangedHistoricalFeedback(task, pr);
         const sameMerge =
+          !(await this.conflictingObservedMerge(task, pr)) &&
           pr.state === 'merged' &&
           sameReviewTarget(task.pr, pr) &&
           sameRevision(task.revision, pr) &&
@@ -5746,7 +5789,9 @@ export class Engine {
         if (task.state !== 'awaiting_plan_approval' || task.kind !== 'plan')
           throw new AppError('plan_not_ready', 'This plan is not ready for approval');
         const current = await this.provider(prRef(task)).getPR(prRef(task));
+        const conflicts = await this.conflictingObservedMerge(task, current);
         if (
+          conflicts ||
           !sameRevision(current, task.revision) ||
           (task.verifiedMerge &&
             (current.state !== 'merged' ||

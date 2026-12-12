@@ -5739,6 +5739,9 @@ it.each([
   ...(['poll', 'reconcile', 'retry', 'verify'] as const).map(
     (entry) => `external CI base on second read ${entry}` as const,
   ),
+  ...[0, 3, 4, 5, 6].flatMap((read) =>
+    ['verify', 'retry'].map((entry) => `external CI base on verification read ${read} ${entry}`),
+  ),
   'external CI saved B ancestry fails poll',
   'external CI saved B ancestry fails reconcile',
   'external CI saved B ancestry fails retry',
@@ -5858,6 +5861,61 @@ it.each([
       }
       const send = vi.fn(async () => 'f'.repeat(40));
       vi.spyOn(f.github, 'prepareMerge').mockResolvedValue(send);
+      if (change.includes('base on verification read')) {
+        const task = f.store.getTask(f.task.id);
+        task.policy.requireChecks = false;
+        f.store.saveTask(task);
+        const original = { ...f.remote, checks: 'passing' as const };
+        const advanced = { ...original, base: 'c'.repeat(40), start: 'c'.repeat(40) };
+        const position = Number(change.split(' ').at(-2));
+        let reads = 0;
+        vi.mocked(f.github.getPR).mockImplementation(async () =>
+          ++reads === position ? { ...advanced } : { ...f.remote },
+        );
+        Object.assign(f.remote, original);
+        vi.mocked(f.github.targetAdvanced).mockImplementation(
+          async (_ref, from, to) => from === original.base && to === advanced.base,
+        );
+        const runVerification = async (base?: string) => {
+          const verification = reviewer(f);
+          verification.run.mockResolvedValue({
+            status: 'completed',
+            checkedHead: original.head,
+            summary: 'Verified external merge',
+          });
+          try {
+            await verification.worker.tick();
+            await vi.waitFor(() => expect(f.store.activeJobs(f.task.id)).toHaveLength(0));
+            if (base) {
+              expect(verification.run.mock.calls[0]?.[0].task.revision?.base).toBe(base);
+              expect(f.store.getTask(f.task.id)).toMatchObject({
+                state: 'complete',
+                verifiedMerge: { base },
+              });
+            }
+          } finally {
+            await verification.worker.stop();
+          }
+        };
+        await f.engine.action(f.task.id, 'verify-merge');
+        await runVerification(position === 0 ? original.base : undefined);
+        if (!position) return;
+        expect(reads).toBeGreaterThanOrEqual(position);
+        expect(f.store.getTask(f.task.id).state).not.toBe('complete');
+        f.restart();
+        const retry = () =>
+          change.endsWith('retry')
+            ? f.engine.review(f.task.id, true)
+            : f.engine.action(f.task.id, 'verify-merge');
+        await retry();
+        expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+        expect(f.store.getTask(f.task.id).state).not.toBe('complete');
+        Object.assign(f.remote, advanced);
+        await retry();
+        await runVerification(advanced.base);
+        expect(send).not.toHaveBeenCalled();
+        return;
+      }
       if (change.includes('base on second read')) {
         const original = { ...f.remote, checks: 'passing' as const };
         const advanced = { ...original, base: 'c'.repeat(40), start: 'c'.repeat(40) };
@@ -8191,7 +8249,10 @@ type RoutedRetryCase = [
   string,
   'immediate' | 'deferred',
   ('passing' | 'pending' | 'missing' | 'new failure')?,
-  { history: string; retry: 'same process' | 'restart' | 'next review' }?,
+  {
+    history: string;
+    retry: 'same process' | 'restart' | 'next review' | 'next merge' | 'new head';
+  }?,
 ];
 it.each<RoutedRetryCase>([
   ['clear', 'immediate'],
@@ -8208,13 +8269,21 @@ it.each<RoutedRetryCase>([
     checks,
   ]),
   ...(['dismissed', 'edited', 'summary', 'added', 'unchanged'] as const).flatMap((history) =>
-    (['same process', 'restart', 'next review'] as const).map<RoutedRetryCase>((retry) => [
+    (
+      ['same process', 'restart', 'next review', 'next merge', 'new head'] as const
+    ).map<RoutedRetryCase>((retry) => [
       'conflict then CI repeated',
       'immediate',
       undefined,
       { history, retry },
     ]),
   ),
+  ...['changed before 503', '503 before header'].map<RoutedRetryCase>((history) => [
+    'conflict then CI repeated',
+    'immediate',
+    undefined,
+    { history, retry: 'new head' },
+  ]),
 ])(routedRetryCase, async (route, timing, checks?, repeatedRead?) => {
   const history = repeatedRead?.history;
   const f = await reviewFixture();
@@ -8289,6 +8358,11 @@ it.each<RoutedRetryCase>([
       const originalSummary = f.reviews[0].body;
       if (history === 'dismissed') f.reviews[0].state = 'DISMISSED';
       if (history === 'edited') f.comments[0].body = 'Edited on the earlier head';
+      if (history === 'changed before 503') {
+        f.reviews[0].body = 'Superseding summary';
+        f.options.commentsStatus = 503;
+      }
+      if (history === '503 before header') f.options.directReadFailure = true;
       if (history === 'summary') f.reviews[0].body = 'Superseding summary';
       if (history === 'added')
         f.comments.push({ id: 789, body: 'Later finding', html_url: f.task.ref.url });
@@ -8309,8 +8383,10 @@ it.each<RoutedRetryCase>([
       // An edited or unreadable review must not supply its old findings.
       if (route === 'conflict then CI') f.options.missing = 'comments';
       const ci = reviewer(f);
-      vi.spyOn(ci.workspaces, 'commitFix').mockResolvedValue(f.remote.head);
-      const nextReview = repeatedRead?.retry === 'next review';
+      const newHead = repeatedRead?.retry === 'new head' ? 'd'.repeat(40) : undefined;
+      const nextMerge = repeatedRead?.retry === 'next merge';
+      vi.spyOn(ci.workspaces, 'commitFix').mockResolvedValue(newHead ?? f.remote.head);
+      const nextReview = repeatedRead?.retry === 'next review' || nextMerge || !!newHead;
       ci.run.mockImplementationOnce(async () => {
         if (history && !nextReview) await f.engine.action(f.task.id, 'pause');
         return {
@@ -8323,7 +8399,11 @@ it.each<RoutedRetryCase>([
         await ci.worker.tick();
         await vi.waitFor(() =>
           expect(f.store.getTask(f.task.id).state).toBe(
-            history && !nextReview ? 'paused' : 'awaiting_review_checks',
+            history && !nextReview
+              ? 'paused'
+              : newHead
+                ? 'awaiting_push'
+                : 'awaiting_review_checks',
           ),
         );
         expect(ci.run).toHaveBeenCalledTimes(checks && checks !== 'new failure' ? 0 : 1);
@@ -8352,44 +8432,60 @@ it.each<RoutedRetryCase>([
         await ci.worker.stop();
       }
       if (history) {
+        f.options.commentsStatus = 200;
+        f.options.directReadFailure = false;
+        const eligible = unchanged || history === '503 before header';
         f.reviews[0].state = 'COMMENTED';
         f.reviews[0].body = originalSummary;
         f.comments[0].body = '**Original finding**';
         f.comments.splice(1);
         if (nextReview) {
           f.remote.checks = 'passing';
+          if (newHead)
+            await f.engine.submitSavedFix(f.task.id, async (_task, head) => {
+              f.remote.head = head;
+            });
           f.restart();
+          if (nextMerge) {
+            Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+            await f.engine.reconcile(f.task.id);
+            f.restart();
+            await f.engine.action(f.task.id, 'verify-merge');
+          }
           const next = reviewer(f);
           next.run.mockImplementation(async (input) => {
-            if (unchanged) {
+            if (eligible) {
               expect(
                 await input.onTool('read_source_review', { publication: 1, commentId: '456' }),
               ).toMatchObject({ markdown: '**Original finding**' });
             }
-            await input.onTool('set_summary', { body: 'Reviewed the submitted fix' });
+            if (!nextMerge)
+              await input.onTool('set_summary', { body: 'Reviewed the submitted fix' });
             return {
               status: 'completed',
               checkedHead: f.remote.head,
               summary: 'Reviewed the submitted fix',
-              verifiedCommentIds: unchanged ? ['456'] : [],
+              verifiedCommentIds: eligible ? ['456'] : [],
             };
           });
           try {
             await next.worker.tick();
             await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
             const input = next.run.mock.calls[0][0];
-            expect(input.job.kind).toBe('review');
+            expect(input.job.kind).toBe(nextMerge ? 'verify_merge' : 'review');
             expect(input.task.feedback?.comments[0]?.body).toBe(
-              unchanged ? '**Original finding**' : undefined,
+              eligible ? '**Original finding**' : undefined,
             );
-            expect(!!input.tools?.some(({ name }) => name === 'read_source_review')).toBe(
-              unchanged,
-            );
+            expect(!!input.tools?.some(({ name }) => name === 'read_source_review')).toBe(eligible);
             await vi.waitFor(() =>
-              expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+              expect(f.store.getTask(f.task.id).state).toBe(
+                nextMerge ? 'complete' : 'awaiting_publication',
+              ),
             );
-            await f.engine.publish(f.task.id);
-            expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+            if (!nextMerge) {
+              await f.engine.publish(f.task.id);
+              expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+            }
             expect(f.store.setting('review.archive:' + f.task.id + ':123')).toMatchObject({
               comments: [{ id: '456', body: '**Original finding**' }],
             });

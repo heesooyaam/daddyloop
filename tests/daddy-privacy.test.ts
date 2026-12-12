@@ -106,7 +106,19 @@ it.each(
         'task pause',
         'session pause',
         ...(writer === 'main'
-          ? ['old task pause', 'old session pause', 'old task resume', 'old session resume']
+          ? [
+              'old task pause',
+              'old session pause',
+              'old task resume',
+              'old session resume',
+              ...[
+                'task task',
+                'task session',
+                'session task',
+                'session session',
+                'session task session',
+              ].flatMap((chain) => ['pause', 'resume'].map((end) => `old chain ${chain} ${end}`)),
+            ]
           : []),
       ].map((transition) => ({
         writer,
@@ -201,15 +213,22 @@ it.each(
       );
       expect(review.status).toBe('completed');
 
-      if (transition.startsWith('old ')) {
-        // The target branch did not materialize the question before changing generation.
+      const oldPauses = transition.startsWith('old ')
+        ? transition
+            .replace(/^old (?:chain )?/, '')
+            .replace(/ (?:pause|resume)$/, '')
+            .split(' ')
+        : [];
+      const openWhilePaused = transition.endsWith('pause') && oldPauses.length > 0;
+      if (oldPauses.length) {
+        // Main does not record an open question when it changes the generation.
         vi.spyOn(f.engine, 'preserveReviewQuestion').mockImplementation(() => {});
-        if (transition.includes('task')) {
-          await f.engine.action(task.id, 'pause');
-          if (transition.endsWith('resume')) await f.engine.action(task.id, 'resume');
-        } else {
-          await f.daddy.pause(group.id);
-          if (transition.endsWith('resume')) await f.daddy.resume(group.id);
+        for (const [index, scope] of oldPauses.entries()) {
+          if (scope === 'task') await f.engine.action(task.id, 'pause');
+          else await f.daddy.pause(group.id);
+          if (openWhilePaused && index === oldPauses.length - 1) break;
+          if (scope === 'task') await f.engine.action(task.id, 'resume');
+          else await f.daddy.resume(group.id);
         }
       }
 
@@ -240,8 +259,8 @@ it.each(
           await daddy.pause(group.id);
           await daddy.resume(group.id);
         }
-        if (transition === 'old task pause') await engine.action(task.id, 'resume');
-        if (transition === 'old session pause') await daddy.resume(group.id);
+        if (openWhilePaused && oldPauses.at(-1) === 'task') await engine.action(task.id, 'resume');
+        if (openWhilePaused && oldPauses.at(-1) === 'session') await daddy.resume(group.id);
         const [coordinator] = reopened.daddyJobs(group.id);
         coordinator.generation = reopened.getGroup(group.id).generation;
         const signal = new AbortController().signal;

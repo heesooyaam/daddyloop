@@ -60,6 +60,12 @@ export function historicalPublicationChangeKey(
 
 export function savedCorrectionPublication(store: Store, task: Task, feedback: ReviewSnapshot) {
   if (!savedCorrectionRun(store, { ...task, feedback }, true)) return;
+  return identifyPublishedFeedback(store, task, feedback);
+}
+
+// Negative evidence refers to the native publication, even if a later author
+// did not receive it. Positive handoff still requires a saved correction.
+export function identifyPublishedFeedback(store: Store, task: Task, feedback: ReviewSnapshot) {
   const fingerprint = feedbackFingerprint(feedback);
   const matches = (snapshot?: ReviewSnapshot) =>
     snapshot?.status === 'published' &&
