@@ -30,7 +30,23 @@ type Capture = {
   rows: Record<keyof typeof tables, Record<string, string | number | null>[]>;
 };
 
-it.each([
+type Scenario = {
+  name: string;
+  scope?: string;
+  accepted?: boolean;
+  alias?: string;
+  continueOriginal?: boolean;
+  retained?: boolean;
+  neighborFirst?: boolean;
+  cleared?: boolean;
+  distinctWorkspace?: boolean;
+  refuseOriginal?: boolean;
+  beforeFirst?: boolean;
+  callbackExpired?: boolean;
+  repositoryExpired?: boolean;
+};
+
+it.each<Scenario>([
   { name: 'real in both topics', scope: 'src' },
   { name: 'alias in both topics', scope: 'src' },
   { name: 'alias then real', scope: '' },
@@ -50,14 +66,61 @@ it.each([
   { name: 'different goal in 19', scope: 'src', continueOriginal: true },
   { name: 'different goal in 20', scope: 'src', continueOriginal: true },
   { name: 'different goal and scope', scope: '', continueOriginal: true },
+  ...['different goal in 19', 'different goal in 20'].flatMap((name) =>
+    [false, true].flatMap((neighborFirst) =>
+      [false, true].map((cleared) => ({
+        name,
+        scope: 'src',
+        continueOriginal: true,
+        neighborFirst,
+        cleared,
+      })),
+    ),
+  ),
+  ...[false, true].flatMap((neighborFirst) =>
+    [false, true].map((cleared) => ({
+      name: 'different goal in 19',
+      scope: 'src',
+      continueOriginal: true,
+      distinctWorkspace: true,
+      neighborFirst,
+      cleared,
+    })),
+  ),
+  { name: 'different goal in 19', alias: 'retargeted', refuseOriginal: true },
+  { name: 'different goal in 19', alias: 'retargeted within root', refuseOriginal: true },
+  ...['same path first pressed', 'same path second pressed'].flatMap((name) =>
+    [false, true].map((callbackExpired) => ({
+      name,
+      retained: true,
+      beforeFirst: true,
+      callbackExpired,
+    })),
+  ),
+  { name: 'same path second pressed', retained: true, beforeFirst: true, repositoryExpired: true },
+  { name: 'same path second pressed', retained: true, beforeFirst: true, accepted: true },
   { name: 'same path second pressed', retained: true },
   { name: 'same path first pressed', retained: true },
   { name: 'same path second pressed after cleanup', retained: false },
   { name: 'alias first pressed', retained: true },
   { name: 'alias first pressed after cleanup', retained: false },
 ])(
-  'restores Telegram creation from main only for its own confirmation ($name, accepted $accepted, alias $alias)',
-  async ({ name, scope, accepted, alias, continueOriginal, retained }) => {
+  'restores Telegram creation from main only for its own confirmation ($name, accepted $accepted, alias $alias, neighbor first $neighborFirst, cleared $cleared, distinct workspace $distinctWorkspace, before first message $beforeFirst, old callback $callbackExpired, repository expired $repositoryExpired)',
+  async ({
+    name,
+    scope,
+    accepted,
+    alias,
+    continueOriginal,
+    retained,
+    neighborFirst,
+    cleared,
+    distinctWorkspace,
+    refuseOriginal,
+    beforeFirst,
+    callbackExpired,
+    repositoryExpired,
+  }) => {
     const f = daddyFixture(true);
     // The released workspace registry persisted canonical roots even when TMPDIR was a symlink.
     const directory = realpathSync(f.dir);
@@ -69,24 +132,34 @@ it.each([
     const { rows, replay, previouslyAccepted, originalId, time } = (
       JSON.parse(snapshot.replaceAll('<fixture-directory>', directory)) as Record<string, Capture>
     )[name]!;
+    const originalTopic = previouslyAccepted?.callback_query?.message?.message_thread_id ?? 20;
+    const otherTopic = replay.callback_query!.message!.message_thread_id!;
+    const alternate = join(directory, 'alternate');
     // The recorded code entity includes the newline before the repository path.
     // Its UTF-16 length must follow the temporary directory used for this replay.
     for (const row of rows.settings) {
       if (!String(row.key).startsWith('telegram.delivery:')) continue;
       const delivery = JSON.parse(String(row.value));
-      const { text, entities } = delivery.content;
+      const { entities } = delivery.content;
+      let text: string = delivery.content.text;
       for (const entity of entities) {
         const start = text.indexOf(directory);
         if (entity.type !== 'code' || start < entity.offset || start > entity.offset + 1) continue;
-        const end = text.indexOf('\n', start);
+        let end = text.indexOf('\n', start);
         expect(end).toBeGreaterThan(start);
+        if (distinctWorkspace) {
+          const root = delivery.destination.threadId === otherTopic ? alternate : local;
+          const path = join(root, 'src');
+          text = text.slice(0, start) + path + text.slice(end);
+          end = start + path.length;
+        }
         entity.length = end - entity.offset;
       }
+      delivery.content.text = text;
       row.value = JSON.stringify(delivery);
     }
-    if (alias === 'removed' || alias === 'retargeted') unlinkSync(join(f.dir, 'alias'));
-    if (alias === 'retargeted') {
-      const alternate = join(f.dir, 'alternate');
+    if (alias && alias !== 'unchanged') unlinkSync(join(f.dir, 'alias'));
+    if (alias === 'retargeted' || distinctWorkspace) {
       mkdirSync(join(alternate, 'src'), { recursive: true });
       execFileSync('git', ['init', '--quiet', alternate]);
       execFileSync('git', [
@@ -97,7 +170,96 @@ it.each([
         'origin',
         'https://github.com/test/alternate',
       ]);
-      symlinkSync(alternate, join(f.dir, 'alias'));
+      if (alias === 'retargeted') symlinkSync(alternate, join(f.dir, 'alias'));
+    }
+    if (alias === 'retargeted within root') {
+      mkdirSync(join(local, 'sub/src'), { recursive: true });
+      symlinkSync(join(local, 'sub'), join(f.dir, 'alias'));
+    }
+    const originalRow = rows.review_groups.find(({ id }) => id === originalId)!;
+    const group = JSON.parse(String(originalRow.data));
+    const localWorkspace = { ...group.workspace, id: group.workspaceId };
+    const altWorkspace = {
+      ...localWorkspace,
+      id: 'alternate',
+      repoPath: alternate,
+      repo: 'test/alternate',
+    };
+    if (distinctWorkspace) {
+      // Model two registered workspace defaults. main writes the base workspace
+      // ID to both the pending choice and the group, with no /repo override.
+      originalRow.data = JSON.stringify({ ...group, workspace: localWorkspace });
+      rows.workspaces = [localWorkspace, altWorkspace].map((workspace) => ({
+        id: workspace.id,
+        data: JSON.stringify(workspace),
+      }));
+    }
+    for (const row of rows.settings) {
+      if (cleared && row.key === 'telegram.newSession:7:-10042:' + originalTopic) {
+        row.value = 'null';
+      }
+      if (!distinctWorkspace) continue;
+      if (row.key === 'telegram.newSession:7:-10042:' + otherTopic) {
+        const pending = JSON.parse(String(row.value));
+        row.value = JSON.stringify({
+          ...pending,
+          text: group.requirements,
+          workspaceId: altWorkspace.id,
+        });
+      }
+      if (!String(row.key).startsWith('telegram.repo:')) continue;
+      const choice = JSON.parse(String(row.value));
+      if (!choice) continue;
+      const workspace = choice.destination.threadId === otherTopic ? altWorkspace : localWorkspace;
+      row.value = JSON.stringify({ ...choice, workspace, input: undefined });
+    }
+    if (beforeFirst) {
+      // main clears the wizard before chat() and clears the accepted button only after delivery.
+      rows.messages = [];
+      rows.daddy_jobs = [];
+      const repoKey = (update: Update) =>
+        'telegram.repo:' + update.callback_query!.data!.split(':')[2];
+      const unpressed = rows.settings.find(({ key }) => key === repoKey(replay))!;
+      const pressed = rows.settings.find(({ key }) => key === repoKey(previouslyAccepted!))!;
+      const descriptor = JSON.parse(String(unpressed.value));
+      const firstOffer = Date.parse('2026-01-01T12:01:00Z');
+      const earlier =
+        replay.callback_query!.message!.message_id! <
+        previouslyAccepted!.callback_query!.message!.message_id!;
+      const offers = [
+        { update: replay, row: unpressed, offeredAt: firstOffer + (earlier ? 0 : 60000) },
+        {
+          update: previouslyAccepted!,
+          row: pressed,
+          offeredAt: firstOffer + (earlier ? 60000 : 0),
+        },
+      ];
+      for (const { update, row, offeredAt } of offers) {
+        row.value = JSON.stringify({
+          ...descriptor,
+          expiresAt: new Date(offeredAt + 600000).toISOString(),
+        });
+        for (const deliveryRow of rows.settings) {
+          if (!String(deliveryRow.key).startsWith('telegram.delivery:')) continue;
+          const delivery = JSON.parse(String(deliveryRow.value));
+          if (
+            !delivery.content.buttons
+              ?.flat()
+              .some(
+                (button: { callback_data?: string }) =>
+                  button.callback_data === update.callback_query!.data,
+              )
+          )
+            continue;
+          delivery.createdAt = offeredAt;
+          delivery.sentAt = offeredAt;
+          deliveryRow.value = JSON.stringify(delivery);
+        }
+      }
+      originalRow.data = JSON.stringify({
+        ...group,
+        createdAt: new Date(firstOffer + 60000).toISOString(),
+      });
     }
     const sent: { text: string; reply_markup?: { inline_keyboard: { url?: string }[][] } }[] = [];
     let messageId = 500;
@@ -105,6 +267,15 @@ it.each([
       const method = String(url).split('/').at(-1);
       const body = JSON.parse(String(options?.body));
       let result: unknown = true;
+      if (method === 'answerCallbackQuery' && callbackExpired)
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error_code: 400,
+            description: 'Bad Request: query is too old',
+          }),
+          { status: 400 },
+        );
       if (method === 'sendMessage') {
         sent.push(body);
         result = { message_id: ++messageId };
@@ -112,7 +283,11 @@ it.each([
       return new Response(JSON.stringify({ ok: true, result }));
     };
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(time);
+    vi.setSystemTime(
+      beforeFirst
+        ? new Date(repositoryExpired ? '2026-01-01T12:12:31Z' : '2026-01-01T12:10:31Z')
+        : time,
+    );
     const bot = new Telegram(
       f.engine,
       new TelegramApi('123456:offline_fixture_abcdefghijklmnopqrstuvwxyz', fetchApi),
@@ -134,16 +309,17 @@ it.each([
         catalogue,
         updates: new UpdateMonitor(f.store, { agents: [] }),
       });
-      const update = accepted ? previouslyAccepted! : replay;
+      const update = accepted || refuseOriginal ? previouslyAccepted! : replay;
       const choiceId = update.callback_query!.data!.split(':')[2];
-      if (scope === undefined) {
+      if (scope === undefined && !refuseOriginal) {
         expect(!!f.store.setting('telegram.repo:' + choiceId)).toBe(
           retained ?? name.endsWith('without cleanup'),
         );
       }
+      if (neighborFirst) await bot.handle(update);
       if (continueOriginal) {
         await bot.handle(previouslyAccepted!);
-        expect(f.daddy.sessions().map(({ id }) => id)).toEqual([originalId]);
+        if (!neighborFirst) expect(f.daddy.sessions().map(({ id }) => id)).toEqual([originalId]);
         expect(f.store.messages(originalId)).toMatchObject([
           {
             text: 'Independent',
@@ -154,16 +330,19 @@ it.each([
         ]);
         expect(f.store.daddyJobs(originalId)).toHaveLength(1);
       }
-      await bot.handle(update);
+      if (!neighborFirst) await bot.handle(update);
       const sessions = f.daddy.sessions();
-      const goal = continueOriginal ? 'Other goal' : 'Independent';
+      const goal = continueOriginal && !distinctWorkspace ? 'Other goal' : 'Independent';
       let expectedRun = originalId;
       if (scope !== undefined) {
         expect(f.store.messages(originalId)).toHaveLength(continueOriginal ? 1 : 0);
         expect(f.store.daddyJobs(originalId)).toHaveLength(continueOriginal ? 1 : 0);
         expect(sessions).toHaveLength(2);
         const created = sessions.find(({ id }) => id !== originalId)!;
-        expect(created.workspace).toMatchObject({ repoPath: realpathSync(local), scope });
+        expect(created.workspace).toMatchObject({
+          repoPath: distinctWorkspace ? alternate : local,
+          scope,
+        });
         expect(f.store.messages(created.id)).toMatchObject([
           {
             text: goal,
@@ -185,8 +364,8 @@ it.each([
             .some(({ url }) => url),
         ).toBeFalsy();
         expect(sessions.map(({ id }) => id)).toEqual([originalId]);
-        expect(f.store.messages(originalId)).toHaveLength(1);
-        expect(f.store.daddyJobs(originalId)).toHaveLength(1);
+        expect(f.store.messages(originalId)).toHaveLength(beforeFirst || refuseOriginal ? 0 : 1);
+        expect(f.store.daddyJobs(originalId)).toHaveLength(beforeFirst || refuseOriginal ? 0 : 1);
         expect(
           f.store.db
             .prepare(
@@ -195,11 +374,31 @@ it.each([
             .get('%' + choiceId + '%'),
         ).toBeUndefined();
       }
+      if (beforeFirst || refuseOriginal) {
+        f.daddy.tick();
+        expect(f.context.prepare).not.toHaveBeenCalled();
+        expect(f.runtime.runSession).not.toHaveBeenCalled();
+        return;
+      }
       vi.useRealTimers();
       await vi.waitFor(() => {
         f.daddy.tick();
         expect(f.runtime.runSession).toHaveBeenCalledTimes(continueOriginal ? 2 : 1);
       });
+      if (scope !== undefined) {
+        expect(f.context.prepare).toHaveBeenCalledWith(
+          expect.objectContaining({ id: expectedRun }),
+          expect.anything(),
+          expect.objectContaining({ repoPath: distinctWorkspace ? alternate : local, scope }),
+        );
+      }
+      if (continueOriginal) {
+        expect(f.context.prepare).toHaveBeenCalledWith(
+          expect.objectContaining({ id: originalId }),
+          expect.anything(),
+          expect.objectContaining({ repoPath: local, scope: group.workspace.scope }),
+        );
+      }
       const coordinatorTurns = f.runtime.runSession.mock.calls.map(([call]) => call);
       expect(coordinatorTurns).toEqual(
         continueOriginal

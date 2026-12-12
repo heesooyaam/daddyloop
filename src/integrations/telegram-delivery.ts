@@ -133,6 +133,31 @@ function repositoryCardMatches(
   });
 }
 
+export function sessionCreationResultKey(
+  bot: string | number,
+  owner: number | undefined,
+  destination: TelegramDestination,
+  choiceId: string,
+) {
+  return (
+    'telegram.sessionCreate:' +
+    JSON.stringify([bot, owner, destination.chatId, destination.threadId, choiceId])
+  );
+}
+
+export function legacyCreationGoalKey(
+  bot: string | number,
+  owner: number,
+  destination: TelegramDestination,
+  workspaceId: string,
+  deadline: string,
+) {
+  return (
+    'telegram.legacyCreationGoal:' +
+    JSON.stringify([bot, owner, destination.chatId, destination.threadId, workspaceId, deadline])
+  );
+}
+
 export function deliveryStatus(result: unknown) {
   return (result as { status?: string })?.status ?? 'sent';
 }
@@ -581,11 +606,11 @@ export class TelegramDelivery {
 
   hasLegacyCompetingCreation(
     destination: TelegramDestination,
-    workspacePath: string,
-    scope: string,
+    workspace: { id: string; path: string; scope: string },
     groupId: string,
     createdAt: number,
     goal: string,
+    botIdentity: string | number,
   ) {
     const cards = this.store.db
       .prepare(
@@ -596,6 +621,9 @@ export class TelegramDelivery {
         json_extract(delivery.value,'$.content.entities') AS entities,
         json_extract(delivery.value,'$.createdAt') AS offeredAt,
         json_extract(choice.value,'$.creationExpiresAt') AS deadline,
+        json_extract(choice.value,'$.workspace.id') AS workspaceId,
+        json_extract(choice.value,'$.input.path') AS inputPath,
+        substr(json_extract(button.value,'$.callback_data'),10,length(json_extract(button.value,'$.callback_data'))-13) AS choiceId,
         CASE WHEN choice.value<>'null' THEN coalesce(json_extract(choice.value,'$.input.scope'),
           CASE
             WHEN json_extract(choice.value,'$.input.path') IS NULL THEN json_extract(choice.value,'$.workspace.scope')
@@ -628,12 +656,38 @@ export class TelegramDelivery {
         translator('ru')('Start session'),
       );
     const owner = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
+    if (owner === undefined) return false;
     return cards.some(
-      ({ key, chatId, threadId, text, entities, selectedScope, offeredAt, deadline }) => {
+      ({
+        key,
+        chatId,
+        threadId,
+        text,
+        entities,
+        selectedScope,
+        offeredAt,
+        deadline,
+        workspaceId,
+        inputPath,
+        choiceId,
+      }) => {
         const competing = {
           chatId: Number(chatId),
           threadId: typeof threadId === 'number' ? threadId : undefined,
         };
+        if (typeof workspaceId === 'string' && workspaceId !== workspace.id) return false;
+        if (
+          this.store.setting(
+            sessionCreationResultKey(botIdentity, owner, competing, String(choiceId)),
+          )
+        )
+          return false;
+        if (typeof workspaceId === 'string' && typeof deadline === 'string') {
+          const acceptedGoal = this.store.setting<string>(
+            legacyCreationGoalKey(botIdentity, owner, competing, workspaceId, deadline),
+          );
+          if (acceptedGoal !== undefined && acceptedGoal !== goal) return false;
+        }
         const pending = this.store.setting<{ id?: string; expiresAt: string; text?: string }>(
           'telegram.newSession:' + owner + ':' + competing.chatId + ':' + (competing.threadId ?? 0),
         );
@@ -650,8 +704,15 @@ export class TelegramDelivery {
         )
           return false;
         return (
-          (selectedScope == null || storedScope(selectedScope) === scope) &&
-          repositoryCardMatches(text, entities, workspacePath, scope, undefined, true) &&
+          (selectedScope == null || storedScope(selectedScope) === workspace.scope) &&
+          repositoryCardMatches(
+            text,
+            entities,
+            workspace.path,
+            workspace.scope,
+            undefined,
+            workspaceId == null || typeof inputPath === 'string',
+          ) &&
           !this.hasCreationResetAfter(String(key), competing, createdAt, groupId)
         );
       },
@@ -663,6 +724,7 @@ export class TelegramDelivery {
     choiceId: string,
     cardMessageId: number,
     acceptedPrivateConfirmation: boolean,
+    botIdentity: string | number,
     resolveDirectory: (path: string) => string,
   ) {
     // A delivery describes the choice offered to the owner. The first message
@@ -676,6 +738,7 @@ export class TelegramDelivery {
     const candidates = this.store.db
       .prepare(
         `SELECT groups.id, first.rowid IS NULL AS unfinished,
+      json_extract(groups.data,'$.workspaceId') AS workspaceId,
       json_extract(groups.data,'$.workspace.repoPath') AS path,
       json_extract(groups.data,'$.workspace.scope') AS scope,
       json_extract(groups.data,'$.createdAt') AS createdAt,
@@ -724,11 +787,15 @@ export class TelegramDelivery {
       candidate.unfinished &&
       this.hasLegacyCompetingCreation(
         destination,
-        String(candidate.path),
-        String(candidate.scope ?? ''),
+        {
+          id: String(candidate.workspaceId),
+          path: String(candidate.path),
+          scope: String(candidate.scope ?? ''),
+        },
         String(candidate.id),
         Date.parse(String(candidate.createdAt)),
         String(candidate.goal ?? ''),
+        botIdentity,
       )
     )
       return;

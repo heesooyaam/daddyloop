@@ -73,7 +73,11 @@ import { findPreset, selectPreset, presetLines } from '../client/presets.js';
 import { isGitAddress, parseGitSource } from '../modules/repositories/git-source.js';
 import { clipTitle } from '../core/session-title.js';
 import { moduleCatalogue } from '../modules/catalogue.js';
-import { deliveryStatus } from './telegram-delivery.js';
+import {
+  deliveryStatus,
+  legacyCreationGoalKey,
+  sessionCreationResultKey,
+} from './telegram-delivery.js';
 import { autoMergeSettings, githubActivityStatus, sessionAutoMerge } from '../core/auto-merge.js';
 import {
   canResumeAfterReviewLimit,
@@ -2273,7 +2277,12 @@ export class TelegramWorkspace {
     for (const row of competingChoices) {
       const otherKey = String(row.key);
       const other = this.store.setting<RepoChoice>(otherKey);
-      if (!other?.creationExpiresAt) continue;
+      if (
+        !other?.creationExpiresAt ||
+        other.ownerId !== choice.ownerId ||
+        (other.creationBot && other.creationBot !== this.botIdentity)
+      )
+        continue;
       const pending = this.store.setting<SessionCreation>(this.creationKey(other.destination));
       const goal =
         pending &&
@@ -2281,7 +2290,15 @@ export class TelegramWorkspace {
         pending.expiresAt === other.creationExpiresAt &&
         pending.workspaceId === other.workspace.id
           ? (pending.text?.trim() ?? '')
-          : undefined;
+          : this.store.setting<string>(
+              legacyCreationGoalKey(
+                this.botIdentity,
+                other.ownerId,
+                other.destination,
+                other.workspace.id,
+                other.creationExpiresAt,
+              ),
+            );
       try {
         // The offered local override can traverse a symlink. Resolving it now
         // cannot rule out the Git root that was selected before the restart.
@@ -2329,6 +2346,8 @@ export class TelegramWorkspace {
       WHERE (key GLOB 'daddy.create:*' AND json_extract(value,'$.groupId')=?)
          OR (key GLOB 'telegram.sessionCreate:*' AND value=?) LIMIT 1`);
     let ambiguousEmptySession = false;
+    const inputPath = choice.input?.path;
+    const mutableLocalPath = inputPath && (isAbsolute(inputPath) || inputPath.startsWith('~/'));
     const groups: ReviewGroup[] = [];
     for (const group of this.daddy.sessions()) {
       const created = Date.parse(group.createdAt);
@@ -2338,12 +2357,6 @@ export class TelegramWorkspace {
         group.parentGroupId ||
         !group.workspace ||
         group.workspaceId !== choice.workspace.id ||
-        group.workspace.repoPath !== selected.repoPath ||
-        group.workspace.scope !== selected.scope ||
-        group.workspace.repo !== selected.repo ||
-        group.workspace.host !== selected.host ||
-        group.workspace.base !== selected.base ||
-        group.workspace.copyMode !== selected.copyMode ||
         created < until - 600000 ||
         created > until ||
         (pending && group.requirements !== (pending.text?.trim() ?? '')) ||
@@ -2357,6 +2370,14 @@ export class TelegramWorkspace {
       ) {
         continue;
       }
+      const sameRepository =
+        group.workspace.repoPath === selected.repoPath &&
+        group.workspace.scope === selected.scope &&
+        group.workspace.repo === selected.repo &&
+        group.workspace.host === selected.host &&
+        group.workspace.base === selected.base &&
+        group.workspace.copyMode === selected.copyMode;
+      if (!sameRepository && !(mutableLocalPath && isAbsolute(group.workspace.repoPath))) continue;
       const competingWizard = competitors.some(
         ({ key, destination, deadline, goal }) =>
           (goal === undefined || goal === group.requirements) &&
@@ -2371,7 +2392,7 @@ export class TelegramWorkspace {
       // An unconsumed sibling can have the same route, goal and repository.
       if (!first) {
         if (
-          choice.expiresAt <= now() &&
+          (creationExpiresAt <= now() || choice.expiresAt <= now()) &&
           !(
             choice.destination.chatId === this.pair()?.chatId &&
             this.update.getStore()?.legacyCreationSelection &&
@@ -2387,15 +2408,24 @@ export class TelegramWorkspace {
           !competingWizard &&
           !this.api.delivery?.hasLegacyCompetingCreation(
             choice.destination,
-            selected.repoPath,
-            selected.scope,
+            {
+              id: choice.workspace.id,
+              path: group.workspace.repoPath,
+              scope: group.workspace.scope,
+            },
             group.id,
             created,
             group.requirements,
+            this.botIdentity,
           )
-        )
-          groups.push(group);
+        ) {
+          if (sameRepository) groups.push(group);
+          // The old request may already own this group. A changed resolution
+          // of its local path cannot authorize another group.
+          else ambiguousEmptySession = true;
+        }
       } else if (
+        sameRepository &&
         this.update.getStore()?.legacyCreationSelection &&
         first.text === group.requirements &&
         first.origin?.channel === 'telegram' &&
@@ -2443,7 +2473,23 @@ export class TelegramWorkspace {
     );
     const remember = (group: ReviewGroup) => {
       this.store.setSetting(resultKey, group.id);
-      if (matches) this.store.setSetting(pendingKey, null);
+      if (matches) {
+        if (!choice.creationId && choice.creationExpiresAt) {
+          // Other routes may still need this goal to rule out our old cards
+          // when recovering a group created before this confirmation.
+          this.store.setSetting(
+            legacyCreationGoalKey(
+              this.botIdentity,
+              choice.ownerId,
+              destination,
+              choice.workspace.id,
+              choice.creationExpiresAt,
+            ),
+            pending!.text?.trim() ?? '',
+          );
+        }
+        this.store.setSetting(pendingKey, null);
+      }
       this.store.setSetting(key, null);
     };
     const origin = { channel: 'telegram' as const, ...destination };
@@ -2497,24 +2543,16 @@ export class TelegramWorkspace {
     await this.showCreatedSession(group, destination, resultKey);
   }
 
-  private sessionCreationResultKey(destination: Destination, choiceId: string) {
-    return (
-      'telegram.sessionCreate:' +
-      JSON.stringify([
-        this.botIdentity,
-        this.pair()?.userId,
-        destination.chatId,
-        destination.threadId,
-        choiceId,
-      ])
-    );
-  }
-
   private async repositoryCallback(data: string, destination: Destination) {
     const match = data.match(/^dad:repo:([A-Za-z0-9_-]+):(use|browse|mode|copies|show)$/);
     if (!match) return false;
     const key = `telegram.repo:${match[1]}`;
-    const resultKey = this.sessionCreationResultKey(destination, match[1]!);
+    const resultKey = sessionCreationResultKey(
+      this.botIdentity,
+      this.pair()?.userId,
+      destination,
+      match[1]!,
+    );
     return this.daddy.engine.lock(this.creationLock(destination), async () => {
       const created = match[2] === 'use' && this.store.setting<string>(resultKey);
       if (created) {
@@ -2529,6 +2567,7 @@ export class TelegramWorkspace {
           match[1]!,
           messageId,
           !!this.update.getStore()?.legacyCreationSelection,
+          this.botIdentity,
           (path) => this.daddy.workspaces.resolveDirectory(path),
         );
         if (recovered) {
@@ -4521,7 +4560,10 @@ export class TelegramWorkspace {
           destination,
           message.message_id,
           text,
-          this.sessionCreationResultKey(destination, '').slice(0, -2),
+          sessionCreationResultKey(this.botIdentity, this.pair()?.userId, destination, '').slice(
+            0,
+            -2,
+          ),
           this.botIdentity,
         )
       )
