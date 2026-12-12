@@ -2,7 +2,7 @@ import { withReviewChecks } from './review-ci.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
 import { z } from 'zod';
 import { withInstructions } from '../core/instructions.js';
-import type { Job, Task, AgentResult, AgentProfile } from '../core/types.js';
+import type { Job, Task, AgentResult, AgentProfile, RunTurnUsage } from '../core/types.js';
 export const codexInputLimit = 1_048_576;
 
 export interface RuntimeTool {
@@ -38,7 +38,9 @@ export interface SessionInput {
   instructions: string;
   tools?: RuntimeTool[];
   signal: AbortSignal;
-  onSession: (threadId: string, turnId?: string) => void;
+  /** Initial usage carries the engine's turn identity, including through the session router. */
+  onSession: (threadId: string, turnId?: string, initialUsage?: RunTurnUsage) => void;
+  onTurnUsage?: (usage: RunTurnUsage) => void;
   onEvent: (type: string, data: unknown) => void;
   /** Completed user-facing text blocks, emitted during the turn; never tool output or reasoning. */
   onAssistantMessage?: (message: { id: string; text: string }) => void;
@@ -63,7 +65,8 @@ export interface AgentInput {
   cwd: string;
   prompt: string;
   signal: AbortSignal;
-  onSession: (threadId: string, turnId?: string) => void;
+  onSession: SessionInput['onSession'];
+  onTurnUsage?: SessionInput['onTurnUsage'];
   onEvent: (type: string, data: unknown) => void;
   onTool: (name: string, args: unknown, callId?: string) => Promise<unknown>;
   tools?: RuntimeTool[];

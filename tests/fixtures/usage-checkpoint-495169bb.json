@@ -1,0 +1,1814 @@
+{
+  "seen": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seriesStart": {
+        "inputTokens": 200,
+        "cachedInputTokens": 50,
+        "outputTokens": 60,
+        "totalTokens": 8454
+      },
+      "seen": [
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[500,125,150,8847]",
+        "[400,100,120,8716]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ],
+      "pointReports": [
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 0,
+            "cachedInputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0
+          },
+          "lastIsZero": true
+        }
+      ]
+    }
+  },
+  "echo": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seriesStart": {
+        "inputTokens": 200,
+        "cachedInputTokens": 50,
+        "outputTokens": 60,
+        "totalTokens": 8454
+      },
+      "seen": [
+        "[600,150,180,8978]",
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[500,125,150,8847]",
+        "[400,100,120,8716]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 600,
+            "cachedInputTokens": 150,
+            "outputTokens": 180,
+            "totalTokens": 8978
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ],
+      "pointReports": []
+    }
+  },
+  "new": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seriesStart": {
+        "inputTokens": 200,
+        "cachedInputTokens": 50,
+        "outputTokens": 60,
+        "totalTokens": 8454
+      },
+      "seen": [
+        "[600,150,180,8978]",
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[500,125,150,8847]",
+        "[400,100,120,8716]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 600,
+            "cachedInputTokens": 150,
+            "outputTokens": 180,
+            "totalTokens": 8978
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 50,
+            "cachedInputTokens": 10,
+            "outputTokens": 20,
+            "totalTokens": 71
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ],
+      "pointReports": []
+    }
+  },
+  "gap": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seriesStart": {
+        "inputTokens": 200,
+        "cachedInputTokens": 50,
+        "outputTokens": 60,
+        "totalTokens": 8454
+      },
+      "seen": ["[100,25,30,8323]", "[200,50,60,8454]", "[300,75,90,8585]", "[500,125,150,8847]"],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ],
+      "pointReports": []
+    }
+  },
+  "ancient": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seen": ["[100,25,30,8323]", "[200,50,60,8454]", "[300,75,90,8585]", "[500,125,150,8847]"],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ]
+    }
+  },
+  "ancient-owner-a": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seen": [
+        "[350,88,105,8660]",
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[400,100,120,8716]",
+        "[500,125,150,8847]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 350,
+            "cachedInputTokens": 88,
+            "outputTokens": 105,
+            "totalTokens": 8660
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 50,
+            "cachedInputTokens": 13,
+            "outputTokens": 15,
+            "totalTokens": 75
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ]
+    }
+  },
+  "ancient-owner-b": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seen": [
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[400,100,120,8716]",
+        "[500,125,150,8847]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ]
+    }
+  },
+  "ancient-return-a": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seen": [
+        "[350,88,105,8660]",
+        "[400,100,120,8716]",
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[500,125,150,8847]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 350,
+            "cachedInputTokens": 88,
+            "outputTokens": 105,
+            "totalTokens": 8660
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 50,
+            "cachedInputTokens": 13,
+            "outputTokens": 15,
+            "totalTokens": 75
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 50,
+            "cachedInputTokens": 12,
+            "outputTokens": 15,
+            "totalTokens": 56
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ]
+    }
+  },
+  "plain-495169bb": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 600,
+          "cachedInputTokens": 150,
+          "outputTokens": 180,
+          "totalTokens": 8978
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seriesStart": {
+        "inputTokens": 200,
+        "cachedInputTokens": 50,
+        "outputTokens": 60,
+        "totalTokens": 8454
+      },
+      "seen": [
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[400,100,120,8716]",
+        "[500,125,150,8847]",
+        "[600,150,180,8978]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 600,
+            "cachedInputTokens": 150,
+            "outputTokens": 180,
+            "totalTokens": 8978
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ],
+      "pointReports": [
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 0,
+            "cachedInputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0
+          },
+          "lastIsZero": true
+        }
+      ]
+    }
+  },
+  "shortcut-495169bb": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 600,
+          "cachedInputTokens": 150,
+          "outputTokens": 180,
+          "totalTokens": 8978
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seriesStart": {
+        "inputTokens": 200,
+        "cachedInputTokens": 50,
+        "outputTokens": 60,
+        "totalTokens": 8454
+      },
+      "seen": [
+        "[500,125,150,8847]",
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[400,100,120,8716]",
+        "[600,150,180,8978]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 262
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 600,
+            "cachedInputTokens": 150,
+            "outputTokens": 180,
+            "totalTokens": 8978
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ],
+      "pointReports": [
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 0,
+            "cachedInputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0
+          },
+          "lastIsZero": true
+        }
+      ]
+    }
+  },
+  "zero-495169bb": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seriesStart": {
+        "inputTokens": 200,
+        "cachedInputTokens": 50,
+        "outputTokens": 60,
+        "totalTokens": 8454
+      },
+      "seen": [
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[400,100,120,8716]",
+        "[500,125,150,8847]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ],
+      "pointReports": [
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 0,
+            "cachedInputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0
+          },
+          "lastIsZero": true
+        }
+      ]
+    }
+  },
+  "shortcut-31e8f49": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 600,
+          "cachedInputTokens": 150,
+          "outputTokens": 180,
+          "totalTokens": 8978
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seen": [
+        "[500,125,150,8847]",
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[400,100,120,8716]",
+        "[600,150,180,8978]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 262
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 500,
+            "cachedInputTokens": 125,
+            "outputTokens": 150,
+            "totalTokens": 8847
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 600,
+            "cachedInputTokens": 150,
+            "outputTokens": 180,
+            "totalTokens": 8978
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ]
+    }
+  },
+  "zero-31e8f49": {
+    "turnId": "turn-second",
+    "baseline": {
+      "latest": {
+        "total": {
+          "inputTokens": 500,
+          "cachedInputTokens": 125,
+          "outputTokens": 150,
+          "totalTokens": 8847
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 0,
+          "cachedInputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        },
+        "lastIsZero": true
+      },
+      "first": {
+        "total": {
+          "inputTokens": 300,
+          "cachedInputTokens": 75,
+          "outputTokens": 90,
+          "totalTokens": 8585
+        },
+        "contextFull": false,
+        "last": {
+          "inputTokens": 100,
+          "cachedInputTokens": 25,
+          "outputTokens": 30,
+          "totalTokens": 131
+        },
+        "lastIsZero": false
+      },
+      "reset": {
+        "inputTokens": 0,
+        "cachedInputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 8192
+      },
+      "seen": [
+        "[100,25,30,8323]",
+        "[200,50,60,8454]",
+        "[300,75,90,8585]",
+        "[400,100,120,8716]",
+        "[500,125,150,8847]"
+      ],
+      "increments": [
+        {
+          "total": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 8323
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 200,
+            "cachedInputTokens": 50,
+            "outputTokens": 60,
+            "totalTokens": 8454
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 300,
+            "cachedInputTokens": 75,
+            "outputTokens": 90,
+            "totalTokens": 8585
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        },
+        {
+          "total": {
+            "inputTokens": 400,
+            "cachedInputTokens": 100,
+            "outputTokens": 120,
+            "totalTokens": 8716
+          },
+          "contextFull": false,
+          "last": {
+            "inputTokens": 100,
+            "cachedInputTokens": 25,
+            "outputTokens": 30,
+            "totalTokens": 131
+          },
+          "lastIsZero": false
+        }
+      ]
+    }
+  }
+}
