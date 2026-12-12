@@ -600,7 +600,7 @@ export class Worker {
       if (
         revisingPlan &&
         startingPR &&
-        (!sameOpenTarget(task.pr, startingPR) || !sameRevision(startingPR, task.revision))
+        !(await this.engine.canContinueReviewPlan(task, startingPR))
       ) {
         await this.engine.reconcile(task.id);
         job.status = 'cancelled';
@@ -616,6 +616,7 @@ export class Worker {
       }
       if (
         startingPR &&
+        !revisingPlan &&
         !sameRevision(startingPR, task.revision) &&
         !(
           job.kind === 'fix' &&

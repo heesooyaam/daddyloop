@@ -356,6 +356,94 @@ it('lets daddy settle only an architect ownership question and routes its answer
   }
 });
 
+it.each([
+  'queued',
+  'running',
+  'diverged',
+  'retargeted',
+  'new head',
+  'edited feedback',
+  'late push',
+])(
+  'keeps published corrections with the architect across a GitHub base change (%s)',
+  async (change) => {
+    const { f, task, remote, current, reachArchitect } = await scenario();
+    try {
+      await reachArchitect();
+      const original = current();
+      const pinned = original.revision!;
+      const review = original.review!;
+      const next = 'c'.repeat(40);
+      const advanced = vi.fn(
+        async (_ref: unknown, from: string, to: string) =>
+          change !== 'diverged' && from === pinned.base && to === next,
+      );
+      vi.spyOn(f.engine, 'provider').mockReturnValue(
+        Object.assign(remote, { targetAdvanced: advanced }),
+      );
+      const pr = { ...original.pr!, draft: false };
+      f.store.saveTask({ ...original, ref: { ...prRef(original), provider: 'github' }, pr });
+      const move = () =>
+        f.store.setSetting('demo-pr:147', {
+          ...pr,
+          base: next,
+          start: next,
+          ...(change === 'retargeted' && { targetBranch: 'release' }),
+          ...(change === 'new head' && { head: 'd'.repeat(40) }),
+        });
+      if (change === 'running') f.store.setSetting('demo-pr:147', pr);
+      else move();
+      if (change === 'queued') {
+        await f.engine.reconcile(task.id);
+        expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'plan' }]);
+      }
+      const summary = 'Trace the original published finding through the consumer.';
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        expect(input.job.kind).toBe('plan');
+        expect(input.task.revision).toEqual(pinned);
+        if (change === 'running') move();
+        if (change === 'late push') {
+          const read = remote.getReview.bind(remote);
+          vi.spyOn(remote, 'getReview').mockImplementationOnce(async (ref, handle) => {
+            const snapshot = await read(ref, handle);
+            await remote.advance(ref);
+            return snapshot;
+          });
+        }
+        if (change === 'edited feedback') {
+          const edited = await remote.getReview(prRef(original), review);
+          edited.comments[0].body = 'Updated after the architect started';
+          f.store.setSetting('demo-review:' + review.id, edited);
+        }
+        return { status: 'completed', checkedHead: pinned.head, summary };
+      });
+      await f.worker.tick();
+      await f.worker.waitForGroup(original.groupId!);
+      const jobs = f.store.activeJobs(task.id);
+      if (change !== 'queued' && change !== 'running') {
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(
+          ['edited feedback', 'late push'].includes(change) ? 1 : 0,
+        );
+        expect(current().reviewRecovery?.plan).toBeUndefined();
+        expect(jobs.some((job) => job.kind === 'fix')).toBe(false);
+        return;
+      }
+      expect(advanced).toHaveBeenCalledWith(prRef(current()), pinned.base, next);
+      expect(jobs).toMatchObject([{ kind: 'fix', generation: original.generation }]);
+      expect(current()).toMatchObject({
+        round: original.round,
+        revision: pinned,
+        feedback: original.feedback,
+        reviewRecovery: { plan: summary, reviewId: review.id, revision: pinned },
+      });
+      await f.engine.reconcile(task.id);
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ id: jobs[0].id }]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it('rejects a plan after a native edit and never treats a stale or incomplete result as a ready fix', async () => {
   const { f, task, remote, claimed, current, reachArchitect } = await scenario();
   try {
