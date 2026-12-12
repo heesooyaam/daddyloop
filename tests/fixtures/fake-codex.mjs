@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
@@ -52,7 +53,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       send({ id: m.id, error: { code: -32602, message: 'Fixture rejected turn/start' } });
       return;
     }
-    if (mode === 'input-limit' && m.params.input[0].text.length > 1_048_576) {
+    if (mode.startsWith('input-limit') && m.params.input[0].text.length > 1_048_576) {
       send({
         id: m.id,
         error: { code: -32602, message: 'Input exceeds the maximum length of 1048576 characters' },
@@ -116,6 +117,46 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           });
           if (response.isError) throw new Error('History lookup failed');
           result = JSON.stringify({ ...JSON.parse(result), summary: response.content[0].text });
+        } finally {
+          await client.close();
+        }
+      } catch (error) {
+        send({ id: m.id, error: { code: -32603, message: String(error) } });
+        return;
+      }
+    }
+    if (mode === 'input-limit-sources') {
+      try {
+        const { url, http_headers } = historyConfig;
+        const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
+          import('@modelcontextprotocol/sdk/client/index.js'),
+          import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+        ]);
+        const client = new Client({ name: 'test-codex-sources', version: '1' });
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(url), {
+            requestInit: { headers: http_headers },
+          }),
+        );
+        try {
+          const { tools } = await client.listTools();
+          if (!tools.some(({ name }) => name === 'read_source_review'))
+            throw new Error('The active Codex thread cannot read source reviews');
+          for (const { publication, commentId, digest } of JSON.parse(process.argv[4])) {
+            const hash = createHash('sha256');
+            let offset = 0;
+            while (offset !== null) {
+              const reply = await client.callTool({
+                name: 'read_source_review',
+                arguments: { publication, commentId, offset },
+              });
+              if (reply.isError) throw new Error('Reading source review failed');
+              const page = JSON.parse(reply.content[0].text);
+              hash.update(page.markdown);
+              offset = page.nextOffset;
+            }
+            if (hash.digest('hex') !== digest) throw new Error('Source Markdown changed');
+          }
         } finally {
           await client.close();
         }

@@ -1,6 +1,8 @@
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
+  historicalPublicationChangeKey,
+  identifyPublishedFeedback,
   repeatedReviewFindings,
   completedArchitectPlan,
 } from './review-recovery.js';
@@ -11,7 +13,9 @@ import {
   completionGate,
   hasReleasedReview,
   sameOpenTarget,
+  sameReviewTarget,
   staleConflictPreparation,
+  confirmedAutoMergeConflict,
   type PrAction,
   type PrEvidence,
 } from './pr-routing.js';
@@ -23,9 +27,11 @@ import {
   repeatedArchitectureReason,
 } from './task-activity.js';
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
 import { Broker } from './broker.js';
+import { assertReviewNotDismissed, reviewFindingDigest } from './review-evidence.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -59,9 +65,16 @@ import {
   type Workspace,
   type WorkerRequest,
 } from './types.js';
-import type { ReviewProvider } from '../providers/provider.js';
+import { tag, type ReviewProvider } from '../providers/provider.js';
 import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
 import { inheritedProfiles } from './agents.js';
+
+const isDraftStartRetry = (error: unknown) =>
+  error instanceof GitHubRetryError ||
+  (error instanceof AppError &&
+    /^(?:provider_(?:408|429|5[0-9]{2}|unreachable|shape)|draft_creation_race|draft_create_unconfirmed|draft_revision_changed|draft_lookup_pending|ambiguous_write)$/.test(
+      error.code,
+    ));
 
 const interruptedSubmission =
   'PR submission was interrupted. Submit again to reconcile its native result before retrying.';
@@ -268,10 +281,13 @@ export class Engine {
       request?.id,
     );
   }
-  async review(id: string, retry = false, clarification?: string) {
+  async review(id: string, retry = false, clarification?: string, requireClarification = false) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
-      const entryGeneration = task.generation;
+      let entryGeneration = task.generation;
+      const entryGroupGeneration = task.groupId
+        ? this.store.getGroup(task.groupId).generation
+        : undefined;
       if (this.store.busy(id))
         throw new AppError('task_busy', 'Wait for the active session or pause it first');
       if (task.state === 'paused')
@@ -280,6 +296,16 @@ export class Engine {
       if (task.draftStart && !this.currentReviewStart(task)) return task;
       if (task.partialReview && task.state === 'awaiting_publication')
         throw new AppError('publication_pending', 'The recorded findings are being published.');
+      if (
+        requireClarification &&
+        task.state === 'needs_input' &&
+        !clarification?.trim() &&
+        this.coordinationBlocker(task)?.question
+      )
+        throw new AppError(
+          'review_clarification_required',
+          'Read the actual question in read_task.blocker and supply the clarification before repeating this review.',
+        );
       if (isTicket(task)) {
         if (
           !sameRevision(task.workerReport?.revision, task.revision) ||
@@ -301,25 +327,164 @@ export class Engine {
           `Resume submission of saved fix ${task.pendingAuthorHead} before review.`,
         );
       const provider = this.provider(prRef(task));
-      const waitingForCI = task.state === 'awaiting_review_checks';
-      if (waitingForCI && task.review) retry = true;
-      if (task.draftStart?.retryAt && task.draftStart.retryAt > Date.now()) return task;
-      const pr = await provider.getPR(prRef(task));
-      await this.retireIncludedFix(task, pr);
+      if (task.state === 'awaiting_review_checks' && task.review && !task.reviewAdmission)
+        retry = true;
+      const pendingVerification = task.mergeVerificationRequest;
+      if (
+        !retry &&
+        Math.max(task.draftStart?.retryAt ?? 0, pendingVerification?.retryAt ?? 0) > Date.now()
+      )
+        return task;
+      if (pendingVerification?.kind === 'resume') return this.resumeMergeVerification(task);
+      clarification ??= pendingVerification?.clarification;
+      const answeredReviewQuestion =
+        requireClarification &&
+        !!clarification?.trim() &&
+        !!this.coordinationBlocker(task)?.question;
+      if (answeredReviewQuestion) this.rememberClarification(task, clarification!);
+
       if (task.draftStart) {
-        if (task.draftStart.retry) retry = true;
-        clarification ??= task.draftStart.clarification;
-        if (
-          !sameRevision(task.draftStart.revision, pr) ||
-          !sameOpenTarget(task.pr, pr) ||
-          pr.draft ||
-          (pr.checks === 'failing' && needsReviewChecks(task, pr)) ||
-          this.prAction(task, pr).kind === 'repair'
-        ) {
-          return this.settleMovedDraftStart(task, pr, provider);
-        }
+        if (retry) task.draftStart.retry = true;
+        if (clarification !== undefined) task.draftStart.clarification = clarification;
+        return this.startGitHubDraft(task, provider, retry);
       }
-      if (retry && pr.state === 'merged') return this.queueMergeVerification(task, pr);
+      if (
+        task.reviewAdmission &&
+        !retry &&
+        !pendingVerification &&
+        task.state !== 'awaiting_review_checks' &&
+        !this.heldMergeReviewId(task)
+      ) {
+        if (task.state !== 'queued')
+          throw new AppError('review_exists', 'Retry the original GitHub review.');
+        return this.enqueueReview(task, retry, clarification);
+      }
+      const heldMerge = this.heldMergeReviewId(task);
+      const request =
+        pendingVerification?.kind ??
+        (retry &&
+        (task.reviewAdmission ||
+          heldMerge ||
+          task.mergeVerificationActive ||
+          (answeredReviewQuestion && task.ref.provider === 'github'))
+          ? 'retry'
+          : undefined);
+      const observed = await this.readReviewRoutingPR(task, provider, request, clarification);
+      if (
+        !observed ||
+        (request &&
+          (!this.currentReviewStart(task) ||
+            (task.groupId &&
+              this.store.getGroup(task.groupId).generation !== entryGroupGeneration)))
+      )
+        return this.store.getTask(task.id);
+      let pr = observed;
+      if (await this.conflictingObservedMerge(task, pr)) return task;
+      await this.retireIncludedFix(task, pr);
+      if (pr.state === 'merged' && (retry || heldMerge || pendingVerification))
+        return this.queueMergeVerification(
+          task,
+          pr,
+          !!heldMerge && task.state === 'queued',
+          clarification,
+        );
+      if (pendingVerification && pr.state === 'open' && sameReviewTarget(task.pr, pr)) {
+        if (pendingVerification.kind === 'verify' && !retry) {
+          delete task.mergeVerificationRequest;
+          this.state(task, 'needs_input', 'The PR is open. Retry the original review to continue.');
+          return task;
+        }
+        retry = true;
+      } else if (pendingVerification) {
+        throw new AppError('merge_unconfirmed', 'The original merged PR is no longer confirmed');
+      }
+      if (task.reviewAdmission && pr.state === 'closed')
+        throw new AppError('pr_closed', 'The PR is closed');
+      if (this.resumingMergeVerification(task) && pr.state !== 'merged')
+        throw new AppError('merge_unconfirmed', 'The original merged PR is no longer confirmed');
+      if (task.reviewAdmission) {
+        const handle = task.review!;
+        let native: ReviewSnapshot;
+        let publication: Awaited<ReturnType<Engine['readHeldPublication']>> | undefined;
+        try {
+          native = await this.broker.readReviewObservation(task, handle, task.snapshot, provider);
+          if (native.status === 'missing' && !native.authorId)
+            throw new AppError(
+              'draft_lookup_pending',
+              'Waiting for the original GitHub review to become visible.',
+            );
+          assertReviewNotDismissed(native);
+          if (native.status === 'published' && retry)
+            publication = await this.readHeldPublication(task, pr, native);
+        } catch (error) {
+          const dismissed = error instanceof AppError && error.code === 'draft_dismissed';
+          if (!dismissed && !isDraftStartRetry(error)) throw error;
+          if (
+            !this.currentReviewStart(task) ||
+            (task.groupId && this.store.getGroup(task.groupId).generation !== entryGroupGeneration)
+          )
+            return this.store.getTask(id);
+          if (dismissed) {
+            this.state(task, 'needs_input', error.message);
+            return task;
+          }
+          if (!retry) return task;
+          return this.deferReviewRequest(task, 'retry', error, clarification);
+        }
+        const latest = this.store.getTask(id);
+        if (
+          !this.currentReviewStart(task) ||
+          (latest.groupId &&
+            this.store.getGroup(latest.groupId).generation !== entryGroupGeneration)
+        )
+          return latest;
+        if (!publication) {
+          if (!this.initialDraftMatches(task, native, handle.authorId)) {
+            task.snapshot = native;
+            this.state(task, 'needs_input', draftInspectionRequired);
+            return task;
+          }
+          if (!sameOpenTarget(task.pr, pr) || !sameReviewTarget(task.pr, pr))
+            throw new AppError('draft_changed', draftInspectionRequired);
+          if (needsReviewChecks(task, pr)) {
+            if (clarification?.trim()) this.rememberClarification(task, clarification);
+            await this.holdReviewForChecks(task, pr);
+            return task;
+          }
+          return this.enqueueReview(task, retry, clarification, pr);
+        }
+        const latestPR = publication.pr;
+        if (confirmedAutoMergeConflict(latestPR, autoMergeEnabled(this.store, task))) {
+          const action = this.prAction({ ...task, state: 'queued', snapshot: native }, latestPR);
+          if (action.kind === 'repair') {
+            this.store.setSetting('review.archive:' + task.id + ':' + handle.id, native);
+            await this.applyRepair(task, latestPR, action, { snapshot: native, clarification });
+          }
+          return task;
+        }
+        if (this.prAction(task, latestPR).kind === 'confirm-merge') return task;
+        const blockedByCI = needsReviewChecks(task, latestPR);
+        if (
+          blockedByCI ||
+          (task.reviewRoundLimit !== undefined && task.round >= task.reviewRoundLimit)
+        ) {
+          task.mergeVerificationRequest = { kind: 'retry', clarification, retryAt: 0, delay: 7500 };
+          task.snapshot = native;
+          if (this.pauseAtReviewRoundLimit(task)) return task;
+          if (clarification?.trim()) this.rememberClarification(task, clarification);
+          task.revision = revisionOf(latestPR);
+          await this.holdReviewForChecks(task, latestPR);
+          return task;
+        }
+        this.store.transaction(() => {
+          this.store.setSetting('review.archive:' + task.id + ':' + handle.id, native);
+          this.invalidate(task, latestPR);
+          task.feedback = native;
+          task.round++;
+          this.prepareGitHubDraft(task, latestPR, retry, clarification, handle);
+        });
+        return this.startGitHubDraft(task, provider);
+      }
       if (confirmedSupersededDraft(task)) {
         if (pr.head !== task.pendingAuthorHead || !sameOpenTarget(task.pr, pr)) {
           this.holdSavedFix(task, pr);
@@ -350,7 +515,7 @@ export class Engine {
           'The PR branches changed. Inspect the task before restarting review.',
         );
       if (action.kind === 'repair') {
-        await this.applyRepair(task, pr, action);
+        await this.applyRepair(task, pr, action, { clarification });
         return task;
       }
       if (
@@ -378,12 +543,39 @@ export class Engine {
         await this.changeReviewRevision(task, pr, retry ? clarification : undefined);
         return task;
       }
-      if (changed) this.invalidate(task, pr);
+      if (changed) {
+        if (await this.movePublishedReview(task, pr, clarification)) {
+          if (task.review) return task;
+          pr = task.pr!;
+          entryGeneration = task.generation;
+        } else this.invalidate(task, pr);
+      }
       if (retry && task.review) {
-        const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
-        if (snapshot.status === 'published') task.feedback = snapshot;
-        if (snapshot.status === 'published' || snapshot.status === 'missing')
-          this.invalidate(task, pr);
+        const handle = task.review;
+        const tracked = this.broker.hasReviewObservation(task, handle);
+        const snapshot = await this.broker.readCurrentReview(task, handle, task.snapshot, provider);
+        if (tracked && snapshot.status === 'published') {
+          if (!(await this.publicationRevisionApplies(task, handle.revision, pr)))
+            throw new AppError('draft_changed', draftInspectionRequired);
+          pr = await this.recheckReviewPR(task, pr);
+          const latest = this.store.getTask(id);
+          if (
+            latest.generation !== entryGeneration ||
+            !this.currentReviewStart(latest) ||
+            (latest.groupId &&
+              this.store.getGroup(latest.groupId).generation !== entryGroupGeneration)
+          )
+            return latest;
+          this.handOffPublishedReview(task, pr, handle, snapshot, clarification);
+          entryGeneration = task.generation;
+        } else if (snapshot.status === 'published' || snapshot.status === 'missing') {
+          this.store.transaction(() => {
+            if (snapshot.status === 'published') task.feedback = snapshot;
+            this.invalidate(task, pr);
+            this.store.saveTask(task);
+          });
+          entryGeneration = task.generation;
+        }
       }
       if (task.review && !retry && !changed)
         throw new AppError(
@@ -398,98 +590,105 @@ export class Engine {
         return task;
       }
       if (!task.review && !task.draftStart) {
-        if (task.reviewRoundLimit !== undefined && task.round >= task.reviewRoundLimit) {
-          task.resumeState = 'queued';
-          this.store.transaction(() => {
-            this.state(task, 'paused', reviewLimitReason);
-            this.store.event(task.id, 'review.limit_reached', {
-              limit: task.reviewRoundLimit,
-              round: task.round,
-            });
-          });
-          return task;
-        }
+        if (this.pauseAtReviewRoundLimit(task)) return task;
         task.round++;
       }
-      const parked =
-        task.reviewAfterChecks ??
-        (task.reviewChecksJob && this.store.jobs(id).find((j) => j.id === task.reviewChecksJob));
-      delete task.ciRepairRevision;
       if (!task.review && task.ref.provider === 'github') {
-        if (!task.draftStart) {
-          const latest = this.store.getTask(id);
-          const group = latest.groupId ? this.store.getGroup(latest.groupId) : undefined;
-          if (
-            latest.generation !== entryGeneration ||
-            latest.state === 'paused' ||
-            group?.deletedAt ||
-            group?.deletion ||
-            group?.daddyState === 'paused' ||
-            group?.daddyState === 'archived'
-          )
-            return latest;
-          task.draftStart = {
-            marker: `daddyloop:${task.id}:${task.generation}:${task.round}`,
-            revision: task.revision,
-            retry,
-            clarification,
-          };
-          // A previous saved fix is already confirmed on this exact PR head here.
-          if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
-          this.state(task, 'queued', 'Preparing the GitHub review draft');
-        }
-        try {
-          await this.broker.ensureReview(task);
-        } catch (error) {
-          if (!this.currentReviewStart(task)) return this.store.getTask(id);
-          if (
-            error instanceof AppError &&
-            (error instanceof GitHubRetryError ||
-              /^(?:provider_(?:408|500|502|503|504)|provider_unreachable|draft_creation_race|draft_create_unconfirmed|draft_revision_changed)$/.test(
-                error.code,
-              ))
-          ) {
-            const delay = Math.min(300000, (task.draftStart.delay ?? 7500) * 2);
-            task.draftStart.delay = delay;
-            task.draftStart.retryAt = Math.max(
-              Date.now() + delay,
-              error instanceof GitHubRetryError ? error.until : 0,
-            );
-            this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
-            this.store.event(id, 'review.create_deferred', {
-              marker: task.draftStart.marker,
-              code: error.code,
-              retryAt: task.draftStart.retryAt,
-            });
-            return task;
-          }
-          this.state(task, 'needs_input', redact(String(error)));
-          throw error;
-        }
-        if (!this.currentReviewStart(task)) return this.store.getTask(id);
-        delete task.draftStart;
-      } else await this.broker.ensureReview(task);
-      task.reviewFinished = false;
-      this.store.transaction(() => {
-        task.pendingFix = undefined;
-        if (clarification?.trim()) this.rememberClarification(task, clarification);
-        const input =
-          clarification?.trim() && retry
-            ? clarifiedReviewPrefix + clarification.trim()
-            : parked
-              ? parked.input
-              : retry
-                ? reviewRetryInstruction
-                : nativeReviewInstruction(task);
-        this.queueNativeReview(task, pr, `Independent review, round ${task.round}`, {
-          input,
-          freshContextRetry: parked ? parked.freshContextRetry : undefined,
-          timeoutRetry: parked ? parked.timeoutRetry : undefined,
-        });
-      });
-      return task;
+        const latest = this.store.getTask(id);
+        if (
+          latest.generation !== entryGeneration ||
+          !this.currentReviewStart(latest) ||
+          (latest.groupId &&
+            this.store.getGroup(latest.groupId).generation !== entryGroupGeneration)
+        )
+          return latest;
+        this.prepareGitHubDraft(task, pr, retry, clarification);
+        return this.startGitHubDraft(task, provider);
+      }
+      await this.broker.ensureReview(task);
+      return this.enqueueReview(task, retry, clarification);
     });
   }
+
+  private pauseAtReviewRoundLimit(task: Task) {
+    if (task.reviewRoundLimit === undefined || task.round < task.reviewRoundLimit) return false;
+    task.resumeState = 'queued';
+    this.store.transaction(() => {
+      this.state(task, 'paused', reviewLimitReason);
+      this.store.event(task.id, 'review.limit_reached', {
+        limit: task.reviewRoundLimit,
+        round: task.round,
+      });
+    });
+    return true;
+  }
+
+  private rememberPublishedSource(task: Task, previousPublishedReview: ReviewHandle) {
+    const earlier = task.previousPublishedReview;
+    if (
+      earlier &&
+      earlier.id !== previousPublishedReview.id &&
+      earlier.revision.head === previousPublishedReview.revision.head
+    ) {
+      task.earlierPublishedReviews = [
+        ...(task.earlierPublishedReviews ?? []).filter((review) => review.id !== earlier.id),
+        earlier,
+      ];
+    }
+    task.previousPublishedReview = previousPublishedReview;
+  }
+
+  private prepareGitHubDraft(
+    task: Task,
+    pr: PullRequest,
+    retry: boolean,
+    clarification?: string,
+    previousPublishedReview?: ReviewHandle,
+  ) {
+    const { branch, targetBranch, cloneUrl, targetCloneUrl } = pr;
+    if (previousPublishedReview) this.rememberPublishedSource(task, previousPublishedReview);
+    task.draftStart = {
+      marker: `daddyloop:${task.id}:${task.generation}:${task.round}`,
+      ref: prRef(task),
+      target: { branch, targetBranch, cloneUrl, targetCloneUrl },
+      revision: revisionOf(pr),
+      retry,
+      clarification,
+      previousPublishedReview,
+    };
+    if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
+    this.state(task, 'queued', 'Preparing the GitHub review draft');
+  }
+
+  private enqueueReview(task: Task, retry: boolean, clarification?: string, pr = task.pr!) {
+    this.store.transaction(() => {
+      const parked =
+        task.reviewAfterChecks ??
+        (task.reviewChecksJob &&
+          this.store.jobs(task.id).find((job) => job.id === task.reviewChecksJob));
+      delete task.ciRepairRevision;
+      delete task.draftStart;
+      delete task.mergeVerificationRequest;
+      task.reviewFinished = false;
+      task.pendingFix = undefined;
+      if (clarification?.trim()) this.rememberClarification(task, clarification);
+      const input =
+        clarification?.trim() && retry
+          ? clarifiedReviewPrefix + clarification.trim()
+          : parked
+            ? parked.input
+            : retry
+              ? reviewRetryInstruction
+              : nativeReviewInstruction(task);
+      this.queueNativeReview(task, pr, `Independent review, round ${task.round}`, {
+        input,
+        freshContextRetry: parked ? parked.freshContextRetry : undefined,
+        timeoutRetry: parked ? parked.timeoutRetry : undefined,
+      });
+    });
+    return task;
+  }
+
   // Admission runs again for review jobs restored from a pause or queued before CI changed.
   async deferQueuedReview(job: Job, pr: PullRequest) {
     return this.lock(job.taskId, async () => {
@@ -515,15 +714,7 @@ export class Engine {
         return true;
       }
       if (!needsReviewChecks(task, pr)) return false;
-      this.store.transaction(() => {
-        if (sameRevision(task.revision, pr)) task.pr = pr;
-        task.reviewAfterChecks = {
-          input: job.input,
-          freshContextRetry: job.freshContextRetry,
-          timeoutRetry: job.timeoutRetry,
-        };
-        this.parkForCI(task, job);
-      });
+      this.parkReviewForCI(task, job, pr);
       return true;
     });
   }
@@ -531,20 +722,41 @@ export class Engine {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
       if (task.generation !== job.generation || task.state === 'paused') return true;
+      const mergedDuringRetry =
+        sameRevision(task.ciRepairRevision, task.revision) &&
+        pr.state === 'merged' &&
+        ((task.mergeVerificationRequest?.kind === 'retry' && !!task.reviewAdmission) ||
+          (task.draftStart?.retry && !!task.draftStart.previousPublishedReview)) &&
+        task.revision?.head === pr.head &&
+        sameReviewTarget(task.pr, pr);
       if (
-        !sameRevision(task.ciRepairRevision, pr) ||
-        !sameOpenTarget(task.pr, pr) ||
-        pr.checks === 'failing' ||
-        job.firstAttemptId
+        !mergedDuringRetry &&
+        (!sameRevision(task.ciRepairRevision, pr) ||
+          !sameOpenTarget(task.pr, pr) ||
+          pr.checks === 'failing' ||
+          job.firstAttemptId)
       )
         return false;
       this.store.transaction(() => {
+        if (!mergedDuringRetry) task.pr = pr;
         delete task.ciRepairRevision;
         this.parkForCI(task, job);
       });
       return true;
     });
   }
+  private parkReviewForCI(task: Task, job: Job, pr: PullRequest) {
+    this.store.transaction(() => {
+      if (sameRevision(task.revision, pr)) task.pr = pr;
+      task.reviewAfterChecks = {
+        input: job.input,
+        freshContextRetry: job.freshContextRetry,
+        timeoutRetry: job.timeoutRetry,
+      };
+      this.parkForCI(task, job);
+    });
+  }
+
   private parkForCI(task: Task, job: Job) {
     job.status = 'cancelled';
     job.finishedAt = now();
@@ -552,18 +764,45 @@ export class Engine {
     this.store.saveJob(job);
     this.state(task, 'awaiting_review_checks', 'Waiting for CI results before review');
   }
+  private hasRefusedDraft(task: Task) {
+    const intent = task.draftStart;
+    if (!intent) return false;
+    const evidence = this.broker.outbox.writeEvidence(task.id, intent.marker);
+    return (
+      evidence === 'refused' ||
+      (evidence === 'not_started' &&
+        !!intent.refusedMarker &&
+        this.broker.outbox.writeEvidence(task.id, intent.refusedMarker) === 'refused')
+    );
+  }
+
   private async holdReviewForChecks(task: Task, pr: PullRequest) {
     task.pr = pr;
     if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
-    if (pr.checks === 'failing' && !sameRevision(task.ciRepairRevision, pr)) {
+    if (pr.checks === 'failing' && task.reviewAdmission && task.snapshot?.status !== 'published') {
+      this.state(
+        task,
+        'needs_input',
+        'CI failed while the original GitHub draft was being recovered. The draft is preserved. Resolve the failing checks before retrying review.',
+      );
+      return;
+    }
+    const refused = this.hasRefusedDraft(task);
+    if (
+      pr.checks === 'failing' &&
+      (!task.draftStart || refused) &&
+      !sameRevision(task.ciRepairRevision, pr)
+    ) {
+      let source: { handle: ReviewHandle; snapshot: ReviewSnapshot } | undefined;
       // Release recorded findings through the normal publication path before changing their head.
-      if (task.review && task.ref.provider === 'github') {
-        const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
+      if (task.review && !task.reviewAdmission && task.ref.provider === 'github') {
+        const snapshot = await this.broker.readCurrentReview(task, task.review, task.snapshot);
         const reviewer = this.store
           .jobs(task.id)
           .filter((j) => j.kind === 'review')
           .at(-1);
         if (
+          snapshot.status === 'draft' &&
           reviewer &&
           (snapshot.comments.length ||
             (pr.mergeConflict && !this.draftHasWork(task.review, snapshot))) &&
@@ -579,12 +818,40 @@ export class Engine {
           ))
         )
           return;
-        if (!(await this.retireSupersededDraft(task, this.provider(prRef(task))))) return;
+        const retired =
+          snapshot.status === 'published'
+            ? snapshot
+            : await this.retireSupersededDraft(task, this.provider(prRef(task)));
+        if (!retired) return;
+        if (retired !== true) {
+          const handle = task.review;
+          if (this.broker.hasReviewObservation(task, handle)) {
+            const publication = await this.readOriginalPublication(
+              task,
+              pr,
+              handle,
+              undefined,
+              retired,
+            );
+            task.pr = publication.pr;
+            source = { handle, snapshot: publication.snapshot };
+          } else task.feedback = retired;
+        }
         task.review = undefined;
         task.snapshot = undefined;
         task.draftRecheck = undefined;
       }
       this.store.transaction(() => {
+        if (source) {
+          task.feedback = task.sourcePublishedFeedback = source.snapshot;
+          this.store.setSetting(
+            'review.archive:' + task.id + ':' + source.handle.id,
+            source.snapshot,
+          );
+          this.rememberPublishedSource(task, source.handle);
+        }
+        if (refused && task.draftStart?.clarification?.trim())
+          this.rememberClarification(task, task.draftStart.clarification);
         task.ciRepairRevision = revisionOf(pr);
         task.resumeState = 'fixing';
         this.state(task, 'fixing', 'Worker assigned to fix failing CI');
@@ -607,82 +874,479 @@ export class Engine {
       this.state(task, 'awaiting_review_checks', reason);
     else this.store.saveTask(task);
   }
-  private async settleMovedDraftStart(task: Task, pr: PullRequest, provider: ReviewProvider) {
-    // Settle the old intent before routing the new revision. Never replay an old POST.
-    const intent = task.draftStart!;
-    const existing = await provider.findReview(prRef(task), intent.marker);
-    if (!this.currentReviewStart(task)) return this.store.getTask(task.id);
-    if (existing) {
-      if (
-        existing.revision.head !== intent.revision.head ||
-        (intent.owner && existing.authorId !== intent.owner)
-      )
-        throw new AppError('draft_changed', 'The marked review belongs to a different commit.');
-      const handle = { ...existing, revision: intent.revision };
-      task.review = await this.broker.outbox.perform(
-        task.id,
-        intent.marker,
-        intent.revision,
-        async () => handle,
-        async () => ({ found: true, value: handle }),
-      );
-      task.snapshot = await provider.getReview(prRef(task), task.review);
-      if (!this.currentReviewStart(task)) return this.store.getTask(task.id);
-      if (
-        task.snapshot.status !== 'draft' ||
-        task.snapshot.authorId !== existing.authorId ||
-        task.snapshot.comments.length ||
-        task.snapshot.body !== `Review in progress.\n\n<!-- ${intent.marker} -->`
-      ) {
-        delete task.draftStart;
-        task.resumeState = 'reviewing';
-        this.state(task, 'needs_input', draftInspectionRequired);
-        return task;
+  private checkDraftStartRef(task: Task) {
+    const original = task.draftStart?.ref;
+    const ref = prRef(task);
+    if (
+      original &&
+      (original.host !== ref.host ||
+        original.repo !== ref.repo ||
+        original.number !== ref.number ||
+        original.provider !== ref.provider)
+    )
+      throw new AppError('draft_changed', 'The pull request changed during draft recovery.');
+  }
+
+  private async readReviewRoutingPR(
+    task: Task,
+    provider: ReviewProvider,
+    request?: 'verify' | 'retry',
+    clarification?: string,
+  ) {
+    const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+    try {
+      return await provider.getPR(prRef(task));
+    } catch (error) {
+      if (!isDraftStartRetry(error)) throw error;
+      if (!request) {
+        if (task.state === 'awaiting_review_checks' && task.reviewAdmission) return;
+        throw error;
       }
       if (
-        sameOpenTarget(task.pr, pr) &&
-        pr.draft === false &&
-        intent.revision.head === pr.head &&
-        this.prAction(task, pr).kind !== 'repair'
+        this.currentReviewStart(task) &&
+        (!task.groupId || this.store.getGroup(task.groupId).generation === group?.generation)
       ) {
-        const draft = task.snapshot;
-        this.store.transaction(() => {
-          delete task.draftStart;
-          if (intent.clarification) this.rememberClarification(task, intent.clarification);
-          this.restartNativeReview(
-            task,
-            pr,
-            draft,
-            'The target branch advanced. Reviewing the updated change.',
-          );
-        });
-        return task;
+        if (task.draftStart) {
+          const intent = task.draftStart;
+          if (request === 'verify' || !intent.mergeVerificationRequested)
+            intent.mergeVerificationRequested = request;
+          this.deferDraftStart(task, error);
+        } else {
+          const kind =
+            request === 'verify' ? request : (task.mergeVerificationRequest?.kind ?? request);
+          this.deferReviewRequest(task, kind, error, clarification);
+        }
       }
-      // This verified empty placeholder may be retired using the normal guarded operation.
-      if (!(await this.retireSupersededDraft(task, provider))) return task;
     }
-    if (!this.currentReviewStart(task)) return this.store.getTask(task.id);
-    delete task.draftStart;
-    task.review = undefined;
-    task.snapshot = undefined;
-    if (!sameOpenTarget(task.pr, pr) || pr.draft) {
-      this.state(
-        task,
-        'needs_input',
-        'The PR is closed, a draft or its branches changed. Inspect it before starting review.',
-      );
-      return task;
-    }
-    this.invalidate(task, pr);
-    this.state(task, 'queued', 'New revision is ready for review');
+  }
+
+  private deferReviewRequest(
+    task: Task,
+    kind: NonNullable<Task['mergeVerificationRequest']>['kind'],
+    error: unknown,
+    clarification?: string,
+  ) {
+    const saved = task.mergeVerificationRequest;
+    const delay = Math.min(300000, (saved?.delay ?? 7500) * 2);
+    task.mergeVerificationRequest = {
+      kind,
+      clarification: clarification ?? saved?.clarification,
+      delay,
+      retryAt: Math.max(Date.now() + delay, error instanceof GitHubRetryError ? error.until : 0),
+    };
+    this.state(task, 'queued', 'Waiting to retry GitHub review checks');
     return task;
   }
-  private currentReviewStart(task: Task) {
+
+  private async startGitHubDraft(task: Task, provider: ReviewProvider, retry = false) {
+    const intent = task.draftStart!;
+    const ref = prRef(task);
+    const target = intent.target ?? task.pr;
+    const groupGeneration = task.groupId ? this.store.getGroup(task.groupId).generation : undefined;
+    const current = () =>
+      this.currentReviewStart(task) &&
+      (!task.groupId || this.store.getGroup(task.groupId).generation === groupGeneration);
+    const openTarget = (pr: PullRequest) =>
+      sameOpenTarget(target, pr) && pr.targetCloneUrl === target?.targetCloneUrl && !pr.draft;
+    const ready = (pr: PullRequest) =>
+      openTarget(pr) && !confirmedAutoMergeConflict(pr, autoMergeEnabled(this.store, task));
+    try {
+      this.checkDraftStartRef(task);
+      const source = provider.reviewAccount && this.restoreDraftPublication(task);
+      if (source && !task.previousPublishedReview) {
+        task.previousPublishedReview = source;
+        intent.previousPublishedReview = source;
+        this.store.saveTask(task);
+      }
+      const request = intent.mergeVerificationRequested ?? (retry ? 'retry' : undefined);
+      const observed = await this.readReviewRoutingPR(task, provider, request);
+      if (!observed || !current()) return this.store.getTask(task.id);
+      await this.retireIncludedFix(task, observed);
+      if (!current()) return this.store.getTask(task.id);
+      if (
+        request === 'verify' &&
+        !intent.mergeVerification &&
+        observed.state === 'open' &&
+        sameReviewTarget(target, observed)
+      ) {
+        delete intent.mergeVerificationRequested;
+        if (!retry) {
+          this.state(task, 'needs_input', 'The PR is open. Retry the original review to continue.');
+          return task;
+        }
+        this.store.saveTask(task);
+      } else if (
+        intent.mergeVerification ||
+        request === 'verify' ||
+        ((request || source) && observed.state === 'merged')
+      )
+        return await this.queueMergeVerification(task, observed, false, intent.clarification);
+      if (intent.mergeVerificationRequested) {
+        delete intent.mergeVerificationRequested;
+        this.store.saveTask(task);
+      }
+      if (intent.retryAt && intent.retryAt > Date.now()) {
+        if (retry) this.store.saveTask(task);
+        return task;
+      }
+      if (
+        observed.state === 'merged' &&
+        this.broker.outbox.writeEvidence(task.id, intent.marker) === 'refused'
+      ) {
+        this.state(
+          task,
+          'needs_input',
+          'The draft creation was refused. Verify the merged PR against its original target.',
+        );
+        return task;
+      }
+      const handle = await this.broker.resolveGitHubDraft(
+        task,
+        provider,
+        ready(observed) &&
+          !needsReviewChecks(task, observed) &&
+          sameRevision(intent.revision, observed)
+          ? async (owner) => {
+              const fresh = await provider.getPR(ref);
+              if ((await this.provider(ref).reviewAccount?.()) !== owner)
+                throw new AppError(
+                  'draft_owner_changed',
+                  'The GitHub account changed before draft creation.',
+                );
+              if (
+                !ready(fresh) ||
+                needsReviewChecks(task, fresh) ||
+                !sameRevision(intent.revision, fresh)
+              )
+                throw new AppError(
+                  'draft_revision_changed',
+                  'The PR changed before draft creation.',
+                );
+              if (!current())
+                throw new AppError('stale_task', 'The task changed before draft creation.');
+              const latest = this.store.getTask(task.id);
+              if (latest.draftStart!.owner && latest.draftStart!.owner !== owner)
+                throw new AppError(
+                  'draft_owner_changed',
+                  'The GitHub account changed before draft creation.',
+                );
+              latest.draftStart!.owner = intent.owner = owner;
+              this.store.saveTask(latest);
+            }
+          : undefined,
+      );
+      const account = handle && (await this.provider(ref).reviewAccount?.());
+      const pr = await provider.getPR(ref);
+      const localDraft = !!(
+        handle &&
+        !provider.reviewAccount &&
+        provider.idempotentReviewCreation &&
+        task.snapshot?.status === 'draft' &&
+        sameRevision(task.snapshot.revision, intent.revision) &&
+        !this.draftHasWork(handle, task.snapshot)
+      );
+      const compatible =
+        ready(pr) &&
+        (sameRevision(intent.revision, pr) ||
+          (intent.revision.head === pr.head &&
+            intent.revision.base !== pr.base &&
+            (localDraft ||
+              !!(await provider.targetAdvanced?.(ref, intent.revision.base, pr.base))) &&
+            (await provider.getPR(ref).then((fresh) => ready(fresh) && sameRevision(pr, fresh)))));
+      if (!current()) return this.store.getTask(task.id);
+      if (handle) {
+        task.review = handle;
+        if (provider.reviewAccount) task.reviewAdmission = handle.id;
+        const snapshot = task.snapshot;
+        if (
+          !compatible ||
+          !sameRevision(handle.revision, intent.revision) ||
+          (provider.reviewAccount &&
+            (!snapshot ||
+              account !== intent.owner ||
+              !this.initialDraftMatches(task, snapshot, intent.owner)))
+        ) {
+          delete task.draftStart;
+          task.reviewFinished = false;
+          task.resumeState = 'reviewing';
+          this.state(task, 'needs_input', draftInspectionRequired);
+          return task;
+        }
+        if (needsReviewChecks(task, pr) && !(localDraft && !sameRevision(intent.revision, pr))) {
+          if (pr.checks === 'failing' && task.reviewAdmission) {
+            if (intent.clarification?.trim())
+              this.rememberClarification(task, intent.clarification);
+            delete task.draftStart;
+          } else {
+            task.review = undefined;
+            delete task.reviewAdmission;
+          }
+          await this.holdReviewForChecks(task, pr);
+          return task;
+        }
+        if (!sameRevision(intent.revision, pr) && snapshot) {
+          this.store.transaction(() => {
+            delete task.draftStart;
+            if (intent.clarification?.trim())
+              this.rememberClarification(task, intent.clarification);
+            this.restartNativeReview(
+              task,
+              pr,
+              snapshot,
+              'The target branch advanced. Reviewing the updated change.',
+            );
+            if (provider.reviewAccount) task.reviewAdmission = handle.id;
+            this.store.saveTask(task);
+          });
+          return task;
+        }
+        task.pr = pr;
+        task.revision = revisionOf(pr);
+        return this.enqueueReview(task, intent.retry, intent.clarification);
+      }
+      if (openTarget(pr) && needsReviewChecks(task, pr)) {
+        // Preserve the owner's retry after a definitive refusal. No draft needs replacing.
+        if (
+          pr.checks === 'failing' &&
+          !this.hasRefusedDraft(task) &&
+          this.broker.outbox.writeEvidence(task.id, intent.marker) === 'not_started'
+        ) {
+          if (intent.clarification?.trim()) this.rememberClarification(task, intent.clarification);
+          if (intent.ref && intent.target) task.round = Math.max(0, task.round - 1);
+          delete task.draftStart;
+          task.revision = revisionOf(pr);
+          if (intent.previousPublishedReview) {
+            task.review = intent.previousPublishedReview;
+            task.reviewAdmission = task.review.id;
+            task.snapshot = task.feedback;
+            task.mergeVerificationRequest = {
+              kind: 'retry',
+              clarification: intent.clarification,
+              retryAt: 0,
+              delay: 7500,
+            };
+          }
+        }
+        await this.holdReviewForChecks(task, pr);
+        return task;
+      }
+      if (ready(pr) && sameRevision(intent.revision, pr))
+        throw new AppError(
+          'draft_revision_changed',
+          'The PR changed while checking draft creation.',
+        );
+      if (!openTarget(pr)) {
+        this.state(
+          task,
+          'needs_input',
+          'The PR or its branches changed. Inspect it before starting review.',
+        );
+        return task;
+      }
+      delete task.draftStart;
+      this.invalidate(task, pr);
+      this.state(task, 'queued', 'New revision is ready for review');
+      return task;
+    } catch (error) {
+      if (!current()) return this.store.getTask(task.id);
+      if (isDraftStartRetry(error)) return this.deferDraftStart(task, error);
+      if (error instanceof AppError && error.code === 'draft_dismissed') {
+        this.state(task, 'needs_input', error.message);
+        return task;
+      }
+      this.state(task, 'needs_input', redact(String(error)));
+      throw error;
+    }
+  }
+
+  private deferDraftStart(task: Task, error: unknown) {
+    const intent = task.draftStart!;
+    const delay = Math.min(300000, (intent.delay ?? 7500) * 2);
+    intent.delay = delay;
+    intent.retryAt = Math.max(
+      Date.now() + delay,
+      error instanceof GitHubRetryError ? error.until : 0,
+    );
+    this.state(
+      task,
+      'queued',
+      intent.mergeVerification || intent.mergeVerificationRequested === 'verify'
+        ? 'Waiting for the original GitHub review before verifying the merge'
+        : 'Waiting to retry the GitHub review draft',
+    );
+    this.store.event(task.id, 'review.create_deferred', {
+      marker: intent.marker,
+      code: error instanceof AppError ? error.code : undefined,
+      retryAt: intent.retryAt,
+    });
+    return task;
+  }
+
+  private initialDraftMatches(task: Task, snapshot: ReviewSnapshot, owner?: string) {
+    const handle = task.review!;
+    return (
+      !!owner &&
+      snapshot.authorId === owner &&
+      handle.authorId === owner &&
+      (!task.draftStart || task.draftStart.marker === handle.marker) &&
+      snapshot.status === 'draft' &&
+      sameRevision(handle.revision, snapshot.revision) &&
+      !this.draftHasWork(handle, snapshot)
+    );
+  }
+
+  async checkInitialGitHubDraft(job: Job) {
+    return this.lock(job.taskId, async () => {
+      const task = this.store.getTask(job.taskId);
+      if (
+        !task.review ||
+        task.reviewAdmission !== task.review.id ||
+        task.generation !== job.generation ||
+        task.state !== 'reviewing'
+      )
+        return false;
+      const ref = prRef(task);
+      const provider = this.provider(ref);
+      const owner = await provider.reviewAccount?.();
+      if (owner !== task.review.authorId)
+        throw new AppError('draft_changed', draftInspectionRequired);
+      const snapshot = await this.broker.readReviewObservation(
+        task,
+        task.review,
+        task.snapshot,
+        provider,
+      );
+      assertReviewNotDismissed(snapshot);
+      if (!this.initialDraftMatches(task, snapshot, owner)) {
+        task.snapshot = snapshot;
+        this.store.saveTask(task);
+      }
+      const observed = await provider.getPR(ref);
+      const pr = (await this.retireIncludedFix(task, observed)) ?? observed;
+      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        this.store.getTask(task.id).generation !== job.generation ||
+        (group &&
+          (group.generation !== job.groupGeneration ||
+            group.deletedAt ||
+            group.deletion ||
+            group.daddyState === 'paused' ||
+            group.daddyState === 'archived'))
+      )
+        return false;
+      if (snapshot.status === 'missing' && !snapshot.authorId)
+        throw new AppError(
+          'draft_lookup_pending',
+          'Waiting for the original GitHub review to become visible.',
+        );
+      const open =
+        sameOpenTarget(task.pr, pr) &&
+        task.pr?.targetCloneUrl === pr.targetCloneUrl &&
+        !pr.draft &&
+        !confirmedAutoMergeConflict(pr, autoMergeEnabled(this.store, task));
+      if (open && this.initialDraftMatches(task, snapshot, owner)) {
+        if (needsReviewChecks(task, pr)) {
+          this.parkReviewForCI(task, job, pr);
+          return false;
+        }
+        if (sameRevision(task.revision, pr)) {
+          const previous = await this.readPreviousPublication(task, pr);
+          const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+          if (
+            !this.currentReviewStart(task) ||
+            (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
+          )
+            return false;
+          if (previous || earlier.snapshots.length) {
+            if (confirmedAutoMergeConflict(earlier.pr, autoMergeEnabled(this.store, task)))
+              throw new AppError('draft_changed', draftInspectionRequired);
+            if (needsReviewChecks(task, earlier.pr)) {
+              this.parkReviewForCI(task, job, earlier.pr);
+              return false;
+            }
+            task.pr = earlier.pr;
+          }
+          this.excludeChangedHistoricalFeedback(task, pr);
+          if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
+          task.earlierPublishedFeedback = earlier.snapshots.length ? earlier.snapshots : undefined;
+          if ((await this.provider(ref).reviewAccount?.()) !== owner)
+            throw new AppError('draft_changed', draftInspectionRequired);
+          if (
+            !this.currentReviewStart(task) ||
+            (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
+          )
+            return false;
+          delete task.reviewAdmission;
+          this.store.saveTask(task);
+          return true;
+        }
+        if (
+          task.revision?.head === pr.head &&
+          task.revision.base !== pr.base &&
+          (await provider.targetAdvanced?.(ref, task.revision.base, pr.base))
+        ) {
+          const latest = await provider.getPR(ref);
+          const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+          if (
+            this.store.getTask(task.id).generation !== job.generation ||
+            currentGroup?.generation !== group?.generation ||
+            currentGroup?.deletedAt ||
+            currentGroup?.deletion ||
+            currentGroup?.daddyState === 'paused' ||
+            currentGroup?.daddyState === 'archived'
+          )
+            return false;
+          if (
+            !sameRevision(pr, latest) ||
+            !sameOpenTarget(pr, latest) ||
+            latest.draft ||
+            confirmedAutoMergeConflict(latest, autoMergeEnabled(this.store, task)) ||
+            pr.targetCloneUrl !== latest.targetCloneUrl
+          )
+            throw new AppError(
+              'draft_revision_changed',
+              'The PR moved again before reviewer admission.',
+            );
+          if (needsReviewChecks(task, latest)) {
+            this.parkReviewForCI(task, job, latest);
+            return false;
+          }
+          this.store.transaction(() => {
+            this.restartNativeReview(
+              task,
+              latest,
+              snapshot,
+              'The target branch advanced. Reviewing the updated change.',
+            );
+            task.reviewAdmission = task.review!.id;
+            this.store.saveTask(task);
+          });
+          return false;
+        }
+      }
+      task.snapshot = snapshot;
+      task.resumeState = 'reviewing';
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return false;
+    }).catch((error: unknown) => {
+      if (isDraftStartRetry(error) && !(error instanceof GitHubRetryError))
+        throw new GitHubRetryError(
+          'github_read_unavailable',
+          redact(String(error)),
+          Date.now() + 15000,
+          false,
+          503,
+        );
+      throw error;
+    });
+  }
+
+  private currentReviewStart(task: Task, allowPaused = false) {
     const current = this.store.getTask(task.id);
     const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
     return (
       current.generation === task.generation &&
-      current.state !== 'paused' &&
+      (current.state !== 'paused' || (allowPaused && task.state === 'paused')) &&
       current.draftStart?.marker === task.draftStart?.marker &&
       !group?.deletedAt &&
       !group?.deletion &&
@@ -869,7 +1533,7 @@ export class Engine {
     if (job.kind !== 'review' || !task.review) return false;
     const evidence: PrEvidence = { report: { kind: 'review', result } };
     if (this.prAction(task, pr, evidence).kind !== 'publish-findings') return false;
-    const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
+    const snapshot = await this.broker.readCurrentReview(task, task.review, task.snapshot);
     if (snapshot.status !== 'draft') return false;
     const action = this.prAction(task, pr, { ...evidence, nativeReview: snapshot });
     if (action.kind === 'repair')
@@ -919,11 +1583,144 @@ export class Engine {
     task.snapshot = snapshot;
     task.feedback = snapshot;
     if (partial.question)
-      task.openReviewQuestion = { head: snapshot.revision.head, text: redact(partial.question) };
+      task.openReviewQuestion = {
+        head: snapshot.revision.head,
+        revision: snapshot.revision,
+        runId: partial.runId,
+        text: redact(partial.question),
+      };
     task.draftRecheck = undefined;
     this.store.saveTask(task);
     await this.afterPublishedReview(task, pr, snapshot);
     return task;
+  }
+
+  private reviewQuestionBeforePause(task: Task) {
+    if (
+      !task.revision ||
+      (task.state !== 'paused' && task.state !== 'needs_input') ||
+      (task.state === 'paused' && task.resumeState !== 'needs_input') ||
+      (task.review && !sameRevision(task.review.revision, task.revision))
+    )
+      return;
+    const rows = this.store.db
+      .prepare(
+        "SELECT id,run_id,data FROM events WHERE task_id=? AND type='task.state' ORDER BY id DESC",
+      )
+      .iterate(task.id);
+    const next = () => {
+      const row = rows.next().value;
+      return (
+        row && {
+          ...JSON.parse(String(row.data)),
+          eventId: Number(row.id),
+          runId: row.run_id,
+        }
+      );
+    };
+    let generation = task.generation;
+    let resumed = task.state === 'needs_input' ? next() : undefined;
+    let pause;
+    let before;
+    try {
+      // A resume carries forward the waiting state, without owning the original
+      // request. Walk only consecutive pause/resume transitions on this revision.
+      for (;;) {
+        pause = next();
+        before = next();
+        if (
+          pause?.state !== 'paused' ||
+          pause.generation !== generation ||
+          pause.runId ||
+          (pause.previousState && pause.previousState !== 'needs_input') ||
+          (pause.head && pause.head !== task.revision.head) ||
+          before?.state !== 'needs_input' ||
+          before.generation !== generation - 1 ||
+          (before.head && before.head !== task.revision.head) ||
+          before.reviewDispute ||
+          typeof before.reason !== 'string' ||
+          (resumed &&
+            (resumed.state !== 'needs_input' ||
+              resumed.generation !== generation ||
+              resumed.runId ||
+              (resumed.head && resumed.head !== task.revision.head) ||
+              (resumed.previousState && resumed.previousState !== 'paused') ||
+              (resumed.reason !== before.reason && resumed.reason !== resumedProviderState)))
+        )
+          return;
+        if (before.runId) break;
+        resumed = before;
+        generation--;
+      }
+    } finally {
+      rows.return?.();
+    }
+    if (
+      before.head !== task.revision.head ||
+      (task.inputRequest && task.inputRequest.runId !== before.runId)
+    )
+      return;
+    const job = this.store.jobs(task.id).find((entry) => entry.id === before.runId);
+    if (
+      job?.kind !== 'review' ||
+      job.status !== 'completed' ||
+      job.generation !== before.generation
+    )
+      return;
+    const prior: Task = {
+      ...task,
+      state: 'needs_input',
+      reason: before.reason,
+      generation: job.generation,
+      inputRequest: { runId: job.id, role: job.role, generation: job.generation },
+    };
+    const cutoff = pause.eventId - 1;
+    const accepted =
+      this.recordedInputReply(prior, job, cutoff) ??
+      // The target branch could deliver an accepted result after a read retry
+      // without a separate delivery receipt. The named state owns that reply.
+      (!this.store.recordedDelivery(job, cutoff)
+        ? this.store.recordedAgentReply(task.id, job.id, cutoff)
+        : undefined);
+    if (
+      accepted &&
+      requestsHumanInput(accepted.result) &&
+      accepted.result.checkedHead === task.revision.head &&
+      accepted.result.question?.trim() &&
+      matchesRecordedReplyText(
+        before.reason.trim(),
+        accepted.result.question.trim(),
+        accepted.structured,
+      )
+    )
+      return { question: redact(before.reason), head: task.revision.head, runId: job.id };
+  }
+
+  preserveReviewQuestion(task: Task) {
+    if (
+      !['needs_input', 'paused'].includes(task.state) ||
+      !task.revision ||
+      task.inputRequest?.reviewDispute
+    )
+      return;
+    const blocker =
+      task.state === 'paused'
+        ? this.reviewQuestionBeforePause(task)
+        : this.coordinationBlocker(task);
+    if (!blocker?.question || !blocker.runId || blocker.head !== task.revision.head) return;
+    if (task.openReviewQuestion?.runId === blocker.runId) return;
+    const job = this.store.jobs(task.id).find((entry) => entry.id === blocker.runId);
+    if (
+      job?.taskId !== task.id ||
+      (job.kind !== 'review' && (job.kind !== 'chat' || !task.openReviewQuestion))
+    )
+      return;
+    task.openReviewQuestion = {
+      text: blocker.question,
+      runId: blocker.runId,
+      head: task.revision.head,
+      revision: task.revision,
+    };
   }
 
   coordinationBlocker(task: Task) {
@@ -937,46 +1734,84 @@ export class Engine {
         head: task.reviewRecovery.revision.head,
       };
     if (task.draftStart && task.state === 'queued') return;
+    const request = task.inputRequest;
+    const jobs = task.state === 'needs_input' ? this.store.jobs(task.id) : [];
+    const job = request ? jobs.find((entry) => entry.id === request.runId) : jobs.at(-1);
+    const open = task.openReviewQuestion;
+    const applicable =
+      open &&
+      open.head === task.revision?.head &&
+      (!open.revision || sameRevision(open.revision, task.revision));
+    if (
+      applicable &&
+      open.runId &&
+      task.state === 'needs_input' &&
+      (!request || (request.runId === open.runId && !request.reviewDispute))
+    )
+      return { question: redact(open.text), head: open.head, runId: open.runId };
     if (
       task.partialReview?.question &&
       (task.state === 'needs_input' || task.snapshot?.status === 'published')
     )
-      return { question: redact(task.partialReview.question), head: task.review?.revision.head };
-    if (task.openReviewQuestion && task.state !== 'needs_input' && task.state !== 'complete')
-      return { question: task.openReviewQuestion.text, head: task.openReviewQuestion.head };
+      return {
+        question: redact(task.partialReview.question),
+        head: task.review?.revision.head,
+        runId: task.partialReview.runId,
+      };
+    if (applicable && task.state !== 'needs_input' && task.state !== 'complete')
+      return { question: redact(open.text), head: open.head, runId: open.runId };
     if (task.state !== 'needs_input') return;
-    const job = this.store.jobs(task.id).at(-1);
-    if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
-      return { reason: redact(task.reason) };
-    if (!job) return { step: 'review', head: task.revision?.head };
-    const request = task.inputRequest;
+    // Older versions replaced an open review request with the failure of a separate chat.
+    if (applicable && !open.runId && !request && task.resumeState === 'needs_input') {
+      const failedChat = jobs.findLast(
+        (entry) =>
+          entry.kind === 'chat' &&
+          entry.status === 'failed' &&
+          entry.generation === task.generation &&
+          entry.error === task.reason,
+      );
+      const originalReview =
+        failedChat &&
+        jobs
+          .slice(0, jobs.indexOf(failedChat))
+          .findLast(
+            (entry) =>
+              entry.kind === 'review' &&
+              entry.generation === task.generation &&
+              entry.nativeReviewMarker === task.review?.marker &&
+              entry.status === 'completed',
+          );
+      if (originalReview)
+        return { question: redact(open.text), head: open.head, runId: originalReview.id };
+    }
+    const beforePause = this.reviewQuestionBeforePause(task);
+    if (beforePause) return beforePause;
+    if (!job) {
+      if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
+        return { reason: redact(task.reason) };
+      return { step: 'review', head: task.revision?.head };
+    }
     const currentRequest = request?.generation === task.generation ? request : undefined;
-    const requestJob = currentRequest
-      ? this.store.jobs(task.id).find(({ id }) => id === currentRequest.runId)
-      : job;
-    const reply = requestJob && this.recordedInputReply(task, requestJob);
+    const delivery = this.store.recordedDelivery(job, Number.MAX_SAFE_INTEGER);
+    const reply = this.recordedInputReply(task, job);
     const result = reply?.result;
     if (
       reply &&
       result?.question?.trim() &&
       matchesRecordedReplyText(task.reason.trim(), result.question.trim(), reply.structured)
     )
-      return { question: redact(task.reason), head: result.checkedHead };
+      return { question: redact(task.reason), head: result.checkedHead, runId: job.id };
     if (
       !reply &&
       currentRequest &&
-      requestJob?.status === 'completed' &&
-      requestJob.role === currentRequest.role &&
-      requestJob.generation === task.generation &&
-      !this.store.recordedDelivery(requestJob, Number.MAX_SAFE_INTEGER)
+      job.status === 'completed' &&
+      job.role === currentRequest.role &&
+      job.generation === task.generation &&
+      !delivery
     ) {
       // Older workers persisted the active request when delivering a deferred
       // answer. Use it to ask for clarification, never to verify delivery.
-      const accepted = this.store.recordedAgentReply(
-        task.id,
-        requestJob.id,
-        Number.MAX_SAFE_INTEGER,
-      );
+      const accepted = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
       if (
         accepted &&
         accepted.result.checkedHead === task.revision?.head &&
@@ -988,8 +1823,23 @@ export class Engine {
           accepted.structured,
         )
       )
-        return { question: redact(task.reason), head: task.revision?.head };
+        return { question: redact(task.reason), head: task.revision?.head, runId: job.id };
     }
+    if (
+      !delivery &&
+      !reply &&
+      request?.role === 'reviewer' &&
+      request.generation === task.generation &&
+      !request.reviewDispute &&
+      job?.id === request.runId &&
+      job.generation === task.generation &&
+      task.resumeState === 'reviewing' &&
+      !task.reviewFinished &&
+      task.revision
+    )
+      return { question: redact(task.reason.trim()), head: task.revision.head, runId: job.id };
+    if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
+      return { reason: redact(task.reason) };
     return {
       step: job.kind,
       status: result?.status ?? job.status,
@@ -999,11 +1849,18 @@ export class Engine {
     };
   }
 
-  private async retireSupersededDraft(task: Task, provider: ReviewProvider) {
+  private async retireSupersededDraft(
+    task: Task,
+    provider: ReviewProvider,
+  ): Promise<boolean | ReviewSnapshot> {
     const handle = task.review!,
       ref = prRef(task);
-    const snapshot = await provider.getReview(ref, handle);
-    if (snapshot.status === 'published') return true;
+    const snapshot = await this.broker.readCurrentReview(task, handle, task.snapshot, provider);
+    if (snapshot.status === 'published') return snapshot;
+    if (this.broker.hasReviewObservation(task, handle)) {
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return false;
+    }
     const archiveKey = 'review.archive:' + task.id + ':' + handle.id;
     const archived = this.store.setting<typeof snapshot>(archiveKey);
     const key = handle.marker + ':retire:' + handle.id;
@@ -1060,6 +1917,18 @@ export class Engine {
     )
       delete task.reviewRecovery;
     task.review = undefined;
+    delete task.reviewedDraft;
+    delete task.reviewAdmission;
+    delete task.mergedReviewId;
+    delete task.mergeVerificationActive;
+    delete task.mergeVerificationRequest;
+    delete task.conflictFeedbackReview;
+    if (!pr || !sameReviewTarget(task.pr, pr) || task.revision?.head !== pr.head) {
+      delete task.earlierPublishedReviews;
+      delete task.earlierPublishedFeedback;
+      delete task.sourcePublishedFeedback;
+      if (!pr || !sameReviewTarget(task.pr, pr)) delete task.previousPublishedReview;
+    }
     delete task.reviewLessonProof;
     delete task.publicationRetry;
     task.partialReview = undefined;
@@ -1098,7 +1967,7 @@ export class Engine {
     reason: string,
     turn: NonNullable<Task['reviewAfterChecks']>,
   ) {
-    task.pr = pr;
+    if (sameRevision(task.revision, pr)) task.pr = pr;
     delete task.reviewChecksJob;
     if (needsReviewChecks(task, pr)) {
       task.reviewAfterChecks = turn;
@@ -1187,7 +2056,7 @@ export class Engine {
       task.ref.provider === 'github' &&
       task.state === 'needs_input' &&
       task.resumeState === 'reviewing' &&
-      !!task.review &&
+      (!!task.review || this.resumingMergeVerification(task)) &&
       this.matchesResourcePause(task)
     );
   }
@@ -1579,20 +2448,976 @@ export class Engine {
   async reconcile(id: string) {
     return this.lock(id, () => this.reconcileLocked(id));
   }
-  private queueMergeVerification(task: Task, pr: PullRequest) {
-    if (task.state !== 'needs_input' || this.store.busy(task.id))
+  async publicationRevisionApplies(task: Task, revision: Revision, pr: PullRequest) {
+    return (
+      sameReviewTarget(task.pr, pr) &&
+      (sameRevision(revision, pr) ||
+        (revision.head === pr.head &&
+          revision.base !== pr.base &&
+          (await this.provider(prRef(task)).targetAdvanced?.(
+            prRef(task),
+            revision.base,
+            pr.base,
+          )) === true))
+    );
+  }
+
+  heldMergeReviewId(task: Task) {
+    // Older queued verifications used the draft admission field on an already merged PR.
+    return task.mergedReviewId ?? (task.pr?.state === 'merged' ? task.reviewAdmission : undefined);
+  }
+
+  private resumingMergeVerification(task: Task) {
+    if (task.mergeVerificationActive || this.heldMergeReviewId(task)) return true;
+    // Previously, a no-review verification only left its kind in the job journal.
+    return (
+      task.pr?.state === 'merged' &&
+      ['reviewing', 'awaiting_checks', 'awaiting_plan_approval'].includes(task.resumeState ?? '') &&
+      this.store.jobs(task.id).at(-1)?.kind === 'verify_merge'
+    );
+  }
+
+  async readHeldPublication(
+    task: Task,
+    observed: PullRequest,
+    snapshot?: ReviewSnapshot,
+    allowMerge = false,
+  ) {
+    const handle = task.review;
+    if (
+      !handle?.authorId ||
+      handle.id !==
+        (observed.state === 'merged'
+          ? (this.heldMergeReviewId(task) ?? task.reviewAdmission)
+          : task.reviewAdmission)
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
+    return this.readOriginalPublication(
+      task,
+      observed,
+      handle,
+      task.snapshot,
+      snapshot,
+      allowMerge,
+    );
+  }
+
+  private async readOriginalPublication(
+    task: Task,
+    observed: PullRequest,
+    handle: ReviewHandle,
+    previous?: ReviewSnapshot,
+    snapshot?: ReviewSnapshot,
+    allowMerge = false,
+  ) {
+    if (!sameReviewTarget(task.pr, observed) || observed.draft)
+      throw new AppError('draft_changed', draftInspectionRequired);
+    const ref = prRef(task);
+    const provider = this.provider(ref);
+    const owner = await provider.reviewAccount?.();
+    if (!owner || owner !== handle.authorId)
+      throw new AppError('draft_changed', draftInspectionRequired);
+    const native =
+      snapshot ?? (await this.broker.readReviewObservation(task, handle, previous, provider));
+    assertReviewNotDismissed(native);
+    if ((await this.provider(ref).reviewAccount?.()) !== owner)
+      throw new AppError('draft_changed', draftInspectionRequired);
+    const unchangedDraft =
+      observed.state === 'merged' &&
+      this.initialDraftMatches({ ...task, review: handle }, native, owner);
+    if (
+      (native.status !== 'published' && !unchangedDraft) ||
+      !(await this.publicationRevisionApplies(task, native.revision, observed))
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
+    const pr = await provider.getPR(ref);
+    await this.retainObservedMerge(task, observed, pr);
+    const merged =
+      allowMerge && observed.state === 'open' && pr.state === 'merged' && !!pr.mergeCommit;
+    if (
+      !sameReviewTarget(observed, pr) ||
+      !sameRevision(observed, pr) ||
+      (!merged &&
+        (pr.state !== observed.state ||
+          (pr.mergeCommit !== observed.mergeCommit &&
+            !(observed.state === 'merged' && !observed.mergeCommit && pr.mergeCommit)))) ||
+      pr.state === 'closed' ||
+      pr.draft
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
+    return { snapshot: native, pr };
+  }
+
+  excludeChangedHistoricalFeedback(task: Task, pr: PullRequest) {
+    const isCurrent = (snapshot: ReviewSnapshot) => {
+      if (snapshot.status !== 'published' || snapshot.revision.head === pr.head) return true;
+      const handle = identifyPublishedFeedback(this.store, task, snapshot);
+      if (
+        !handle ||
+        !this.store.setting(historicalPublicationChangeKey(task, pr, handle, snapshot))
+      )
+        return true;
+      const archive = 'review.archive:' + task.id + ':' + handle.id;
+      if (!this.store.setting(archive)) this.store.setSetting(archive, snapshot);
+      return false;
+    };
+    for (const field of ['feedback', 'sourcePublishedFeedback', 'snapshot'] as const) {
+      const snapshot = task[field];
+      if (snapshot && !isCurrent(snapshot)) delete task[field];
+    }
+    if (task.earlierPublishedFeedback)
+      task.earlierPublishedFeedback = task.earlierPublishedFeedback.filter(isCurrent);
+  }
+
+  async readPreviousPublication(task: Task, pr: PullRequest, allowMerge = false) {
+    const handle = task.previousPublishedReview;
+    if (!handle || handle.id === task.review?.id) return;
+    // A verified submission changes the head. Its historical feedback remains context,
+    // and only the publication on the pinned head is applicable as a live review.
+    if (handle.revision.head !== pr.head) return;
+    const archived = this.store.setting<ReviewSnapshot>(
+      'review.archive:' + task.id + ':' + handle.id,
+    );
+    return this.readOriginalPublication(
+      task,
+      pr,
+      handle,
+      archived ?? task.feedback,
+      undefined,
+      allowMerge,
+    );
+  }
+
+  private async readEarlierPublications(task: Task, pr: PullRequest) {
+    const currentSource = task.previousPublishedReview;
+    if (!currentSource || currentSource.revision.head !== pr.head)
+      return { pr, snapshots: [] as ReviewSnapshot[] };
+    const handles = new Map(
+      (task.earlierPublishedReviews ?? []).map((handle) => [handle.id, handle]),
+    );
+    const archivePrefix = 'review.archive:' + task.id + ':';
+    const journalPrefix = 'daddyloop:' + task.id + ':';
+    const sourceReceipt = this.store.db
+      .prepare(
+        "SELECT rowid AS sequence FROM operations WHERE task_id=? AND id=? AND status='done'",
+      )
+      .get(task.id, currentSource.marker);
+    if (sourceReceipt) {
+      // Before earlierPublishedReviews existed, the confirmed creation receipt
+      // and the archive were saved under the same native ID in a single task.
+      const rows = this.store.db
+        .prepare(
+          "SELECT id, result FROM operations WHERE task_id=? AND status='done' AND rowid<? AND id GLOB ? ORDER BY rowid",
+        )
+        .all(task.id, sourceReceipt.sequence, journalPrefix + '*');
+      for (const row of rows) {
+        const handle = JSON.parse(String(row.result)) as ReviewHandle | null;
+        if (
+          !handle?.id ||
+          !/^\d+$/.test(handle.id) ||
+          handle.marker !== row.id ||
+          handle.revision?.head !== pr.head ||
+          handle.authorId !== currentSource.authorId ||
+          !/^\d+:\d+$/.test(handle.marker.slice(journalPrefix.length))
+        )
+          continue;
+        const archive = this.store.setting<ReviewSnapshot>(archivePrefix + handle.id);
+        if (
+          archive?.status === 'published' &&
+          archive.authorId === handle.authorId &&
+          sameRevision(archive.revision, handle.revision)
+        )
+          handles.set(handle.id, handle);
+      }
+    }
+    const snapshots: ReviewSnapshot[] = [];
+    let latest = pr;
+    for (const handle of handles.values()) {
+      if (
+        handle.revision.head !== pr.head ||
+        handle.id === currentSource.id ||
+        handle.id === task.review?.id
+      )
+        continue;
+      const archive = this.store.setting<ReviewSnapshot>(archivePrefix + handle.id);
+      const publication = await this.readOriginalPublication(task, latest, handle, archive);
+      latest = publication.pr;
+      snapshots.push(publication.snapshot);
+    }
+    return { pr: latest, snapshots };
+  }
+
+  private reviewedPublication(task: Task) {
+    if (task.reviewedDraft) return task.reviewedDraft;
+    const saved = this.store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND type='review.published'
+        AND json_extract(data, '$.reviewId')=? ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, task.review?.id ?? '');
+    const snapshot =
+      saved && (JSON.parse(String(saved.data)) as { snapshot?: ReviewSnapshot }).snapshot;
+    if (snapshot && sameRevision(snapshot.revision, task.revision)) return snapshot;
+    if (task.review && this.broker.matchesPublishedDraft(task.review, task.snapshot))
+      return task.snapshot;
+    if (task.snapshot?.status === 'draft') return task.snapshot;
+  }
+
+  private async recheckReviewPR(task: Task, observed: PullRequest) {
+    const latest = await this.provider(prRef(task)).getPR(prRef(task));
+    await this.retainObservedMerge(task, observed, latest);
+    if (
+      !sameReviewTarget(observed, latest) ||
+      !sameRevision(observed, latest) ||
+      observed.state !== latest.state ||
+      (observed.mergeCommit !== latest.mergeCommit &&
+        !(observed.state === 'merged' && !observed.mergeCommit && latest.mergeCommit)) ||
+      latest.draft
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
+    return latest;
+  }
+
+  private reviewedLegacySources(task: Task, publications: ReviewSnapshot[]) {
+    const accepted = this.store
+      .jobs(task.id)
+      .findLast(
+        (job) =>
+          job.kind === 'review' &&
+          job.status === 'completed' &&
+          job.generation === task.generation &&
+          job.nativeReviewMarker === task.review?.marker,
+      );
+    if (!task.reviewFinished || !accepted?.startedAt) return false;
+    const rows = this.store.db
+      .prepare(
+        `SELECT type,data FROM events WHERE task_id=? AND run_id=? AND at>=?
+         AND type IN ('tool.started','tool.completed','tool.failed')
+         AND json_extract(data, '$.tool')='read_source_review' ORDER BY id`,
+      )
+      .all(task.id, accepted.id, accepted.startedAt);
+    type SourceRead = {
+      publication: number;
+      commentId?: string;
+      offset?: number;
+      list?: boolean;
+      location?: unknown;
+      markdown?: string;
+      nextOffset?: number | null;
+    };
+    const sourceKey = (read: SourceRead) =>
+      JSON.stringify([read.publication, read.commentId, !!read.list]);
+    type PendingRead = {
+      offsets: number[];
+      count: number;
+      replies: SourceRead[];
+      rangeFailures: number;
+    };
+    const pending = new Map<string, PendingRead>();
+    let unassignedFailures = 0;
+    let unassignedRangeFailures = 0;
+    const pages = new Map<string, Map<number, SourceRead>>();
+    const accountForRanges = (key: string, call: PendingRead) => {
+      const sameOffset = call.offsets.every((offset) => offset === call.offsets[0]);
+      // A failure cannot make the offset ambiguous when every request used the same offset.
+      if (
+        !call.replies.length ||
+        (!sameOffset && call.replies.length + call.rangeFailures !== call.offsets.length)
+      )
+        return;
+      const { publication, commentId } = call.replies[0];
+      const snapshot = publications[publication - 1];
+      const body = commentId
+        ? snapshot?.comments.find((comment) => comment.id === commentId)?.body
+        : snapshot?.body;
+      if (body === undefined) return;
+      const offsets = [...call.offsets];
+      const paired = new Map<number, SourceRead>();
+      for (const reply of call.replies) {
+        const part = reply.markdown!;
+        const end = reply.nextOffset ?? body.length;
+        const offset = end - part.length;
+        const requested = offsets.indexOf(offset);
+        if (requested === -1 || part.includes('[REDACTED]') || body.slice(offset, end) !== part)
+          return;
+        offsets.splice(requested, 1);
+        paired.set(offset, reply);
+      }
+      // A range failure at an otherwise valid offset cannot explain this set of replies.
+      if (!sameOffset && offsets.some((offset) => offset <= body.length)) return;
+      const chunks = pages.get(key) ?? new Map<number, SourceRead>();
+      for (const [offset, reply] of paired) chunks.set(offset, reply);
+      pages.set(key, chunks);
+    };
+    for (const row of rows) {
+      const event = JSON.parse(String(row.data)) as {
+        arguments?: SourceRead;
+        result?: SourceRead;
+        error?: string;
+      };
+      if (row.type === 'tool.started' && event.arguments) {
+        const key = sourceKey(event.arguments);
+        const offset = event.arguments.offset ?? 0;
+        const call = pending.get(key);
+        if (call) {
+          call.count++;
+          call.offsets.push(offset);
+        } else pending.set(key, { offsets: [offset], count: 1, replies: [], rangeFailures: 0 });
+      } else if (row.type === 'tool.failed') {
+        const rangeFailure =
+          event.error === 'AppError: Choose a publication, comment and offset from this review.';
+        if (pending.size === 1 && !unassignedFailures) {
+          for (const [key, call] of pending) {
+            if (rangeFailure) call.rangeFailures++;
+            if (--call.count === 0) {
+              pending.delete(key);
+              accountForRanges(key, call);
+            }
+          }
+        } else if (pending.size) {
+          unassignedFailures++;
+          if (rangeFailure) unassignedRangeFailures++;
+        }
+      } else if (row.type === 'tool.completed' && event.result) {
+        const markdown = typeof event.result.markdown === 'string';
+        const key = sourceKey({ ...event.result, list: !markdown });
+        const call = pending.get(key);
+        if (!call) continue;
+        if (--call.count === 0) pending.delete(key);
+        if (markdown) {
+          call.replies.push(event.result);
+          if (call.count === 0) accountForRanges(key, call);
+        }
+      }
+      if (
+        unassignedFailures &&
+        [...pending.values()].reduce((total, call) => total + call.count, 0) === unassignedFailures
+      ) {
+        for (const [key, call] of pending) {
+          if (unassignedFailures === unassignedRangeFailures) call.rangeFailures += call.count;
+          accountForRanges(key, call);
+        }
+        pending.clear();
+        unassignedFailures = unassignedRangeFailures = 0;
+      }
+    }
+    const matches = (key: string, body: string, location?: unknown) => {
+      const chunks = [...(pages.get(key) ?? [])].sort(([first], [second]) => first - second);
+      let covered = 0;
+      for (const [offset, chunk] of chunks) {
+        if (offset > covered) return false;
+        if (
+          typeof chunk.markdown !== 'string' ||
+          // Logs can contain masked values instead of the bytes delivered to the agent.
+          JSON.stringify(chunk).includes('[REDACTED]') ||
+          !isDeepStrictEqual(chunk.location ?? undefined, location)
+        )
+          continue;
+        const end = offset + chunk.markdown.length;
+        if (body.slice(offset, end) !== chunk.markdown) continue;
+        if (chunk.nextOffset === null && end === body.length) return true;
+        if (chunk.nextOffset === end && end > offset && end < body.length)
+          covered = Math.max(covered, end);
+      }
+      return false;
+    };
+    return publications.every((snapshot, index) => {
+      const publication = index + 1;
+      const observedIds = [...pages.keys()]
+        .map((key) => JSON.parse(key) as [number, string | null])
+        .filter(([ordinal, id]) => ordinal === publication && id !== null);
+      return (
+        matches(sourceKey({ publication }), snapshot.body) &&
+        observedIds.length === snapshot.comments.length &&
+        snapshot.comments.every((comment) =>
+          matches(
+            sourceKey({ publication, commentId: comment.id }),
+            comment.body,
+            comment.location,
+          ),
+        )
+      );
+    });
+  }
+
+  private async confirmOpenReviewSources(task: Task, pr: PullRequest) {
+    this.excludeChangedHistoricalFeedback(task, pr);
+    const handle = task.review;
+    const tracked = handle && this.broker.hasReviewObservation(task, handle);
+    const stale =
+      tracked && (pr.draft || !sameReviewTarget(task.pr, pr) || !sameRevision(task.revision, pr));
+    if (stale) throw new AppError('draft_changed', draftInspectionRequired);
+    const source = task.previousPublishedReview;
+    const missingReviewedSource =
+      !task.sourcePublishedFeedback &&
+      source &&
+      source.revision.head === pr.head &&
+      sameRevision(task.revision, pr) &&
+      handle &&
+      task.feedback?.status === 'published' &&
+      task.feedback.body.includes(tag(handle.marker));
+    const baseline = task.sourcePublishedFeedback ?? task.feedback;
+    const current =
+      tracked && task.reviewFinished
+        ? await this.broker.readCurrentReview(task, handle, task.snapshot)
+        : undefined;
+    const expected = this.reviewedPublication(task);
+    const sameCurrent =
+      !current ||
+      (expected &&
+        !current.dismissed &&
+        current.body === expected.body &&
+        isDeepStrictEqual(
+          current.comments.map(reviewFindingDigest).sort(),
+          expected.comments.map(reviewFindingDigest).sort(),
+        ));
+    const previous = await this.readPreviousPublication(task, pr);
+    const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+    const checked = tracked ? await this.recheckReviewPR(task, earlier.pr) : pr;
+    const sameSources = missingReviewedSource
+      ? !!previous && this.reviewedLegacySources(task, [...earlier.snapshots, previous.snapshot])
+      : (!previous || isDeepStrictEqual(baseline, JSON.parse(JSON.stringify(previous.snapshot)))) &&
+        isDeepStrictEqual(
+          task.earlierPublishedFeedback ?? [],
+          JSON.parse(JSON.stringify(earlier.snapshots)),
+        );
+    if (sameCurrent && sameSources) {
+      if (missingReviewedSource && previous) {
+        task.sourcePublishedFeedback = JSON.parse(
+          JSON.stringify(previous.snapshot),
+        ) as ReviewSnapshot;
+        task.earlierPublishedFeedback = JSON.parse(
+          JSON.stringify(earlier.snapshots),
+        ) as ReviewSnapshot[];
+        this.store.saveTask(task);
+      }
+      return checked;
+    }
+    if (current) task.snapshot = current;
+    if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
+    task.earlierPublishedFeedback = earlier.snapshots;
+    task.reviewFinished = false;
+    this.state(
+      task,
+      'needs_input',
+      'The published review changed during verification. Retry with the current findings.',
+    );
+    return false;
+  }
+
+  async conflictingObservedMerge(task: Task, pr: PullRequest, observeOnly = false) {
+    const saved = task.pr;
+    if (!saved || (task.state !== 'awaiting_merge' && !this.resumingMergeVerification(task)))
+      return false;
+    const key =
+      'merge.observation:' +
+      JSON.stringify([
+        task.id,
+        prRef(task),
+        saved.branch,
+        saved.targetBranch,
+        saved.cloneUrl,
+        saved.targetCloneUrl,
+        saved.head,
+      ]);
+    const evidence = this.store.setting<{
+      observed: PullRequest;
+      confirmed?: PullRequest;
+      pending?: PullRequest[];
+    }>(key);
+    const legacy = evidence
+      ? []
+      : this.store.db
+          .prepare('SELECT value FROM settings WHERE key GLOB ?')
+          .all('merge.observed:' + task.id + ':*')
+          .map((row) => JSON.parse(String(row.value)) as PullRequest)
+          .filter((observed) => sameReviewTarget(saved, observed) && observed.head === saved.head);
+    const observed = evidence ? (evidence.pending ?? [evidence.observed]) : legacy;
+    const confirmed = evidence?.confirmed;
+    const commits = new Set(
+      [
+        saved.state === 'merged' ? saved.mergeCommit : undefined,
+        confirmed?.mergeCommit,
+        evidence?.observed.mergeCommit,
+        ...observed.map((entry) => entry.mergeCommit),
+      ].filter(Boolean),
+    );
+    if (commits.size > 1) return true;
+    const knownCommit = commits.values().next().value;
+    if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
+      return saved.state === 'merged' || !!evidence || !!observed.length;
+    if (knownCommit && knownCommit !== pr.mergeCommit) return true;
+
+    const baseline = confirmed ?? saved;
+    const pending = observed.filter((entry) => !sameRevision(entry, baseline));
+    if (!sameRevision(pr, baseline) && !pending.some((entry) => sameRevision(entry, pr)))
+      pending.push(pr);
+    // Record the new base before any comparison, even if an earlier base still
+    // needs reconciliation. Only a response that covers every observation may proceed.
+    const observation = { observed: pr, confirmed, pending };
+    this.store.setSetting(key, observation);
+    if (observeOnly) return false;
+    for (const prior of [baseline, ...pending]) {
+      if (!sameRevision(prior, pr) && !(await this.publicationRevisionApplies(task, prior, pr)))
+        return true;
+    }
+    if (saved.state === 'merged' && !pr.mergeCommit && !sameRevision(saved, pr)) return true;
+
+    // A worker can record another observation during the ancestry reads.
+    if (!isDeepStrictEqual(this.store.setting(key), JSON.parse(JSON.stringify(observation))))
+      return true;
+    this.store.setSetting(key, { observed: pr, confirmed: pr, pending: [] });
+    return false;
+  }
+
+  private async retainObservedMerge(task: Task, observed: PullRequest, pr: PullRequest) {
+    if (
+      pr.state !== 'merged' ||
+      pr.draft ||
+      !sameReviewTarget(observed, pr) ||
+      (task.pr?.state === 'merged' && task.pr.mergeCommit && task.pr.mergeCommit !== pr.mergeCommit)
+    )
+      return;
+    if (await this.conflictingObservedMerge(task, pr, true)) return;
+    if (task.state !== 'awaiting_merge' || !sameRevision(observed, pr)) return;
+    task.pr = pr;
+    this.store.saveTask(task);
+  }
+
+  async acceptObservedMerge(task: Task, pr: PullRequest) {
+    if (!sameReviewTarget(task.pr, pr))
+      throw new AppError('draft_changed', draftInspectionRequired);
+    const reverify =
+      task.review &&
+      this.broker.hasReviewObservation(task, task.review) &&
+      !sameRevision(task.revision, pr);
+    if (reverify && !(await this.publicationRevisionApplies(task, task.revision!, pr)))
+      throw new AppError('draft_changed', draftInspectionRequired);
+    // Keep confirmed terminal state even if the following publication read is interrupted.
+    task.pr = pr;
+    this.store.saveTask(task);
+    if (reverify) {
+      await this.queueMergeVerification(task, pr);
+      return false;
+    }
+    const checked = await this.recheckReviewedMerge(task, pr);
+    if (!checked) return false;
+    task.pr = checked;
+    const gate = completionGate(task);
+    if (gate) {
+      // Keep polling the externally merged revision until its checks pass.
+      this.state(task, 'awaiting_merge', gate.reason);
+      return false;
+    }
+    return true;
+  }
+
+  async recheckReviewedMerge(task: Task, pr: PullRequest) {
+    if (!task.review || !this.broker.hasReviewObservation(task, task.review)) return pr;
+    const checked = await this.confirmOpenReviewSources(task, pr);
+    return checked || undefined;
+  }
+
+  async refreshOpenReviewSources(job: Job) {
+    return this.lock(job.taskId, async () => {
+      const task = this.store.getTask(job.taskId);
+      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        task.generation !== job.generation ||
+        task.state !== 'reviewing' ||
+        group?.generation !== job.groupGeneration ||
+        !this.currentReviewStart(task)
+      )
+        return false;
+      const handle = task.review;
+      const tracked = handle && this.broker.hasReviewObservation(task, handle);
+      if (!tracked && !task.previousPublishedReview) return true;
+      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      if (
+        !sameOpenTarget(task.pr, pr) ||
+        !sameReviewTarget(task.pr, pr) ||
+        !sameRevision(task.revision, pr) ||
+        pr.draft
+      )
+        throw new AppError('draft_changed', draftInspectionRequired);
+      if (tracked) {
+        const draft = await this.broker.readCurrentReview(task, handle, task.snapshot);
+        const changed = !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(draft)));
+        if (
+          draft.status !== 'draft' ||
+          (changed && this.draftHasWork(handle, draft) && !this.recordedDraft(task, draft))
+        ) {
+          task.snapshot = draft;
+          this.state(task, 'needs_input', draftInspectionRequired);
+          return false;
+        }
+        if (needsReviewChecks(task, pr)) {
+          this.parkReviewForCI(task, job, pr);
+          return false;
+        }
+        task.snapshot = draft;
+      }
+      const previous = await this.readPreviousPublication(task, pr);
+      const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+      if (
+        !this.currentReviewStart(task) ||
+        (task.groupId && this.store.getGroup(task.groupId).generation !== job.groupGeneration)
+      )
+        return false;
+      const latest = tracked ? await this.recheckReviewPR(task, earlier.pr) : earlier.pr;
+      if (needsReviewChecks(task, latest)) {
+        this.parkReviewForCI(task, job, latest);
+        return false;
+      }
+      this.excludeChangedHistoricalFeedback(task, latest);
+      if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
+      task.earlierPublishedFeedback = earlier.snapshots;
+      this.store.saveTask(task);
+      return true;
+    });
+  }
+
+  async readMergePublications(task: Task, pr: PullRequest) {
+    const current = this.heldMergeReviewId(task)
+      ? await this.readHeldPublication(task, pr)
+      : undefined;
+    const previous = await this.readPreviousPublication(task, current?.pr ?? pr);
+    const earlier = await this.readEarlierPublications(task, previous?.pr ?? current?.pr ?? pr);
+    return {
+      pr: earlier.pr,
+      snapshot: current?.snapshot,
+      previous: previous?.snapshot,
+      earlier: earlier.snapshots,
+    };
+  }
+
+  private restoreDraftPublication(task: Task) {
+    const intent = task.draftStart!;
+    if (intent.previousPublishedReview) return intent.previousPublishedReview;
+    if (task.previousPublishedReview) return task.previousPublishedReview;
+    const feedback = task.feedback;
+    if (
+      !intent.retry ||
+      feedback?.status !== 'published' ||
+      !intent.ref ||
+      !intent.target ||
+      intent.revision.head !== feedback.revision.head
+    )
+      return;
+    const archivePrefix = 'review.archive:' + task.id + ':';
+    const archivedIds = this.store.db
+      .prepare('SELECT key, value FROM settings WHERE key GLOB ?')
+      .all(archivePrefix + '*')
+      .filter((row) => isDeepStrictEqual(JSON.parse(String(row.value)), feedback))
+      .map((row) => String(row.key).slice(archivePrefix.length));
+    // A normal published review can leave historical feedback without archiving an early publication.
+    if (!archivedIds.length) return;
+    const rows = this.store.db
+      .prepare("SELECT id, result FROM operations WHERE task_id=? AND status='done' AND id<>?")
+      .all(task.id, intent.marker);
+    const originals: ReviewHandle[] = [];
+    for (const row of rows) {
+      const handle = JSON.parse(String(row.result)) as ReviewHandle | null;
+      if (
+        !handle?.id ||
+        !/^\d+$/.test(handle.id) ||
+        handle.marker !== row.id ||
+        !handle.marker.startsWith('daddyloop:' + task.id + ':') ||
+        handle.authorId !== feedback.authorId ||
+        !sameRevision(handle.revision, feedback.revision)
+      )
+        continue;
+      if (archivedIds.includes(handle.id)) originals.push(handle);
+    }
+    if (originals.length === 1) return originals[0];
+    throw new AppError(
+      'unconfirmed_feedback',
+      'Cannot identify the original published review. Inspect it before retrying.',
+    );
+  }
+
+  conflictPublication(task: Task) {
+    if (task.conflictFeedbackReview) return task.conflictFeedbackReview;
+    const feedback = task.feedback;
+    if (feedback?.status !== 'published' || feedback.revision.head !== task.revision?.head) return;
+    let linkedId: string | undefined;
+    try {
+      const url = new URL(feedback.url);
+      const prUrl = new URL(prRef(task).url);
+      if (url.origin === prUrl.origin && url.pathname === prUrl.pathname)
+        linkedId = /^#pullrequestreview-(\d+)$/.exec(url.hash)?.[1];
+    } catch {
+      // Older snapshots can lack a native review link.
+    }
+    const rows = this.store.db
+      .prepare(
+        "SELECT data FROM events WHERE task_id=? AND type IN ('review.published','review.findings_published')",
+      )
+      .all(task.id);
+    const feedbackIds = feedback.comments.map((comment) => comment.id).sort();
+    const ids = new Set<string>();
+    let linkedPublication = false;
+    for (const row of rows) {
+      const event = JSON.parse(String(row.data)) as {
+        reviewId?: string;
+        snapshot?: ReviewSnapshot;
+        revision?: Revision;
+      };
+      const id = event.reviewId;
+      if (typeof id !== 'string' || !/^\d+$/.test(id)) continue;
+      if (!sameRevision(event.snapshot?.revision ?? event.revision, feedback.revision)) continue;
+      if (
+        event.snapshot &&
+        (event.snapshot.status !== 'published' || event.snapshot.authorId !== feedback.authorId)
+      )
+        continue;
+      if (id === linkedId) linkedPublication = true;
+      if (
+        event.snapshot &&
+        feedbackIds.length &&
+        isDeepStrictEqual(event.snapshot.comments.map((comment) => comment.id).sort(), feedbackIds)
+      )
+        ids.add(id);
+    }
+    const id = linkedId
+      ? linkedPublication && (!ids.size || ids.has(linkedId))
+        ? linkedId
+        : undefined
+      : ids.size === 1
+        ? [...ids][0]
+        : undefined;
+    if (id && feedback.authorId)
+      return { id, revision: feedback.revision, authorId: feedback.authorId, marker: '' };
+    if (feedback.comments.length)
+      throw new AppError(
+        'unconfirmed_feedback',
+        'Cannot identify the original published review. Findings awaiting verification: ' +
+          feedback.comments.map((comment) => comment.id).join(', '),
+      );
+  }
+
+  private async recoverDraftForMerge(
+    task: Task,
+    pr: PullRequest,
+  ): Promise<{
+    handle?: ReviewHandle;
+    snapshot?: ReviewSnapshot;
+    source?: ReviewHandle;
+    pr: PullRequest;
+  }> {
+    const intent = task.draftStart!;
+    this.checkDraftStartRef(task);
+    if (!sameReviewTarget(intent.target ?? task.pr, pr))
+      throw new AppError('draft_changed', draftInspectionRequired);
+    const evidence = this.broker.outbox.writeEvidence(task.id, intent.marker);
+    const unsent = evidence === 'not_started' && !!intent.ref && !!intent.target;
+    const source = this.restoreDraftPublication(task);
+    const fromSource = async () => {
+      const handle = source!;
+      const archived = this.store.setting<ReviewSnapshot>(
+        'review.archive:' + task.id + ':' + handle.id,
+      );
+      const publication = await this.readOriginalPublication(
+        task,
+        pr,
+        handle,
+        archived ?? task.feedback,
+      );
+      return { handle, source: handle, ...publication };
+    };
+    if (source && (unsent || evidence === 'refused')) return fromSource();
+    if (evidence === 'refused' || unsent) {
+      if (!(await this.publicationRevisionApplies(task, intent.revision, pr)))
+        throw new AppError('draft_changed', draftInspectionRequired);
+      const latest = await this.provider(prRef(task)).getPR(prRef(task));
+      if (
+        !sameReviewTarget(pr, latest) ||
+        !sameRevision(pr, latest) ||
+        latest.state !== 'merged' ||
+        latest.mergeCommit !== pr.mergeCommit
+      )
+        throw new AppError('merge_unconfirmed', 'The merged revision changed during verification');
+      return { pr: latest };
+    }
+    if (!intent.owner)
+      throw new AppError('draft_owner_unknown', 'The original GitHub account was not recorded.');
+    const candidate = { ...task };
+    let handle: ReviewHandle | undefined;
+    try {
+      handle = await this.broker.resolveGitHubDraft(candidate, this.provider(prRef(task)));
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'draft_dismissed') {
+        task.review = candidate.review;
+        task.reviewAdmission = candidate.reviewAdmission;
+        task.snapshot = candidate.snapshot;
+      }
+      throw error;
+    }
+    if (!handle)
+      throw new AppError(
+        'draft_lookup_pending',
+        'The original GitHub review has not been identified.',
+      );
+    if (
+      handle.marker !== intent.marker ||
+      handle.authorId !== intent.owner ||
+      !sameRevision(handle.revision, intent.revision)
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
+    if (source) {
+      // Reconcile the successor separately. It must not hide edits or findings on either review.
+      if (
+        !candidate.snapshot ||
+        !this.initialDraftMatches(
+          { ...candidate, review: handle },
+          candidate.snapshot,
+          intent.owner,
+        )
+      ) {
+        task.review = handle;
+        task.reviewAdmission = handle.id;
+        task.snapshot = candidate.snapshot;
+        this.store.saveTask(task);
+        throw new AppError('draft_changed', draftInspectionRequired);
+      }
+      return fromSource();
+    }
+    task.snapshot = candidate.snapshot;
+    candidate.review = handle;
+    candidate.reviewAdmission = handle.id;
+    return { handle, ...(await this.readHeldPublication(candidate, pr, candidate.snapshot)) };
+  }
+
+  private assertMergeVerificationIdle(task: Task, resume = false) {
+    if (
+      (task.state !== 'needs_input' &&
+        task.state !== 'awaiting_merge' &&
+        !(
+          task.state === 'awaiting_publication' &&
+          task.reviewFinished &&
+          task.review &&
+          this.broker.hasReviewObservation(task, task.review)
+        ) &&
+        !(
+          task.state === 'awaiting_review_checks' &&
+          (task.mergeVerificationRequest?.kind === 'retry' ||
+            task.draftStart?.previousPublishedReview ||
+            task.previousPublishedReview ||
+            (task.draftStart?.retry && task.feedback?.status === 'published'))
+        ) &&
+        !(resume && task.state === 'paused') &&
+        !(
+          (resume || task.draftStart || task.mergeVerificationRequest) &&
+          task.state === 'queued'
+        )) ||
+      this.store.busy(task.id)
+    )
       throw new AppError('task_busy', 'Choose an idle task that needs attention');
+  }
+
+  private async queueMergeVerification(
+    task: Task,
+    pr: PullRequest,
+    resume = false,
+    clarification = task.mergeVerificationRequest?.clarification ?? task.draftStart?.clarification,
+  ) {
+    this.assertMergeVerificationIdle(task, resume);
     if (pr.state !== 'merged' || pr.head !== task.revision?.head)
       throw new AppError(
         'merge_unconfirmed',
         'The provider must confirm the merge of this task head',
       );
+    if (await this.conflictingObservedMerge(task, pr)) return task;
+    const intent = task.draftStart;
+    if (
+      (task.pr && !sameReviewTarget(task.pr, pr)) ||
+      (intent?.mergeVerification &&
+        (!sameRevision(intent.mergeVerification, pr) ||
+          intent.mergeVerification.mergeCommit !== pr.mergeCommit))
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
     if (task.pendingAuthorHead && task.pendingAuthorHead !== pr.head)
       throw new AppError(
         'unsubmitted_changes',
         'Inspect the saved worker changes before verifying this merge',
       );
+    const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+    const currentTask = () => {
+      const current = this.store.getTask(task.id);
+      const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      const valid =
+        current.generation === task.generation &&
+        current.state === task.state &&
+        current.draftStart?.marker === intent?.marker &&
+        currentGroup?.generation === group?.generation &&
+        !currentGroup?.deletedAt &&
+        !currentGroup?.deletion &&
+        currentGroup?.daddyState !== 'paused' &&
+        currentGroup?.daddyState !== 'archived';
+      return { current, valid };
+    };
+    let recovered: Awaited<ReturnType<Engine['recoverDraftForMerge']>> | undefined;
+    if (intent) {
+      try {
+        recovered = await this.recoverDraftForMerge(task, pr);
+      } catch (error) {
+        const dismissed = error instanceof AppError && error.code === 'draft_dismissed';
+        if (!dismissed && !isDraftStartRetry(error)) throw error;
+        const { current, valid } = currentTask();
+        if (!valid) return current;
+        if (dismissed) {
+          this.state(task, 'needs_input', error.message);
+          return task;
+        }
+        intent.mergeVerification ??= { ...revisionOf(pr), mergeCommit: pr.mergeCommit };
+        return this.deferDraftStart(task, error);
+      }
+    }
+    const attached =
+      task.review && this.broker.hasReviewObservation(task, task.review) ? task.review : undefined;
+    const originalId =
+      recovered?.handle?.id ?? this.heldMergeReviewId(task) ?? task.reviewAdmission ?? attached?.id;
+    let retryAt: number | undefined;
+    let original: { snapshot?: ReviewSnapshot; pr: PullRequest } | undefined = recovered;
+    if (!original && originalId) {
+      try {
+        original =
+          attached && originalId === attached.id
+            ? await this.readOriginalPublication(task, pr, attached, task.snapshot)
+            : await this.readHeldPublication(task, pr);
+      } catch (error) {
+        if (error instanceof AppError && error.code === 'draft_dismissed') {
+          const { current, valid } = currentTask();
+          if (!valid) return current;
+          this.state(task, 'needs_input', error.message);
+          return task;
+        }
+        if (!(error instanceof GitHubRetryError)) throw error;
+        retryAt = error.until;
+      }
+    }
+    if (intent || originalId) {
+      const { current, valid } = currentTask();
+      if (!valid) return current;
+      task.mergedReviewId = originalId;
+      delete task.reviewAdmission;
+      pr = original?.pr ?? pr;
+    }
     this.store.transaction(() => {
+      if (recovered) {
+        if (
+          recovered.source &&
+          intent &&
+          ['not_started', 'refused'].includes(
+            this.broker.outbox.writeEvidence(task.id, intent.marker),
+          )
+        )
+          task.round = Math.max(0, task.round - 1);
+        if (recovered.source) task.previousPublishedReview = recovered.source;
+        task.review = recovered.handle;
+        delete task.draftStart;
+      }
+      delete task.resourcePause;
       if (!sameRevision(task.revision, pr)) {
         task.approvedAt = undefined;
         task.checksWaivedAt = undefined;
@@ -1601,15 +3426,22 @@ export class Engine {
       task.revision = revisionOf(pr);
       task.pr = pr;
       task.verifiedMerge = undefined;
+      task.mergeVerificationActive = true;
+      delete task.mergeVerificationRequest;
       task.pendingFix = undefined;
+      if (original) task.snapshot = original.snapshot;
+      if (task.previousPublishedReview?.id === originalId && original?.snapshot)
+        task.feedback = original.snapshot;
       task.reviewerThreadId = undefined;
+      if (clarification?.trim()) this.rememberClarification(task, clarification);
       this.state(task, 'reviewing', 'Checking the merged result');
-      this.store.enqueue(
+      const job = this.store.enqueue(
         task,
         'reviewer',
         'verify_merge',
         'Verify the delivered PR diff and the original task outcome, including requested deployment checks. Use read-only evidence. Check prior published findings and return their verified IDs. Report incomplete if any required result cannot be verified.',
       );
+      if (retryAt) this.store.saveJob({ ...job, notBefore: new Date(retryAt).toISOString() });
     });
     return task;
   }
@@ -1631,8 +3463,10 @@ export class Engine {
       snapshot?: ReviewSnapshot;
       checkpoint?: (task: Task) => Promise<string>;
       finishingRun?: boolean;
+      clarification?: string;
     } = {},
   ) {
+    let retiredPublication: ReviewSnapshot | undefined;
     if (action.preparation === 'retire-draft') {
       if (
         !task.review?.authorId ||
@@ -1640,7 +3474,9 @@ export class Engine {
         this.store.pendingReviewWrites(task.id, task.review.marker).length
       )
         return false;
-      if (!(await this.retireSupersededDraft(task, this.provider(prRef(task))))) return true;
+      const retired = await this.retireSupersededDraft(task, this.provider(prRef(task)));
+      if (!retired) return true;
+      if (retired !== true) retiredPublication = retired;
     }
     let checkpoint =
       action.preparation === 'preserve-checkpoint' ? task.conflictCheckpoint : undefined;
@@ -1649,14 +3485,24 @@ export class Engine {
         throw new Error('Conflict repair requires a checkpoint of the author changes');
       checkpoint = await options.checkpoint(task);
     }
-    const feedback = options.snapshot ?? task.snapshot;
+    const feedback = retiredPublication ?? options.snapshot ?? task.snapshot ?? task.feedback;
+    const feedbackReview = task.review ?? task.conflictFeedbackReview;
+    const applicableFeedback =
+      feedback?.status === 'published' &&
+      feedback.revision.head === pr.head &&
+      sameRevision(feedback.revision, feedbackReview?.revision) &&
+      sameOpenTarget(task.pr, pr) &&
+      task.pr?.targetCloneUrl === pr.targetCloneUrl;
     this.store.transaction(() => {
+      if (options.clarification?.trim()) this.rememberClarification(task, options.clarification);
       if (action.preparation !== 'resume') {
         this.invalidate(task, pr, !options.finishingRun);
         task.pendingFix = undefined;
         task.conflictCheckpoint = checkpoint;
-        if (feedback?.status === 'published' && feedback.revision.head === pr.head)
+        if (applicableFeedback) {
           task.feedback = feedback;
+          task.conflictFeedbackReview = feedbackReview;
+        }
       }
       task.fixingMergeConflict = true;
       this.state(task, 'fixing', 'Worker assigned to resolve the GitHub merge conflict');
@@ -1743,7 +3589,7 @@ export class Engine {
       provider = this.provider(ref);
     if ((await provider.targetAdvanced?.(ref, saved, pr.head)) !== true) return;
     const fresh = await provider.getPR(ref);
-    if (!sameOpenTarget(pr, fresh) || !sameRevision(pr, fresh)) return;
+    if (!sameOpenTarget(pr, fresh) || !sameRevision(pr, fresh)) return fresh;
     this.store.transaction(() => {
       delete task.pendingAuthorHead;
       this.store.saveTask(task);
@@ -1753,6 +3599,7 @@ export class Engine {
         receipt: Number(receipt.id),
       });
     });
+    return fresh;
   }
   async fixCanContinueOnAdvancedBase(task: Task, pr: PullRequest, resumeConflict = false) {
     const pinned = task.revision;
@@ -1920,7 +3767,55 @@ export class Engine {
     });
   }
 
+  private archivePublishedReview(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+    this.store.setSetting('review.archive:' + task.id + ':' + handle.id, snapshot);
+    this.rememberPublishedSource(task, handle);
+    task.feedback = task.sourcePublishedFeedback = snapshot;
+  }
+
+  private handOffPublishedReview(
+    task: Task,
+    pr: PullRequest,
+    handle: ReviewHandle,
+    snapshot: ReviewSnapshot,
+    clarification?: string,
+  ) {
+    this.store.transaction(() => {
+      this.archivePublishedReview(task, handle, snapshot);
+      if (clarification?.trim()) this.rememberClarification(task, clarification);
+      this.invalidate(task, pr);
+      this.state(task, 'queued', 'Preparing the next review with the published findings');
+    });
+  }
+
+  private async movePublishedReview(task: Task, pr: PullRequest, clarification?: string) {
+    const handle = task.review;
+    if (
+      !handle ||
+      task.snapshot?.status !== 'published' ||
+      handle.revision.head !== pr.head ||
+      !this.broker.hasReviewObservation(task, handle)
+    )
+      return false;
+    if (!(await this.publicationRevisionApplies(task, handle.revision, pr))) {
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return true;
+    }
+    const groupGeneration = task.groupId && this.store.getGroup(task.groupId).generation;
+    const publication = await this.readOriginalPublication(task, pr, handle, task.snapshot);
+    const latest = this.store.getTask(task.id);
+    if (
+      latest.generation !== task.generation ||
+      !this.currentReviewStart(latest) ||
+      (task.groupId && this.store.getGroup(task.groupId).generation !== groupGeneration)
+    )
+      return true;
+    this.handOffPublishedReview(task, publication.pr, handle, publication.snapshot, clarification);
+    return true;
+  }
+
   private async changeReviewRevision(task: Task, pr: PullRequest, clarification?: string) {
+    if (await this.movePublishedReview(task, pr, clarification)) return;
     if (task.state === 'needs_input' && task.resumeState === 'reviewing') {
       if (await this.resumeReviewAfterResourcePause(task, pr, clarification)) return;
       if (this.store.getTask(task.id).generation !== task.generation) return;
@@ -1983,13 +3878,24 @@ export class Engine {
   }
   private async reconcileLocked(id: string, publication?: ReviewSnapshot): Promise<Task> {
     let task = this.store.getTask(id);
-    if (task.draftStart) return task; // Draft creation reconciles its own outstanding native write.
     if (task.state === 'paused' || isTicket(task) || this.reviewWaitingForResources(task))
       return task;
+    if (
+      this.heldMergeReviewId(task) ||
+      (task.mergeVerificationActive && task.previousPublishedReview)
+    ) {
+      if (task.state === 'awaiting_checks' || task.state === 'awaiting_plan_approval') {
+        const pr = await this.provider(prRef(task)).getPR(prRef(task));
+        if (await this.confirmHeldMerge(task, pr)) await this.finish(task);
+      }
+      return task;
+    }
+    if (task.draftStart || task.reviewAdmission) return task;
     if (task.state === 'awaiting_publication' && task.partialReview) return task;
     const provider = this.provider(prRef(task)),
       pr = await provider.getPR(prRef(task));
     task = this.store.getTask(id);
+    if (await this.conflictingObservedMerge(task, pr)) return task;
     await this.retireIncludedFix(task, pr);
     if (
       task.pendingFix ||
@@ -2006,8 +3912,8 @@ export class Engine {
         task.revision?.head === pr.head &&
         task.pr?.targetBranch === pr.targetBranch
       ) {
-        task.pr = pr;
-        this.finishReviewedTask(task, 'Merged on GitHub');
+        if (await this.acceptObservedMerge(task, pr))
+          this.finishReviewedTask(task, 'Merged on GitHub');
         return task;
       }
       if (
@@ -2017,6 +3923,7 @@ export class Engine {
         return task;
       if (
         sameRevision(task.verifiedMerge, pr) &&
+        sameReviewTarget(task.pr, pr) &&
         task.verifiedMerge?.mergeCommit === pr.mergeCommit &&
         ['awaiting_checks', 'awaiting_plan_approval'].includes(task.state)
       ) {
@@ -2096,12 +4003,23 @@ export class Engine {
       this.store.saveTask(task);
       return task;
     }
-    const snapshot = await provider.getReview(prRef(task), task.review);
+    const snapshot = await this.broker.readCurrentReview(
+      task,
+      task.review,
+      task.snapshot,
+      provider,
+    );
     if (task.snapshot && JSON.stringify(task.snapshot) !== JSON.stringify(snapshot))
       this.store.event(id, 'review.changed', {
         previous: task.snapshot,
         current: snapshot,
       });
+    if (
+      !task.reviewedDraft &&
+      task.reviewFinished &&
+      this.broker.hasReviewObservation(task, task.review)
+    )
+      task.reviewedDraft = this.reviewedPublication(task);
     task.snapshot = snapshot;
     if (!sameRevision(snapshot.revision, task.revision)) {
       this.state(task, 'needs_input', mismatchedDraftRevision);
@@ -2163,9 +4081,23 @@ export class Engine {
         old && !task.reviewFinished
           ? await this.provider(prRef(task)).getReview(prRef(task), old)
           : undefined;
+      const refused = this.hasRefusedDraft(task) ? task.draftStart : undefined;
       this.store.transaction(() => {
         this.invalidate(task, pr, false);
         task.pendingAuthorHead = head;
+        if (refused) {
+          this.prepareGitHubDraft(
+            task,
+            pr,
+            refused.retry,
+            refused.clarification,
+            refused.previousPublishedReview,
+          );
+          task.draftStart!.owner = refused.owner;
+          task.draftStart!.refusedMarker = refused.refusedMarker ?? refused.marker;
+          this.store.saveTask(task);
+          return;
+        }
         if (old && (snapshot?.status === 'draft' || snapshot?.status === 'partial')) {
           task.review = old;
           task.snapshot = snapshot;
@@ -2257,18 +4189,27 @@ export class Engine {
 
   private hasUnverifiedFindings(task: Task, verified: Set<string>, feedback = task.feedback) {
     const decisions = this.store.decisions(task.id);
-    const exempt = new Set(
-      decisions
-        .filter(
-          (d) =>
-            ['withdrawn', 'deferred', 'rejected'].includes(d.outcome) ||
-            (d.outcome === 'verified' && d.head === task.revision?.head),
-        )
-        .map((d) => d.commentId),
+    const suspect = this.broker.unconfirmedDeletionIds(task);
+    const observed =
+      (task.review && this.broker.hasReviewObservation(task, task.review)) ||
+      !!task.previousPublishedReview;
+    return (
+      feedback?.comments.some(
+        (comment) =>
+          !verified.has(comment.id) &&
+          !decisions.some(
+            (decision) =>
+              decision.commentId === comment.id &&
+              ((['withdrawn', 'deferred', 'rejected'].includes(decision.outcome) &&
+                !suspect.has(comment.id)) ||
+                (decision.outcome === 'verified' &&
+                  decision.head === task.revision?.head &&
+                  (decision.commentDigest
+                    ? decision.commentDigest === reviewFindingDigest(comment)
+                    : !observed))),
+          ),
+      ) ?? false
     );
-    const unresolved =
-      feedback?.comments.filter((c) => !verified.has(c.id) && !exempt.has(c.id)) ?? [];
-    return unresolved.length > 0;
   }
   finishReviewedTask(
     task: Task,
@@ -2290,11 +4231,118 @@ export class Engine {
         this.finishReviewedTask(task);
   }
 
+  private async resumeMergeVerification(task: Task) {
+    const groupGeneration = task.groupId ? this.store.getGroup(task.groupId).generation : undefined;
+    const current = () =>
+      this.currentReviewStart(task, true) &&
+      (!task.groupId || this.store.getGroup(task.groupId).generation === groupGeneration);
+    try {
+      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      const conflicts = await this.conflictingObservedMerge(task, pr);
+      if (!current()) return this.store.getTask(task.id);
+      if (conflicts)
+        throw new AppError('merge_unconfirmed', 'The merged revision changed while paused');
+      if (
+        pr.state !== 'merged' ||
+        !sameReviewTarget(task.pr, pr) ||
+        !sameRevision(task.revision, pr) ||
+        task.pr?.mergeCommit !== pr.mergeCommit
+      )
+        throw new AppError('merge_unconfirmed', 'The merged revision changed while paused');
+      if (task.verifiedMerge) {
+        if (
+          !sameRevision(task.verifiedMerge, pr) ||
+          task.verifiedMerge.mergeCommit !== pr.mergeCommit
+        )
+          throw new AppError(
+            'merge_unconfirmed',
+            'The completed verification belongs to a different merge',
+          );
+        if (
+          this.heldMergeReviewId(task) ||
+          (task.mergeVerificationActive && task.previousPublishedReview)
+        ) {
+          if (!(await this.confirmHeldMerge(task, pr, true))) return this.store.getTask(task.id);
+        } else {
+          task.pr = pr;
+        }
+        delete task.mergeVerificationRequest;
+        await this.finish(task);
+        return task;
+      }
+      return await this.queueMergeVerification(task, pr, true);
+    } catch (error) {
+      if (!isDraftStartRetry(error)) throw error;
+      if (!current()) return this.store.getTask(task.id);
+      return this.deferReviewRequest(task, 'resume', error);
+    }
+  }
+
+  private async confirmHeldMerge(task: Task, observed: PullRequest, allowPaused = false) {
+    const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+    const checked = task.verifiedMerge;
+    let current: Awaited<ReturnType<Engine['readMergePublications']>> | undefined;
+    try {
+      if (
+        !(await this.conflictingObservedMerge(task, observed)) &&
+        observed.state === 'merged' &&
+        sameRevision(checked, observed) &&
+        checked?.mergeCommit === observed.mergeCommit
+      )
+        current = await this.readMergePublications(task, observed);
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
+    }
+    if (
+      !this.currentReviewStart(task, allowPaused) ||
+      (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
+    )
+      return false;
+    if (
+      !current ||
+      (current.snapshot &&
+        !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(current.snapshot)))) ||
+      (current.previous &&
+        !isDeepStrictEqual(task.feedback, JSON.parse(JSON.stringify(current.previous)))) ||
+      !isDeepStrictEqual(
+        task.earlierPublishedFeedback ?? [],
+        JSON.parse(JSON.stringify(current.earlier)),
+      )
+    ) {
+      task.verifiedMerge = undefined;
+      task.approvedAt = undefined;
+      task.checksWaivedAt = undefined;
+      this.state(
+        task,
+        'needs_input',
+        'The merged PR or original review changed. Retry verification.',
+      );
+      return false;
+    }
+    task.pr = current.pr;
+    return true;
+  }
+
   private async finish(task: Task) {
     const gate = completionGate(task);
     if (gate) this.state(task, gate.state, gate.reason);
     else {
+      if (task.pr?.state === 'open') {
+        const checked = await this.confirmOpenReviewSources(task, task.pr);
+        if (!checked) return;
+        task.pr = checked;
+        const latestGate = completionGate(task);
+        if (latestGate) {
+          this.state(task, latestGate.state, latestGate.reason);
+          return;
+        }
+      }
       if (task.kind === 'plan') task.approvedAt = now();
+      delete task.mergeVerificationActive;
+      if (this.heldMergeReviewId(task)) {
+        delete task.reviewAdmission;
+        delete task.mergedReviewId;
+      }
       this.finishReviewedTask(
         task,
         task.verifiedMerge ? 'daddy verified the merged result' : undefined,
@@ -2621,7 +4669,7 @@ export class Engine {
     )
       return false;
     const snapshot =
-      publication ?? (await this.provider(prRef(task)).getReview(prRef(task), task.review));
+      publication ?? (await this.broker.readCurrentReview(task, task.review, task.snapshot));
     if (snapshot.status !== 'published') return false;
     if (!task.reviewFinished) {
       this.state(
@@ -2630,6 +4678,11 @@ export class Engine {
         'The review was not completed successfully; published feedback is held until verification',
       );
       return true;
+    }
+    if (sameRevision(task.revision, pr)) {
+      const checked = await this.confirmOpenReviewSources(task, pr);
+      if (!checked) return true;
+      pr = checked;
     }
     task.snapshot = snapshot;
     task.feedback = snapshot;
@@ -2872,6 +4925,14 @@ export class Engine {
         );
       if (task.publicationRetry && task.publicationRetry.retryAt > Date.now()) return task;
       try {
+        if (
+          (task.previousPublishedReview || task.reviewedDraft) &&
+          !(await this.confirmOpenReviewSources(
+            task,
+            await this.provider(prRef(task)).getPR(prRef(task)),
+          ))
+        )
+          return task;
         if (task.partialReview) return await this.releaseReviewFindings(task);
         const publication = await this.broker.publish(task);
         return await this.reconcileLocked(id, publication);
@@ -2913,12 +4974,25 @@ export class Engine {
     });
   }
   private rememberClarification(task: Task, text: string) {
-    task.latestClarification = {
-      text: text.trim(),
-      question:
-        task.openReviewQuestion?.text ??
-        (task.inputRequest?.role === 'author' ? task.reason : undefined),
-    };
+    const answer = text.trim();
+    const previous = task.latestClarification;
+    const request = task.inputRequest;
+    const blocker = this.coordinationBlocker(task);
+    const currentQuestion = blocker?.head === task.revision?.head ? blocker : undefined;
+    const open = task.openReviewQuestion;
+    const question =
+      currentQuestion?.question ??
+      (open && open.head === task.revision?.head ? redact(open.text) : undefined) ??
+      (request?.generation === task.generation && task.state === 'needs_input'
+        ? redact(task.reason)
+        : undefined);
+    const runId = currentQuestion?.runId ?? (question && (open?.runId ?? request?.runId));
+    task.latestClarification =
+      !open &&
+      previous?.text === answer &&
+      (!question || (runId === previous.runId && question === previous.question))
+        ? previous
+        : { text: answer, question, ...(runId ? { runId } : {}) };
     delete task.openReviewQuestion;
     if (task.partialReview) delete task.partialReview.question;
   }
@@ -3032,6 +5106,35 @@ export class Engine {
       this.store.enqueue(task, 'author', 'chat', next.text, next.id);
     });
   }
+  private waitForAgentInput(task: Task, job: Job, result: AgentResult) {
+    const pendingQuestion = job.kind === 'chat' && !!this.coordinationBlocker(task)?.question;
+    if (
+      pendingQuestion &&
+      task.state === 'needs_input' &&
+      (!result.question?.trim() || result.checkedHead !== task.revision?.head)
+    )
+      return;
+    if (!pendingQuestion || task.state !== 'needs_input') task.resumeState = task.state;
+    if (job.role === 'reviewer') task.reviewFinished = false;
+    if (
+      (job.kind === 'review' || pendingQuestion) &&
+      result.question?.trim() &&
+      result.checkedHead === task.revision?.head
+    )
+      task.openReviewQuestion = {
+        head: result.checkedHead,
+        runId: job.id,
+        revision: task.revision,
+        text: redact(result.question.trim()),
+      };
+    this.state(
+      task,
+      'needs_input',
+      result.question || result.summary || 'Agent did not complete its work',
+      requestsHumanInput(result) ? job : undefined,
+    );
+  }
+
   async completeJob(
     job: Job,
     result: AgentResult,
@@ -3184,13 +5287,26 @@ export class Engine {
         return;
       }
       if (job.kind === 'verify_merge') {
+        this.excludeChangedHistoricalFeedback(task, pr);
+        const sameMerge =
+          !(await this.conflictingObservedMerge(task, pr)) &&
+          pr.state === 'merged' &&
+          sameReviewTarget(task.pr, pr) &&
+          sameRevision(task.revision, pr) &&
+          pr.mergeCommit === task.pr?.mergeCommit &&
+          result.checkedHead === pr.head;
+        const publication =
+          sameMerge &&
+          (this.heldMergeReviewId(task) || task.previousPublishedReview) &&
+          result.status === 'completed'
+            ? await this.readMergePublications(task, pr)
+            : undefined;
+        if (publication) {
+          const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+          if (!this.currentReviewStart(task) || group?.generation !== job.groupGeneration) return;
+        }
         this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
-        if (
-          pr.state !== 'merged' ||
-          !sameRevision(task.revision, pr) ||
-          pr.mergeCommit !== task.pr?.mergeCommit ||
-          result.checkedHead !== pr.head
-        ) {
+        if (!sameMerge) {
           this.state(task, 'needs_input', 'The merged revision changed during verification');
         } else if (result.status !== 'completed') {
           this.state(
@@ -3200,8 +5316,27 @@ export class Engine {
             requestsHumanInput(result) ? job : undefined,
           );
         } else if (
+          (publication?.snapshot &&
+            !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(publication.snapshot)))) ||
+          (publication?.previous &&
+            !isDeepStrictEqual(task.feedback, JSON.parse(JSON.stringify(publication.previous)))) ||
+          (publication &&
+            !isDeepStrictEqual(
+              task.earlierPublishedFeedback ?? [],
+              JSON.parse(JSON.stringify(publication.earlier)),
+            ))
+        ) {
+          this.state(
+            task,
+            'needs_input',
+            'The published review changed during verification. Retry with the current findings.',
+          );
+        } else if (
           result.disputedCommentIds?.length ||
           this.hasUnverifiedFindings(task, new Set(result.verifiedCommentIds)) ||
+          (task.earlierPublishedFeedback ?? []).some((feedback) =>
+            this.hasUnverifiedFindings(task, new Set(result.verifiedCommentIds), feedback),
+          ) ||
           (task.snapshot?.status === 'published' &&
             this.hasUnverifiedFindings(task, new Set(result.verifiedCommentIds), task.snapshot))
         ) {
@@ -3212,8 +5347,9 @@ export class Engine {
           );
         } else {
           task.summary = result.summary;
-          task.pr = pr;
-          task.verifiedMerge = { ...revisionOf(pr), mergeCommit: pr.mergeCommit };
+          const verifiedPR = publication?.pr ?? pr;
+          task.pr = verifiedPR;
+          task.verifiedMerge = { ...revisionOf(verifiedPR), mergeCommit: verifiedPR.mergeCommit };
           await this.finish(task);
         }
         return;
@@ -3258,14 +5394,7 @@ export class Engine {
               (entry) => entry.id !== job.actionId,
             );
           if (result.status !== 'completed') {
-            task.resumeState = task.state;
-            if (job.role === 'reviewer') task.reviewFinished = false;
-            this.state(
-              task,
-              'needs_input',
-              result.question || result.summary || 'Agent did not complete its work',
-              requestsHumanInput(result) ? job : undefined,
-            );
+            this.waitForAgentInput(task, job, result);
           } else {
             if (snapshot) {
               task.snapshot = snapshot;
@@ -3301,8 +5430,6 @@ export class Engine {
           (entry) => entry.id !== job.actionId,
         );
       if (result.status !== 'completed') {
-        task.resumeState = task.state;
-        if (job.role === 'reviewer') task.reviewFinished = false;
         this.store.transaction(() => {
           if (job.deferredResult && (job.kind === 'fix' || job.kind === 'review'))
             this.store.event(
@@ -3311,12 +5438,7 @@ export class Engine {
               redactEvent({ generation: job.generation, result }),
               job.id,
             );
-          this.state(
-            task,
-            'needs_input',
-            result.question || result.summary || 'Agent did not complete its work',
-            requestsHumanInput(result) ? job : undefined,
-          );
+          this.waitForAgentInput(task, job, result);
         });
         return;
       }
@@ -3325,9 +5447,16 @@ export class Engine {
           this.state(task, 'needs_input', 'Reviewer reported a different revision');
           return;
         }
-        const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review!);
+        if (!(await this.confirmOpenReviewSources(task, pr))) return;
+        const snapshot = await this.broker.readCurrentReview(task, task.review!, task.snapshot);
         const verified = new Set(result.verifiedCommentIds ?? []);
-        if (!snapshot.comments.length && this.hasUnverifiedFindings(task, verified)) {
+        if (
+          !snapshot.comments.length &&
+          (this.hasUnverifiedFindings(task, verified) ||
+            (task.earlierPublishedFeedback ?? []).some((feedback) =>
+              this.hasUnverifiedFindings(task, verified, feedback),
+            ))
+        ) {
           this.state(
             task,
             'needs_input',
@@ -3372,13 +5501,23 @@ export class Engine {
         }
         task.reviewLessonProof = await attestReviewLesson(this.store, task, job, snapshot);
         task.reviewFinished = true;
+        if (this.broker.hasReviewObservation(task, task.review!)) task.reviewedDraft = snapshot;
         delete task.openReviewQuestion;
-        for (const id of verified)
+        for (const id of verified) {
+          const comment = [
+            task.sourcePublishedFeedback ?? task.feedback,
+            ...(task.earlierPublishedFeedback ?? []),
+            snapshot,
+          ]
+            .flatMap((source) => source?.comments ?? [])
+            .find((item) => item.id === id);
           this.store.decision(task, {
             commentId: id,
             outcome: 'verified',
             reason: `Verified by the independent reviewer in round ${task.round}`,
+            ...(comment && { commentDigest: reviewFindingDigest(comment) }),
           });
+        }
         this.state(
           task,
           'awaiting_publication',
@@ -3433,7 +5572,12 @@ export class Engine {
         }
       } else {
         if (job.role === 'reviewer' && task.review) {
-          task.snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
+          const observed =
+            task.reviewAdmission === task.review.id
+              ? await this.broker.readReviewObservation(task, task.review, task.snapshot)
+              : await this.broker.readCurrentReview(task, task.review, task.snapshot);
+          assertReviewNotDismissed(observed);
+          task.snapshot = observed;
           task.summary = result.summary;
         }
         this.store.saveTask(task);
@@ -3478,11 +5622,26 @@ export class Engine {
         action = 'resume';
       }
       if (action === 'verify-merge') {
-        const pr = await this.provider(prRef(task)).getPR(prRef(task));
+        this.assertMergeVerificationIdle(task);
+        const provider = this.provider(prRef(task));
+        const retainRequest =
+          task.draftStart || task.reviewAdmission || this.resumingMergeVerification(task);
+        const pr = await this.readReviewRoutingPR(
+          task,
+          provider,
+          retainRequest ? 'verify' : undefined,
+        );
+        if (!pr || (await this.conflictingObservedMerge(task, pr)))
+          return this.store.getTask(task.id);
         return this.queueMergeVerification(task, pr);
       }
       if (action === 'pause') {
-        task.resumeState = task.state;
+        this.preserveReviewQuestion(task);
+        if (
+          task.mergeVerificationRequest?.kind !== 'resume' ||
+          !['queued', 'paused'].includes(task.state)
+        )
+          task.resumeState = task.state;
         task.generation++;
         this.store.cancelJobs(id);
         this.onCancel(id);
@@ -3492,6 +5651,33 @@ export class Engine {
           throw new AppError('cannot_resume', 'This task is not paused or waiting for input');
         if (this.store.busy(id))
           throw new AppError('task_busy', 'Wait for the active session to finish');
+        this.preserveReviewQuestion(task);
+        if (
+          task.state === 'needs_input' &&
+          task.openReviewQuestion?.runId &&
+          this.coordinationBlocker(task)?.runId === task.openReviewQuestion.runId
+        ) {
+          this.store.saveTask(task);
+          return task;
+        }
+        const resourcePaused = this.reviewWaitingForResources(task);
+        const resumingReview = task.state === 'paused' || resourcePaused;
+        const interruptedMerge =
+          task.state === 'needs_input' && task.resumeState === 'reviewing' && !task.inputRequest;
+        if (this.resumingMergeVerification(task) && (resumingReview || interruptedMerge))
+          return this.resumeMergeVerification(task);
+        if (task.mergeVerificationRequest && task.state === 'paused') {
+          this.state(task, 'queued', 'Waiting for GitHub PR metadata before checking the merge');
+          return task;
+        }
+        if (task.reviewAdmission && resumingReview) {
+          this.store.transaction(() => {
+            delete task.resourcePause;
+            this.state(task, 'queued', 'Checking the original GitHub review draft');
+            this.store.event(id, 'human.resume', { reason });
+          });
+          return task;
+        }
         if (task.draftStart && !task.review) {
           this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
           return task;
@@ -3590,7 +5776,7 @@ export class Engine {
               ? 'awaiting_push'
               : 'awaiting_publication'
           : 'queued';
-        if (this.reviewWaitingForResources(task)) {
+        if (resourcePaused) {
           this.store.transaction(() => {
             delete task.resourcePause;
             this.state(task, target, resumedProviderState);
@@ -3603,15 +5789,46 @@ export class Engine {
         if (task.state !== 'awaiting_plan_approval' || task.kind !== 'plan')
           throw new AppError('plan_not_ready', 'This plan is not ready for approval');
         const current = await this.provider(prRef(task)).getPR(prRef(task));
+        const conflicts = await this.conflictingObservedMerge(task, current);
         if (
+          conflicts ||
           !sameRevision(current, task.revision) ||
           (task.verifiedMerge &&
-            (current.state !== 'merged' || current.mergeCommit !== task.verifiedMerge.mergeCommit))
+            (current.state !== 'merged' ||
+              !sameReviewTarget(task.pr, current) ||
+              current.mergeCommit !== task.verifiedMerge.mergeCommit))
         )
           throw new AppError('stale_plan', 'The plan changed after review');
-        task.approvedAt = now();
-        task.pr = current;
-        this.finishReviewedTask(task, 'Plan approved for implementation at this exact revision');
+        if (
+          this.heldMergeReviewId(task) ||
+          (task.mergeVerificationActive && task.previousPublishedReview)
+        ) {
+          if (!(await this.confirmHeldMerge(task, current))) return task;
+          task.approvedAt = now();
+          await this.finish(task);
+        } else {
+          const tracked = task.review && this.broker.hasReviewObservation(task, task.review);
+          if (tracked && current.state === 'closed')
+            throw new AppError('stale_plan', 'The reviewed pull request is closed');
+          const checked =
+            tracked || current.state === 'open'
+              ? await this.confirmOpenReviewSources(task, current)
+              : current;
+          if (!checked) return task;
+          task.pr = checked;
+          if (task.policy.requireChecks && !task.checksWaivedAt && checked.checks !== 'passing') {
+            const gate = completionGate(task)!;
+            this.state(task, gate.state, gate.reason);
+            return task;
+          }
+          task.approvedAt = now();
+          if (task.mergeVerificationActive) await this.finish(task);
+          else
+            this.finishReviewedTask(
+              task,
+              'Plan approved for implementation at this exact revision',
+            );
+        }
       } else if (action === 'waive-checks') {
         if (!['awaiting_checks', 'awaiting_review_checks'].includes(task.state) || !reason.trim())
           throw new AppError(
@@ -3620,11 +5837,29 @@ export class Engine {
             400,
           );
         const current = await this.provider(prRef(task)).getPR(prRef(task));
-        if (!sameRevision(current, task.revision))
+        if (
+          !sameRevision(current, task.revision) ||
+          (task.verifiedMerge &&
+            (current.state !== 'merged' ||
+              !sameReviewTarget(task.pr, current) ||
+              current.mergeCommit !== task.verifiedMerge.mergeCommit))
+        )
           throw new AppError(
             'stale_revision',
             'The PR changed; a waiver cannot apply to a new revision',
           );
+        if (
+          (this.heldMergeReviewId(task) ||
+            (task.mergeVerificationActive && task.previousPublishedReview)) &&
+          !(await this.confirmHeldMerge(task, current))
+        )
+          return task;
+        if (
+          task.state === 'awaiting_checks' &&
+          current.state === 'open' &&
+          !(await this.confirmOpenReviewSources(task, current))
+        )
+          return task;
         task.checksWaivedAt = now();
         this.store.event(id, 'checks.waived', {
           reason,
@@ -3772,6 +6007,9 @@ export class Engine {
 
   recoverInterruptedJobs() {
     for (const task of this.store.tasks()) {
+      const open = task.openReviewQuestion;
+      this.preserveReviewQuestion(task);
+      if (task.openReviewQuestion !== open) this.store.saveTask(task);
       if (
         task.ref.provider === 'github' &&
         !task.review &&
@@ -3882,6 +6120,25 @@ export class Engine {
         )
       )
         this.state(task, 'needs_input', interruptedSubmission);
+    for (const job of this.store.jobs()) {
+      if (job.kind !== 'review' || job.status !== 'running') continue;
+      const task = this.store.getTask(job.taskId);
+      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        task.reviewAdmission &&
+        task.state === 'reviewing' &&
+        task.generation === job.generation &&
+        (!group ||
+          (group.generation === job.groupGeneration &&
+            !group.deletedAt &&
+            !group.deletion &&
+            group.daddyState !== 'paused' &&
+            group.daddyState !== 'archived'))
+      ) {
+        // The persisted admission check has not completed. The reviewer never started.
+        this.store.saveJob({ ...job, status: 'queued' });
+      }
+    }
     for (const job of this.store.jobs())
       if (
         job.status === 'running' ||
@@ -4052,6 +6309,14 @@ export class Engine {
   failJob(job: Job, error: unknown) {
     const task = this.store.getTask(job.taskId);
     if (task.generation !== job.generation || task.state === 'paused') return;
+    if (
+      job.kind === 'chat' &&
+      task.state === 'needs_input' &&
+      this.coordinationBlocker(task)?.question
+    ) {
+      this.store.event(task.id, 'job.failed', { error: redact(String(error)) }, job.id);
+      return;
+    }
     task.resumeState = task.state;
     if (job.role === 'reviewer') task.reviewFinished = false;
     const reason = redact(String(error));

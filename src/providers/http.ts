@@ -48,9 +48,13 @@ export class ProviderHttp {
         response.status === 404 ? 404 : 502,
       );
     }
-    return bodyText ? (JSON.parse(bodyText) as T) : (undefined as T);
+    try {
+      return bodyText ? (JSON.parse(bodyText) as T) : (undefined as T);
+    } catch {
+      throw new AppError('provider_shape', 'Provider returned invalid JSON', 502);
+    }
   }
-  async pages<T>(path: string): Promise<T[]> {
+  async pages<T>(path: string, observePage?: (page: T[]) => void): Promise<T[]> {
     const all: T[] = [];
     for (let page = 1; page <= 100; page++) {
       const part = await this.request<T[]>(
@@ -59,6 +63,7 @@ export class ProviderHttp {
       );
       if (!Array.isArray(part))
         throw new AppError('provider_shape', 'Provider returned an unexpected list response', 502);
+      observePage?.(part);
       all.push(...part);
       if (part.length < 100) return all;
     }

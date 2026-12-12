@@ -31,6 +31,9 @@ type GHComment = {
   path?: string;
   line?: number;
   original_line?: number;
+  start_line?: number;
+  original_start_line?: number;
+  updated_at?: string;
   side?: 'LEFT' | 'RIGHT';
   user?: { login: string };
 };
@@ -47,6 +50,9 @@ const comment = (c: GHComment): ReviewComment => ({
           path: c.path,
           line: c.line ?? c.original_line!,
           side: c.side ?? 'RIGHT',
+          ...((c.start_line ?? c.original_start_line) && {
+            startLine: c.start_line ?? c.original_start_line,
+          }),
         },
       }
     : {}),
@@ -246,44 +252,77 @@ export class GitHubProvider implements ReviewProvider {
       authorId: String(review.user.id),
     };
   }
-  async createReview(
+  async reviewAccount() {
+    const user = await this.http.request<{ id: number }>('GET', '/user');
+    if (!Number.isSafeInteger(user?.id) || user.id <= 0)
+      throw new AppError('provider_shape', 'GitHub did not confirm the current account ID', 502);
+    return String(user.id);
+  }
+  async inspectReviewStart(
     ref: PRRef,
-    revision: Revision,
     marker: string,
-    confirmOwner?: (owner: string) => Promise<void>,
+    owner: string,
+    observeMatch?: (handle: ReviewHandle) => void,
+    knownId?: string,
+    observeCandidate?: (handle: ReviewHandle) => void,
   ) {
-    const { owner, reviews } = await this.ownReviews(ref).catch((error) => {
-      if (error instanceof GitHubRetryError) throw error.beforeWrite();
-      throw error;
+    let match: ReviewHandle | undefined;
+    let occupied = false;
+    const observed = (review: GHReview): ReviewHandle => {
+      const observedState =
+        review.state === 'PENDING'
+          ? undefined
+          : review.state === 'DISMISSED'
+            ? 'dismissed'
+            : 'published';
+      return { ...this.handle(review, marker), observedState, observedBody: review.body };
+    };
+    await this.http.pages<GHReview>(`${path(ref)}/reviews`, (page) => {
+      for (const review of page) {
+        if (String(review.user?.id) !== owner) continue;
+        occupied ||= review.state === 'PENDING';
+        const id = String(review.id);
+        if (id !== (knownId ?? match?.id) && !(review.body ?? '').trimEnd().endsWith(tag(marker))) {
+          observeCandidate?.(observed(review));
+          continue;
+        }
+        if (match && match.id !== id)
+          throw new AppError(
+            'draft_changed',
+            'Multiple GitHub reviews carry the same draft marker.',
+          );
+        match = observed(review);
+        observeMatch?.(match);
+      }
     });
-    await confirmOwner?.(String(owner));
-    const matches = reviews.filter((r) => (r.body ?? '').trimEnd().endsWith(tag(marker)));
-    const existing = matches[0];
-    if (existing) {
+    return { match, occupied };
+  }
+  async createReview(ref: PRRef, revision: Revision, marker: string) {
+    const owner = await this.reviewAccount();
+    const { match, occupied } = await this.inspectReviewStart(ref, marker, owner);
+    if (match) {
+      const snapshot = await this.getReview(ref, match);
       if (
-        matches.length !== 1 ||
-        existing.commit_id !== revision.head ||
-        existing.state !== 'PENDING'
+        snapshot.status !== 'draft' ||
+        snapshot.revision.head !== revision.head ||
+        snapshot.authorId !== owner ||
+        snapshot.body !== `Review in progress.\n\n${tag(marker)}` ||
+        snapshot.comments.length
       )
         throw new AppError(
           'draft_changed',
-          'The marked review was submitted or its revision changed. Inspect it before continuing.',
+          'The marked review changed. Its contents were preserved.',
         );
-      const comments = await this.http.pages<GHComment>(
-        `${path(ref)}/reviews/${existing.id}/comments`,
-      );
-      if (comments.length || existing.body !== `Review in progress.\n\n${tag(marker)}`)
-        throw new AppError(
-          'draft_changed',
-          'The recovered draft has been edited. Its contents have been preserved.',
-        );
-      return this.handle(existing, marker, revision);
+      return { ...match, revision };
     }
-    if (reviews.some((r) => r.state === 'PENDING'))
+    if (occupied)
       throw new AppError(
         'draft_occupied',
-        'A different pending GitHub review belongs to this account. Its contents have been preserved.',
+        'A different pending GitHub review occupies this account.',
       );
+    return this.postReview(ref, revision, marker, owner);
+  }
+  async postReview(ref: PRRef, revision: Revision, marker: string, owner: string) {
     // This POST creates only a draft. GitHub enforces one pending review per account and PR.
     let review: GHReview;
     try {
@@ -304,7 +343,8 @@ export class GitHubProvider implements ReviewProvider {
       throw error;
     }
     if (
-      review.user?.id !== owner ||
+      String(review?.user?.id) !== owner ||
+      !review?.id ||
       review.state !== 'PENDING' ||
       review.commit_id !== revision.head ||
       !(review.body ?? '').trimEnd().endsWith(tag(marker))
@@ -312,25 +352,47 @@ export class GitHubProvider implements ReviewProvider {
       throw new AppError('draft_create_unconfirmed', 'GitHub did not confirm the requested draft.');
     return this.handle(review, marker, revision);
   }
-  async getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot> {
+  async getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    observeHeader?: (snapshot: ReviewSnapshot) => void,
+    observeComments?: (comments: ReviewComment[], updatedAt?: Map<string, number>) => void,
+  ): Promise<ReviewSnapshot> {
     try {
-      const [value, comments] = await Promise.all([
-        this.http.request<GHReview>('GET', `${path(ref)}/reviews/${review.id}`),
-        this.http.pages<GHComment>(`${path(ref)}/reviews/${review.id}/comments`),
-      ]);
-      return {
+      const url = `${path(ref)}/reviews/${review.id}`;
+      const value = await this.http.request<GHReview>('GET', url);
+      if (!value || String(value.id) !== review.id)
+        throw new AppError('provider_shape', 'GitHub returned an unexpected review ID', 502);
+      const header: ReviewSnapshot = {
         status:
           value.state === 'PENDING'
             ? 'draft'
             : value.state === 'DISMISSED'
               ? 'missing'
               : 'published',
+        ...(value.state === 'DISMISSED' ? { dismissed: true as const } : {}),
         body: value.body ?? '',
         authorId: String(value.user.id),
-        comments: comments.map(comment),
+        comments: [],
         url: value.html_url ?? ref.url,
         revision: { ...review.revision, head: value.commit_id },
       };
+      observeHeader?.(header);
+      const comments = await this.http.pages<GHComment>(
+        url + '/comments',
+        observeComments &&
+          ((page) =>
+            observeComments(
+              page.map(comment),
+              new Map(
+                page.flatMap((item) => {
+                  const time = Date.parse(item.updated_at ?? '');
+                  return Number.isFinite(time) ? [[String(item.id), time] as const] : [];
+                }),
+              ),
+            )),
+      );
+      return { ...header, comments: comments.map(comment) };
     } catch (error) {
       if (error instanceof AppError && error.code === 'provider_404')
         return {

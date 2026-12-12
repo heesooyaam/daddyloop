@@ -160,6 +160,7 @@ it.each([
   { pilot: true, repair: 'merge', pause: 'task', alreadyPassing: false },
   { pilot: true, repair: 'ci', pause: 'task', alreadyPassing: false },
   { pilot: true, repair: 'ci-unchanged', pause: 'task', alreadyPassing: false },
+  { pilot: true, repair: 'ci-unchanged', pause: 'task-unlinked', alreadyPassing: false },
   { pilot: true, repair: 'ci-after-push', pause: 'task', alreadyPassing: false },
   { pilot: true, repair: 'merge-after-push', pause: 'task', alreadyPassing: false },
   { pilot: true, repair: 'legacy-ci', pause: 'task', alreadyPassing: false },
@@ -948,7 +949,8 @@ it.each([
       vi.spyOn(f.engine, 'provider').mockReturnValue(
         Object.assign(provider, {
           targetAdvanced: async (_ref: unknown, from: string, to: string) =>
-            (from === versions.base && to === versions.upstream) ||
+            (from === versions.base &&
+              (to === versions.upstream || to === versions.newerUpstream)) ||
             (from === versions.fixed && to === versions.external) ||
             (from === versions.upstream && to === versions.newerUpstream),
         }),
@@ -971,7 +973,9 @@ it.each([
           : versions.mergedDirect;
       const sessionPause = pause.startsWith('session');
       const restoringPending = pause.startsWith('restore-pending');
+      const unlinkedRepair = pause === 'task-unlinked';
       const noReport =
+        unlinkedRepair ||
         pause.endsWith('-unproved') ||
         pause.endsWith('-no-link') ||
         pause.endsWith('-wrong-run') ||
@@ -1033,7 +1037,7 @@ it.each([
       });
       await f.engine.action(prerequisite.id, 'pause');
       f.store.saveTask({ ...task, dependsOn: [prerequisite.id] });
-      if (partial) {
+      if (partial || standaloneMerge) {
         const createReview = DemoProvider.prototype.createReview;
         vi.spyOn(DemoProvider.prototype, 'createReview').mockImplementationOnce(async function (
           this: DemoProvider,
@@ -1041,13 +1045,18 @@ it.each([
           revision,
           marker,
         ) {
+          const created = await createReview.call(this, ref, revision, marker);
           const handle = {
-            ...(await createReview.call(this, ref, revision, marker)),
+            ...created,
+            id: standaloneMerge ? '123' : created.id,
             authorId: 'native-reviewer',
           };
+          const snapshot = await this.getReview(ref, created);
+          if (standaloneMerge) f.store.setSetting('demo-handle:' + marker, handle);
           f.store.setSetting('demo-review:' + handle.id, {
-            ...(await this.getReview(ref, handle)),
+            ...snapshot,
             authorId: handle.authorId,
+            ...(standaloneMerge && { url: ref.url + '#pullrequestreview-' + handle.id }),
           });
           return handle;
         });
@@ -2523,7 +2532,15 @@ it.each([
           };
         }
         expect(input.job.kind).toBe('fix');
+        const repairing = input.task.ciRepairRevision || input.task.fixingMergeConflict;
+        if (unlinkedRepair && repairing) {
+          expect(input.task.feedback).toBeUndefined();
+          expect(input.prompt).not.toContain('Use it as a regression reference');
+          return result('CI rerun succeeded without source changes', input.task.revision!.head);
+        }
         const feedback = input.task.feedback!;
+        if (repairing && feedback.revision.head !== input.task.revision!.head)
+          expect(input.prompt).toContain('Use it as a regression reference');
         expect(feedback.status).toBe('published');
         expect(feedback.comments.map(({ id }) => id)).toEqual([other.id, selected.id]);
         expect(input.prompt).toContain(other.id);
@@ -2601,7 +2618,8 @@ it.each([
         });
         await f.worker.tick();
         await f.worker.waitForGroup(group.id);
-        expect(f.store.getTask(task.id)).toMatchObject({
+        const savedTask = f.store.getTask(task.id);
+        expect(savedTask, savedTask.reason).toMatchObject({
           state: 'needs_input',
           pendingAuthorHead: head,
         });
@@ -2711,7 +2729,9 @@ it.each([
         reviewEngine = new Engine(reopened, () =>
           Object.assign(new DemoProvider(reopened!), {
             targetAdvanced: async (_ref: unknown, from: string, to: string) =>
-              restoringPending && from === versions.upstream && to === versions.newerUpstream,
+              restoringPending &&
+              (from === versions.base || from === versions.upstream) &&
+              to === versions.newerUpstream,
           }),
         );
         restarted = new Worker(reviewEngine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy);
@@ -2807,6 +2827,12 @@ it.each([
           setRemote({ head: versions.ciFixed, checks: 'passing' });
           await f.engine.reconcile(task.id);
         } else if (repair === 'ci-unchanged') {
+          if (unlinkedRepair)
+            f.store.db
+              .prepare(
+                "UPDATE events SET data=json_set(data,'$.feedbackFingerprint','unlinked') WHERE task_id=? AND type='author.fixes_saved'",
+              )
+              .run(task.id);
           await f.worker.tick();
           await f.worker.waitForGroup(group.id);
           expect(f.store.getTask(task.id).state).toBe('awaiting_review_checks');

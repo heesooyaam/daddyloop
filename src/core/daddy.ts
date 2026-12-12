@@ -755,6 +755,7 @@ export class Daddy {
         if (group.workspacePreparation?.state === 'preparing')
           group.workspacePreparation = { state: 'pending' };
         this.store.saveGroup(group);
+        for (const task of tasks) this.engine.preserveReviewQuestion(task);
         const stopped = pauseSessionWork(this.store, group, tasks);
         this.store.event(id, 'daddy.paused', { snapshot: true });
         return stopped;
@@ -1873,13 +1874,7 @@ export class Daddy {
         } else if (name === 'retry_review') {
           if (this.store.busy(task.id))
             throw new AppError('review_busy', 'Wait for the current task run');
-          const question = this.engine.coordinationBlocker(task)?.question;
-          if (task.state === 'needs_input' && question && !options.clarification?.trim())
-            throw new AppError(
-              'review_clarification_required',
-              'Read the actual question in read_task.blocker and supply the clarification before repeating this review.',
-            );
-          await this.engine.review(task.id, true, options.clarification);
+          await this.engine.review(task.id, true, options.clarification, true);
         } else if (name === 'set_architect_model') {
           await this.taskArchitect(
             group.id,
