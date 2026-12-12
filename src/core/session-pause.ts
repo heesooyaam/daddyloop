@@ -190,6 +190,7 @@ export function restoreSessionWork(store: Store, group: ReviewGroup, legacyOnly 
                 : job.profile,
         status: 'queued',
         startedAt: undefined,
+        chatClaimEventId: undefined,
         finishedAt: undefined,
         turnId: undefined,
         threadId: undefined,

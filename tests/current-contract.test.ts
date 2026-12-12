@@ -53,17 +53,19 @@ it('initializes an empty database and rejects earlier schemas before changing us
   }
 });
 
-function runCli(args: string[]) {
+const cliTimeout = 15000;
+
+function runCLI(args: string[]) {
   const dir = mkdtempSync(join(tmpdir(), 'daddy-cli-contract-'));
+  const config = join(dir, 'config.json');
   try {
-    const config = join(dir, 'config.json');
     writeFileSync(config, JSON.stringify({ version: 3, dataDir: dir }));
     const result = spawnSync(
       process.execPath,
       ['--import', 'tsx', resolve('src/cli.ts'), ...args],
       {
         encoding: 'utf8',
-        timeout: 15000,
+        timeout: cliTimeout,
         env: {
           ...process.env,
           DADDYLOOP_CONFIG: config,
@@ -72,7 +74,7 @@ function runCli(args: string[]) {
         },
       },
     );
-    if (result.error) throw result.error;
+    expect(result.error).toBeUndefined();
     expect(result.signal).toBeNull();
     return result;
   } finally {
@@ -80,36 +82,37 @@ function runCli(args: string[]) {
   }
 }
 
-it('lists workspaces and sessions in CLI help', () => {
-  const help = runCli(['--help']);
-  expect(help.status).toBe(0);
-  expect(help.stdout).toContain('workspaces');
-  expect(help.stdout).toContain('sessions');
-});
+it.each([
+  { args: ['--help'], names: ['workspaces', 'sessions'] },
+  { args: ['agents', 'defaults', '--help'], names: ['--worker-model', '--daddy-model'] },
+])(
+  'lists the current CLI names for $args',
+  ({ args, names }) => {
+    const help = runCLI(args);
+    expect(help.status).toBe(0);
+    for (const name of names) expect(help.stdout).toContain(name);
+  },
+  20000,
+);
 
-it.each(
-  [
-    ['projects'],
-    ['start', 'ticket'],
-    ['child', 'parent', 'ticket'],
-    ['attach', 'url'],
-    ['chat', 'id', 'text'],
-    ['groups'],
-    ['new', '--project', 'Work'],
-    ['console', '--role', 'reviewer'],
-    ['agents', 'defaults', '--author-model', 'old'],
-    ['agents', 'defaults', '--writer-model', 'old'],
-    ['new', '--writers', '2'],
-  ].map((args) => ({ invocation: args.join(' '), args })),
-)('rejects retired CLI invocation $invocation', ({ args }) => {
-  const result = runCli(args);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/unknown (command|option)|too many arguments/i);
-});
-
-it('lists current model options in CLI help', () => {
-  const profiles = runCli(['agents', 'defaults', '--help']);
-  expect(profiles.status).toBe(0);
-  expect(profiles.stdout).toContain('--worker-model');
-  expect(profiles.stdout).toContain('--daddy-model');
-});
+it.each([
+  { args: ['projects'] },
+  { args: ['start', 'ticket'] },
+  { args: ['child', 'parent', 'ticket'] },
+  { args: ['attach', 'url'] },
+  { args: ['chat', 'id', 'text'] },
+  { args: ['groups'] },
+  { args: ['new', '--project', 'Work'] },
+  { args: ['console', '--role', 'reviewer'] },
+  { args: ['agents', 'defaults', '--author-model', 'old'] },
+  { args: ['agents', 'defaults', '--writer-model', 'old'] },
+  { args: ['new', '--writers', '2'] },
+])(
+  'rejects the retired CLI syntax $args',
+  ({ args }) => {
+    const result = runCLI(args);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/unknown (command|option)|too many arguments/i);
+  },
+  20000,
+);

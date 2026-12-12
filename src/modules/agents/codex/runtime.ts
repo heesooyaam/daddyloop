@@ -519,7 +519,10 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       // MCP tool on both start and resume so older threads can discover it.
       if (tools.some((tool) => tool.name === reviewDecisionTool.name))
         history = await startReviewHistory(input);
+      const compactAt = Number(process.env.DADDYLOOP_CODEX_COMPACT_AT);
       const config = {
+        ...(Number.isSafeInteger(compactAt) &&
+          compactAt > 0 && { model_auto_compact_token_limit: compactAt }),
         'features.apps': false,
         'features.multi_agent': false,
         mcp_servers: history?.config ?? {},
@@ -654,6 +657,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           'Codex did not return a complete, valid review result. See run events; the workflow was not advanced.',
         );
       }
+      input.onEvent('runtime.result', parsed);
       return { ...parsed, question: parsed.question ?? undefined };
     } finally {
       clearTimeout(timer);

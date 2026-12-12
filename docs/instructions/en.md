@@ -49,6 +49,28 @@ ORDER BY u.thread_id, u.turn_id;
 
 `complete` means Codex confirmed that the turn finished and the counters cover the turn from its starting value. `partial` means the row includes the last attributable usage before interruption or covers only part of the turn. When Codex resumes a thread without reporting the starting counters, the report includes only usage established by comparing snapshots from the turn itself. `unknown` with NULL counters means no usage could be attributed to that turn. A historical run with no recorded turns returns one row with a NULL turn ID. Zero represents a measured count. Cached input is included in input tokens. The total comes from Codex. Use the review log to count completed rounds, since a run can have more than one turn after context compaction.
 
+## Published finding reproduction pilot
+
+Pair isolated sessions with the same reviewed commit, published findings, original scope and CI conditions. Use the usual worker instructions in control sessions. Add the text below to the worker section of a preset in each pilot session.
+
+1. Once the review is published, pause the task while its first fix is still queued. Publication can immediately queue the fix. For a planned sample, you can hold that queue entry with an unfinished task prerequisite set before review. Use the same hold in both sessions. If the worker already started, leave that pair out of the first-fix comparison.
+2. While the task is paused, select a published finding ID from the review. In the pilot session settings, enable the preset and add `Finding selected for the before/after comparison: <ID>` to the worker instructions. Keep the entire published review in scope in both sessions.
+3. Resume the task to queue a fresh fix with the saved instructions and release the prerequisite if used. A change to session instructions alone leaves the previous queue entry with its original instructions.
+
+> For a selected published behavioral finding, match the selected ID to the published feedback and take the reviewed commit from that feedback. In isolated copies or fixtures, run the same focused test with the same command, inputs and expected result against that commit and the proposed fix. If the test is new, copy its code and fixtures onto the original source without the production fix. Exercise the affected entry point and include a neighboring control. The original code must fail on the behavior named in the finding and the fix must pass. If both pass, refine the test and run both again before handoff. A setup or build failure does not establish reproduction. If no suitable comparison is available, state why and follow the usual fix workflow. Start your ordinary report with the finding ID, test case, command, input and observed results. Keep the original requirements and checks.
+
+Use the same ordinary correction report format in both groups. The observer keeps the group assignment and the paired results keyed by finding ID, reviewed SHA and saved fix SHA outside the review context. If a CI repair or conflict resolution changes the code under test, keep the earlier evidence and rerun the comparison for the commit going to review.
+
+In the session instructions for daddy, give reviewers in both groups the same instruction to independently check the full original scope on the submitted fix SHA, even if prior coverage can be reused. Keep pilot labels and instructions out of review materials. Use separate review sessions with the same settings. Keep the standard CI and published findings. Check withheld scenarios separately, with the evaluator blind to group assignment, and compare missed defects.
+
+The offline example tests the SQLite queue through normal job claims. After A, B is interrupted and requeued behind C. The same FIFO assertion fails with A, C, B when reopening the database loses B's original position and passes with A, B, C when the position is preserved. Without reopening, both versions pass.
+
+```bash
+npm test -- tests/reproduction-pilot.test.ts tests/restart-order-pilot.test.ts tests/review-context.test.ts
+```
+
+For each pair, the observer records whether the next full review returns the original behavior, even under a different finding key. Compare the rate across the paired cases and record cases that followed the usual workflow because no suitable test was available. Count actual rounds on completed tasks of comparable size from the session journal using [the review round report](../contributing/en.md#measure-review-rounds). Continue only if the original finding returns less often and the withheld checks show no loss of coverage. If the evidence does not support the hypothesis, retain the reproduction and conclusion in the report.
+
 ## Attach a skill
 
 ![Session instructions and skill selection](../media/en/daddy-instructions.png)
