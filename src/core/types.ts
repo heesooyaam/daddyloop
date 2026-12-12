@@ -459,6 +459,7 @@ export interface Job {
   error?: string;
   startedAt?: string;
   firstStartedAt?: string;
+  chatClaimEventId?: number;
   finishedAt?: string;
   createdAt: string;
   actionId?: string;

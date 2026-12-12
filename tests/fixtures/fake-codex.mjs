@@ -1,8 +1,6 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const mode = process.argv[2] ?? 'happy';
 const threadId = 'thread-fixture',
@@ -13,7 +11,7 @@ let historyConfig;
 let expectToolSuccess = true;
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const m = JSON.parse(line);
-  if (process.argv[3])
+  if (process.argv[3] && mode !== 'reply-json')
     appendFileSync(
       process.argv[3],
       JSON.stringify(m, (key, value) => (key === 'http_headers' ? '[redacted]' : value)) + '\n',
@@ -92,12 +90,17 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       verifiedCommentIds: [],
       disputedCommentIds: [],
     });
+    if (mode === 'reply-json') result = process.argv[3];
     if (mode === 'malformed') result = 'Agent said done, but no valid structured result';
     if (mode === 'review-history') {
       try {
         const { url, http_headers } = historyConfig;
         const denied = await fetch(url);
         if (denied.status !== 403) throw new Error('Missing authentication check');
+        const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
+          import('@modelcontextprotocol/sdk/client/index.js'),
+          import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+        ]);
         const client = new Client({ name: 'test-codex', version: '1' });
         await client.connect(
           new StreamableHTTPClientTransport(new URL(url), {
@@ -125,6 +128,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     if (mode === 'input-limit-sources') {
       try {
         const { url, http_headers } = historyConfig;
+        const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
+          import('@modelcontextprotocol/sdk/client/index.js'),
+          import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+        ]);
         const client = new Client({ name: 'test-codex-sources', version: '1' });
         await client.connect(
           new StreamableHTTPClientTransport(new URL(url), {
@@ -158,7 +165,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         return;
       }
     }
-    if (mode === 'tool' || mode === 'tool-grants') {
+    if (mode === 'permission-error') {
+      send({ id: m.id, result: { turn: { id: turnId } } });
+      send({
+        id: 'input-1',
+        method: 'item/tool/requestUserInput',
+        params: { threadId, turnId, questions: [] },
+      });
+    } else if (mode === 'tool' || mode === 'tool-grants') {
       expectToolSuccess = mode !== 'tool-grants' || m.params.sandboxPolicy.type !== 'readOnly';
       send({ id: m.id, result: { turn: { id: turnId } } });
       send({
@@ -183,6 +197,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     if (m.result.success !== expectToolSuccess || m.result.contentItems[0].type !== 'inputText')
       process.exit(3);
     complete();
+  }
+  if (m.id === 'input-1') {
+    if (JSON.stringify(m.result) !== '{"answers":{}}') process.exit(3);
+    send({
+      method: 'turn/completed',
+      params: { threadId, turn: { id: turnId, status: 'failed' } },
+    });
   }
 });
 function complete() {

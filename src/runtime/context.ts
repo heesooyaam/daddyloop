@@ -1,5 +1,9 @@
 import { appendReviewLessons } from '../core/review-lessons.js';
-import { recoveryEvidence, relatedArchitecturePlans } from '../core/review-recovery.js';
+import {
+  recoveryEvidence,
+  relatedArchitecturePlans,
+  savedCorrectionRun,
+} from '../core/review-recovery.js';
 import { nativeReviewInstruction } from '../core/instructions.js';
 import { reviewDecisionContext } from '../core/review-decisions.js';
 import { codexInputLimit } from './agent.js';
@@ -47,6 +51,10 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
     return message.text.trim().slice(0, 2400) || undefined;
 }
 
+export function publishedFixFeedback(task: Task, job: Job) {
+  if (job.kind === 'fix' && task.feedback?.status === 'published') return task.feedback;
+}
+
 export function buildContext(
   store: Store,
   task: Task,
@@ -61,18 +69,15 @@ export function buildContext(
     !ticket &&
     task.feedback?.status === 'published' &&
     (job.kind === 'fix' || job.kind === 'review');
-  const savedFix =
-    correction && job.kind === 'review' && task.revision
-      ? store.db
-          .prepare(
-            `SELECT run_id FROM events WHERE task_id=? AND type='author.fixes_saved'
-       AND json_extract(data,'$.head')=? AND json_extract(data,'$.revision.head')=?
-       ORDER BY id DESC LIMIT 1`,
-          )
-          .get(task.id, task.revision.head, task.feedback!.revision.head)
+  const savedFixRun =
+    correction &&
+    job.role === 'reviewer' &&
+    job.kind === 'review' &&
+    job.taskId === task.id &&
+    job.generation === task.generation
+      ? savedCorrectionRun(store, task)
       : undefined;
-  const fixReport =
-    typeof savedFix?.run_id === 'string' ? store.messageById(task.id, savedFix.run_id) : undefined;
+  const fixReport = savedFixRun ? store.messageById(task.id, savedFixRun) : undefined;
   const report = reportReview
     ? store
         .messages(task.id)
@@ -137,7 +142,7 @@ export function buildContext(
     correctionReport:
       fixReport?.sender === 'agent' &&
       fixReport.role === 'author' &&
-      fixReport.runId === savedFix?.run_id
+      fixReport.runId === savedFixRun
         ? fixReport.text.slice(0, 2400)
         : undefined,
     unresolvedReviewQuestion: task.openReviewQuestion,
@@ -176,13 +181,7 @@ export function buildContext(
           earlierPublishedFeedback: task.earlierPublishedFeedback,
         }
       : {
-          publishedFeedback:
-            job.kind === 'fix' &&
-            (!task.fixingMergeConflict ||
-              task.conflictCheckpoint ||
-              task.feedback?.status === 'published')
-              ? task.feedback
-              : undefined,
+          publishedFeedback: publishedFixFeedback(task, job),
         }),
   };
   const role = revisingPlan

@@ -14,6 +14,7 @@ import { WorkspaceRegistry } from '../src/core/workspace-registry.js';
 import { TicketWorkflow } from '../src/core/ticket-workflow.js';
 import { catalogue } from './planning-fixture.js';
 import { GitHubProvider } from '../src/providers/github.js';
+import { GitHubRetryError } from '../src/providers/github-quota.js';
 import { GitLabProvider } from '../src/providers/gitlab.js';
 import { ArcadiaProvider } from '../src/providers/arcadia.js';
 import { ArcBridge } from '../src/integrations/arcadia.js';
@@ -3843,6 +3844,8 @@ it.each([
   ['empty draft', 'claude', undefined, undefined, 'before answer'],
   ['empty draft', 'codex', undefined, undefined, 'before answer'],
   ['published summary', 'codex', 'author', 'question', 'before answer'],
+  ['published summary', 'codex', 'author', 'retry delivery question', 'before answer'],
+  ['empty draft', 'claude', 'reviewer', 'retry delivery incomplete', 'before answer'],
   ['published summary', 'claude', 'reviewer', 'question', 'before answer'],
   ['empty draft', 'claude', 'author', 'error', 'before answer'],
   ['published summary', 'codex', 'reviewer', 'deferred question', 'after answer'],
@@ -3990,9 +3993,42 @@ it.each([
                 });
                 return result;
               });
+            const retryDelivery = outcome?.startsWith('retry delivery');
+            if (outcome?.startsWith('retry delivery')) {
+              const respond = chat.run.getMockImplementation()!;
+              chat.run.mockImplementationOnce(async (input) => {
+                const result = await respond(input);
+                vi.mocked(f.github.getPR).mockRejectedValueOnce(
+                  new GitHubRetryError(
+                    'github_read_unavailable',
+                    '503',
+                    Date.now() + 30000,
+                    false,
+                    503,
+                  ),
+                );
+                return outcome.endsWith('question')
+                  ? result
+                  : { ...result, status: 'incomplete', question: undefined };
+              });
+            }
             await f.engine.chat(f.task.id, chatRole, 'Report progress only.');
             try {
               await chat.worker.tick();
+              if (retryDelivery) {
+                const deferred = await vi.waitFor(() => {
+                  const [job] = f.store.activeJobs(f.task.id);
+                  expect(job).toMatchObject({
+                    kind: 'chat',
+                    status: 'queued',
+                    deferredResult: { checkedHead: f.remote.head },
+                    errorCode: 'github_read_unavailable',
+                  });
+                  return job;
+                });
+                f.store.saveJob({ ...deferred, notBefore: undefined });
+                await chat.worker.tick();
+              }
               await vi.waitFor(() => {
                 expect(chat.run).toHaveBeenCalledTimes(1);
                 expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
@@ -8090,6 +8126,8 @@ it.each([
   ['conflict', 'deferred'],
   ['conflict then CI', 'immediate'],
   ['conflict then CI', 'deferred'],
+  ['conflict then CI with edited source', 'immediate'],
+  ['conflict then CI with unchanged source', 'immediate'],
 ] as const)('carries retry clarification through %s PR routing (%s)', async (route, timing) => {
   const f = await reviewFixture();
   try {
@@ -8155,11 +8193,13 @@ it.each([
       f.restart();
     }
 
-    if (route === 'conflict then CI') {
+    if (route.startsWith('conflict then CI')) {
       f.remote.checks = 'failing';
-      f.comments[0].body = 'Edited on the earlier head';
-      // CI can fix the new head without receiving findings from the old head.
-      f.options.missing = 'comments';
+      const unchanged = route === 'conflict then CI with unchanged source';
+      if (!unchanged) f.comments[0].body = 'Edited on the earlier head';
+      // The confirmed earlier publication can supplement the CI repair.
+      // An edited or unreadable review must not supply its old findings.
+      if (route === 'conflict then CI') f.options.missing = 'comments';
       const ci = reviewer(f);
       vi.spyOn(ci.workspaces, 'commitFix').mockResolvedValue(f.remote.head);
       ci.run.mockResolvedValueOnce({
@@ -8175,8 +8215,15 @@ it.each([
         expect(ci.run).toHaveBeenCalledTimes(1);
         const input = ci.run.mock.calls[0][0];
         expect(input.job.kind).toBe('fix');
-        expect(input.task.feedback).toBeUndefined();
-        expect(input.prompt).not.toContain('**Original finding**');
+        if (unchanged) {
+          expect(input.task.feedback?.comments).toMatchObject([
+            { id: '456', body: '**Original finding**' },
+          ]);
+          expect(input.prompt).toContain('Use it as a regression reference');
+        } else {
+          expect(input.task.feedback).toBeUndefined();
+          expect(input.prompt).not.toContain('**Original finding**');
+        }
       } finally {
         await ci.worker.stop();
       }

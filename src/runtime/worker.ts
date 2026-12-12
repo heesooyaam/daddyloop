@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { dynamicTools } from '../core/broker.js';
 import { assertReviewNotDismissed } from '../core/review-evidence.js';
+import { feedbackFingerprint, savedCorrectionPublication } from '../core/review-recovery.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
 import { retryConfirmedSubmission } from '../core/ticket-workflow.js';
 import { sameOpenTarget, sameReviewTarget, staleConflictPreparation } from '../core/pr-routing.js';
@@ -13,7 +14,7 @@ import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
 import { DemoProvider } from '../providers/demo.js';
-import { buildContext } from './context.js';
+import { buildContext, publishedFixFeedback } from './context.js';
 import { readSourceReview, sourcePublications, sourceReviewTool } from './review-sources.js';
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
@@ -949,6 +950,45 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
+      const historicalFeedback =
+        !task.feedback && (repairingCI || repairingConflict)
+          ? store.getTask(task.id).feedback
+          : undefined;
+      let followsSavedCorrection = false;
+      if (historicalFeedback && startingPR) {
+        const handle = savedCorrectionPublication(store, task, historicalFeedback);
+        const ref = prRef(task);
+        const provider = this.engine.provider(ref);
+        if (handle && (!provider.reviewAccount || handle.authorId)) {
+          // A prior publication is optional context for a repair on the new head.
+          const actual = await (async () => {
+            const snapshot = await provider.getReview(ref, handle);
+            if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId)
+              return;
+            return snapshot;
+          })().catch(() => undefined);
+          if (
+            actual?.status === 'published' &&
+            sameRevision(actual.revision, handle.revision) &&
+            feedbackFingerprint(actual) === feedbackFingerprint(historicalFeedback)
+          ) {
+            const pr = await provider.getPR(ref);
+            if (
+              !sameOpenTarget(task.pr, pr) ||
+              !sameReviewTarget(startingPR, pr) ||
+              !sameRevision(startingPR, pr) ||
+              pr.draft
+            )
+              throw new AppError('stale_feedback', 'The PR changed before the repair could start');
+            task.feedback = actual;
+            followsSavedCorrection = true;
+          }
+          if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted) {
+            job.status = 'cancelled';
+            return;
+          }
+        }
+      }
       const publications =
         job.kind === 'verify_merge' ||
         job.kind === 'fix' ||
@@ -956,6 +996,7 @@ export class Worker {
           ? sourcePublications(task, job)
           : [];
       const reviewTools = publications.length ? [...tools, sourceReviewTool] : tools;
+      const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -968,6 +1009,8 @@ export class Worker {
               ...(preservedCopy ? [preservedCopy] : []),
             ],
         prompt: buildContext(store, task, job, [
+          !!followsSavedCorrection &&
+            'The published feedback is from the earlier saved correction. Use it as a regression reference for this repair and check the current diff independently.',
           preservedCopy &&
             `Earlier uncommitted work is preserved at ${preservedCopy}. Inspect its Git diff and untracked files. Reconcile relevant changes with the current merge in your active checkout, leave unrelated files in the preserved copy, and account for the earlier work in your report.`,
           job.kind === 'review' &&
@@ -1115,7 +1158,7 @@ export class Worker {
                 )
             : undefined;
         try {
-          await this.engine.completeJob(job, result, saveFix);
+          await this.engine.completeJob(job, result, saveFix, fixFeedback);
         } catch (error) {
           if (error instanceof GitHubRetryError) job.deferredResult = result;
           throw error;
@@ -1156,8 +1199,17 @@ export class Worker {
         }
       }
       job.finishedAt = now();
-      store.saveJob(job);
-      store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
+      const journal = () =>
+        store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
+      if (job.status === 'queued') {
+        store.transaction(() => {
+          store.saveJob(job);
+          journal();
+        });
+      } else {
+        store.saveJob(job);
+        journal();
+      }
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);

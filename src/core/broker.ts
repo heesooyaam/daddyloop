@@ -145,7 +145,7 @@ function couldMaskReviewBody(recorded: string, actual: string) {
   return matches(1, fragments[0].length, fragments[0]);
 }
 
-const draftFingerprint = (s: ReviewSnapshot) =>
+export const draftFingerprint = (s: ReviewSnapshot) =>
   createHash('sha256')
     .update(
       JSON.stringify([
@@ -158,6 +158,9 @@ const draftFingerprint = (s: ReviewSnapshot) =>
       ]),
     )
     .digest('hex');
+
+export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
+  'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 
 export class Broker {
   readonly outbox: Outbox;
@@ -1593,8 +1596,7 @@ export class Broker {
       return draft;
     }
     assertDraft(draft);
-    const baselineKey =
-      'review.publish-content:' + key + ':' + handle.revision.head + ':' + handle.revision.base;
+    const baselineKey = publishContentKey(handle);
     const send = async () => {
       await provider.publish(ref, handle);
       return null;

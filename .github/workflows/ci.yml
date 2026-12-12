@@ -9,7 +9,10 @@ env:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    # Playwright's Ubuntu dependencies can take longer to download on a slow mirror.
+    container:
+      # Match the Playwright version in package-lock.json.
+      image: mcr.microsoft.com/playwright:v1.63.0-noble
+      options: --user 1001
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -19,8 +22,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
+        timeout-minutes: 15
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
