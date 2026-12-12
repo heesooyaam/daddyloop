@@ -1068,9 +1068,14 @@ export function trackUsage(
       // A repeated total can finish a newly observed cumulative interval.
       // Keep that observation separate from deduplication of point totals.
       const predecessor = lastIsZero ? previousZeroReport : undefined;
-      const start = predecessor ?? (newPoint ? forwardPoint : undefined);
-      if (!stale && start && !sameCounts(total, start) && !countsRegressed(total, start))
-        forward.push({ start, end: total });
+      // Preserve the interval between consecutive distinct first observations as
+      // well as the one made by a replayed cumulative endpoint.
+      const observeSpan = (start?: Counts) => {
+        if (!stale && start && !sameCounts(total, start) && !countsRegressed(total, start))
+          forward.push({ start, end: total });
+      };
+      if (newPoint) observeSpan(forwardPoint);
+      if (!newPoint || predecessor !== forwardPoint) observeSpan(predecessor);
       if (newPoint) forwardPoint = total;
       previousZeroReport = !stale && lastIsZero ? total : undefined;
       if (!stale && (!latest || !countsRegressed(total, latest.total))) {

@@ -99,6 +99,8 @@ const overlappingPairOrders = pairOrders.flatMap((order) =>
 );
 
 const splitPairOrders = pairOrders.flatMap((order) => [
+  // An old cumulative point arrives between a measured call and the next new point.
+  `pad-last:extra-span:partial-padding:${order}:split-copy-end+copy-origin:five-two-overlap`,
   `pad-last:extra-span:partial-padding:${order}:split-outside-overlap+interior:five-two-overlap`,
   // The second call crosses the other span's start only on the total counter.
   `pad-last:extra-span:partial-padding:${order}:five-two-straddle`,

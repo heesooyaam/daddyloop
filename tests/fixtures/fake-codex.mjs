@@ -324,6 +324,7 @@ const extraPadding = (id) => {
       [979, 244, 292, 9474],
     ],
     'outside-overlap': [[988, 247, 297, 9485]],
+    'copy-origin': [[990, 248, 298, 9490]],
   };
   const interior = (mode.match(/:split-([^:]+):/)?.[1] ?? '')
     .split('+')
