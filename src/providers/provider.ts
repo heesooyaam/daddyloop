@@ -17,6 +17,9 @@ export interface ReviewReadOptions {
   publicationConfirmed?: boolean;
   onPublicationConfirmed?: () => void;
   onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean | 'same-kind') => void;
+  onPublishedList?: (comments: ReviewComment[], scope: 'all' | 'pr' | 'diff') => void;
+  expectedDraftIds?: readonly string[];
+  onDraftCreated?: (id: string) => void;
   knownCommentIds?: readonly string[];
 }
 
@@ -85,7 +88,10 @@ export function findingMarker(marker: string, body: string | undefined) {
     for (const node of block.type === 'paragraph' ? block.children : [block]) {
       if (node.type !== 'html') continue;
       const value = node.value.trim();
-      if (markerPattern.test(value)) last = value;
+      // An HTML block can include prose after its closing delimiter.
+      const end = value.indexOf('-->');
+      const comment = end < 0 ? '' : value.slice(0, end + 3);
+      if (markerPattern.test(comment)) last = comment;
     }
   }
   if (last?.startsWith(`<!-- ${marker}:comment:`)) return last;

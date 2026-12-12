@@ -95,7 +95,11 @@ export const draftFingerprint = (s: ReviewSnapshot) =>
 export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
   'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 
-export type PublishedFindingObserver = (handle: ReviewHandle, comments: ReviewComment[]) => void;
+export type PublishedFindingObserver = (
+  handle: ReviewHandle,
+  comments: ReviewComment[],
+  missingId?: string,
+) => void;
 
 export class Broker {
   readonly outbox: Outbox;
@@ -126,6 +130,15 @@ export class Broker {
           handle,
           {
             onPublishedFindings: (comments) => observe?.(handle, comments),
+            onPublishedList:
+              observe &&
+              ((comments, scope) => {
+                const visible = new Set(comments.map(({ id }) => id));
+                const missing = this.recordedFindings(task, handle).known.find(
+                  (id) => (scope === 'all' || id.startsWith(scope + ':')) && !visible.has(id),
+                );
+                if (missing) observe(handle, [], missing);
+              }),
           },
           false,
         ),
@@ -415,14 +428,11 @@ export class Broker {
         marker,
         data,
         () =>
-          provider.createComment(
-            prRef(task),
-            task.review!,
-            data.body,
-            marker,
-            location,
-            readOptions(),
-          ),
+          provider.createComment(prRef(task), task.review!, data.body, marker, location, {
+            ...readOptions(),
+            onDraftCreated: (id) =>
+              this.store.event(task.id, 'review.draft_comment_created', { marker, id }, job.id),
+          }),
         async () => {
           const found = (await refresh()).comments.find((c) => c.body.includes(tag(marker)));
           return found ? { found: true, value: found } : { found: false };
@@ -692,6 +702,36 @@ export class Broker {
     return !!findingMarker(handle.marker, finding.body);
   }
 
+  private expectedArcDraftIds(task: Task, handle: ReviewHandle) {
+    if (task.ref.provider !== 'arcadia') return undefined;
+    return this.store.db
+      .prepare(
+        `WITH added(id) AS (
+           SELECT json_extract(result,'$.id') FROM operations
+           WHERE task_id=? AND id GLOB ? AND status='done'
+           UNION
+           SELECT json_extract(data,'$.id') FROM events
+           WHERE task_id=? AND type='review.draft_comment_created'
+             AND json_extract(data,'$.marker') GLOB ?
+         )
+         SELECT added.id FROM added
+         WHERE NOT EXISTS (
+           SELECT 1 FROM operations removed
+           WHERE removed.task_id=? AND removed.id GLOB ? AND removed.status='done'
+             AND json_extract(removed.result,'$.id')=added.id
+         )`,
+      )
+      .all(
+        task.id,
+        handle.marker + ':comment:*',
+        task.id,
+        handle.marker + ':comment:*',
+        task.id,
+        handle.marker + ':*:remove_comment:*',
+      )
+      .flatMap(({ id }) => (typeof id === 'string' ? [id] : []));
+  }
+
   reviewReadOptions(
     task: Task,
     handle: ReviewHandle,
@@ -702,6 +742,7 @@ export class Broker {
     const recorded = this.recordedFindings(task, handle);
     return {
       ...options,
+      expectedDraftIds: this.expectedArcDraftIds(task, handle),
       previousPublications: includePrevious
         ? this.previousPublications(task, handle, observePrevious)
         : undefined,
@@ -1149,7 +1190,13 @@ export class Broker {
       );
     };
     if (native.status === 'partial' || native.status === 'missing') {
-      if (recorded.publicationConfirmed || nativeIds.size || draftNotes.size) hold();
+      if (
+        recorded.publicationConfirmed ||
+        nativeIds.size ||
+        draftNotes.size ||
+        this.expectedArcDraftIds(task, handle)?.length
+      )
+        hold();
       return native;
     }
     if (draftNotes.size) {
@@ -1249,9 +1296,9 @@ export class Broker {
       await provider.publish(
         ref,
         handle,
-        this.reviewReadOptions(task, handle, {}, true, (previous, comments) => {
+        this.reviewReadOptions(task, handle, {}, true, (previous, comments, missingId) => {
           try {
-            observePrevious?.(previous, comments);
+            observePrevious?.(previous, comments, missingId);
           } catch (error) {
             // The adapter is still reading the draft before sending any writes.
             preflightRefusal = error;
@@ -1305,7 +1352,11 @@ export class Broker {
         this.store.setSetting(baselineKey, expected);
         return { found: true, value: await send() };
       },
-      (error) => preflightRefusal !== undefined && error === preflightRefusal,
+      (error) =>
+        (preflightRefusal !== undefined && error === preflightRefusal) ||
+        (ref.provider === 'arcadia' &&
+          error instanceof AppError &&
+          error.code === 'feedback_unconfirmed'),
     );
     return this.readCurrentReview(task);
   }

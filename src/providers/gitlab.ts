@@ -135,20 +135,26 @@ export class GitLabProvider implements ReviewProvider {
     };
   }
   private readPublishedNotes(ref: PRRef, publications: readonly PublishedReviewRead[]) {
-    return this.http.pages<Note>(`${path(ref)}/notes`, (notes) => {
-      for (const { handle, options } of publications) {
-        const known = new Set(options.knownCommentIds);
-        options.onPublishedFindings?.(
-          notes
-            .filter(
-              (note) =>
-                String(note.author_id ?? note.author?.id) === handle.authorId &&
-                (known.has(String(note.id)) || findingMarker(handle.marker, body(note))),
-            )
-            .map((note) => mapComment(ref, note)),
-        );
-      }
-    });
+    const visible = (notes: Note[], { handle, options }: PublishedReviewRead) => {
+      const known = new Set(options.knownCommentIds);
+      return notes
+        .filter(
+          (note) =>
+            String(note.author_id ?? note.author?.id) === handle.authorId &&
+            (known.has(String(note.id)) || findingMarker(handle.marker, body(note))),
+        )
+        .map((note) => mapComment(ref, note));
+    };
+    return this.http
+      .pages<Note>(`${path(ref)}/notes`, (notes) => {
+        for (const publication of publications)
+          publication.options.onPublishedFindings?.(visible(notes, publication));
+      })
+      .then((notes) => {
+        for (const publication of publications)
+          publication.options.onPublishedList?.(visible(notes, publication), 'all');
+        return notes;
+      });
   }
   async findReview(ref: PRRef, marker: string, publications: readonly PublishedReviewRead[] = []) {
     const [drafts, notes, user] = await Promise.all([

@@ -153,18 +153,17 @@ export class ArcadiaProvider implements ReviewProvider {
       for (const { handle, options } of publications) {
         if (kind === 'diff' && handle.nodeId !== diffId) continue;
         const known = new Set(options.knownCommentIds);
-        options.onPublishedFindings?.(
-          notes
-            .filter(
-              (note) =>
-                !note.deleted_at &&
-                !note.is_draft &&
-                note.author?.name === handle.authorId &&
-                (known.has(`${kind}:${note.id}`) || findingMarker(handle.marker, note.content)),
-            )
-            .map((note) => this.map(ref, note, kind)),
-          'same-kind',
-        );
+        const visible = notes
+          .filter(
+            (note) =>
+              !note.deleted_at &&
+              !note.is_draft &&
+              note.author?.name === handle.authorId &&
+              (known.has(`${kind}:${note.id}`) || findingMarker(handle.marker, note.content)),
+          )
+          .map((note) => this.map(ref, note, kind));
+        options.onPublishedFindings?.(visible, 'same-kind');
+        options.onPublishedList?.(visible, kind);
       }
       return notes;
     };
@@ -261,8 +260,11 @@ export class ArcadiaProvider implements ReviewProvider {
     const summary = general.find((n) => owned(n) && n.content.includes(tag(review.marker)));
     const publishedEvidence = options?.publishedEvidence && summary && !summary.is_draft;
     const known = summary && !summary.is_draft ? new Set(options?.knownCommentIds) : undefined;
+    const draftIds = new Set(options?.expectedDraftIds);
     const findings = (items: Note[], kind: 'pr' | 'diff') =>
-      items.filter((n) => owned(n) && (marked(n) || known?.has(`${kind}:${n.id}`)));
+      items.filter(
+        (n) => owned(n) && (marked(n) || (!n.is_draft && known?.has(`${kind}:${n.id}`))),
+      );
     const generalFindings = findings(general, 'pr');
     const diffFindings = findings(inline, 'diff');
     const published = [
@@ -274,14 +276,20 @@ export class ArcadiaProvider implements ReviewProvider {
     const unknown =
       !publishedEvidence &&
       [...general, ...inline].some(
-        (n) => owned(n) && n.is_draft && !n.content.includes(`<!-- ${review.marker}`),
+        (n) => owned(n) && n.is_draft && n !== summary && !notes.includes(n),
       );
+    const presentDraftIds = new Set([
+      ...generalFindings.filter((n) => n.is_draft).map((n) => `pr:${n.id}`),
+      ...diffFindings.filter((n) => n.is_draft).map((n) => `diff:${n.id}`),
+    ]);
+    const missingDraft = summary?.is_draft && [...draftIds].some((id) => !presentDraftIds.has(id));
     const unresolvedIdentity = (items: Note[], kind: 'pr' | 'diff') =>
       items.some((n) => !n.deleted_at && known?.has(`${kind}:${n.id}`) && !owned(n));
     const partial =
       unresolvedIdentity(general, 'pr') ||
       unresolvedIdentity(inline, 'diff') ||
       unknown ||
+      missingDraft ||
       (summary
         ? notes.some((n) => !!n.is_draft !== !!summary.is_draft)
         : notes.some((n) => !n.is_draft));
@@ -330,8 +338,10 @@ export class ArcadiaProvider implements ReviewProvider {
       : ['pr', 'create-comment', String(ref.number), '--content', content, '--is-draft'];
     const note = await this.bridge.api<Note>(args, true);
     if (!Number.isSafeInteger(note.id)) throw new Error('Arcanum did not confirm the comment ID');
+    const id = `${location ? 'diff' : 'pr'}:${note.id}`;
+    options?.onDraftCreated?.(id);
     const snapshot = await this.getReview(ref, review, options);
-    const actual = snapshot.comments.find((c) => c.body.includes(tag(marker)));
+    const actual = snapshot.comments.find((c) => c.id === id && c.body.includes(tag(marker)));
     if (!actual) throw new Error('The newly created Arcanum draft could not be read back');
     return { ...actual, location, marker };
   }
@@ -383,6 +393,16 @@ export class ArcadiaProvider implements ReviewProvider {
   }
   async publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
     const snapshot = await this.getReview(ref, review, options);
+    if (
+      snapshot.status === 'partial' &&
+      options?.expectedDraftIds?.some(
+        (id) => !snapshot.comments.some((comment) => comment.id === id),
+      )
+    )
+      throw new AppError(
+        'feedback_unconfirmed',
+        'Could not confirm all Arcanum draft findings before sending the review.',
+      );
     assertDraft(snapshot);
     const general = [review.id],
       inline: string[] = [];

@@ -579,8 +579,12 @@ it.each(
       'omitted before review',
       'omitted during review',
       'omitted before publication',
-      ...(vcs === 'github' ? [] : ['edited at draft publication check']),
-      ...(vcs === 'arcadia' ? ['edited inside adapter publication check'] : []),
+      ...(vcs === 'github'
+        ? []
+        : ['edited at draft publication check', 'missing at draft publication check']),
+      ...(vcs === 'arcadia'
+        ? ['edited inside adapter publication check', 'missing inside adapter publication check']
+        : []),
     ].map((phase) => ({ vcs, phase })),
   ),
 )(
@@ -745,7 +749,10 @@ it.each(
             let draftReads = 0;
             const reveal = phase.includes('adapter') ? 2 : 1;
             const nativeRead = vi.spyOn(native, 'getReview').mockImplementation((...args) => {
-              if (args[1].id === next!.id && ++draftReads === reveal) wording = edited;
+              if (args[1].id === next!.id && ++draftReads === reveal) {
+                if (phase.startsWith('missing')) omitted = true;
+                else wording = edited;
+              }
               return read(...args);
             });
             vi.mocked(f.provider.getReview).mockImplementation((...args) => nativeRead(...args));
@@ -760,7 +767,7 @@ it.each(
             code: 'publication_unavailable',
           });
         }
-        if (phase.startsWith('omitted')) {
+        if (phase.startsWith('omitted') || phase.startsWith('missing')) {
           expect(f.store.getTask(task.id).feedback?.comments).toEqual(snapshot.comments);
           omitted = false;
           wording = edited;
@@ -869,6 +876,10 @@ async function publicationFixture(provider: string) {
     deletes: 0,
     copyMarker: false,
     fencedCopy: false,
+    markerOnOwnLine: false,
+    deleted: -1,
+    addedDraft: '',
+    hideAddedDraft: false,
   };
   let releaseSibling!: () => void;
   const sibling = new Promise<void>((resolve) => {
@@ -897,7 +908,9 @@ async function publicationFixture(provider: string) {
           ? index === 3
             ? 'Updated discovered Markdown'
             : markdown[index - 1]
-          : 'Initial wording ' +
+          : (nativeState.markerOnOwnLine && index === 3
+              ? 'Initial wording\n\n'
+              : 'Initial wording ') +
             tag(handle.marker + ':comment:' + (nativeState.copyMarker && index === 3 ? 1 : index));
     const body =
       index === 3 && nativeState.quoteWithOwnMarker
@@ -920,6 +933,7 @@ async function publicationFixture(provider: string) {
       content: fullBody,
       author: { id: 7, name: 'worker' },
       is_draft: !nativeState.published,
+      ...(nativeState.deleted === index && { deleted_at: '2026-12-12' }),
       html_url: ref.url,
       ...(index === 2 && {
         path: 'a.ts',
@@ -1082,11 +1096,18 @@ async function publicationFixture(provider: string) {
   }));
   vi.spyOn(bridge, 'activeDiffDetails').mockResolvedValue({ id: '8', head: 'e'.repeat(40) });
   vi.spyOn(bridge, 'api').mockImplementation(async <T>(args: string[]) => {
-    if (args[1] === 'create-comment' && nativeState.createdWithFinding)
-      return { id: 30, author: { name: 'worker' } } as T;
+    if (args[1] === 'create-comment') {
+      if (nativeState.createdWithFinding) return { id: 30, author: { name: 'worker' } } as T;
+      nativeState.addedDraft = args[args.indexOf('--content') + 1];
+      return { id: 6, author: { name: 'worker' } } as T;
+    }
     if (args[0] === 'draft-comment' && args[1] === 'publish') {
       nativeState.sends++;
-      expect(args).toContain('--comment-for-review-ids=10,11');
+      expect(args).toContain(
+        nativeState.addedDraft
+          ? '--comment-for-review-ids=10,11,6'
+          : '--comment-for-review-ids=10,11',
+      );
       expect(args).toContain('--comment-for-diff-ids=12');
       afterPublish();
       return {} as T;
@@ -1109,6 +1130,9 @@ async function publicationFixture(provider: string) {
               nativeState.summary ? [1, 3] : [0, 1, 3],
               nativeState.createdWithFinding && createRequest.mock.calls.length > 0 && !nextDraft,
             ),
+            ...(nativeState.addedDraft && !nativeState.hideAddedDraft
+              ? [{ ...note(0), id: 6, content: nativeState.addedDraft }]
+              : []),
             ...draftNotes(),
             ...otherDrafts(),
             ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
@@ -1129,6 +1153,9 @@ async function publicationFixture(provider: string) {
   f.store.saveTask(task);
   vi.spyOn(f.provider, 'getReview').mockImplementation(native.getReview.bind(native));
   vi.spyOn(f.provider, 'publish').mockImplementation(native.publish.bind(native));
+  vi.spyOn(f.provider as ReviewProvider, 'createComment').mockImplementation(
+    native.createComment.bind(native),
+  );
   vi.spyOn(f.provider, 'updateComment').mockImplementation(native.updateComment.bind(native));
   if (native instanceof GitHubProvider)
     Object.assign(f.provider, {
@@ -1180,6 +1207,68 @@ async function publicationFixture(provider: string) {
     omitDuringPublication,
   };
 }
+
+it.each([
+  'appended prose',
+  'missing ID',
+  'missing ID at send',
+  'missing at readback',
+  'unclosed fence',
+])('checks the Arcanum add_comment receipt before sending a draft with %s', async (scenario) => {
+  const f = await publicationFixture('arcadia');
+  const { task, store, engine, nativeState } = f;
+  const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+    if (scenario === 'missing at readback') nativeState.hideAddedDraft = true;
+    const add = input.onTool('add_comment', {
+      key: 'third',
+      body:
+        scenario === 'unclosed fence'
+          ? 'Initial wording\n\n~~~ts\nconst x = 1;'
+          : 'Initial wording',
+    });
+    if (scenario === 'unclosed fence' || scenario === 'missing at readback') {
+      await expect(add).rejects.toThrow();
+    } else {
+      await expect(add).resolves.toMatchObject({ id: 'pr:6' });
+      if (scenario === 'appended prose') nativeState.addedDraft += ' Added before publication';
+      else if (scenario === 'missing ID') nativeState.hideAddedDraft = true;
+    }
+    return {
+      status: 'completed' as const,
+      summary: 'Reviewed',
+      checkedHead: task.revision!.head,
+    };
+  });
+  const worker = f.worker(run);
+  try {
+    store.saveTask({ ...task, state: 'reviewing', reviewFinished: false });
+    store.enqueue(store.getTask(task.id), 'reviewer', 'review', 'Check the review');
+    await worker.tick();
+    await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+    expect(run).toHaveBeenCalledOnce();
+    if (scenario === 'appended prose') {
+      expect(store.getTask(task.id).state).toBe('awaiting_publication');
+      await engine.publish(task.id);
+      expect(nativeState.sends).toBe(1);
+    } else if (scenario === 'missing ID at send') {
+      expect(store.getTask(task.id).state).toBe('awaiting_publication');
+      const read = f.native.getReview.bind(f.native);
+      vi.spyOn(f.native, 'getReview').mockImplementation((...args) => {
+        nativeState.hideAddedDraft = true;
+        return read(...args);
+      });
+      expect((await engine.publish(task.id)).state).toBe('needs_input');
+      expect(nativeState.sends).toBe(0);
+      expect(store.pendingReviewWrites(task.id, task.review!.marker)).toEqual([]);
+    } else {
+      expect(store.getTask(task.id).state).toBe('needs_input');
+      expect(nativeState.sends).toBe(0);
+    }
+  } finally {
+    await worker.stop();
+    store.close();
+  }
+});
 
 it.each(
   ['arcadia', 'gitlab'].flatMap((provider) =>
@@ -2514,6 +2603,8 @@ it.each(
         [
           { suffix: '', quote: false },
           { suffix: '  ', quote: false },
+          { suffix: ' Added after publication', quote: false },
+          { suffix: '\nAdded after publication', quote: false },
           { suffix: '\n\nAdded after publication', quote: false },
           { suffix: '\n\nAdded after publication', quote: true },
         ].map(({ suffix, quote }) => ({
@@ -2532,6 +2623,7 @@ it.each(
     const f = await publicationFixture(provider);
     const { task, store, engine, nativeState } = f;
     nativeState.appendedMarkdown = suffix;
+    nativeState.markerOnOwnLine = true;
     nativeState.quoteWithOwnMarker = quote;
     const h2 = 'e'.repeat(40);
     const ids = provider === 'arcadia' ? ['pr:11', 'diff:12', 'pr:13'] : ['11', '12', '13'];
@@ -3211,6 +3303,8 @@ it.each(
       'acceptance draft new ID',
       'acceptance old edit',
       'acceptance draft edit',
+      'acceptance draft missing',
+      ...(provider === 'arcadia' ? ['acceptance draft deleted'] : []),
       'acceptance unchanged',
     ].map((first) => ({ provider, first })),
   ),
@@ -3287,6 +3381,8 @@ it.each(
           const handleId = first.includes(' draft ') ? '30' : '10';
           if (afterReport && args[1].id === handleId && ++finalReads === 2) {
             if (first.endsWith('new ID')) nativeState.discovered = true;
+            if (first.endsWith('missing')) nativeState.omitted = 1;
+            if (first.endsWith('deleted')) nativeState.deleted = 1;
             if (first.endsWith('edit')) {
               nativeState.edited = true;
               nativeState.editOnly = 1;
@@ -3300,6 +3396,8 @@ it.each(
           first.endsWith('unchanged') ? 'complete' : 'needs_input',
         );
         if (!first.endsWith('unchanged')) {
+          nativeState.omitted = -1;
+          nativeState.deleted = -1;
           await attempt();
           expect(run).toHaveBeenCalledTimes(2);
           expect(run.mock.calls[1][0].prompt).toContain(

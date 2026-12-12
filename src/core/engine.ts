@@ -2493,7 +2493,12 @@ export class Engine {
       }
     }
     const laterFindings = new Map<string, Map<string, string>>();
-    const observePrevious: PublishedFindingObserver = (handle, comments) => {
+    const observePrevious: PublishedFindingObserver = (handle, comments, missingId) => {
+      if (missingId)
+        throw new AppError(
+          'published_findings_changed',
+          `Could not confirm finding ${missingId} in review ${handle.id}. Read the published findings again.`,
+        );
       if (!comments.length) return;
       const versions = laterFindings.get(handle.id) ?? new Map<string, string>();
       for (const comment of comments) versions.set(comment.id, findingVersion(comment));
@@ -3347,20 +3352,25 @@ export class Engine {
         if (task.partialReview) return await this.releaseReviewFindings(task);
         if (!(await this.confirmCompletedReview(task))) return task;
         const review = this.completedReviewJob(task);
-        const publication = await this.broker.publish(task, undefined, (handle, comments) => {
-          const ids = review?.reviewFindingIds?.[handle.id];
-          if (
-            comments.some(
-              (comment) =>
-                (ids && !ids.includes(comment.id)) ||
-                review?.findingVersions?.[comment.id] !== findingVersion(comment),
+        const publication = await this.broker.publish(
+          task,
+          undefined,
+          (handle, comments, missingId) => {
+            const ids = review?.reviewFindingIds?.[handle.id];
+            if (
+              missingId ||
+              comments.some(
+                (comment) =>
+                  (ids && !ids.includes(comment.id)) ||
+                  review?.findingVersions?.[comment.id] !== findingVersion(comment),
+              )
             )
-          )
-            throw new AppError(
-              'feedback_unconfirmed',
-              'Published findings changed. Retry review before publishing.',
-            );
-        });
+              throw new AppError(
+                'feedback_unconfirmed',
+                'Published findings changed. Retry review before publishing.',
+              );
+          },
+        );
         return await this.reconcileLocked(id, publication);
       } catch (error) {
         const current = this.store.getTask(id);
