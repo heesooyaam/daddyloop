@@ -330,8 +330,13 @@ export class GitLabProvider implements ReviewProvider {
       note: `${text}\n\n${tag(review.marker)}`,
     });
   }
-  async publish(ref: PRRef, review: ReviewHandle) {
-    const drafts = await this.http.pages<Note>(`${path(ref)}/draft_notes`);
+  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
+    const [drafts] = await Promise.all([
+      this.http.pages<Note>(`${path(ref)}/draft_notes`),
+      options?.previousPublications?.length
+        ? this.readPublishedNotes(ref, options.previousPublications)
+        : undefined,
+    ]);
     const summary = drafts.find((n) => body(n).includes(tag(review.marker)));
     if (!summary)
       throw new AppError(
@@ -339,6 +344,12 @@ export class GitLabProvider implements ReviewProvider {
         'The draft summary disappeared. Reconcile before publication.',
       );
     const comments = drafts.filter((n) => !!findingMarker(review.marker, body(n)));
+    const ids = new Set(comments.map(({ id }) => String(id)));
+    if (options?.expectedDraftIds?.some((id) => !ids.has(id)))
+      throw new AppError(
+        'feedback_unconfirmed',
+        'Could not confirm all GitLab draft findings before sending the review.',
+      );
     if (comments.length + 1 !== drafts.length)
       throw new AppError(
         'untracked_drafts',

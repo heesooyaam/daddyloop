@@ -95,6 +95,23 @@ export const draftFingerprint = (s: ReviewSnapshot) =>
 export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
   'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 
+export function legacyDraftRemovals(store: Store, taskId: string) {
+  return new Map(
+    store.decisions(taskId).flatMap(({ commentId, reason, outcome }) =>
+      commentId && ['withdrawn', 'deferred', 'rejected'].includes(outcome)
+        ? [
+            [
+              createHash('sha256')
+                .update(JSON.stringify({ id: commentId, reason, outcome }))
+                .digest('hex'),
+              commentId,
+            ],
+          ]
+        : [],
+    ),
+  );
+}
+
 export type PublishedFindingObserver = (
   handle: ReviewHandle,
   comments: ReviewComment[],
@@ -129,7 +146,6 @@ export class Broker {
           task,
           handle,
           {
-            onPublishedFindings: (comments) => observe?.(handle, comments),
             onPublishedList:
               observe &&
               ((comments, scope) => {
@@ -137,7 +153,7 @@ export class Broker {
                 const missing = this.recordedFindings(task, handle).known.find(
                   (id) => (scope === 'all' || id.startsWith(scope + ':')) && !visible.has(id),
                 );
-                if (missing) observe(handle, [], missing);
+                observe(handle, comments, missing);
               }),
           },
           false,
@@ -470,12 +486,10 @@ export class Broker {
         data,
         async () => {
           await provider.deleteComment(prRef(task), task.review!, data.id, old, readOptions());
-          return { id: data.id };
+          return { id: data.id, confirmed: true };
         },
-        async () => ({
-          found: !(await refresh()).comments.some((c) => c.id === data.id),
-          value: { id: data.id },
-        }),
+        // A missing list entry cannot confirm the outcome of an interrupted deletion.
+        async () => ({ found: false }),
       );
       this.store.decision(task, {
         commentId: data.id,
@@ -629,7 +643,11 @@ export class Broker {
           return false;
         if (publication.snapshot?.comments.length || publication.comments) return true;
         const handle = this.publicationHandle(task, publication);
-        return !!handle && this.recordedFindings(task, handle).known.length > 0;
+        return (
+          !!handle &&
+          (this.recordedFindings(task, handle).known.length > 0 ||
+            this.expectedDraftNotes(task, handle).size > 0)
+        );
       })
     );
   }
@@ -685,7 +703,8 @@ export class Broker {
         if (matches(native)) handles.set(reviewId, handle);
       } else if (handle && !feedback.comments.length) {
         const { known, minimumCount } = this.recordedFindings(task, handle);
-        if (known.length || minimumCount) handles.set(reviewId, handle);
+        if (known.length || minimumCount || this.expectedDraftNotes(task, handle).size)
+          handles.set(reviewId, handle);
       }
     }
     if (
@@ -702,34 +721,87 @@ export class Broker {
     return !!findingMarker(handle.marker, finding.body);
   }
 
-  private expectedArcDraftIds(task: Task, handle: ReviewHandle) {
-    if (task.ref.provider !== 'arcadia') return undefined;
-    return this.store.db
+  private draftReceipts(task: Task, handle: ReviewHandle) {
+    const notes = new Map<string, string>();
+    if (!handle.marker) return notes;
+    const prefix = handle.marker + ':comment:';
+    const added = this.store.db
       .prepare(
-        `WITH added(id) AS (
-           SELECT json_extract(result,'$.id') FROM operations
-           WHERE task_id=? AND id GLOB ? AND status='done'
-           UNION
-           SELECT json_extract(data,'$.id') FROM events
-           WHERE task_id=? AND type='review.draft_comment_created'
-             AND json_extract(data,'$.marker') GLOB ?
-         )
-         SELECT added.id FROM added
-         WHERE NOT EXISTS (
-           SELECT 1 FROM operations removed
-           WHERE removed.task_id=? AND removed.id GLOB ? AND removed.status='done'
-             AND json_extract(removed.result,'$.id')=added.id
+        `SELECT json_extract(result,'$.id') AS id, id AS marker FROM operations
+         WHERE task_id=? AND id GLOB ? AND status='done' AND json_type(result,'$.body')='text'
+         UNION
+         SELECT json_extract(data,'$.id'), json_extract(data,'$.marker') FROM events
+         WHERE task_id=? AND type='review.draft_comment_created'
+           AND json_extract(data,'$.marker') GLOB ?`,
+      )
+      .all(task.id, prefix + '*', task.id, prefix + '*');
+    for (const { id, marker } of added)
+      if (typeof id === 'string' && typeof marker === 'string') notes.set(id, tag(marker));
+    return notes;
+  }
+
+  private expectedDraftNotes(task: Task, handle: ReviewHandle, snapshots: ReviewSnapshot[] = []) {
+    const notes = this.draftReceipts(task, handle);
+    for (const snapshot of snapshots)
+      for (const comment of snapshot.comments) {
+        const marker = findingMarker(handle.marker, comment.body);
+        if (!notes.has(comment.id)) notes.set(comment.id, marker ?? '');
+      }
+    if (!notes.size || !handle.marker) return notes;
+    const removed = this.store.db
+      .prepare(
+        `SELECT json_extract(o.result,'$.id') AS id, o.request FROM operations o
+         WHERE o.task_id=? AND o.id GLOB ? AND o.status='done' AND (
+           json_extract(o.result,'$.confirmed')=1 OR EXISTS (
+             SELECT 1 FROM events e
+             WHERE e.task_id=o.task_id AND e.type='operation.completed'
+               AND json_extract(e.data,'$.operationId')=o.id
+           )
          )`,
       )
-      .all(
-        task.id,
-        handle.marker + ':comment:*',
-        task.id,
-        handle.marker + ':comment:*',
-        task.id,
-        handle.marker + ':*:remove_comment:*',
-      )
-      .flatMap(({ id }) => (typeof id === 'string' ? [id] : []));
+      .all(task.id, handle.marker + ':*:remove_comment:*');
+    let legacy: Map<string, string> | undefined;
+    for (const removal of removed) {
+      const id =
+        typeof removal.id === 'string'
+          ? removal.id
+          : (legacy ??= legacyDraftRemovals(this.store, task.id)).get(String(removal.request));
+      if (id) notes.delete(id);
+    }
+    return notes;
+  }
+
+  private publicationAccountsForDraft(
+    task: Task,
+    handle: ReviewHandle,
+    native: ReviewSnapshot,
+    expected: ReadonlyMap<string, string>,
+  ) {
+    const provider = task.ref.provider;
+    if (!expected.size) return true;
+    if (handle.authorId && native.authorId && handle.authorId !== native.authorId) return false;
+    const { publishedMarkers } = this.recordedFindings(task, handle);
+    const matched = new Set<string>();
+    for (const [draftId, marker] of expected) {
+      const sameKind = (id: string) =>
+        provider !== 'arcadia' || id.split(':')[0] === draftId.split(':')[0];
+      const recordedId = provider !== 'github' ? publishedMarkers.get(marker) : undefined;
+      const mapped = recordedId && sameKind(recordedId) ? recordedId : undefined;
+      const stable =
+        provider === 'gitlab' ? [] : native.comments.filter(({ id }) => id === draftId);
+      const exactMatches = stable.length
+        ? stable
+        : native.comments.filter(({ id }) => id === mapped);
+      const candidates =
+        mapped || exactMatches.length || provider === 'github' || !marker
+          ? exactMatches
+          : native.comments.filter(
+              (note) => sameKind(note.id) && findingMarker(handle.marker, note.body) === marker,
+            );
+      if (candidates.length !== 1 || matched.has(candidates[0].id)) return false;
+      matched.add(candidates[0].id);
+    }
+    return true;
   }
 
   reviewReadOptions(
@@ -742,7 +814,9 @@ export class Broker {
     const recorded = this.recordedFindings(task, handle);
     return {
       ...options,
-      expectedDraftIds: this.expectedArcDraftIds(task, handle),
+      expectedDraftIds: options.expectedDraftIds ?? [
+        ...this.expectedDraftNotes(task, handle).keys(),
+      ],
       previousPublications: includePrevious
         ? this.previousPublications(task, handle, observePrevious)
         : undefined,
@@ -823,14 +897,10 @@ export class Broker {
       sameRevision(task.snapshot.revision, handle.revision)
         ? task.snapshot
         : undefined;
-    const draftKinds = new Map(
-      matchMarkers === 'same-kind'
-        ? draft?.comments.map(
-            (comment) =>
-              [findingMarker(handle.marker, comment.body), comment.id.split(':')[0]] as const,
-          )
-        : [],
-    );
+    const draftKinds = new Map<string, string>();
+    if (matchMarkers === 'same-kind')
+      for (const [id, marker] of this.expectedDraftNotes(task, handle, draft ? [draft] : []))
+        draftKinds.set(marker, id.split(':')[0]);
     for (const comment of snapshot.comments) {
       if (
         !matchMarkers ||
@@ -895,7 +965,10 @@ export class Broker {
         revision,
         marker: '',
       };
-      return this.recordedFindings(task, handle).known.length > 0;
+      return (
+        this.recordedFindings(task, handle).known.length > 0 ||
+        this.expectedDraftNotes(task, handle).size > 0
+      );
     });
     for (const { handle } of this.observedPublications(task)) {
       if (
@@ -1079,13 +1152,14 @@ export class Broker {
     { known, minimumCount }: Pick<ReturnType<Broker['recordedFindings']>, 'known' | 'minimumCount'>,
     observePrevious?: PublishedFindingObserver,
   ) {
+    const expected = this.expectedDraftNotes(task, handle);
     const native = await this.observeReview(
       task,
       handle,
       undefined,
       {
         publishedEvidence: true,
-        knownCommentIds: known,
+        knownCommentIds: task.ref.provider === 'arcadia' ? [...known, ...expected.keys()] : known,
       },
       observePrevious,
     );
@@ -1095,7 +1169,8 @@ export class Broker {
       !sameRevision(native.revision, handle.revision) ||
       this.hasUnmatchedReviewLink(task, native, handle.id) ||
       ids.size < minimumCount ||
-      known.some((id) => !ids.has(id))
+      known.some((id) => !ids.has(id)) ||
+      !this.publicationAccountsForDraft(task, handle, native, expected)
     )
       throw new AppError(
         'feedback_unconfirmed',
@@ -1163,14 +1238,16 @@ export class Broker {
       );
     const recorded = this.recordedFindings(task, handle);
     const nativeIds = new Set([...confirmedPublishedIds, ...recorded.known]);
-    const draftNotes = new Map<string, ReviewComment>();
-    for (const snapshot of snapshots) {
-      for (const comment of snapshot.comments) {
-        // A confirmed publication supersedes its draft, whose IDs can differ.
-        if (snapshot.status === 'published') nativeIds.add(comment.id);
-        else if (!confirmedPublication) draftNotes.set(comment.id, comment);
-      }
-    }
+    for (const snapshot of snapshots)
+      if (snapshot.status === 'published')
+        for (const { id } of snapshot.comments) nativeIds.add(id);
+    // Publications can supersede an earlier draft snapshot, but receipts are
+    // independent evidence. A published summary alone cannot discharge them.
+    const draftNotes = this.expectedDraftNotes(
+      task,
+      handle,
+      confirmedPublication ? [] : snapshots.filter(({ status }) => status === 'draft'),
+    );
     const requestedIds =
       ref.provider === 'arcadia' ? [...nativeIds, ...draftNotes.keys()] : [...nativeIds];
     // A known published ID does not prove that the entire draft was published.
@@ -1190,26 +1267,8 @@ export class Broker {
       );
     };
     if (native.status === 'partial' || native.status === 'missing') {
-      if (
-        recorded.publicationConfirmed ||
-        nativeIds.size ||
-        draftNotes.size ||
-        this.expectedArcDraftIds(task, handle)?.length
-      )
-        hold();
+      if (recorded.publicationConfirmed || nativeIds.size || draftNotes.size) hold();
       return native;
-    }
-    if (draftNotes.size) {
-      // A confirmed deletion through the review tool is durable even if the
-      // application stops before it refreshes the saved draft.
-      const removed = this.store.db
-        .prepare(
-          `SELECT json_extract(result,'$.id') AS comment_id FROM operations
-          WHERE task_id=? AND id GLOB ? AND status='done'`,
-        )
-        .all(task.id, handle.marker + ':*:remove_comment:*');
-      for (const row of removed)
-        if (typeof row.comment_id === 'string') draftNotes.delete(row.comment_id);
     }
     const ids = new Set(native.comments.map((comment) => comment.id));
     if (native.status === 'draft') {
@@ -1229,22 +1288,7 @@ export class Broker {
     )
       hold();
 
-    // GitLab allocates a new ID on publication. Arcanum can also return a
-    // different ID for a draft; an intact marker proves that correspondence.
-    const matched = new Set<string>();
-    for (const draft of draftNotes.values()) {
-      const key = findingMarker(handle.marker, draft.body);
-      const publishedId =
-        ref.provider !== 'github' && key ? recorded.publishedMarkers.get(key) : undefined;
-      const exact = publishedId ?? (ref.provider !== 'gitlab' ? draft.id : undefined);
-      const exactMatches = native.comments.filter((note) => note.id === exact);
-      const candidates =
-        publishedId || exactMatches.length || ref.provider === 'github' || !key
-          ? exactMatches
-          : native.comments.filter((note) => findingMarker(handle.marker, note.body) === key);
-      if (candidates.length !== 1 || matched.has(candidates[0].id)) hold();
-      matched.add(candidates[0].id);
-    }
+    if (!this.publicationAccountsForDraft(task, handle, native, draftNotes)) hold();
     return native;
   }
 
@@ -1296,15 +1340,23 @@ export class Broker {
       await provider.publish(
         ref,
         handle,
-        this.reviewReadOptions(task, handle, {}, true, (previous, comments, missingId) => {
-          try {
-            observePrevious?.(previous, comments, missingId);
-          } catch (error) {
-            // The adapter is still reading the draft before sending any writes.
-            preflightRefusal = error;
-            throw error;
-          }
-        }),
+        this.reviewReadOptions(
+          task,
+          handle,
+          {
+            expectedDraftIds: [...this.expectedDraftNotes(task, handle, [draft]).keys()],
+          },
+          true,
+          (previous, comments, missingId) => {
+            try {
+              observePrevious?.(previous, comments, missingId);
+            } catch (error) {
+              // The adapter is still reading the draft before sending any writes.
+              preflightRefusal = error;
+              throw error;
+            }
+          },
+        ),
       );
       return null;
     };
@@ -1354,7 +1406,7 @@ export class Broker {
       },
       (error) =>
         (preflightRefusal !== undefined && error === preflightRefusal) ||
-        (ref.provider === 'arcadia' &&
+        (['arcadia', 'gitlab'].includes(ref.provider) &&
           error instanceof AppError &&
           error.code === 'feedback_unconfirmed'),
     );

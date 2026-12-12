@@ -150,8 +150,8 @@ export class ArcadiaProvider implements ReviewProvider {
     publications: readonly PublishedReviewRead[],
   ) {
     return (notes: Note[], kind: 'pr' | 'diff') => {
-      for (const { handle, options } of publications) {
-        if (kind === 'diff' && handle.nodeId !== diffId) continue;
+      const scoped = publications.filter(({ handle }) => kind === 'pr' || handle.nodeId === diffId);
+      const observed = scoped.map(({ handle, options }) => {
         const known = new Set(options.knownCommentIds);
         const visible = notes
           .filter(
@@ -163,8 +163,10 @@ export class ArcadiaProvider implements ReviewProvider {
           )
           .map((note) => this.map(ref, note, kind));
         options.onPublishedFindings?.(visible, 'same-kind');
-        options.onPublishedList?.(visible, kind);
-      }
+        return { options, visible };
+      });
+      // Admission can fail for one review after another has supplied new evidence.
+      for (const { options, visible } of observed) options.onPublishedList?.(visible, kind);
       return notes;
     };
   }

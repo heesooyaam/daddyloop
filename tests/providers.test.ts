@@ -880,6 +880,9 @@ async function publicationFixture(provider: string) {
     deleted: -1,
     addedDraft: '',
     hideAddedDraft: false,
+    siblingReview: undefined as ReviewHandle | undefined,
+    siblingFinding: 'visible' as 'visible' | 'missing' | 'deleted' | 'edited',
+    siblingExtra: false,
   };
   let releaseSibling!: () => void;
   const sibling = new Promise<void>((resolve) => {
@@ -958,7 +961,7 @@ async function publicationFixture(provider: string) {
         marker,
         revision,
         nodeId: revision.revisionId,
-        baselineNoteId: 12,
+        baselineNoteId: nativeState.siblingReview ? 26 : 12,
       };
       return nextDraft;
     });
@@ -980,6 +983,30 @@ async function publicationFixture(provider: string) {
     return [
       { ...note(0), id: 40, body: 'Separate draft', content: 'Separate draft', is_draft: true },
       { ...note(0), id: 41, body, content: body, is_draft: true },
+    ];
+  };
+  const siblingNotes = () => {
+    const sibling = nativeState.siblingReview;
+    if (!nativeState.published || !sibling) return [];
+    const row = (id: number, body: string) => ({ ...note(1), id, body, content: body });
+    return [
+      row(25, tag(sibling.marker)),
+      ...(nativeState.siblingFinding === 'missing'
+        ? []
+        : [
+            {
+              ...row(
+                26,
+                (nativeState.siblingFinding === 'edited' ? 'Edited sibling' : 'Sibling') +
+                  '\n\n' +
+                  tag(sibling.marker + ':comment:sibling'),
+              ),
+              ...(nativeState.siblingFinding === 'deleted' && { deleted_at: '2026-12-12' }),
+            },
+          ]),
+      ...(nativeState.siblingExtra
+        ? [row(27, 'Extra sibling\n\n' + tag(sibling.marker + ':comment:extra'))]
+        : []),
     ];
   };
   const readNotes = (indices: number[], duringCreate = false) => {
@@ -1014,8 +1041,32 @@ async function publicationFixture(provider: string) {
     }
     return all.slice(0, 100);
   };
-  const http = transport(async (path, method) => {
+  const addedNote = () => ({
+    ...note(1),
+    id: github || !nativeState.published ? 56 : 16,
+    body: nativeState.addedDraft,
+  });
+  const visibleAddedNote = (published: boolean) =>
+    nativeState.addedDraft && !nativeState.hideAddedDraft && nativeState.published === published
+      ? [addedNote()]
+      : [];
+  const http = transport(async (path, method, data) => {
     if (github) {
+      if (method === 'POST' && path.endsWith('/graphql')) {
+        const { input } = data.variables as { input: { body: string } };
+        nativeState.addedDraft = input.body;
+        return {
+          data: {
+            addPullRequestReviewThread: {
+              thread: {
+                comments: {
+                  nodes: [{ databaseId: 56, id: 'node56', body: input.body, url: ref.url }],
+                },
+              },
+            },
+          },
+        };
+      }
       if (method === 'POST' && path.endsWith('/reviews/10/events')) {
         nativeState.sends++;
         afterPublish();
@@ -1032,7 +1083,9 @@ async function publicationFixture(provider: string) {
       if (path.includes('/reviews/10/comments'))
         return reviewPage(
           path,
-          !nativeState.published && nativeState.publishOnDiscard ? [] : readNotes([1, 2, 3]),
+          !nativeState.published && nativeState.publishOnDiscard
+            ? []
+            : [...readNotes([1, 2, 3]), ...visibleAddedNote(nativeState.published)],
         );
       expect(path).toMatch(/\/reviews\/10$/);
       if (nativeState.failSibling) return unavailable();
@@ -1052,7 +1105,15 @@ async function publicationFixture(provider: string) {
         body: `Review in progress.\n\n${tag(handle.marker)}`,
       };
     }
-    if (method === 'PUT' && /draft_notes\/5[0-2]\/publish$/.test(path)) {
+    if (method === 'DELETE' && path.endsWith('/draft_notes/56')) {
+      nativeState.addedDraft = '';
+      return {};
+    }
+    if (method === 'POST' && path.endsWith('/draft_notes') && !nativeState.createdWithFinding) {
+      nativeState.addedDraft = String(data.note);
+      return addedNote();
+    }
+    if (method === 'PUT' && /draft_notes\/(30|5[0-26])\/publish$/.test(path)) {
       nativeState.sends++;
       if (path.endsWith('50/publish')) afterPublish();
       return {};
@@ -1085,7 +1146,7 @@ async function publicationFixture(provider: string) {
       readNotes(
         nativeState.summary ? [1, 2, 3] : [0, 1, 2, 3],
         nativeState.createdWithFinding && createRequest.mock.calls.length > 0 && !nextDraft,
-      ),
+      ).concat(visibleAddedNote(!path.includes('draft_notes')), siblingNotes()),
     );
   });
   const bridge = new ArcBridge();
@@ -1103,6 +1164,7 @@ async function publicationFixture(provider: string) {
     }
     if (args[0] === 'draft-comment' && args[1] === 'publish') {
       nativeState.sends++;
+      if (args.includes('--comment-for-review-ids=30')) return {} as T;
       expect(args).toContain(
         nativeState.addedDraft
           ? '--comment-for-review-ids=10,11,6'
@@ -1133,6 +1195,7 @@ async function publicationFixture(provider: string) {
             ...(nativeState.addedDraft && !nativeState.hideAddedDraft
               ? [{ ...note(0), id: 6, content: nativeState.addedDraft }]
               : []),
+            ...siblingNotes(),
             ...draftNotes(),
             ...otherDrafts(),
             ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
@@ -1157,6 +1220,7 @@ async function publicationFixture(provider: string) {
     native.createComment.bind(native),
   );
   vi.spyOn(f.provider, 'updateComment').mockImplementation(native.updateComment.bind(native));
+  vi.spyOn(f.provider, 'deleteComment').mockImplementation(native.deleteComment.bind(native));
   if (native instanceof GitHubProvider)
     Object.assign(f.provider, {
       discardSupersededDraft: native.discardSupersededDraft.bind(native),
@@ -1207,6 +1271,146 @@ async function publicationFixture(provider: string) {
     omitDuringPublication,
   };
 }
+
+it.each(
+  ['arcadia', 'gitlab', 'github'].flatMap((provider) =>
+    [
+      'missing',
+      'visible',
+      'empty',
+      'before snapshot',
+      ...(provider === 'gitlab'
+        ? ['inside publish', 'after deletion', 'legacy deletion', 'uncertain deletion']
+        : []),
+    ].map((phase) => ({ provider, phase })),
+  ),
+)(
+  'keeps the $provider add_comment obligation with $phase evidence',
+  async ({ provider, phase }) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine, nativeState } = f;
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-add-receipt-'));
+    const publishedId = provider === 'arcadia' ? 'pr:6' : provider === 'gitlab' ? '16' : '56';
+    const location = provider === 'github' ? { path: 'a.ts', line: 4, side: 'RIGHT' } : {};
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      if (phase !== 'empty')
+        await expect(
+          input.onTool('add_comment', {
+            key: 'third',
+            body: 'Initial wording',
+            ...location,
+          }),
+        ).resolves.toMatchObject({ id: provider === 'arcadia' ? 'pr:6' : '56' });
+      nativeState.hideAddedDraft = phase === 'missing' || phase === 'before snapshot';
+      if (phase.endsWith(' deletion'))
+        await expect(
+          input.onTool('remove_comment', { id: '56', reason: 'Obsolete', outcome: 'withdrawn' }),
+        ).resolves.toEqual({ removed: '56' });
+      if (phase === 'legacy deletion' || phase === 'uncertain deletion') {
+        // The supported legacy producer wrote null and a separate completion event.
+        const operation = store.db
+          .prepare("SELECT id FROM operations WHERE id LIKE '%:remove_comment:%'")
+          .get()!;
+        store.db.prepare("UPDATE operations SET result='null' WHERE id=?").run(operation.id);
+        if (phase === 'uncertain deletion')
+          store.db
+            .prepare(
+              "UPDATE events SET type='operation.recovered' WHERE type='operation.completed' AND json_extract(data,'$.operationId')=?",
+            )
+            .run(operation.id);
+      }
+      if (phase !== 'before snapshot' && phase !== 'inside publish') f.markPublished();
+      return {
+        status: 'completed' as const,
+        summary: 'Reviewed',
+        checkedHead: task.revision!.head,
+      };
+    });
+    const authoring = f.worker(run);
+    let worker: Worker | undefined;
+    let reopened: Store | undefined;
+    try {
+      nativeState.emptyReview = true;
+      store.saveTask({
+        ...task,
+        state: 'reviewing',
+        reviewFinished: false,
+        snapshot: { ...task.snapshot!, comments: [] },
+      });
+      store.enqueue(store.getTask(task.id), 'reviewer', 'review', 'Check the review');
+      await authoring.tick();
+      await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+      expect(run).toHaveBeenCalledOnce();
+      if (phase === 'before snapshot') {
+        expect(store.getTask(task.id).state).toBe('needs_input');
+        expect(nativeState.sends).toBe(0);
+        return;
+      }
+      if (phase === 'inside publish') {
+        expect(store.getTask(task.id).state).toBe('awaiting_publication');
+        vi.mocked(f.provider.publish).mockImplementation((...args) => {
+          nativeState.hideAddedDraft = true;
+          return f.native.publish(...args);
+        });
+        expect((await engine.publish(task.id)).state).toBe('needs_input');
+        expect(nativeState.sends).toBe(0);
+        expect(store.pendingReviewWrites(task.id, task.review!.marker)).toEqual([]);
+        return;
+      }
+      const path = join(dir, 'state.sqlite');
+      await backup(store.db, path);
+      reopened = new Store(path);
+      const recovered = new Engine(reopened, () => f.provider);
+      store.setSetting('demo-pr:1', {
+        ...task.pr,
+        state: 'merged',
+        mergeCommit: 'merge',
+        checks: 'passing',
+      });
+      let verifyAll = true;
+      const check = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => ({
+        status: 'completed' as const,
+        summary: 'Checked',
+        checkedHead: task.revision!.head,
+        verifiedCommentIds: verifyAll ? Object.values(input.job.reviewFindingIds ?? {}).flat() : [],
+      }));
+      worker = f.worker(check, recovered);
+      const verify = async () => {
+        await recovered.action(task.id, 'verify-merge');
+        await worker!.tick();
+        await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+      };
+      await verify();
+      const wasMissing = phase === 'missing' || phase === 'uncertain deletion';
+      if (wasMissing) {
+        expect(check).not.toHaveBeenCalled();
+        expect(reopened.getTask(task.id).state).toBe('needs_input');
+        nativeState.hideAddedDraft = false;
+        nativeState.addedDraft =
+          'Initial wording\n\n' +
+          tag(task.review!.marker + ':comment:third') +
+          '\n\nUpdated after publication';
+        verifyAll = false;
+        await verify();
+        expect(check.mock.calls[0][0].prompt).toContain('Updated after publication');
+        expect(reopened.getTask(task.id).state).toBe('needs_input');
+        verifyAll = true;
+        await verify();
+      }
+      expect(check).toHaveBeenCalledTimes(wasMissing ? 2 : 1);
+      expect(Object.values(check.mock.lastCall![0].job.reviewFindingIds ?? {}).flat()).toEqual(
+        ['empty', 'after deletion', 'legacy deletion'].includes(phase) ? [] : [publishedId],
+      );
+      expect(reopened.getTask(task.id).state).toBe('complete');
+    } finally {
+      await worker?.stop();
+      await authoring.stop();
+      reopened?.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it.each([
   'appended prose',
@@ -3305,6 +3509,11 @@ it.each(
       'acceptance draft edit',
       'acceptance draft missing',
       ...(provider === 'arcadia' ? ['acceptance draft deleted'] : []),
+      'publication sibling edit with new ID',
+      'acceptance sibling missing with new ID',
+      'acceptance sibling edit with new ID',
+      'acceptance sibling reverse with new ID',
+      ...(provider === 'arcadia' ? ['acceptance sibling deleted with new ID'] : []),
       'acceptance unchanged',
     ].map((first) => ({ provider, first })),
   ),
@@ -3319,6 +3528,9 @@ it.each(
     let reopened: Store | undefined;
     let worker: Worker | undefined;
     const acceptance = first.startsWith('acceptance');
+    const siblingCase = first.includes(' sibling ');
+    const reverse = first.includes(' reverse ');
+    const newId = reverse ? (provider === 'arcadia' ? 'pr:27' : '27') : id;
     let afterReport = false;
     const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
       afterReport = true;
@@ -3338,6 +3550,19 @@ it.each(
       await engine.completeJob(original, f.result(), async () => head);
       store.saveJob({ ...original, status: 'completed' });
       nativeState.discovered = false;
+      if (siblingCase) {
+        const sibling = { ...task.review!, id: '25', marker: task.review!.marker + '-sibling' };
+        nativeState.siblingReview = sibling;
+        const snapshot = await f.native.getReview(prRef(task), sibling, {
+          publishedEvidence: true,
+        });
+        expect(snapshot.comments).toHaveLength(1);
+        store.event(task.id, 'review.published', {
+          reviewId: sibling.id,
+          handle: sibling,
+          snapshot,
+        });
+      }
       const next = {
         ...task.pr,
         head,
@@ -3346,7 +3571,7 @@ it.each(
       };
       store.setSetting('demo-pr:1', next);
       await engine.reconcile(task.id);
-      nativeState.createdWithFinding = !acceptance && !first.startsWith('later');
+      nativeState.createdWithFinding = !acceptance && !siblingCase && !first.startsWith('later');
       await engine.review(task.id);
       expect(store.getTask(task.id).review?.id).toBe('30');
       if (first.startsWith('later')) {
@@ -3362,9 +3587,40 @@ it.each(
         );
         nativeState.discovered = false;
       }
+      if (first.startsWith('publication')) {
+        worker = f.worker(run);
+        await worker.tick();
+        await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+        expect(store.getTask(task.id).state, store.getTask(task.id).reason).toBe(
+          'awaiting_publication',
+        );
+        const publish = vi.mocked(f.provider.publish);
+        publish.mockImplementationOnce((...args) => {
+          nativeState.siblingFinding = 'edited';
+          nativeState.discovered = true;
+          return f.native.publish(...args);
+        });
+        expect((await engine.publish(task.id)).state).toBe('needs_input');
+        expect(nativeState.sends).toBe(0);
+        nativeState.siblingFinding = 'visible';
+        nativeState.discovered = false;
+        await engine.review(task.id, true);
+        await worker.tick();
+        await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+        expect(run).toHaveBeenCalledOnce();
+        expect(store.getTask(task.id).state).toBe('needs_input');
+        nativeState.discovered = true;
+        await engine.review(task.id, true);
+        await worker.tick();
+        await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(Object.values(run.mock.calls[1][0].job.reviewFindingIds ?? {}).flat()).toContain(id);
+        expect(store.getTask(task.id).state).toBe('awaiting_publication');
+        return;
+      }
       await backup(store.db, path);
       reopened = new Store(path);
-      const recovered = new Engine(reopened, () => f.provider);
+      let recovered = new Engine(reopened, () => f.provider);
       recovered.recoverInterruptedJobs();
       store.setSetting('demo-pr:1', { ...next, state: 'merged', mergeCommit: 'merge' });
       await recovered.reconcile(task.id);
@@ -3378,9 +3634,21 @@ it.each(
         let finalReads = 0;
         const getReview = vi.mocked((f.provider as ReviewProvider).getReview);
         getReview.mockImplementation((...args) => {
-          const handleId = first.includes(' draft ') ? '30' : '10';
+          const handleId = first.includes(' draft ') || siblingCase ? '30' : '10';
           if (afterReport && args[1].id === handleId && ++finalReads === 2) {
-            if (first.endsWith('new ID')) nativeState.discovered = true;
+            if (siblingCase) {
+              if (reverse) {
+                nativeState.omitted = 1;
+                nativeState.siblingExtra = true;
+              } else {
+                nativeState.discovered = true;
+                nativeState.siblingFinding = first.includes(' missing ')
+                  ? 'missing'
+                  : first.includes(' deleted ')
+                    ? 'deleted'
+                    : 'edited';
+              }
+            } else if (first.endsWith('new ID')) nativeState.discovered = true;
             if (first.endsWith('missing')) nativeState.omitted = 1;
             if (first.endsWith('deleted')) nativeState.deleted = 1;
             if (first.endsWith('edit')) {
@@ -3391,21 +3659,40 @@ it.each(
           return f.native.getReview(...args);
         });
         await attempt();
-        expect(run).toHaveBeenCalledOnce();
+        expect(run.mock.calls.length, reopened.getTask(task.id).reason).toBe(1);
         expect(reopened.getTask(task.id).state).toBe(
           first.endsWith('unchanged') ? 'complete' : 'needs_input',
         );
         if (!first.endsWith('unchanged')) {
           nativeState.omitted = -1;
           nativeState.deleted = -1;
+          if (siblingCase) {
+            nativeState.siblingFinding = 'visible';
+            nativeState.discovered = false;
+            nativeState.siblingExtra = false;
+            await worker!.stop();
+            reopened.close();
+            reopened = new Store(path);
+            recovered = new Engine(reopened, () => f.provider);
+            worker = f.worker(run, recovered);
+            await attempt();
+            expect(run).toHaveBeenCalledOnce();
+            expect(reopened.getTask(task.id).state).toBe('needs_input');
+            nativeState.discovered = !reverse;
+            nativeState.siblingExtra = reverse;
+          }
           await attempt();
           expect(run).toHaveBeenCalledTimes(2);
           expect(run.mock.calls[1][0].prompt).toContain(
-            first.endsWith('edit') ? 'Updated general Markdown' : 'Initial wording',
+            reverse
+              ? 'Extra sibling'
+              : first.endsWith('edit')
+                ? 'Updated general Markdown'
+                : 'Initial wording',
           );
           if (first.endsWith('new ID'))
             expect(Object.values(run.mock.calls[1][0].job.reviewFindingIds ?? {}).flat()).toContain(
-              id,
+              newId,
             );
           expect(reopened.getTask(task.id).state).toBe('complete');
         }

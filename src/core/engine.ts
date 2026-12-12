@@ -31,7 +31,7 @@ import {
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
-import { Broker, type PublishedFindingObserver } from './broker.js';
+import { Broker, legacyDraftRemovals, type PublishedFindingObserver } from './broker.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -814,20 +814,7 @@ export class Engine {
       const result = JSON.parse(String(write.result)) as { id: string; body?: string } | null;
       if (scope !== 'comment' && tool === 'remove_comment') {
         // Older removal receipts only stored null. Match the confirmed request to its decision.
-        legacyRemovals ??= new Map(
-          this.store.decisions(task.id).flatMap(({ commentId, reason, outcome }) =>
-            commentId && ['withdrawn', 'deferred', 'rejected'].includes(outcome)
-              ? [
-                  [
-                    createHash('sha256')
-                      .update(JSON.stringify({ id: commentId, reason, outcome }))
-                      .digest('hex'),
-                    commentId,
-                  ],
-                ]
-              : [],
-          ),
-        );
+        legacyRemovals ??= legacyDraftRemovals(this.store, task.id);
         const id = result?.id ?? legacyRemovals.get(String(write.request));
         if (!id || !comments.delete(id)) return false;
       } else {
@@ -4054,11 +4041,12 @@ export class Engine {
           this.state(task, 'needs_input', 'The PR target changed during review.');
           return;
         }
-        const snapshot = await this.broker.observeReview(
-          task,
-          task.review!,
-          this.provider(prRef(task)),
-        );
+        const snapshot = await this.broker.readCurrentReview(task).catch((error: unknown) => {
+          if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
+          this.state(task, 'needs_input', error.message);
+          return undefined;
+        });
+        if (!snapshot) return;
         const verified = new Set(result.verifiedCommentIds ?? []);
         const evidence = await this.currentFindingEvidence(task, job, true);
         if (
