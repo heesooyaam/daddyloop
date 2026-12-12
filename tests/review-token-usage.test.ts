@@ -56,6 +56,20 @@ const paddingOrders = [
   'five-two-overlap-swapped-reverse',
 ];
 
+const splitPaddingOrders = [
+  ...['interior', 'copy-start', 'copy-end', 'two'].flatMap((point) =>
+    ['', ':split-late'].map((timing) => `split-${point}${timing}`),
+  ),
+  'split-outside-overlap',
+].flatMap((points) =>
+  [
+    'five-two-overlap',
+    'five-two-overlap-swapped',
+    'five-two-overlap-reverse',
+    'five-two-overlap-swapped-reverse',
+  ].map((order) => `pad-last:extra-span:partial-padding:${points}:${order}`),
+);
+
 it.each([
   'pair',
   'maximum',
@@ -92,6 +106,7 @@ it.each([
     'pad-last:extra-span-cross-padding:five-outside-reverse',
     ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
     ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
+    ...splitPaddingOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -575,6 +590,7 @@ it.each([
     'pad-last:extra-span-cross-padding:five-outside-reverse',
     ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
     ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
+    ...splitPaddingOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',

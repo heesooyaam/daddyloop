@@ -470,7 +470,28 @@ function measuredGrowth(
       if (points.has(endKey)) intervals.push({ start, end: sample.total, modelCall: true });
     }
   }
+  // Interior reports split a cumulative measurement without adding a call.
+  // Join only spans with a common boundary across all four counters.
+  const spans: UsageInterval[] = [];
   for (const span of forward) {
+    const previous = spans.at(-1);
+    if (previous && sameCounts(previous.end, span.start)) {
+      previous.end = span.end;
+    } else {
+      spans.push({ ...span });
+    }
+  }
+  for (const span of spans) {
+    if (
+      spans.some(
+        (other) =>
+          other !== span &&
+          !countsRegressed(span.start, other.start) &&
+          !countsRegressed(other.end, span.end) &&
+          !(sameCounts(span.start, other.start) && sameCounts(span.end, other.end)),
+      )
+    )
+      continue;
     if (
       !intervals.some(
         ({ start, end }) => sameCounts(start, span.start) && sameCounts(end, span.end),
