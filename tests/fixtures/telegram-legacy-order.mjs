@@ -67,6 +67,7 @@ const { Engine } = await import(pinned('src/core/engine.ts'));
 const { InstructionPresets } = await import(pinned('src/core/instruction-presets.ts'));
 const { setLocale } = await import(pinned('src/core/preferences.ts'));
 const { Daddy } = await import(pinned('src/core/daddy.ts'));
+const { AppError } = await import(pinned('src/core/types.ts'));
 const group = '1b951e45-19d6-4890-93f7-7e5d90962624';
 const secondGroup = 'a6c192a2-19d6-4890-93f7-7e5d90962624';
 const taskId = '9f8677ba-776e-4a81-ba88-364099269ea4';
@@ -2291,10 +2292,29 @@ try {
         ['task merge', 'task merge'],
         ['instructions', 'instructions'],
       ])
-        for (const delay of [4, 0])
+        for (const [finding, followups, shift] of [
+          ['4895024874', ['help'], 4],
+          ['4895024874', ['help'], 0],
+          ...(command === 'pause button'
+            ? []
+            : [
+                ['4895558984', ['help', 'continue'], 0],
+                ['4895558984', ['continue', 'help'], 0],
+                ['4895558984', ['help', 'continue'], 1],
+                ...(command === 'pool button'
+                  ? [['4895558984', ['help', 'continue', 'continue'], 0]]
+                  : []),
+              ]),
+        ])
           await runCase(
-            '4895024874',
-            'setting-followed-by-help-' + command + '-' + menuFirst + '-' + delay,
+            finding,
+            [
+              'setting-followed-by-help',
+              command,
+              menuFirst,
+              ...(finding === '4895024874' ? [] : followups),
+              shift,
+            ].join('-'),
             async ({ daddy, store, reply, menu, tick, beforeNextSend, delayCallback }) => {
               if (command === 'languageRu') setLocale(store, 'en');
               await reply('C', 'Reply C', 'final', null);
@@ -2313,10 +2333,27 @@ try {
               } else delayCallback(1);
               beforeNextSend(() => tick(1));
               await menu(command);
-              tick(delay);
-              await menu('help');
+              daddy.resources = () => ({ ok: true });
+              for (const action of followups) {
+                if (action === 'continue' || finding === '4895024874') tick(shift);
+                await menu(action);
+              }
+              if (finding === '4895558984') {
+                const reactions = store.db
+                  .prepare(
+                    `SELECT count(*) AS total FROM settings
+                  WHERE key GLOB 'telegram.delivery:*'
+                  AND json_extract(value,'$.options.operation')='reaction'`,
+                  )
+                  .get().total;
+                assert.equal(reactions, followups.filter((action) => action === 'continue').length);
+                const receipts = store.db.prepare('SELECT at FROM bot_receipts ORDER BY id').all();
+                assert.equal(receipts.length, followups.length + 1);
+                if (shift === 0)
+                  assert.equal(new Set(receipts.slice(1).map(({ at }) => at)).size, 1);
+              }
               if (menuFirst) {
-                tick(-1);
+                tick(finding === '4895024874' ? -1 : 1);
                 await b(reply);
               }
             },
@@ -3302,6 +3339,159 @@ try {
           mode === 'clock' ? ['Reply C'] : nextQuestion ? ['Reply D'] : [],
           name,
         );
+      }
+    const observeProgress = async (stage, store, notify, event) => {
+      if (stage === 'journal') return;
+      if (stage === 'pending')
+        store.db.exec(`CREATE TEMP TRIGGER interrupt_progress BEFORE INSERT ON settings
+          WHEN json_extract(NEW.value,'$.options.key') GLOB 'turn:*'
+          BEGIN SELECT RAISE(ABORT, 'Interrupted writing Telegram progress'); END`);
+      try {
+        await notify(event);
+      } finally {
+        if (stage === 'pending') store.db.exec('DROP TRIGGER interrupt_progress');
+      }
+    };
+    const coordinatorFor = (daddy, runSession, resources, prepare = async () => ({})) =>
+      new Daddy(
+        daddy.engine,
+        daddy.workspaces,
+        {},
+        { reserveGroup: () => true, releaseGroup() {} },
+        { runSession },
+        resources,
+        daddy.catalogue,
+        { prepare, release: async () => {} },
+      );
+    const runTurn = async (coordinator) => {
+      coordinator.tick();
+      const run = coordinator.running.get(group);
+      assert.ok(run);
+      await run.done;
+    };
+    for (const progress of ['pending', 'queued', 'journal'])
+      for (const input of ['between', 'earlier', 'later', 'other-final', 'other-progress']) {
+        const name = ['question-progress-reservation', progress, input].join('-');
+        if (!matches('4895548626', name)) continue;
+        const path = join(directory, name + '-' + privateChat);
+        const otherRun = input.startsWith('other-');
+        const open = input === 'other-progress' || input === 'earlier' || input === 'between';
+        let messageId;
+        const old = await run(path, false, 0, 'recorded history', {
+          privateChat,
+          async history({ daddy, store, createTask, notify, ownerReply, tick }) {
+            if (otherRun) {
+              let resourcesOk = true;
+              let attempts = 0;
+              let sessions = 0;
+              const coordinator = coordinatorFor(
+                daddy,
+                async ({ onAssistantMessage, signal }) => {
+                  if (++sessions === 1) {
+                    onAssistantMessage({ id: 'preview', text: 'Reply D' });
+                    const event = store.events(group).at(-1);
+                    messageId = event.data.messageId;
+                    await observeProgress(progress, store, notify, event);
+                    resourcesOk = false;
+                    coordinator.tick();
+                    resourcesOk = true;
+                    throw signal.reason;
+                  }
+                  return sessions === 2
+                    ? { status: 'needs_input', summary: 'Reply C', question: 'Reply C' }
+                    : { status: 'completed', summary: 'Reply D' };
+                },
+                () => ({ ok: resourcesOk, reasons: ['Fixture resource pressure'] }),
+                async () => {
+                  if (++attempts === 2)
+                    throw new AppError('workspace_capacity', 'Fixture capacity');
+                  return {};
+                },
+              );
+              coordinator.chat(group, 'Start D');
+              await runTurn(coordinator);
+              assert.equal(store.daddyJobs(group).at(-1).status, 'queued');
+              tick(1);
+              await runTurn(coordinator);
+              assert.equal(store.daddyJobs(group).at(-1).status, 'queued');
+              assert.match(store.daddyJobs(group).at(-1).error, /Fixture capacity/);
+              createTask(group, { requestId: 'failed-task', requirements: 'Fixture task' });
+              store.changes.on('event', coordinator.onEvent);
+              daddy.engine.failJob(store.jobs(taskId).at(-1), new Error('Fixture task failed'));
+              await new Promise((resolve) => setImmediate(resolve));
+              tick(1500);
+              await runTurn(coordinator);
+              const question = store
+                .events(group)
+                .findLast(
+                  ({ type, data }) =>
+                    type === 'daddy.message' &&
+                    store.messageById(group, data.messageId)?.needsReply,
+                );
+              assert.ok(question);
+              await notify(question);
+              if (input === 'other-final') {
+                tick(31000);
+                await runTurn(coordinator);
+                assert.equal(store.messageById(group, messageId)?.phase, 'final');
+              }
+              return;
+            }
+            const coordinator = coordinatorFor(
+              daddy,
+              async ({ onAssistantMessage }) => {
+                tick(1);
+                if (input === 'earlier') await ownerReply(true);
+                tick(1);
+                onAssistantMessage({ id: 'preview', text: 'Reply C' });
+                const event = store.events(group).at(-1);
+                messageId = event.data.messageId;
+                await observeProgress(progress, store, notify, event);
+                tick(1);
+                if (input === 'between') await ownerReply(true);
+                tick(1);
+                return { status: 'needs_input', summary: 'Reply C', question: 'Reply C' };
+              },
+              () => ({ ok: true }),
+            );
+            coordinator.chat(group, 'Start C');
+            await runTurn(coordinator);
+            assert.equal(store.messageById(group, messageId)?.needsReply, true);
+            assert.equal(store.events(group).at(-1)?.type, 'daddy.finished');
+            if (input === 'later') {
+              tick(1);
+              await ownerReply(true);
+              store.saveGroup({ ...store.getGroup(group), daddyState: 'needs_input' });
+            }
+          },
+        });
+        const notice = old.notifications.find(({ id }) =>
+          id.endsWith(':' + messageId + ':progress'),
+        );
+        assert.equal(notice?.status, progress === 'journal' ? undefined : progress, name);
+        const calls = [];
+        await replay(path, 'A', true, false, {
+          reopen: true,
+          afterDeadline: true,
+          replay: true,
+          reminder: true,
+          onCall: (method, body) => calls.push({ method, body }),
+        });
+        const pings = mentions(calls);
+        assert.equal(
+          pings.filter(({ body }) => /Reminder:|Напоминание/.test(body.text)).length,
+          open ? 1 : 0,
+          name + ' reminder',
+        );
+        assert.equal(pings.length, open ? 2 : 0, name + ' mentions');
+        for (const letter of otherRun ? ['C', 'D'] : ['C'])
+          assert.ok(
+            calls.some(
+              ({ method, body }) =>
+                method === 'sendMessage' && body.text.endsWith('Reply ' + letter),
+            ),
+            name + ' reply ' + letter,
+          );
       }
     for (const stage of ['journal', 'pending', 'queued'])
       for (const ownerFirst of [true, false]) {

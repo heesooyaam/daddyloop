@@ -1,5 +1,7 @@
 import { notificationPreferences } from './notifications.js';
 import {
+  legacyRunFinalEvent,
+  observedLegacyProgress,
   privateAgentReplyAllowed,
   reminderOpen,
   type OwnerQuestion,
@@ -410,6 +412,10 @@ export class TelegramDelivery {
     );
     type MessageEvent = { id: number; sender: unknown; finalized: unknown };
     const byGroup = new Map<string, Map<string, MessageEvent[]>>();
+    const notified = this.store.db.prepare('SELECT status FROM notifications WHERE id=?');
+    const runFinal = this.store.db.prepare(
+      `SELECT ${legacyRunFinalEvent('$group', '$message')} AS id`,
+    );
     for (const { delivery, position } of rows) {
       const route = this.legacyQuestionRoute(delivery);
       if (!questionRoutes.has(route)) continue;
@@ -434,15 +440,19 @@ export class TelegramDelivery {
       if (!events?.length) continue;
       const final = notificationId.endsWith(':final');
       if (!final && events[0].sender !== 'user') continue;
-      // The first event after a recorded progress is the real final, even
-      // when the journal has additional completions for the same message.
-      const hadProgress = final && noticeOrder.has(notificationId.slice(0, -5) + 'progress');
+      // A progress reservation establishes an earlier phase even if the
+      // sender stopped before recording the delivery.
+      const hadProgress =
+        final &&
+        observedLegacyProgress(notified.get(notificationId.slice(0, -5) + 'progress')?.status);
       const event = final
-        ? (events.find(({ finalized }) => finalized === 1) ?? events[Number(hadProgress)])
-        : events[0];
-      if (!event) continue;
+        ? (events.find(({ finalized }) => finalized === 1)?.id ??
+          runFinal.get({ $group: groupId, $message: messageId })?.id ??
+          events[Number(hadProgress)]?.id)
+        : events[0].id;
+      if (event == null) continue;
       const anchors = byRoute.get(route) ?? [];
-      anchors.push({ messageId, event: event.id, position, notice });
+      anchors.push({ messageId, event: Number(event), position, notice });
       byRoute.set(route, anchors);
     }
     return byRoute;
@@ -459,7 +469,10 @@ export class TelegramDelivery {
       'SELECT rowid AS position,status,at FROM notifications WHERE id=?',
     );
     const progressReceipt = receipt.get(this.legacyDialogId(value, message, 'progress'));
-    const progress = ['queued', 'sent', 'superseded'].includes(String(progressReceipt?.status));
+    const progress = observedLegacyProgress(progressReceipt?.status);
+    const runFinal = this.store.db
+      .prepare(`SELECT ${legacyRunFinalEvent('$group', '$message')} AS id`)
+      .get({ $group: message.taskId, $message: message.id })?.id;
     const candidates = this.store.db
       .prepare(
         `SELECT id,at FROM events WHERE task_id=? AND type='daddy.message'
@@ -468,7 +481,9 @@ export class TelegramDelivery {
       .all(message.taskId, message.id);
     // The standalone delivery records the opening, even when later events
     // reuse the same message ID. Prefer the first compatible event at its time.
-    const earliest = Number(!!progress) + Number(questionPosition === undefined || ordinaryFinal);
+    const completedIndex = candidates.findIndex(({ id }) => id === runFinal);
+    const finalIndex = Math.max(Number(progress), completedIndex);
+    const earliest = finalIndex + Number(questionPosition === undefined || ordinaryFinal);
     // The reservation is written on the first attempt, before the row can
     // be enqueued. A successful send can overwrite the notification time.
     const reservation =
@@ -481,7 +496,7 @@ export class TelegramDelivery {
         : reservation?.status === 'queued' || reservation?.status === 'pending'
           ? String(reservation.at)
           : new Date(value.createdAt).toISOString();
-    const eligible = candidates.slice(Number(progress));
+    const eligible = candidates.slice(finalIndex);
     const bounded = eligible.filter(({ id }) =>
       anchors.every((anchor) => {
         if (anchor.messageId === message.id) return true;
@@ -617,22 +632,24 @@ export class TelegramDelivery {
       .prepare('SELECT id,at FROM bot_receipts ORDER BY id')
       .all()
       .map(({ id, at }) => ({ id: Number(id), at: String(at) }));
-    // A subsequent update can have the same timestamp as the preceding card.
-    // Walk persisted responses in reverse insertion order so that the later
-    // response claims its own same-time receipt before the earlier one.
+    // The released poller handles updates in order. An accepted text or voice
+    // update writes a reaction and then acknowledges the update, without
+    // creating a card or waking the ordered queue. Include that receipt when
+    // associating surviving responses with same-time updates.
     const responseReceipts = new Map<string, (typeof receipts)[number]>();
     const claimedByTime = new Map<number, Set<number>>();
     for (const { key, value } of [...pending].sort((a, b) => b.rowPosition - a.rowPosition)) {
-      if (value.options.key || isIndependent(value)) continue;
+      const reaction = value.options.operation === 'reaction';
+      if (!reaction && (value.options.key || isIndependent(value))) continue;
       const at = new Date(value.createdAt).toISOString();
       const claimed = claimedByTime.get(value.createdAt) ?? new Set<number>();
       const receipt = receipts.findLast(
-        ({ id, at: received }) => received <= at && !claimed.has(id),
+        ({ id, at: received }) => (reaction ? received === at : received <= at) && !claimed.has(id),
       );
       if (!receipt) continue;
       claimed.add(receipt.id);
       claimedByTime.set(value.createdAt, claimed);
-      responseReceipts.set(key, receipt);
+      if (!reaction) responseReceipts.set(key, receipt);
     }
     const commandPositions = new Map(
       pending.flatMap(({ key, value }) => {
@@ -817,6 +834,9 @@ export class TelegramDelivery {
        ORDER BY id LIMIT 1 OFFSET 1`,
     );
     const notified = this.store.db.prepare('SELECT at,status FROM notifications WHERE id=?');
+    const runFinal = this.store.db.prepare(
+      `SELECT ${legacyRunFinalEvent('$group', '$message')} AS id`,
+    );
     for (const row of rows) {
       const value = JSON.parse(String(row.value)) as Delivery;
       const groupId = value.options.groupId;
@@ -837,14 +857,18 @@ export class TelegramDelivery {
               new Date(value.createdAt).toISOString(),
               first,
             );
-            lastEvent = Number(later?.last ?? first);
             // The first event may already have read the final message. Only
-            // a recorded progress delivery excludes the first event.
+            // a recorded observation of progress or the run's completion
+            // identifies a subsequent event as the final.
             const progress = notified.get(this.legacyDialogId(value, message, 'progress'));
-            const sawProgress =
-              progress && ['queued', 'sent', 'superseded'].includes(String(progress.status));
-            if (sawProgress || ordinaryFinals.has(notice)) event = Number(later?.first ?? first);
-            if (sawProgress && ordinaryFinals.has(notice))
+            const completed = runFinal.get({ $group: groupId, $message: message.id })?.id;
+            lastEvent = Math.max(Number(later?.last ?? first), Number(completed ?? first));
+            const hasEarlierPhase =
+              observedLegacyProgress(progress?.status) ||
+              (completed != null && Number(completed) > Number(first));
+            if (hasEarlierPhase || ordinaryFinals.has(notice))
+              event = Number(completed ?? later?.first ?? first);
+            if (hasEarlierPhase && ordinaryFinals.has(notice))
               event = Number(
                 secondLaterEvent.get(
                   groupId,

@@ -32,18 +32,39 @@ export function taskRequestKey(store: Store, task: Task) {
     return request.reviewDispute === 'owner' ? 'dispute:' + request.runId : request.runId;
 }
 
-// A released Telegram process can stop after a stored final but before
-// handling its event. A prior progress receipt still identifies the first
-// event as progress, even without a queued final or a final receipt.
+// A reservation records which phase the Telegram handler observed. Only
+// delivery acknowledgements elsewhere can prove that Telegram received it.
+const legacyProgressStatuses = ['pending', 'queued', 'sent', 'superseded'];
+export const observedLegacyProgress = (status: unknown) =>
+  typeof status === 'string' && legacyProgressStatuses.includes(status);
+
+// The terminal event follows finishDaddyReply in the released coordinator.
+// Identify its last conversation event in the same run, even if Telegram
+// never observed the progress or the final. Aborted attempts can be retried.
+export const legacyRunFinalEvent = (group: string, message: string) => `(
+  SELECT e.id FROM events f JOIN events e ON e.id=(
+    SELECT last.id FROM events last
+    WHERE last.task_id=f.task_id AND last.run_id=f.run_id
+      AND last.type='daddy.message' AND last.id<f.id
+    ORDER BY last.id DESC LIMIT 1
+  )
+  WHERE f.task_id=${group} AND f.type='daddy.finished'
+    AND f.run_id=(SELECT json_extract(stored.data,'$.runId') FROM messages stored WHERE stored.id=${message})
+    AND json_extract(f.data,'$.status') IN ('completed','failed')
+    AND json_extract(e.data,'$.messageId')=${message}
+  ORDER BY f.id LIMIT 1
+)`;
+
 const legacyFinalEvent = (group: string, message: string) => `COALESCE(
   (SELECT e.id FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
      AND json_extract(e.data,'$.messageId')=${message}
      AND json_extract(e.data,'$.finalized')=1 ORDER BY e.id LIMIT 1),
+  ${legacyRunFinalEvent(group, message)},
   (SELECT e.id FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
      AND json_extract(e.data,'$.messageId')=${message}
      AND EXISTS (
        SELECT 1 FROM notifications n WHERE n.id GLOB 'telegram:dialog:*:'||${message}||':progress'
-         AND n.status IN ('queued','sent','superseded')
+         AND n.status IN (${legacyProgressStatuses.map((status) => `'${status}'`).join(',')})
      )
      ORDER BY e.id LIMIT 1 OFFSET 1),
   (SELECT MIN(e.id) FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
