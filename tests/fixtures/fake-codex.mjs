@@ -1,7 +1,5 @@
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const mode = process.argv[2] ?? 'happy';
 const threadId = 'thread-fixture',
@@ -98,6 +96,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         const { url, http_headers } = historyConfig;
         const denied = await fetch(url);
         if (denied.status !== 403) throw new Error('Missing authentication check');
+        const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
+          import('@modelcontextprotocol/sdk/client/index.js'),
+          import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+        ]);
         const client = new Client({ name: 'test-codex', version: '1' });
         await client.connect(
           new StreamableHTTPClientTransport(new URL(url), {

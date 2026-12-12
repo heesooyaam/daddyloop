@@ -1,7 +1,16 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { publishContentKey } from '../src/core/broker.js';
 import { Engine } from '../src/core/engine.js';
 import { Store } from '../src/core/store.js';
@@ -85,7 +94,7 @@ function queueVersions(directory: string) {
   const ciExternal = commit('Repair the checks after external change', good, external);
   const command = 'node --import <tsx-loader> <repo>/tests/fixtures/check-retry-fifo.ts';
   const script = resolve('tests/fixtures/check-retry-fifo.ts');
-  function run(head: string, continuous = false) {
+  function observe(head: string, continuous: boolean) {
     const cwd = join(directory, head);
     if (!existsSync(cwd)) {
       mkdirSync(cwd);
@@ -99,7 +108,22 @@ function queueVersions(directory: string) {
       { cwd, encoding: 'utf8', timeout: 8000 },
     );
     if (result.error) throw result.error;
-    return { status: result.status, observed: result.stdout.trim(), stderr: result.stderr };
+    return Object.freeze({
+      status: result.status,
+      observed: result.stdout.trim(),
+      stderr: result.stderr,
+    });
+  }
+  // Only this standalone FIFO probe has identical inputs across scenarios.
+  // Each test still runs its own scheduler and selects the two commits to check.
+  const observations = new Map<string, ReturnType<typeof observe>>();
+  function run(head: string, continuous = false) {
+    const key = `${head}:${continuous}`;
+    const existing = observations.get(key);
+    if (existing) return existing;
+    const result = observe(head, continuous);
+    observations.set(key, result);
+    return result;
   }
   return {
     base,
@@ -120,6 +144,16 @@ function queueVersions(directory: string) {
     run,
   };
 }
+
+let versions: ReturnType<typeof queueVersions>;
+let versionsDirectory: string;
+beforeAll(() => {
+  versionsDirectory = mkdtempSync(join(tmpdir(), 'daddyloop-pilot-versions-'));
+  versions = queueVersions(versionsDirectory);
+});
+afterAll(() => {
+  if (versionsDirectory) rmSync(versionsDirectory, { recursive: true, force: true });
+});
 
 it.each([
   { pilot: false, repair: undefined, pause: 'task', alreadyPassing: false },
@@ -881,7 +915,6 @@ it.each([
     let retryWorker: Worker | undefined;
     let restarted: Worker | undefined;
     try {
-      const versions = queueVersions(f.dir);
       const reviewedHead = alreadyPassing ? versions.fixed : versions.faulty;
       const fixedHead = alreadyPassing ? versions.merged : versions.fixed;
       const workerPrompt = 'Run the usual regression checks.';
