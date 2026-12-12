@@ -171,7 +171,7 @@ A finding covered by the previous plan cannot trigger another architect run on t
 
 The service records each automatic request to the architect with its revision and published findings. A repeated request recovers the confirmed handoff. If the evidence is missing, the service pauses this task and notifies the owner in Telegram.
 
-If main advances during replanning, the [service](../../src/core/engine.ts) checks GitHub ancestry. The architect can continue diagnosing the original comparison when the branches, PR head and published findings still match. The corrected commit still needs CI and independent review against the current base.
+If main advances during replanning, the [service](../../src/core/engine.ts) checks GitHub ancestry. The architect can continue diagnosing the original comparison when the branches, PR head and published findings still match. The corrected commit still needs CI and independent review against the current base. When resuming at the round limit, the service can recover a plan cancelled by an earlier release before the model started. It checks the stored request against the published GitHub review before assigning the work again.
 
 To retain a verified lesson the service first attests the reviewer’s summary annotation on the pinned revision. Shared memory takes the paragraph from its matching published review after the task completes. Paths and terms are indexed locally. Retrieval excludes the source task, superseded revisions and other source scopes. See [retention and retrieval](../../src/core/review-lessons.ts) and the [memory boundary tests](../../tests/review-lessons.test.ts).
 

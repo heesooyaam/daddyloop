@@ -444,6 +444,72 @@ it.each([
   },
 );
 
+it.each(['unstarted', 'already ran', 'edited'])(
+  'resumes a cancelled architect at the review limit only with intact published evidence (%s)',
+  async (change) => {
+    const { f, task, remote, current, reachArchitect, group, peer } = await scenario();
+    try {
+      await f.engine.action(peer.id, 'pause');
+      await reachArchitect();
+      const original = current();
+      const [job] = f.store.activeJobs(task.id);
+      const pr = { ...original.pr!, draft: false };
+      const base = 'c'.repeat(40);
+      const targetAdvanced = vi.fn(async () => false);
+      vi.spyOn(f.engine, 'provider').mockReturnValue(Object.assign(remote, { targetAdvanced }));
+      f.store.saveGroup({ ...f.store.getGroup(group.id), daddyState: 'active' });
+      f.store.saveTask({
+        ...original,
+        ref: { ...prRef(original), provider: 'github' },
+        pr,
+        reviewRoundLimit: original.round,
+      });
+      if (change === 'already ran') f.store.event(task.id, 'runtime.execution', {}, job.id);
+      f.store.setSetting('demo-pr:147', { ...pr, base, start: base });
+      // Reproduce the old cancellation at claim, before running a model.
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      await f.engine.review(task.id);
+      const held = current();
+      expect(held.state).toBe('paused');
+      expect(held.review).toBeUndefined();
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      targetAdvanced.mockResolvedValue(true);
+      if (change === 'edited') {
+        const review = await remote.getReview(prRef(original), original.review!);
+        review.comments[0].body = 'Changed by the owner';
+        f.store.setSetting('demo-review:' + original.review!.id, review);
+      }
+      f.store.saveTask({ ...held, reviewRoundLimit: held.round + 1 });
+      await f.engine.action(task.id, 'resume-review-limit', '', {
+        head: pr.head,
+        generation: held.generation,
+      });
+      if (change !== 'unstarted') {
+        expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        expect(current().state).toBe('queued');
+        return;
+      }
+      const [replacement] = f.store.activeJobs(task.id);
+      expect(replacement).toMatchObject({ kind: 'plan', generation: held.generation });
+      expect(replacement.id).not.toBe(job.id);
+      expect(current()).toMatchObject({
+        round: original.round,
+        review: original.review,
+        revision: original.revision,
+        reviewRecovery: { runId: replacement.id, criteria: original.reviewRecovery!.criteria },
+      });
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+      expect(f.agentRuntime.run.mock.calls[0][0].job.id).toBe(replacement.id);
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it('rejects a plan after a native edit and never treats a stale or incomplete result as a ready fix', async () => {
   const { f, task, remote, claimed, current, reachArchitect } = await scenario();
   try {
