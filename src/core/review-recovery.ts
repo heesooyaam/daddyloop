@@ -2033,14 +2033,18 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
       data: JSON.parse(String(row.data)),
       job: typeof row.job === 'string' ? (JSON.parse(row.job) as Job) : undefined,
     }));
-  const restoredInterruptions = new Set<number>(
-    store.db
-      .prepare(
-        `SELECT data FROM events WHERE task_id=? AND id>?
+  const restoredQuestions = store.db
+    .prepare(
+      `SELECT data FROM events WHERE task_id=? AND id>?
       AND type='review.question_restored' AND json_extract(data,'$.target')=?`,
-      )
-      .all(task.id, after, reviewTarget(task) ?? '')
-      .flatMap((row) => JSON.parse(String(row.data)).interruptions as number[]),
+    )
+    .all(task.id, after, reviewTarget(task) ?? '')
+    .map((row) => JSON.parse(String(row.data)));
+  const restoredInterruptions = new Set<number>(
+    restoredQuestions.flatMap((data) => data.interruptions ?? []),
+  );
+  const restoredQueues = new Set<number>(
+    restoredQuestions.flatMap((data) => data.restartQueues ?? []),
   );
   let interruptedWhileWaiting = false;
   for (const [index, event] of transitions.entries()) {
@@ -2048,6 +2052,11 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
     if (event.type !== 'task.state') {
       if (
         profileGenerationContinues(event.type, data, generation) ||
+        (event.type === 'job.queued' &&
+          restoredQueues.has(event.id) &&
+          event.job?.kind === 'chat' &&
+          event.job.errorCode === 'server_restarted' &&
+          event.job.generation === generation) ||
         (event.type === 'job.interrupted' &&
           typeof data.preservedRequest === 'string' &&
           event.job?.kind === 'chat' &&

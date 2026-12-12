@@ -587,6 +587,26 @@ const questionRecoveryCases = ['author', 'reviewer'].flatMap((role) => {
           `${base} legacy restart${count === 'two' ? ' twice' : ''} redacted codex rollback ${layout} without verification`,
       ),
     ),
+    ...[
+      'profile before',
+      'legacy profile after',
+      'legacy profile between',
+      'current first',
+      'first cut after save',
+      'first cut after state',
+      'first cut before save',
+      'recovered between',
+      'legacy profile after without event',
+    ].map(
+      (order) =>
+        `${base} legacy restart twice redacted codex rollback history ${order} without verification`,
+    ),
+    ...['one', 'two'].flatMap((count) =>
+      ['single', 'multiline', 'quoted single', 'quoted multiline'].map(
+        (layout) =>
+          `${base} legacy restart${count === 'two' ? ' twice' : ''} redacted codex rollback ${layout} main question without verification`,
+      ),
+    ),
     ...['before save', 'after save', 'after state'].map(
       (cut) =>
         `${base} legacy restart twice redacted codex rollback single cut ${cut} without verification`,
@@ -4412,6 +4432,22 @@ it.each([
                   expect(f.store.daddyJobs(group.id).at(-1)?.status).toBe('completed'),
                 );
               };
+              const rollbackOrder = variant.match(/history (.*?) without verification/)?.[1];
+              const profile = {
+                engine: 'codex' as const,
+                model: 'gpt-5.6-sol',
+                effort: 'medium' as const,
+              };
+              const legacyProfileChange = (store: Store, writeEvent: boolean) => {
+                // main's idle author setter saved the task before emitting its unversioned event.
+                const saved = store.getTask(task.id);
+                new Engine(store, () => new DemoProvider(store)).applyAuthorProfile(saved, profile);
+                if (saved.workerRequest) saved.workerRequest.profile = profile;
+                saved.contextVersion++;
+                saved.generation++;
+                store.saveTask(saved);
+                if (writeEvent) store.event(task.id, 'agents.updated', { role: 'author', profile });
+              };
               let requestKey: string | undefined;
               let questionRun: string | undefined;
               for (let i = 0; i < interruptions; i++) {
@@ -4421,7 +4457,11 @@ it.each([
                 ).toBeTruthy();
                 const opened = new Store(join(f.dir, 'state.sqlite'));
                 try {
-                  if (i > 0 && variant.includes('legacy restart')) {
+                  if (
+                    i > 0 &&
+                    variant.includes('legacy restart') &&
+                    !(i === 1 && rollbackOrder === 'current first')
+                  ) {
                     // The recovery handler on a8bda4b8 saves these separately.
                     const previous = opened.getTask(task.id);
                     const interrupted = opened.jobs(task.id).at(-1)!;
@@ -4438,7 +4478,9 @@ it.each([
                     const cut =
                       i === interruptions - 1
                         ? variant.match(/ cut (.*?) without/)?.[1]
-                        : undefined;
+                        : i === 1
+                          ? rollbackOrder?.match(/^first cut (.*)/)?.[1]
+                          : undefined;
                     if (cut !== 'before save')
                       opened.saveTask({
                         ...previous,
@@ -4457,7 +4499,18 @@ it.each([
                       });
                     if (!cut) opened.event(task.id, 'job.interrupted', {}, interrupted.id);
                   }
-                  if (i === interruptions - 1 || !variant.includes('legacy restart') || i === 0)
+                  if (
+                    (i === 1 && rollbackOrder === 'legacy profile between') ||
+                    (i === interruptions - 1 && rollbackOrder?.startsWith('legacy profile after'))
+                  )
+                    legacyProfileChange(opened, !rollbackOrder?.endsWith('without event'));
+                  if (
+                    i === interruptions - 1 ||
+                    !variant.includes('legacy restart') ||
+                    i === 0 ||
+                    (i === 1 &&
+                      ['current first', 'recovered between'].includes(rollbackOrder ?? ''))
+                  )
                     new Engine(opened, () => new DemoProvider(opened)).recoverInterruptedJobs();
                 } finally {
                   opened.close();
@@ -4512,6 +4565,16 @@ it.each([
                     });
                   }
                   questionRun = queuedQuestion.id;
+                  if (variant.includes('main question')) {
+                    // main state() links the accepted question through the event's run_id.
+                    f.store.db
+                      .prepare(
+                        "UPDATE events SET data=json_remove(data,'$.inputRunId') WHERE type='task.state' AND run_id=?",
+                      )
+                      .run(queuedQuestion.id);
+                  }
+                  if (rollbackOrder === 'profile before')
+                    await f.engine.setTaskAgent(task.id, 'author', profile);
                   requestKey = taskRequestKey(f.store, current());
                   expect(requestKey).toBeTruthy();
                 }
@@ -4525,6 +4588,16 @@ it.each([
                   }
                 }
               }
+              if (rollbackOrder?.endsWith('without event')) {
+                expect(current().inputRequest).toBeUndefined();
+                expect(taskRequestKey(f.store, current())).toBeUndefined();
+                expect(f.store.activeJobs(task.id)).toHaveLength(0);
+                return;
+              }
+              if (rollbackOrder === 'first cut after save')
+                f.store.db
+                  .prepare("DELETE FROM events WHERE task_id=? AND type='review.recheck_source'")
+                  .run(task.id);
               if (profileOrder) {
                 const oldSetProfile = (effort: 'medium' | 'max') => {
                   // a8bda4b8 setTaskAgent saved a new generation without rebinding the request.
