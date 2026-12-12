@@ -1574,7 +1574,12 @@ export class Engine {
     task.snapshot = snapshot;
     task.feedback = snapshot;
     if (partial.question)
-      task.openReviewQuestion = { head: snapshot.revision.head, text: redact(partial.question) };
+      task.openReviewQuestion = {
+        head: snapshot.revision.head,
+        revision: snapshot.revision,
+        runId: partial.runId,
+        text: redact(partial.question),
+      };
     task.draftRecheck = undefined;
     this.store.saveTask(task);
     await this.afterPublishedReview(task, pr, snapshot);
@@ -1603,10 +1608,9 @@ export class Engine {
     if (
       applicable &&
       open.runId &&
-      request?.runId === open.runId &&
-      !request.reviewDispute &&
-      request.generation === task.generation &&
-      job?.generation === task.generation
+      task.state === 'needs_input' &&
+      ((request?.runId === open.runId && !request.reviewDispute) ||
+        (!request && task.resumeState === 'needs_input' && task.reason === resumedProviderState))
     )
       return { question: redact(open.text), head: open.head, runId: open.runId };
     if (
@@ -2731,22 +2735,28 @@ export class Engine {
 
     const confirmed = evidence?.confirmed;
     const baseline = confirmed ?? saved;
-    if (confirmed && sameRevision(confirmed, pr)) return false;
+    const pending = candidate && !sameRevision(candidate, baseline) ? candidate : undefined;
+    if (sameRevision(baseline, pr)) {
+      if (pending) return true;
+      if (!evidence || (!candidate?.mergeCommit && pr.mergeCommit))
+        this.store.setSetting(key, { observed: pr, confirmed });
+      return false;
+    }
     if (confirmed && sameRevision(saved, pr)) return true;
-    if (candidate && !sameRevision(candidate, baseline) && sameRevision(baseline, pr)) return true;
-    if (
-      !evidence ||
-      !candidate ||
-      (!candidate.mergeCommit && pr.mergeCommit) ||
-      (sameRevision(candidate, baseline) && !sameRevision(baseline, pr))
-    )
-      this.store.setSetting(key, { observed: pr, confirmed });
-    if (sameRevision(baseline, pr)) return false;
+
+    // Keep an observed advancement before awaiting ancestry. A later stale poll
+    // of the confirmed base must wait for this observation to be reconciled.
+    if (pending && !sameRevision(pending, pr)) {
+      if (!(await this.publicationRevisionApplies(task, pending, pr))) return true;
+    }
+    this.store.setSetting(key, { observed: pr, confirmed });
     if (
       (saved.state === 'merged' && !pr.mergeCommit) ||
       !(await this.publicationRevisionApplies(task, baseline, pr))
-    )
+    ) {
+      if (confirmed && candidate) this.store.setSetting(key, { observed: candidate, confirmed });
       return true;
+    }
 
     this.store.setSetting(key, { observed: pr, confirmed: pr });
     return false;

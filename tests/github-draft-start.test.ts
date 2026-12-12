@@ -3840,6 +3840,13 @@ it.each([
 );
 
 it.each([
+  ['empty draft', 'claude', undefined, undefined, 'before answer'],
+  ['empty draft', 'codex', undefined, undefined, 'before answer'],
+  ['published summary', 'codex', 'author', 'question', 'before answer'],
+  ['published summary', 'claude', 'reviewer', 'question', 'before answer'],
+  ['empty draft', 'claude', 'author', 'error', 'before answer'],
+  ['published summary', 'codex', 'reviewer', 'deferred question', 'after answer'],
+  ['empty draft', 'claude', 'reviewer', 'deferred question', 'after answer'],
   ['empty draft', 'claude', 'reviewer', 'deferred question'],
   ['empty draft', 'codex', 'author', 'error'],
   ['empty draft', 'codex', 'author', 'question'],
@@ -3861,8 +3868,8 @@ it.each([
   ['empty draft', 'claude'],
   ['published summary', 'claude'],
 ] as const)(
-  'binds identical retry answers to the question of the current reviewer (%s, %s, %s, %s)',
-  async (state, engine, chatRole?, outcome?) => {
+  'binds identical retry answers to the question of the current reviewer (%s, %s, %s, %s, %s)',
+  async (state, engine, chatRole?, outcome?, pause?) => {
     const f = await reviewFixture();
     try {
       f.enableAutoMerge();
@@ -3884,6 +3891,11 @@ it.each([
         : question.replace('ROTATED_QUESTION_FIXTURE', '[REDACTED]');
       const answer = 'The first one.';
       let questionRun: string | undefined;
+      const pauseAndResume = async () => {
+        await f.engine.action(f.task.id, 'pause');
+        f.restart();
+        await f.engine.action(f.task.id, 'resume');
+      };
       for (const [currentQuestion, publish] of [
         [oldQuestion, true],
         [question, state === 'published summary'],
@@ -4004,6 +4016,7 @@ it.each([
             }
             f.restart();
           }
+          if (pause === 'before answer') await pauseAndResume();
           const local = reviewer(f);
           const daddy = new Daddy(
             f.engine,
@@ -4034,8 +4047,8 @@ it.each([
             daddy.call(job, 'retry_review', { taskId }, 'without-answer', signal),
           ).rejects.toMatchObject({ code: 'review_clarification_required' });
           expect(f.store.activeJobs(taskId)).toHaveLength(0);
-          if (outcome)
-            expect.soft(blocker).toMatchObject({ task: { blocker: { runId: questionRun } } });
+          if (outcome || pause)
+            expect(blocker).toMatchObject({ task: { blocker: { runId: questionRun } } });
           if (outcome === 'deferred question')
             vi.mocked(f.github.getPR).mockRejectedValueOnce(
               new AppError('provider_503', 'PR temporarily unavailable'),
@@ -4048,6 +4061,12 @@ it.each([
             signal,
           );
           if (outcome === 'deferred question') {
+            if (pause === 'after answer') {
+              await pauseAndResume();
+              expect(
+                f.engine.coordinationBlocker(f.store.getTask(taskId))?.question,
+              ).toBeUndefined();
+            }
             f.restart();
             f.due();
             await f.engine.review(f.task.id);
@@ -4065,7 +4084,7 @@ it.each([
           text: answer,
           question: visibleQuestion,
         });
-        if (outcome) expect(input.task.latestClarification?.runId).toBe(questionRun);
+        if (outcome || pause) expect(input.task.latestClarification?.runId).toBe(questionRun);
         expect(input.task.review?.id).toBe(state.endsWith('empty draft') ? '124' : '125');
       } finally {
         await next.worker.stop();
@@ -5662,6 +5681,12 @@ it.each([
   'external CI second ancestry fails poll',
   'external CI second ancestry fails reconcile',
   'external CI second ancestry fails after pause reconcile',
+  ...(['poll', 'reconcile', 'retry', 'verify'] as const).flatMap((entry) =>
+    (['no later base', 'later base unconfirmed', 'later base confirmed'] as const).map(
+      (order) => `external CI second ancestry fails with ${order} ${entry}` as const,
+    ),
+  ),
+  'external CI second ancestry fails with later base unconfirmed paused reconcile',
   'external CI saved B ancestry fails poll',
   'external CI saved B ancestry fails reconcile',
   'external CI saved B ancestry fails retry',
@@ -5833,13 +5858,42 @@ it.each([
           f.restart();
           await f.engine.action(f.task.id, 'resume');
         }
-        if (!change.includes('after pause') || second) {
-          Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+        const runEntry = async () => {
           f.store.setSetting('autoMerge.result:' + f.task.id, null);
           if (change.endsWith('retry')) await f.engine.review(f.task.id, true);
           else if (change.endsWith('verify')) await f.engine.action(f.task.id, 'verify-merge');
           else if (change.endsWith('reconcile')) await f.engine.reconcile(f.task.id);
           else await pollAutoMerge(f.engine, () => false);
+        };
+        const shiftedAgain = change.includes('with later base');
+        if (change.includes('later base')) {
+          const order = [original.base, 'e'.repeat(40), 'c'.repeat(40)];
+          compare.mockImplementation(
+            async (_ref, from, to) => order.indexOf(from) < order.indexOf(to),
+          );
+        }
+        if (shiftedAgain) {
+          Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+          f.remote.base = f.remote.start = 'c'.repeat(40);
+          if (change.includes('later base confirmed')) compare.mockResolvedValueOnce(true);
+          compare.mockRejectedValueOnce(new AppError('provider_503', 'Unavailable comparison'));
+          if (change.endsWith('poll')) await runEntry();
+          else await expect(runEntry()).rejects.toMatchObject({ code: 'provider_503' });
+          f.restart();
+          f.remote.base = f.remote.start = 'e'.repeat(40);
+          if (change.includes('paused')) {
+            await f.engine.action(f.task.id, 'pause');
+            f.restart();
+            await f.engine.action(f.task.id, 'resume');
+          }
+          await runEntry();
+          expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+          Object.assign(f.remote, original);
+        }
+        if (!change.includes('after pause') || second) {
+          Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+          await runEntry();
           expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
           expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
           Object.assign(f.remote, original);
@@ -5849,7 +5903,8 @@ it.each([
         expect(send).not.toHaveBeenCalled();
         expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
         Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
-        f.remote.base = f.remote.start = 'e'.repeat(40);
+        const expectedBase = (shiftedAgain ? 'c' : 'e').repeat(40);
+        f.remote.base = f.remote.start = expectedBase;
         await f.engine.reconcile(f.task.id);
         expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'verify_merge' }]);
         const verification = reviewer(f);
@@ -5863,11 +5918,11 @@ it.each([
           await vi.waitFor(() =>
             expect(f.store.getTask(f.task.id)).toMatchObject({
               state: 'complete',
-              verifiedMerge: { base: 'e'.repeat(40), mergeCommit: 'f'.repeat(40) },
+              verifiedMerge: { base: expectedBase, mergeCommit: 'f'.repeat(40) },
             }),
           );
           expect(verification.run).toHaveBeenCalledTimes(1);
-          expect(verification.run.mock.calls[0][0].task.revision?.base).toBe('e'.repeat(40));
+          expect(verification.run.mock.calls[0][0].task.revision?.base).toBe(expectedBase);
         } finally {
           await verification.worker.stop();
         }
