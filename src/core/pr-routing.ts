@@ -240,7 +240,12 @@ export function nextPrAction(
     if (
       task.state === 'fixing' &&
       sameHead &&
-      jobs.some((j) => j.kind === 'fix' && j.generation === task.generation)
+      jobs.some(
+        (j) =>
+          j.generation === task.generation &&
+          (j.kind === 'fix' ||
+            (j.kind === 'plan' && task.reviewRecovery?.runId === (j.firstAttemptId ?? j.id))),
+      )
     )
       return { kind: 'check-fix-base' };
     return { kind: 'refresh' };

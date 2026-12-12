@@ -171,6 +171,8 @@ A finding covered by the previous plan cannot trigger another architect run on t
 
 The service records each automatic request to the architect with its revision and published findings. A repeated request recovers the confirmed handoff. If the evidence is missing, the service pauses this task and notifies the owner in Telegram.
 
+If main advances during replanning, the [service](../../src/core/engine.ts) checks GitHub ancestry. The architect can continue diagnosing the original comparison when the branches, PR head and published findings still match. The corrected commit still needs CI and independent review against the current base. When resuming at the round limit, the service can recover a plan cancelled by an earlier release before the model started. It checks the stored request against the published GitHub review before assigning the work again.
+
 To retain a verified lesson the service first attests the reviewer’s summary annotation on the pinned revision. Shared memory takes the paragraph from its matching published review after the task completes. Paths and terms are indexed locally. Retrieval excludes the source task, superseded revisions and other source scopes. See [retention and retrieval](../../src/core/review-lessons.ts) and the [memory boundary tests](../../tests/review-lessons.test.ts).
 
 Work such as filing issues can produce a report with links and other evidence. When the task branch is still at its starting base, the service saves the report and queues an independent check by daddy. The task completes after the reviewer verifies the result against the original requirements. The run generation and pinned revision guard the result. daddy can then use the report to queue follow-up work.
@@ -189,6 +191,8 @@ flowchart TB
 ```
 
 For PRs with required CI, [Engine](../../src/core/engine.ts) checks the pinned revision before allocating a round. [Worker](../../src/runtime/worker.ts) repeats admission when a queued review starts. Waiting for CI occupies no reviewer slot.
+
+When all reported checks succeeded, the [review context](../../src/runtime/review-ci.ts) can include their names for that exact revision. The reviewer can reuse a full CI run after confirming its coverage and environment. The reviewer still reproduces each behavioral finding independently and tests the fix. Skipped checks and waivers provide no such evidence.
 
 **From review to fixes.** The reviewer prepares native comments during a turn. When a GitHub review is incomplete, daddy can publish its confirmed findings on the original PR commit and assign the worker to address them. With auto-merge enabled, a confirmed merge conflict goes to the assigned worker first. The next commit still requires a full independent review. The coordinator can read the actual question using read_task.
 

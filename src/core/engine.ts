@@ -1,6 +1,7 @@
 import { findingVersion } from './review-decisions.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
+  cancelledReviewPlan,
   feedbackFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
@@ -2835,6 +2836,25 @@ export class Engine {
     });
     return true;
   }
+  // Keep the plan bound to the published comparison. The corrected head
+  // still needs its own review and CI against the current target.
+  async canContinueReviewPlan(task: Task, pr: PullRequest) {
+    if (!sameOpenTarget(task.pr, pr)) return false;
+    if (sameRevision(task.revision, pr)) return true;
+    const recovery = task.reviewRecovery;
+    if (
+      !recovery ||
+      recovery.reviewId !== task.review?.id ||
+      !sameRevision(recovery.revision, task.revision) ||
+      recovery.branch !== pr.branch ||
+      recovery.targetBranch !== pr.targetBranch ||
+      task.fixingMergeConflict ||
+      task.ciRepairRevision
+    )
+      return false;
+    return this.fixCanContinueOnAdvancedBase(task, pr);
+  }
+
   /** Also handles an ordinary fix that was already queued by an older installation. */
   async admitReviewWork(
     job: Job,
@@ -2867,10 +2887,7 @@ export class Engine {
         sameRevision(recovery.revision, task.revision)
       )
         return false;
-      if (
-        job.kind === 'plan' &&
-        (!sameOpenTarget(task.pr, pr) || !sameRevision(task.revision, pr))
-      ) {
+      if (job.kind === 'plan' && !(await this.canContinueReviewPlan(task, pr))) {
         await this.reconcileLocked(task.id);
         return false;
       }
@@ -2973,13 +2990,13 @@ export class Engine {
       !sameRevision(task.revision, recovery.revision)
     )
       return;
-    if (!sameOpenTarget(task.pr, pr) || !sameRevision(recovery.revision, pr)) {
+    if (!(await this.canContinueReviewPlan(task, pr))) {
       await this.reconcileLocked(task.id);
       return;
     }
     const native = await this.broker.readCurrentReview(task);
     const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
-    if (!sameOpenTarget(task.pr, confirmed) || !sameRevision(recovery.revision, confirmed)) {
+    if (!(await this.canContinueReviewPlan(task, confirmed))) {
       await this.reconcileLocked(task.id);
       return;
     }
@@ -4206,6 +4223,37 @@ export class Engine {
             'review_limit_held',
             'Resume requires an active session and a task whose review budget was increased.',
           );
+        const restored = !this.store.busy(id) && cancelledReviewPlan(this.store, task);
+        if (restored) {
+          const ref = prRef(restored);
+          const provider = this.provider(ref);
+          const generation = this.store.getGroup(task.groupId).generation;
+          const native = await provider.getReview(ref, restored.review);
+          const applicable =
+            native.status === 'published' &&
+            sameRevision(native.revision, restored.revision) &&
+            feedbackFingerprint(native) === restored.reviewRecovery.fingerprint &&
+            (await this.fixCanContinueOnAdvancedBase(restored, await provider.getPR(ref)));
+          assertTaskVersion(this.store.getTask(id), expected);
+          const group = this.store.getGroup(task.groupId);
+          if (
+            group.daddyState !== 'active' ||
+            group.generation !== generation ||
+            group.deletion ||
+            group.deletedAt
+          )
+            throw new AppError('stale_task', 'The session changed while resuming the review.');
+          if (applicable) {
+            this.store.transaction(() => {
+              this.store.event(id, 'review.architect_resumed', {
+                cancelledRun: restored.reviewRecovery.runId,
+                reviewId: restored.review.id,
+              });
+              this.enqueueArchitect(restored, restored.reviewRecovery);
+            });
+            return restored;
+          }
+        }
         action = 'resume';
       }
       if (action === 'verify-merge') {
