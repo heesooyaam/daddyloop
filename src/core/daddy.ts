@@ -755,6 +755,7 @@ export class Daddy {
         if (group.workspacePreparation?.state === 'preparing')
           group.workspacePreparation = { state: 'pending' };
         this.store.saveGroup(group);
+        for (const task of tasks) this.engine.preserveReviewQuestion(task);
         const stopped = pauseSessionWork(this.store, group, tasks);
         this.store.event(id, 'daddy.paused', { snapshot: true });
         return stopped;

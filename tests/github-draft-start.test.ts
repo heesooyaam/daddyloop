@@ -3843,6 +3843,8 @@ it.each([
 it.each([
   ['empty draft', 'claude', undefined, undefined, 'before answer'],
   ['empty draft', 'codex', undefined, undefined, 'before answer'],
+  ['empty draft', 'claude', undefined, undefined, 'direct resume'],
+  ['published summary', 'codex', 'author', 'question', 'direct resume'],
   ['published summary', 'codex', 'author', 'question', 'before answer'],
   ['published summary', 'codex', 'author', 'retry delivery question', 'before answer'],
   ['empty draft', 'claude', 'reviewer', 'retry delivery incomplete', 'before answer'],
@@ -4053,6 +4055,10 @@ it.each([
             f.restart();
           }
           if (pause === 'before answer') await pauseAndResume();
+          if (pause === 'direct resume') {
+            await f.engine.action(f.task.id, 'resume');
+            f.restart();
+          }
           const local = reviewer(f);
           const daddy = new Daddy(
             f.engine,
@@ -5723,6 +5729,13 @@ it.each([
     ),
   ),
   'external CI second ancestry fails with later base unconfirmed paused reconcile',
+  ...(['poll', 'reconcile', 'retry', 'verify'] as const).flatMap(
+    (entry) =>
+      [
+        `external CI ancestry fails with later base unconfirmed twice ${entry}`,
+        `external CI second ancestry fails with later base reversed ${entry}`,
+      ] as const,
+  ),
   'external CI saved B ancestry fails poll',
   'external CI saved B ancestry fails reconcile',
   'external CI saved B ancestry fails retry',
@@ -5855,6 +5868,13 @@ it.each([
         }
         f.remote.base = f.remote.start = 'e'.repeat(40);
         const compare = vi.mocked(f.github.targetAdvanced).mockClear();
+        const order = [
+          original.base,
+          ...(change.includes('reversed') ? ['c', 'e'] : ['e', 'c']).map((sha) => sha.repeat(40)),
+        ];
+        compare.mockImplementation(
+          async (_ref, from, to) => order.indexOf(from) < order.indexOf(to),
+        );
         if (change.includes('legacy SHA')) {
           const base = { ...f.remote };
           const first = change.includes('SHA first');
@@ -5902,12 +5922,6 @@ it.each([
           else await pollAutoMerge(f.engine, () => false);
         };
         const shiftedAgain = change.includes('with later base');
-        if (change.includes('later base')) {
-          const order = [original.base, 'e'.repeat(40), 'c'.repeat(40)];
-          compare.mockImplementation(
-            async (_ref, from, to) => order.indexOf(from) < order.indexOf(to),
-          );
-        }
         if (shiftedAgain) {
           Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
           f.remote.base = f.remote.start = 'c'.repeat(40);
@@ -5923,25 +5937,32 @@ it.each([
             await f.engine.action(f.task.id, 'resume');
           }
           await runEntry();
-          expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
-          expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
-          Object.assign(f.remote, original);
+          if (!change.includes('reversed')) {
+            expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+            expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+            Object.assign(f.remote, original);
+          }
         }
-        if (!change.includes('after pause') || second) {
+        if (change.includes('reversed')) {
+          expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'verify_merge' }]);
+        } else if (!change.includes('after pause') || second) {
           Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
           await runEntry();
           expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
           expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
           Object.assign(f.remote, original);
         }
-        f.store.setSetting('autoMerge.result:' + f.task.id, null);
-        await pollAutoMerge(f.engine, () => false);
-        expect(send).not.toHaveBeenCalled();
-        expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
-        Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
-        const expectedBase = (shiftedAgain ? 'c' : 'e').repeat(40);
-        f.remote.base = f.remote.start = expectedBase;
-        await f.engine.reconcile(f.task.id);
+        const reversed = change.includes('reversed');
+        const expectedBase = (shiftedAgain && !reversed ? 'c' : 'e').repeat(40);
+        if (!reversed) {
+          f.store.setSetting('autoMerge.result:' + f.task.id, null);
+          await pollAutoMerge(f.engine, () => false);
+          expect(send).not.toHaveBeenCalled();
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+          Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
+          f.remote.base = f.remote.start = expectedBase;
+          await f.engine.reconcile(f.task.id);
+        }
         expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'verify_merge' }]);
         const verification = reviewer(f);
         verification.run.mockResolvedValue({
@@ -8119,7 +8140,14 @@ it.each([
   },
 );
 
-it.each([
+const routedRetryCase = 'carries retry clarification through %s PR routing (%s)';
+type RoutedRetryCase = [
+  string,
+  'immediate' | 'deferred',
+  ('passing' | 'pending' | 'missing' | 'new failure')?,
+  { history: string; retry: 'same process' | 'restart' }?,
+];
+it.each<RoutedRetryCase>([
   ['clear', 'immediate'],
   ['conflict', 'immediate'],
   ['clear', 'deferred'],
@@ -8128,7 +8156,21 @@ it.each([
   ['conflict then CI', 'deferred'],
   ['conflict then CI with edited source', 'immediate'],
   ['conflict then CI with unchanged source', 'immediate'],
-] as const)('carries retry clarification through %s PR routing (%s)', async (route, timing) => {
+  ...(['passing', 'pending', 'missing', 'new failure'] as const).map<RoutedRetryCase>((checks) => [
+    'conflict then CI with unchanged source',
+    'immediate',
+    checks,
+  ]),
+  ...(['dismissed', 'edited', 'summary', 'added', 'unchanged'] as const).flatMap((history) =>
+    (['same process', 'restart'] as const).map<RoutedRetryCase>((retry) => [
+      'conflict then CI repeated',
+      'immediate',
+      undefined,
+      { history, retry },
+    ]),
+  ),
+])(routedRetryCase, async (route, timing, checks?, repeatedRead?) => {
+  const history = repeatedRead?.history;
   const f = await reviewFixture();
   try {
     f.enableAutoMerge();
@@ -8195,25 +8237,60 @@ it.each([
 
     if (route.startsWith('conflict then CI')) {
       f.remote.checks = 'failing';
-      const unchanged = route === 'conflict then CI with unchanged source';
-      if (!unchanged) f.comments[0].body = 'Edited on the earlier head';
+      const unchanged =
+        route === 'conflict then CI with unchanged source' || history === 'unchanged';
+      if (!unchanged && !history) f.comments[0].body = 'Edited on the earlier head';
+      const originalSummary = f.reviews[0].body;
+      if (history === 'dismissed') f.reviews[0].state = 'DISMISSED';
+      if (history === 'edited') f.comments[0].body = 'Edited on the earlier head';
+      if (history === 'summary') f.reviews[0].body = 'Superseding summary';
+      if (history === 'added')
+        f.comments.push({ id: 789, body: 'Later finding', html_url: f.task.ref.url });
+      if (checks) {
+        f.remote.checkDetails = [{ name: 'OLD CHECK', status: 'failure' }];
+        const read = f.github.getReview.bind(f.github);
+        vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
+          const snapshot = await read(...args);
+          if (args[1].id === '123') {
+            f.remote.checks = checks === 'new failure' ? 'failing' : checks;
+            f.remote.checkDetails =
+              checks === 'new failure' ? [{ name: 'NEW CHECK', status: 'failure' }] : [];
+          }
+          return snapshot;
+        });
+      }
       // The confirmed earlier publication can supplement the CI repair.
       // An edited or unreadable review must not supply its old findings.
       if (route === 'conflict then CI') f.options.missing = 'comments';
       const ci = reviewer(f);
       vi.spyOn(ci.workspaces, 'commitFix').mockResolvedValue(f.remote.head);
-      ci.run.mockResolvedValueOnce({
-        status: 'completed',
-        summary: 'Checked the failure',
-        checkedHead: f.remote.head,
+      ci.run.mockImplementationOnce(async () => {
+        if (history) await f.engine.action(f.task.id, 'pause');
+        return {
+          status: 'completed',
+          summary: 'Checked the failure',
+          checkedHead: f.remote.head,
+        };
       });
       try {
         await ci.worker.tick();
         await vi.waitFor(() =>
-          expect(f.store.getTask(f.task.id).state).toBe('awaiting_review_checks'),
+          expect(f.store.getTask(f.task.id).state).toBe(
+            history ? 'paused' : 'awaiting_review_checks',
+          ),
         );
-        expect(ci.run).toHaveBeenCalledTimes(1);
-        const input = ci.run.mock.calls[0][0];
+        expect(ci.run).toHaveBeenCalledTimes(checks && checks !== 'new failure' ? 0 : 1);
+        const input = ci.run.mock.calls[0]?.[0]!;
+        if (checks && checks !== 'new failure') {
+          expect(f.store.getTask(f.task.id).pr?.checks).toBe(checks);
+          return;
+        }
+        expect(input).toBeDefined();
+        if (checks === 'new failure') {
+          expect(input!.task.pr?.checkDetails).toMatchObject([{ name: 'NEW CHECK' }]);
+          expect(input!.prompt).toContain('NEW CHECK');
+          expect(input!.prompt).not.toContain('OLD CHECK');
+        }
         expect(input.job.kind).toBe('fix');
         if (unchanged) {
           expect(input.task.feedback?.comments).toMatchObject([
@@ -8226,6 +8303,35 @@ it.each([
         }
       } finally {
         await ci.worker.stop();
+      }
+      if (history) {
+        f.reviews[0].state = 'COMMENTED';
+        f.reviews[0].body = originalSummary;
+        f.comments[0].body = '**Original finding**';
+        f.comments.splice(1);
+        if (repeatedRead?.retry === 'restart') f.restart();
+        await f.engine.action(f.task.id, 'resume');
+        const repeated = reviewer(f);
+        vi.spyOn(repeated.workspaces, 'commitFix').mockResolvedValue(f.remote.head);
+        repeated.run.mockResolvedValue({
+          status: 'completed',
+          summary: 'Checked CI again',
+          checkedHead: f.remote.head,
+        });
+        try {
+          await repeated.worker.tick();
+          await vi.waitFor(() => expect(repeated.run).toHaveBeenCalledTimes(1));
+          const input = repeated.run.mock.calls[0][0];
+          expect(input.job.kind).toBe('fix');
+          expect(input.task.feedback?.comments[0].body).toBe(
+            unchanged ? '**Original finding**' : undefined,
+          );
+          expect(input.prompt.includes('**Original finding**')).toBe(unchanged);
+          expect(!!input.tools?.some(({ name }) => name === 'read_source_review')).toBe(unchanged);
+        } finally {
+          await repeated.worker.stop();
+        }
+        return;
       }
       f.options.missing = undefined;
       f.remote.checks = 'passing';

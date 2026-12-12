@@ -208,6 +208,10 @@ After a saved fix is confirmed, a pending GitHub review on the previous head can
 
 With GitHub auto-merge enabled, successful review and checks move the task to `awaiting_merge`. The pool keeps the assigned worker through conflict repairs and releases the slot on confirmed completion. Dependent tasks wait for completion as well.
 
+When GitHub reports the same merge commit against several target bases, the service saves each base before checking ancestry. Verification can start when Git confirms that the current base includes every observation. An unanswered review question also keeps its original run ID through a pause or resume on the same revision.
+
+A CI repair can use a previous publication as context. During recovery the service remembers a dismissal or change to that publication, even if a later read returns its old contents. Before starting the repair, the worker uses the latest PR response to decide whether CI still needs work and which checks to show.
+
 The service publishes a completed review and pushes the saved commit automatically after checking the PR revision. Incomplete checks and disputes leave the task open. Review continues while it makes progress. Repeated identical findings stop the cycle for a decision.
 
 Code: [Engine transitions](../../src/core/engine.ts), [Worker scheduler](../../src/runtime/worker.ts), [PR submission](../../src/core/ticket-workflow.ts). The [loop tests](../../tests/worker.test.ts) cover review, fixes and another check.

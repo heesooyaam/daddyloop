@@ -960,32 +960,98 @@ export class Worker {
         const ref = prRef(task);
         const provider = this.engine.provider(ref);
         if (handle && (!provider.reviewAccount || handle.authorId)) {
-          // A prior publication is optional context for a repair on the new head.
+          const fingerprint = feedbackFingerprint(historicalFeedback);
+          const evidenceKey =
+            'repair.historical-publication:' +
+            JSON.stringify([
+              task.id,
+              ref,
+              startingPR.branch,
+              startingPR.targetBranch,
+              startingPR.targetCloneUrl,
+              handle.id,
+              handle.revision,
+              fingerprint,
+            ]);
+          const recordChange = () => store.setSetting(evidenceKey, true);
           const actual = await (async () => {
-            const snapshot = await provider.getReview(ref, handle);
+            if (store.setting(evidenceKey)) return;
             if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId)
               return;
-            return snapshot;
-          })().catch(() => undefined);
-          if (
-            actual?.status === 'published' &&
-            sameRevision(actual.revision, handle.revision) &&
-            feedbackFingerprint(actual) === feedbackFingerprint(historicalFeedback)
-          ) {
-            const pr = await provider.getPR(ref);
+            const originalComments = new Map(
+              historicalFeedback.comments.map((comment) => [comment.id, comment]),
+            );
+            let publishedByOriginalAccount = false;
+            const snapshot = await provider.getReview(
+              ref,
+              handle,
+              (header) => {
+                if (
+                  header.authorId !== handle.authorId ||
+                  !sameRevision(header.revision, handle.revision)
+                )
+                  return;
+                publishedByOriginalAccount = header.status === 'published';
+                if (
+                  header.dismissed ||
+                  (publishedByOriginalAccount && header.body !== historicalFeedback.body)
+                )
+                  recordChange();
+              },
+              (comments) => {
+                if (
+                  publishedByOriginalAccount &&
+                  comments.some((comment) => {
+                    const before = originalComments.get(comment.id);
+                    return (
+                      !before ||
+                      before.body !== comment.body ||
+                      !isDeepStrictEqual(before.location, comment.location) ||
+                      before.resolved !== comment.resolved
+                    );
+                  })
+                )
+                  recordChange();
+              },
+            );
+            if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId)
+              return;
             if (
-              !sameOpenTarget(task.pr, pr) ||
-              !sameReviewTarget(startingPR, pr) ||
-              !sameRevision(startingPR, pr) ||
-              pr.draft
+              snapshot.authorId !== handle.authorId ||
+              !sameRevision(snapshot.revision, handle.revision)
             )
-              throw new AppError('stale_feedback', 'The PR changed before the repair could start');
-            task.feedback = actual;
-            followsSavedCorrection = true;
-          }
-          if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted) {
+              return;
+            if (
+              snapshot.dismissed ||
+              (snapshot.status === 'published' && feedbackFingerprint(snapshot) !== fingerprint)
+            )
+              recordChange();
+            if (snapshot.status === 'published' && !store.setting(evidenceKey)) return snapshot;
+          })().catch(() => undefined);
+
+          const pr = await provider.getPR(ref);
+          if (repairingCI && (await this.engine.skipObsoleteCIFix(job, pr))) {
             job.status = 'cancelled';
             return;
+          }
+          const current = store.getTask(task.id);
+          if (current.generation !== job.generation || abort.signal.aborted) {
+            job.status = 'cancelled';
+            return;
+          }
+          if (
+            !sameOpenTarget(task.pr, pr) ||
+            !sameReviewTarget(startingPR, pr) ||
+            !sameRevision(startingPR, pr) ||
+            pr.draft
+          )
+            throw new AppError('stale_feedback', 'The PR changed before the repair could start');
+          task.pr = pr;
+          current.pr = pr;
+          store.saveTask(current);
+          if (actual) {
+            task.feedback = actual;
+            followsSavedCorrection = true;
           }
         }
       }

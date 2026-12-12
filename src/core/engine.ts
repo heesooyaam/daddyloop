@@ -1592,6 +1592,25 @@ export class Engine {
     return task;
   }
 
+  preserveReviewQuestion(task: Task) {
+    if (task.state !== 'needs_input' || !task.revision || task.inputRequest?.reviewDispute) return;
+    const blocker = this.coordinationBlocker(task);
+    if (!blocker?.question || !blocker.runId || blocker.head !== task.revision.head) return;
+    if (task.openReviewQuestion?.runId === blocker.runId) return;
+    const job = this.store.jobs(task.id).find((entry) => entry.id === blocker.runId);
+    if (
+      job?.taskId !== task.id ||
+      (job.kind !== 'review' && (job.kind !== 'chat' || !task.openReviewQuestion))
+    )
+      return;
+    task.openReviewQuestion = {
+      text: blocker.question,
+      runId: blocker.runId,
+      head: task.revision.head,
+      revision: task.revision,
+    };
+  }
+
   coordinationBlocker(task: Task) {
     if (
       task.state === 'needs_input' &&
@@ -1615,8 +1634,7 @@ export class Engine {
       applicable &&
       open.runId &&
       task.state === 'needs_input' &&
-      ((request?.runId === open.runId && !request.reviewDispute) ||
-        (!request && task.resumeState === 'needs_input' && task.reason === resumedProviderState))
+      (!request || (request.runId === open.runId && !request.reviewDispute))
     )
       return { question: redact(open.text), head: open.head, runId: open.runId };
     if (
@@ -2764,56 +2782,48 @@ export class Engine {
         saved.targetCloneUrl,
         saved.head,
       ]);
-    const evidence = this.store.setting<{ observed: PullRequest; confirmed?: PullRequest }>(key);
+    const evidence = this.store.setting<{
+      observed: PullRequest;
+      confirmed?: PullRequest;
+      pending?: PullRequest[];
+    }>(key);
     const legacy = evidence
       ? []
       : this.store.db
-          .prepare(
-            'SELECT value FROM settings WHERE key GLOB ? ORDER BY CAST(substr(key, ?) AS INTEGER) DESC',
-          )
-          .all('merge.observed:' + task.id + ':*', ('merge.observed:' + task.id + ':').length + 1)
+          .prepare('SELECT value FROM settings WHERE key GLOB ?')
+          .all('merge.observed:' + task.id + ':*')
           .map((row) => JSON.parse(String(row.value)) as PullRequest)
           .filter((observed) => sameReviewTarget(saved, observed) && observed.head === saved.head);
-    const candidate = evidence?.observed ?? legacy[0];
+    const observed = evidence ? (evidence.pending ?? [evidence.observed]) : legacy;
+    const confirmed = evidence?.confirmed;
     const commits = new Set(
       [
         saved.state === 'merged' ? saved.mergeCommit : undefined,
-        candidate?.mergeCommit,
-        ...legacy.map((observed) => observed.mergeCommit),
+        confirmed?.mergeCommit,
+        evidence?.observed.mergeCommit,
+        ...observed.map((entry) => entry.mergeCommit),
       ].filter(Boolean),
     );
     if (commits.size > 1) return true;
     const knownCommit = commits.values().next().value;
     if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
-      return saved.state === 'merged' || !!candidate;
+      return saved.state === 'merged' || !!evidence || !!observed.length;
     if (knownCommit && knownCommit !== pr.mergeCommit) return true;
 
-    const confirmed = evidence?.confirmed;
     const baseline = confirmed ?? saved;
-    const pending = candidate && !sameRevision(candidate, baseline) ? candidate : undefined;
-    if (sameRevision(baseline, pr)) {
-      if (pending) return true;
-      if (!evidence || (!candidate?.mergeCommit && pr.mergeCommit))
-        this.store.setSetting(key, { observed: pr, confirmed });
-      return false;
+    const pending = observed.filter((entry) => !sameRevision(entry, baseline));
+    if (!sameRevision(pr, baseline) && !pending.some((entry) => sameRevision(entry, pr)))
+      pending.push(pr);
+    // Record the new base before any comparison, even if an earlier base still
+    // needs reconciliation. Only a response that covers every observation may proceed.
+    this.store.setSetting(key, { observed: pr, confirmed, pending });
+    for (const prior of [baseline, ...pending]) {
+      if (!sameRevision(prior, pr) && !(await this.publicationRevisionApplies(task, prior, pr)))
+        return true;
     }
-    if (confirmed && sameRevision(saved, pr)) return true;
+    if (saved.state === 'merged' && !pr.mergeCommit && !sameRevision(saved, pr)) return true;
 
-    // Keep an observed advancement before awaiting ancestry. A later stale poll
-    // of the confirmed base must wait for this observation to be reconciled.
-    if (pending && !sameRevision(pending, pr)) {
-      if (!(await this.publicationRevisionApplies(task, pending, pr))) return true;
-    }
-    this.store.setSetting(key, { observed: pr, confirmed });
-    if (
-      (saved.state === 'merged' && !pr.mergeCommit) ||
-      !(await this.publicationRevisionApplies(task, baseline, pr))
-    ) {
-      if (confirmed && candidate) this.store.setSetting(key, { observed: candidate, confirmed });
-      return true;
-    }
-
-    this.store.setSetting(key, { observed: pr, confirmed: pr });
+    this.store.setSetting(key, { observed: pr, confirmed: pr, pending: [] });
     return false;
   }
 
@@ -5475,6 +5485,7 @@ export class Engine {
         return this.queueMergeVerification(task, pr);
       }
       if (action === 'pause') {
+        this.preserveReviewQuestion(task);
         if (
           task.mergeVerificationRequest?.kind !== 'resume' ||
           !['queued', 'paused'].includes(task.state)
@@ -5489,6 +5500,15 @@ export class Engine {
           throw new AppError('cannot_resume', 'This task is not paused or waiting for input');
         if (this.store.busy(id))
           throw new AppError('task_busy', 'Wait for the active session to finish');
+        this.preserveReviewQuestion(task);
+        if (
+          task.state === 'needs_input' &&
+          task.openReviewQuestion?.runId &&
+          this.coordinationBlocker(task)?.runId === task.openReviewQuestion.runId
+        ) {
+          this.store.saveTask(task);
+          return task;
+        }
         const resourcePaused = this.reviewWaitingForResources(task);
         const resumingReview = task.state === 'paused' || resourcePaused;
         const interruptedMerge =

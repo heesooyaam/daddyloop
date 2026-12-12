@@ -97,9 +97,19 @@ it('keeps unpublished native review and reviewer chat out of the coordination co
   }
 });
 
-it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ writer, retries }))))(
+it.each(
+  ['main', 'current'].flatMap((writer) =>
+    [0, 1, 2].flatMap((retries) =>
+      ['unchanged', 'task pause', 'session pause'].map((transition) => ({
+        writer,
+        retries,
+        transition,
+      })),
+    ),
+  ),
+)(
   'requires clarification after reopening a deferred review %j',
-  async ({ writer, retries }) => {
+  async ({ writer, retries, transition }) => {
     const f = daddyFixture(true);
     try {
       const group = f.daddy.create({
@@ -202,7 +212,15 @@ it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ wr
           catalogue,
           f.context,
         );
+        if (transition === 'task pause') {
+          await engine.action(task.id, 'pause');
+          await engine.action(task.id, 'resume');
+        } else if (transition === 'session pause') {
+          await daddy.pause(group.id);
+          await daddy.resume(group.id);
+        }
         const [coordinator] = reopened.daddyJobs(group.id);
+        coordinator.generation = reopened.getGroup(group.id).generation;
         const signal = new AbortController().signal;
         const inspect = await daddy.call(
           coordinator,
