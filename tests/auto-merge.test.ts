@@ -1,5 +1,6 @@
 import { CodexQuota, quotaWaitReason } from '../src/core/agent-quota.js';
 import type { AgentUsageView } from '../src/core/usage.js';
+import { feedbackFingerprint } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -16,6 +17,11 @@ import { TelegramApi } from '../src/integrations/telegram.js';
 import { translate } from '../src/i18n/index.js';
 import { githubBackoff } from '../src/providers/github-quota.js';
 import { DemoProvider } from '../src/providers/demo.js';
+import { Engine } from '../src/core/engine.js';
+import { Store } from '../src/core/store.js';
+import { redactEvent } from '../src/core/security.js';
+import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
+import { GitHubRetryError } from '../src/providers/github-quota.js';
 import { daddyFixture } from './daddy-fixture.js';
 
 async function setup(f = daddyFixture(), initial: Partial<PullRequest> = {}, repoPath = f.dir) {
@@ -966,9 +972,15 @@ describe('opt-in GitHub merging', () => {
             vi.setSystemTime(Date.now() + 61_000);
           }
         }
-        if (scenario === 'changed during run') {
+        if (scenario === 'same' || scenario === 'changed during run') {
           recovered.agentRuntime.run.mockImplementationOnce(async () => {
-            await provider.updateSummary(prRef(stopped), handle, 'Edited during the model turn');
+            if (scenario === 'changed during run') {
+              await provider.updateSummary(prRef(stopped), handle, 'Edited during the model turn');
+            } else {
+              // The receipt describes what the worker read, even if the task cache changes.
+              const current = recovered.store.getTask(id);
+              recovered.store.saveTask({ ...current, feedback: undefined });
+            }
             return { status: 'completed', checkedHead: stopped.revision!.head, summary: 'Done' };
           });
         }
@@ -983,6 +995,17 @@ describe('opt-in GitHub merging', () => {
             kind: 'fix',
             firstAttemptId: failed[1].id,
           });
+          expect(
+            recovered.store.events(id).filter((event) => event.type === 'author.fixes_saved'),
+          ).toMatchObject([
+            {
+              runId: recovered.store.jobs(id).at(-1)!.id,
+              data: {
+                feedbackHead: stopped.revision!.head,
+                feedbackFingerprint: feedbackFingerprint(stopped.snapshot!),
+              },
+            },
+          ]);
           // Poll the recovery entry point directly before the next independent review starts.
           await recovered.engine.recoverQuotaJob(id);
           expect(
@@ -1675,6 +1698,327 @@ describe('opt-in GitHub merging', () => {
       }
     },
   );
+  it.each(
+    (['author', 'reviewer'] as const).flatMap((role) =>
+      (['full', 'legacy', 'lost-state', 'lost-message'] as const).map((journal) => ({
+        role,
+        journal,
+      })),
+    ),
+  )('recovers the reminder owner by completion order: %j', async ({ role, journal }) => {
+    const f = await setup(daddyFixture(true));
+    try {
+      const current = () => f.store.getTask(f.task.id);
+      f.store.saveTask({ ...current(), state: 'fixing' });
+      for (const reverse of journal === 'lost-message' ? [false] : [false, true]) {
+        await f.engine.chat(f.task.id, role, 'First');
+        if (journal !== 'lost-message')
+          await f.engine.chat(f.task.id, role === 'author' ? 'reviewer' : 'author', 'Second');
+        const chats = f.store.activeJobs(f.task.id).filter(({ kind }) => kind === 'chat');
+        const order = reverse ? [...chats].reverse() : chats;
+        for (const chat of order) {
+          const job = f.store.claim(({ id }) => id === chat.id)!;
+          const result = {
+            status: 'needs_input' as const,
+            summary: 'Please confirm',
+            question:
+              'Review authorization\n' +
+              (journal !== 'legacy' || chat.id === chats[0].id ? 'pending' : 'approved'),
+            checkedHead: current().revision!.head,
+          };
+          const recorded = redactEvent(result);
+          expect(recorded).toMatchObject({ question: 'Review authorization\n[REDACTED]' });
+          f.store.event(f.task.id, 'runtime.result', recorded, chat.id);
+          await f.engine.completeJob(job, result);
+          f.store.saveJob({ ...job, status: 'completed' });
+        }
+        const expected = order.at(-1)!;
+        expect(taskRequestKey(f.store, current())).toBe(expected.id);
+        f.store.saveTask({ ...current(), inputRequest: undefined });
+        f.store.db
+          .prepare("UPDATE events SET run_id=NULL WHERE task_id=? AND type='task.state'")
+          .run(f.task.id);
+        if (journal === 'lost-state')
+          f.store.db
+            .prepare(
+              "DELETE FROM events WHERE id=(SELECT max(id) FROM events WHERE task_id=? AND type='task.state')",
+            )
+            .run(f.task.id);
+        if (journal === 'lost-message')
+          f.store.db
+            .prepare("DELETE FROM events WHERE task_id=? AND run_id=? AND type='message.created'")
+            .run(f.task.id, expected.id);
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          new Engine(reopened, () => f.provider).recoverInterruptedJobs();
+          const restored = reopened.getTask(f.task.id);
+          expect(taskRequestKey(reopened, restored)).toBe(expected.id);
+          expect(restored.inputRequest?.role).toBe(expected.role);
+        } finally {
+          reopened.close();
+        }
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(
+    (['author', 'reviewer'] as const).flatMap((role) =>
+      (['same', 'after', 'twice', 'before-and-after'] as const).flatMap((transfer) =>
+        [false, true].map((wrongHead) => ({ role, transfer, wrongHead })),
+      ),
+    ),
+  )(
+    'recovers a delivered reminder on the accepted SHA: %j',
+    async ({ role, transfer, wrongHead }) => {
+      const f = await setup(daddyFixture(true));
+      try {
+        const current = () => f.store.getTask(f.task.id);
+        f.store.saveTask({ ...current(), state: 'fixing' });
+        vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+        await f.engine.chat(f.task.id, role, 'Explain the review');
+        if (transfer === 'before-and-after') {
+          await f.daddy.pause(f.group.id);
+          await f.daddy.resume(f.group.id);
+        }
+        const result = {
+          status: 'needs_input' as const,
+          summary: 'Please confirm',
+          question: 'Review authorization\npending',
+          checkedHead: current().revision!.head,
+        };
+        const record = redactEvent(result);
+        expect(record).toMatchObject({ question: 'Review authorization\n[REDACTED]' });
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          input.onEvent('runtime.result', record);
+          f.getPR.mockRejectedValueOnce(
+            new GitHubRetryError('github_read_unavailable', '503', Date.now() + 30000, false, 503),
+          );
+          return result;
+        });
+        await f.worker.tick();
+        await f.worker.waitForGroup(f.group.id);
+        const queued = f.store.activeJobs(f.task.id)[0];
+        expect(queued.deferredResult).toEqual(result);
+        for (
+          let pauses = transfer === 'same' ? 0 : transfer === 'twice' ? 2 : 1;
+          pauses > 0;
+          pauses--
+        ) {
+          await f.daddy.pause(f.group.id);
+          await f.daddy.resume(f.group.id);
+        }
+        const retry = f.store.activeJobs(f.task.id)[0];
+        expect(retry.id === queued.id).toBe(transfer === 'same');
+        const checkedHead = wrongHead ? 'f'.repeat(40) : result.checkedHead;
+        f.store.saveJob({
+          ...retry,
+          notBefore: undefined,
+          deferredResult: { ...result, checkedHead },
+        });
+        await f.worker.tick();
+        await f.worker.waitForGroup(f.group.id);
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+        expect(f.store.events(f.task.id)).toContainEqual(
+          expect.objectContaining({
+            runId: retry.id,
+            type: 'chat.deferred_delivered',
+            data: expect.objectContaining({ result: expect.objectContaining({ checkedHead }) }),
+          }),
+        );
+        expect(taskRequestKey(f.store, current())).toBe(retry.id);
+        f.store.saveTask({ ...current(), inputRequest: undefined });
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          new Engine(reopened, () => f.provider).recoverInterruptedJobs();
+          const restored = reopened.getTask(f.task.id);
+          expect(taskRequestKey(reopened, restored)).toBe(wrongHead ? undefined : retry.id);
+          expect(restored.inputRequest?.role).toBe(wrongHead ? undefined : role);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it.each(
+    ['Which API decision was approved?', 'Review authorization\npending'].flatMap((question) =>
+      (['direct', 'with-chat', 'deferred', 'wrong-head'] as const).map((path) => ({
+        question,
+        path,
+      })),
+    ),
+  )(
+    'releases recorded incomplete findings with recovered question %j',
+    async ({ question, path }) => {
+      const f = await setup(daddyFixture(true));
+      try {
+        await f.daddy.settings(f.group.id, { autoMerge: true });
+        await f.engine.review(f.task.id, true);
+        const task = f.store.getTask(f.task.id);
+        const handle = { ...task.review!, authorId: 'owner' };
+        f.store.saveTask({ ...task, review: handle });
+        const key = 'demo-review:' + handle.id;
+        f.store.setSetting(key, {
+          ...(await f.provider.getReview(prRef(task), handle)),
+          authorId: 'owner',
+        });
+        const job = f.store.claim()!;
+        await f.engine.broker.call(job, 'add_comment', {
+          key: 'R1',
+          body: 'Fix the visible defect',
+        });
+        await f.engine.broker.call(job, 'set_summary', { body: 'Verified one defect' });
+        const draft = await f.provider.getReview(prRef(task), handle);
+        const result = {
+          status: 'incomplete' as const,
+          summary: 'Found a defect',
+          question,
+          checkedHead: task.revision!.head,
+        };
+        f.store.event(task.id, 'runtime.result', redactEvent(result), job.id);
+        f.store.setSetting(key, {
+          ...draft,
+          comments: draft.comments.map((comment) => ({
+            ...comment,
+            body: 'Temporarily changed draft',
+          })),
+        });
+        if (path === 'deferred' || path === 'wrong-head') {
+          const unavailable = new GitHubRetryError(
+            'github_read_unavailable',
+            '503',
+            Date.now() + 30000,
+            false,
+            503,
+          );
+          f.getPR.mockRejectedValueOnce(unavailable);
+          await expect(f.engine.completeJob(job, result)).rejects.toBe(unavailable);
+          const checkedHead = path === 'wrong-head' ? 'f'.repeat(40) : result.checkedHead;
+          f.store.saveJob({ ...job, status: 'queued', deferredResult: { ...result, checkedHead } });
+          const delivery = vi.spyOn(f.engine, 'completeJob');
+          await f.worker.tick();
+          await f.worker.waitForGroup(f.group.id);
+          expect(delivery.mock.calls.at(-1)?.[1].checkedHead).toBe(checkedHead);
+          expect(f.agentRuntime.run).not.toHaveBeenCalled();
+          delivery.mockRestore();
+        } else {
+          await f.engine.completeJob(job, result);
+          f.store.saveJob({ ...job, status: 'completed' });
+        }
+        const waiting = f.store.getTask(task.id);
+        expect(waiting.state).toBe('needs_input');
+        f.store.saveTask({ ...waiting, inputRequest: undefined });
+        if (path === 'with-chat') {
+          await f.engine.chat(task.id, 'author', 'What is the status?');
+          const chat = f.store.claim()!;
+          await f.engine.completeJob(chat, {
+            status: 'completed',
+            summary: 'Still investigating',
+            checkedHead: result.checkedHead,
+          });
+          f.store.saveJob({ ...chat, status: 'completed' });
+        }
+        f.store.setSetting(key, draft);
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          const engine = new Engine(reopened, () => f.provider);
+          engine.recoverInterruptedJobs();
+          const restored = reopened.getTask(task.id);
+          if (path === 'wrong-head') {
+            await engine.retryInterruptedStep(task.id);
+            expect(reopened.getTask(task.id).state).toBe('needs_input');
+            expect((await f.provider.getReview(prRef(task), handle)).status).toBe('draft');
+            expect(reopened.activeJobs(task.id)).toHaveLength(0);
+            return;
+          }
+          expect(taskRequestKey(reopened, restored)).toBe(job.id);
+          expect(engine.coordinationBlocker(restored)?.question).toBe(redactEvent(question));
+          await engine.retryInterruptedStep(task.id);
+          expect(reopened.getTask(task.id).state).toBe('awaiting_publication');
+          await engine.publish(task.id);
+          expect(reopened.getTask(task.id).feedback?.comments[0]?.body).toContain(
+            'Fix the visible defect',
+          );
+          expect(reopened.activeJobs(task.id)).toMatchObject([{ kind: 'fix', role: 'author' }]);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it.each(
+    ['Integration blocked on conflict', 'Review authorization\npending'].flatMap((summary) =>
+      (['direct', 'deferred', 'wrong-head'] as const).map((path) => ({ summary, path })),
+    ),
+  )('checkpoints an interrupted fix with recorded summary %j', async ({ summary, path }) => {
+    const f = await setup(daddyFixture(true));
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      const task = {
+        ...f.store.getTask(f.task.id),
+        state: 'fixing' as const,
+        authorWorktree: f.dir,
+      };
+      f.store.saveTask(task);
+      const next = f.store.enqueue(task, 'author', 'fix', 'Fix the published findings');
+      const job = f.store.claim(({ id }) => id === next.id)!;
+      const result = { status: 'incomplete' as const, summary, checkedHead: task.revision!.head };
+      f.store.event(task.id, 'runtime.result', redactEvent(result), job.id);
+      if (path === 'deferred' || path === 'wrong-head') {
+        const unavailable = new GitHubRetryError(
+          'github_read_unavailable',
+          '503',
+          Date.now() + 30000,
+          false,
+          503,
+        );
+        f.getPR.mockRejectedValueOnce(unavailable);
+        await expect(f.engine.completeJob(job, result)).rejects.toBe(unavailable);
+        const checkedHead = path === 'wrong-head' ? 'f'.repeat(40) : result.checkedHead;
+        f.store.saveJob({ ...job, status: 'queued', deferredResult: { ...result, checkedHead } });
+        const delivery = vi.spyOn(f.engine, 'completeJob');
+        await f.worker.tick();
+        await f.worker.waitForGroup(f.group.id);
+        expect(delivery.mock.calls.at(-1)?.[1].checkedHead).toBe(checkedHead);
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        delivery.mockRestore();
+      } else {
+        await f.engine.completeJob(job, result);
+        f.store.saveJob({ ...job, status: 'completed' });
+      }
+      f.setRemote({ mergeable: false, mergeConflict: true });
+      const checkpoint = vi.fn(async (_task: unknown) => 'c'.repeat(40));
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        const engine = new Engine(reopened, () => f.provider);
+        await engine.recoverInterruptedFix(task.id, checkpoint);
+        if (path === 'wrong-head') {
+          expect(checkpoint).not.toHaveBeenCalled();
+          expect(reopened.getTask(task.id).state).toBe('needs_input');
+          return;
+        }
+        expect(checkpoint).toHaveBeenCalledOnce();
+        expect(checkpoint.mock.calls[0][0]).toMatchObject({ revision: task.revision });
+        expect(reopened.getTask(task.id)).toMatchObject({
+          state: 'fixing',
+          fixingMergeConflict: true,
+          conflictCheckpoint: 'c'.repeat(40),
+        });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
   it('hands an incomplete published fix to conflict repair, keeping the local checkpoint and the worker’s slot', async () => {
     const f = await setup();
     try {

@@ -111,6 +111,7 @@ it.each(['compact-success', 'compact-fails', 'compact-overflows-again'])(
     const f = await fixture();
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-compact-')),
       trace = join(dir, 'requests.jsonl');
+    vi.stubEnv('DADDYLOOP_CODEX_COMPACT_AT', '110000');
     try {
       const runtime = new CodexRuntime({
         executable: process.execPath,
@@ -139,6 +140,12 @@ it.each(['compact-success', 'compact-fails', 'compact-overflows-again'])(
         .split('\n')
         .map((x) => JSON.parse(x));
       expect(calls.filter((x) => x.method === 'thread/start')).toHaveLength(1);
+      for (const call of calls.filter((x) =>
+        ['thread/start', 'thread/resume'].includes(x.method),
+      )) {
+        expect(call.params.config.model_auto_compact_token_limit).toBe(110000);
+        expect(call.params.config).not.toHaveProperty('model_context_window');
+      }
       expect(
         calls.filter((x) => x.method === 'thread/resume').map((x) => x.params.threadId),
       ).toEqual(['thread-fixture']);
@@ -152,6 +159,7 @@ it.each(['compact-success', 'compact-fails', 'compact-overflows-again'])(
         mode !== 'compact-fails',
       );
     } finally {
+      vi.unstubAllEnvs();
       f.store.close();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -312,6 +320,7 @@ it.each(['host', 'sandbox'] as const)(
   'uses the shared %s execution mode for Codex start and turns',
   async (execution) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-execution-'));
+    vi.stubEnv('DADDYLOOP_CODEX_COMPACT_AT', execution === 'host' ? undefined : '-1');
     try {
       const path = join(dir, 'packets.jsonl');
       const runtime = new CodexRuntime({
@@ -341,6 +350,7 @@ it.each(['host', 'sandbox'] as const)(
       const start = packets.find((packet) => packet.method === 'thread/start').params;
       const turn = packets.find((packet) => packet.method === 'turn/start').params;
       expect(start.approvalPolicy).toBe('never');
+      expect(start.config).not.toHaveProperty('model_auto_compact_token_limit');
       expect(start.sandbox).toBe(execution === 'host' ? 'danger-full-access' : 'workspace-write');
       expect(turn.sandboxPolicy.type).toBe(
         execution === 'host' ? 'dangerFullAccess' : 'workspaceWrite',
@@ -356,6 +366,7 @@ it.each(['host', 'sandbox'] as const)(
         execution === 'host',
       );
     } finally {
+      vi.unstubAllEnvs();
       rmSync(dir, { recursive: true, force: true });
     }
   },

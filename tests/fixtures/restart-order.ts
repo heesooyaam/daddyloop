@@ -4,10 +4,14 @@ import { join } from 'node:path';
 import { Store } from '../../src/core/store.js';
 import { fixture } from '../helpers.js';
 
-export async function dequeueThroughBoundary(restart: boolean, loseRetryPosition: boolean) {
+export async function dequeueThroughBoundary(
+  restart: boolean,
+  loseRetryPosition: boolean,
+  QueueStore = Store,
+) {
   const directory = mkdtempSync(join(tmpdir(), 'daddyloop-restart-order-'));
   const path = join(directory, 'state.sqlite');
-  let store = new Store(path);
+  let store = new QueueStore(path);
   try {
     const { task } = await fixture({}, store);
     for (const action of ['A', 'B', 'C']) store.enqueue(task, 'author', 'chat', action);
@@ -22,7 +26,7 @@ export async function dequeueThroughBoundary(restart: boolean, loseRetryPosition
     store.saveJob({ ...replacement, firstAttemptId: interrupted.id });
     if (restart) {
       store.close();
-      store = new Store(path);
+      store = new QueueStore(path);
       if (loseRetryPosition) {
         // Model a recovery regression that drops the original queue position.
         const restored = store.jobs(task.id).find((job) => job.id === replacement.id)!;
