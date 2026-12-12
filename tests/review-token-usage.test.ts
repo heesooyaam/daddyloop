@@ -122,6 +122,8 @@ it.each([
     (order) => `interleaved-intervals:${order}`,
   ),
   ...['touch', 'shift', 'cross'].map((order) => `disjoint-breakdown:${order}`),
+  // Exercise a first report that arrives after the default vi.waitFor timeout.
+  'disjoint-breakdown:nested:pad-last:extra-span:partial-padding:delayed-samples:split-outside-overlap:five-two-overlap',
 ])('retains a directly measured interval when cancelled (%s)', async (order) => {
   const dir = mkdtempSync(join(tmpdir(), 'daddyloop-direct-usage-'));
   const path = join(dir, 'daddyloop.sqlite');
@@ -130,34 +132,36 @@ it.each([
     order.includes(':five-') && !order.endsWith('-reverse') ? join(dir, 'resume') : undefined;
   const agent = registry(f.store, runtime('direct-usage:' + order, undefined, resumeFile));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+  const events = on(f.store.changes, 'event', { signal: AbortSignal.timeout(12_000) });
   try {
     await worker.tick();
     const { id } = f.store.jobs(f.task.id)[0];
+    // The test agent emits each marker after the corresponding usage notifications.
+    const waitForSamples = async (delta: string) => {
+      for (let next = await events.next(); !next.done; next = await events.next()) {
+        const [event] = next.value;
+        if (event.runId !== id) continue;
+        if (event.type === 'runtime.text' && event.data.delta === delta) return;
+        if (['job.completed', 'job.failed', 'job.cancelled'].includes(event.type)) {
+          throw new Error(`Job ended with ${event.type} before receiving ${delta}`);
+        }
+      }
+      throw new Error(`Missing usage marker ${delta}`);
+    };
     if (resumeFile) {
       const beforeCalls = windowEvidenceMeasurement(
         order.includes(':partial-padding')
           ? 'disjoint-breakdown:nested:pad-last:extra-span:partial-padding'
           : 'disjoint-breakdown:nested:pad-last:extra-span',
       );
-      await vi.waitFor(() =>
-        expect(f.store.db.prepare(query).get(id)).toMatchObject({
-          ...beforeCalls,
-          status: 'running',
-        }),
-      );
+      await waitForSamples('samples before padding calls sent');
+      expect(f.store.db.prepare(query).get(id)).toMatchObject({
+        ...beforeCalls,
+        status: 'running',
+      });
       writeFileSync(resumeFile, '');
       if (order.includes(':five-two-')) {
-        await vi.waitFor(() =>
-          expect(
-            f.store
-              .events(f.task.id)
-              .some(
-                (event) =>
-                  event.type === 'runtime.text' &&
-                  (event.data as { delta?: string }).delta === 'first padding call sent',
-              ),
-          ).toBe(true),
-        );
+        await waitForSamples('first padding call sent');
         expect.soft(f.store.db.prepare(query).get(id)).toMatchObject({
           ...beforeCalls,
           status: 'running',
@@ -165,17 +169,7 @@ it.each([
         writeFileSync(resumeFile + '-second', '');
       }
     }
-    await vi.waitFor(() =>
-      expect(
-        f.store
-          .events(f.task.id)
-          .some(
-            (event) =>
-              event.type === 'runtime.text' &&
-              (event.data as { delta?: string }).delta === 'samples sent',
-          ),
-      ).toBe(true),
-    );
+    await waitForSamples('samples sent');
     const calls =
       order.startsWith('leading-reset:') || order.startsWith('repeat-point:')
         ? 1
@@ -200,6 +194,7 @@ it.each([
       copy.close();
     }
   } finally {
+    await events.return?.();
     await worker.stop();
     f.store.close();
     rmSync(dir, { recursive: true, force: true });

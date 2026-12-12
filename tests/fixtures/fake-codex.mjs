@@ -727,8 +727,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       } else if (mode.includes(':interleaved-intervals:')) {
         interleavedUsage(turnId);
       } else if (mode.includes(':disjoint-breakdown:')) {
+        if (mode.includes(':delayed-samples:'))
+          await new Promise((resolve) => setTimeout(resolve, 1250));
         disjointBreakdown(turnId);
         if (process.argv[4]) {
+          send({
+            method: 'item/agentMessage/delta',
+            params: { threadId, turnId, delta: 'samples before padding calls sent' },
+          });
           while (!existsSync(process.argv[4]))
             await new Promise((resolve) => setTimeout(resolve, 10));
           const swapped = mode.includes('-swapped');
