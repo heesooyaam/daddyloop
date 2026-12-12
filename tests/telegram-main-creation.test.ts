@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { UpdateMonitor } from '../src/core/updates.js';
@@ -54,6 +54,21 @@ it.each([
     const { rows, replay, previouslyAccepted, originalId, time } = (
       JSON.parse(snapshot.replaceAll('<fixture-directory>', f.dir)) as Record<string, Capture>
     )[name]!;
+    // The recorded code entity includes the newline before the repository path.
+    // Its UTF-16 length must follow the temporary directory used for this replay.
+    for (const row of rows.settings) {
+      if (!String(row.key).startsWith('telegram.delivery:')) continue;
+      const delivery = JSON.parse(String(row.value));
+      const { text, entities } = delivery.content;
+      for (const entity of entities) {
+        const start = text.indexOf(f.dir);
+        if (entity.type !== 'code' || start < entity.offset || start > entity.offset + 1) continue;
+        const end = text.indexOf('\n', start);
+        expect(end).toBeGreaterThan(start);
+        entity.length = end - entity.offset;
+      }
+      row.value = JSON.stringify(delivery);
+    }
     const sent: string[] = [];
     let messageId = 500;
     const fetchApi: typeof fetch = async (url, options) => {
@@ -104,7 +119,7 @@ it.each([
         expect(f.store.daddyJobs(originalId)).toHaveLength(0);
         expect(sessions).toHaveLength(2);
         const created = sessions.find(({ id }) => id !== originalId)!;
-        expect(created.workspace).toMatchObject({ repoPath: local, scope });
+        expect(created.workspace).toMatchObject({ repoPath: realpathSync(local), scope });
         expect(f.store.messages(created.id)).toMatchObject([
           {
             text: 'Independent',
