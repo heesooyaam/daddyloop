@@ -5,7 +5,12 @@ import {
   type TelegramOperationResult,
 } from './telegram-receipts.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { repositorySelectionSchema, workspaceSchema } from '../core/workspace-registry.js';
+import { isAbsolute } from 'node:path';
+import {
+  repositorySelectionSchema,
+  workspaceSchema,
+  workspaceScope,
+} from '../core/workspace-registry.js';
 import { sessionInstructionsSchema, type SessionInstructions } from '../core/instructions.js';
 import { profileSchema } from '../core/agents.js';
 import { presetParts } from '../core/preset-parts.js';
@@ -123,7 +128,12 @@ type RepoChoice = {
   creationId?: string;
   creationBot?: string | number;
 };
-type LegacyCompetingChoice = { key: string; destination: Destination; deadline: number };
+type LegacyCompetingChoice = {
+  key: string;
+  destination: Destination;
+  deadline: number;
+  goal?: string;
+};
 type SessionCreation = {
   text?: string;
   workspaceId?: string;
@@ -2264,16 +2274,36 @@ export class TelegramWorkspace {
       const otherKey = String(row.key);
       const other = this.store.setting<RepoChoice>(otherKey);
       if (!other?.creationExpiresAt) continue;
+      const pending = this.store.setting<SessionCreation>(this.creationKey(other.destination));
+      const goal =
+        pending &&
+        pending.id === other.creationId &&
+        pending.expiresAt === other.creationExpiresAt &&
+        pending.workspaceId === other.workspace.id
+          ? (pending.text?.trim() ?? '')
+          : undefined;
       try {
-        const repository = await this.daddy.workspaces.selection(other.workspace, other.input);
-        if (repository.repoPath === selected.repoPath && repository.scope === selected.scope)
-          matches.push({
-            key: otherKey,
-            destination: other.destination,
-            deadline: Date.parse(other.creationExpiresAt),
-          });
+        // The offered local override can traverse a symlink. Resolving it now
+        // cannot rule out the Git root that was selected before the restart.
+        const path = other.input?.path;
+        const localPathMayHaveChanged =
+          isAbsolute(selected.repoPath) && path && (isAbsolute(path) || path.startsWith('~/'));
+        if (localPathMayHaveChanged) {
+          const scope = other.input?.scope;
+          if (scope !== undefined && workspaceScope(scope) !== selected.scope) continue;
+        } else {
+          const repository = await this.daddy.workspaces.selection(other.workspace, other.input);
+          if (repository.repoPath !== selected.repoPath || repository.scope !== selected.scope)
+            continue;
+        }
+        matches.push({
+          key: otherKey,
+          destination: other.destination,
+          deadline: Date.parse(other.creationExpiresAt),
+          goal,
+        });
       } catch {
-        // A legacy card can contain an invalid or unavailable server path.
+        // Invalid or unavailable repository choice.
       }
     }
     return matches;
@@ -2328,7 +2358,8 @@ export class TelegramWorkspace {
         continue;
       }
       const competingWizard = competitors.some(
-        ({ key, destination, deadline }) =>
+        ({ key, destination, deadline, goal }) =>
+          (goal === undefined || goal === group.requirements) &&
           deadline >= created &&
           deadline <= created + 600000 &&
           !this.api.delivery?.hasCreationResetAfter(key, destination, created, group.id),
@@ -2336,6 +2367,8 @@ export class TelegramWorkspace {
       if (competingWizard && !pending)
         throw new Error(this.t('This selection expired. Start a new session again.'));
       const first = this.store.messages(group.id).find((message) => message.sender === 'user');
+      // Main can persist the first turn before clearing the accepted button.
+      // An unconsumed sibling can have the same route, goal and repository.
       if (!first) {
         if (
           choice.expiresAt <= now() &&
@@ -2358,11 +2391,12 @@ export class TelegramWorkspace {
             selected.scope,
             group.id,
             created,
-            (path) => this.daddy.workspaces.resolveDirectory(path),
+            group.requirements,
           )
         )
           groups.push(group);
       } else if (
+        this.update.getStore()?.legacyCreationSelection &&
         first.text === group.requirements &&
         first.origin?.channel === 'telegram' &&
         first.origin.chatId === choice.destination.chatId &&

@@ -101,6 +101,7 @@ function repositoryCardMatches(
   path: string,
   scope: string,
   resolveDirectory?: (path: string) => string,
+  historicalCompetition = false,
 ) {
   const repository = repositoryAddress(path);
   if (!repository || typeof text !== 'string' || typeof entities !== 'string') return false;
@@ -108,6 +109,13 @@ function repositoryCardMatches(
   return formatting.some(({ type, offset, length }) => {
     if (type !== 'code') return false;
     let displayedPath = text.slice(offset, offset + length).trim();
+    // A delivered local path may have resolved to a different root when clicked.
+    if (
+      historicalCompetition &&
+      isAbsolute(path) &&
+      (isAbsolute(displayedPath) || displayedPath.startsWith('~/'))
+    )
+      return true;
     if (resolveDirectory && isAbsolute(path)) {
       try {
         displayedPath = resolveDirectory(displayedPath);
@@ -577,7 +585,7 @@ export class TelegramDelivery {
     scope: string,
     groupId: string,
     createdAt: number,
-    resolveDirectory: (path: string) => string,
+    goal: string,
   ) {
     const cards = this.store.db
       .prepare(
@@ -586,8 +594,14 @@ export class TelegramDelivery {
         json_extract(delivery.value,'$.destination.threadId') AS threadId,
         json_extract(delivery.value,'$.content.text') AS text,
         json_extract(delivery.value,'$.content.entities') AS entities,
+        json_extract(delivery.value,'$.createdAt') AS offeredAt,
+        json_extract(choice.value,'$.creationExpiresAt') AS deadline,
         CASE WHEN choice.value<>'null' THEN coalesce(json_extract(choice.value,'$.input.scope'),
-          CASE WHEN json_extract(choice.value,'$.input.path') IS NULL THEN json_extract(choice.value,'$.workspace.scope') END,'')
+          CASE
+            WHEN json_extract(choice.value,'$.input.path') IS NULL THEN json_extract(choice.value,'$.workspace.scope')
+            WHEN json_extract(choice.value,'$.input.path') NOT GLOB '/*'
+              AND json_extract(choice.value,'$.input.path') NOT GLOB '~/*' THEN ''
+          END)
         END AS selectedScope
       FROM settings AS delivery, json_each(delivery.value,'$.content.buttons') row,
         json_each(row.value) button
@@ -613,19 +627,34 @@ export class TelegramDelivery {
         translator('en')('Start session'),
         translator('ru')('Start session'),
       );
+    const owner = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
     return cards.some(
-      ({ key, chatId, threadId, text, entities, selectedScope }) =>
-        (selectedScope == null || storedScope(selectedScope) === scope) &&
-        repositoryCardMatches(text, entities, workspacePath, scope, resolveDirectory) &&
-        !this.hasCreationResetAfter(
-          String(key),
-          {
-            chatId: Number(chatId),
-            threadId: typeof threadId === 'number' ? threadId : undefined,
-          },
-          createdAt,
-          groupId,
-        ),
+      ({ key, chatId, threadId, text, entities, selectedScope, offeredAt, deadline }) => {
+        const competing = {
+          chatId: Number(chatId),
+          threadId: typeof threadId === 'number' ? threadId : undefined,
+        };
+        const pending = this.store.setting<{ id?: string; expiresAt: string; text?: string }>(
+          'telegram.newSession:' + owner + ':' + competing.chatId + ':' + (competing.threadId ?? 0),
+        );
+        // Only a wizard that was active when the card was offered and the group
+        // was created can explain the historical goal of this choice.
+        const expires = Date.parse(pending?.expiresAt ?? '');
+        if (
+          pending &&
+          !pending.id &&
+          (deadline == null || deadline === pending.expiresAt) &&
+          expires >= createdAt &&
+          expires - 600000 <= Number(offeredAt) &&
+          (pending.text?.trim() ?? '') !== goal
+        )
+          return false;
+        return (
+          (selectedScope == null || storedScope(selectedScope) === scope) &&
+          repositoryCardMatches(text, entities, workspacePath, scope, undefined, true) &&
+          !this.hasCreationResetAfter(String(key), competing, createdAt, groupId)
+        );
+      },
     );
   }
 
@@ -649,7 +678,8 @@ export class TelegramDelivery {
         `SELECT groups.id, first.rowid IS NULL AS unfinished,
       json_extract(groups.data,'$.workspace.repoPath') AS path,
       json_extract(groups.data,'$.workspace.scope') AS scope,
-      json_extract(groups.data,'$.createdAt') AS createdAt
+      json_extract(groups.data,'$.createdAt') AS createdAt,
+      json_extract(groups.data,'$.requirements') AS goal
       FROM review_groups AS groups
       LEFT JOIN messages AS first ON first.rowid=(
         SELECT min(message.rowid) FROM messages AS message
@@ -698,7 +728,7 @@ export class TelegramDelivery {
         String(candidate.scope ?? ''),
         String(candidate.id),
         Date.parse(String(candidate.createdAt)),
-        resolveDirectory,
+        String(candidate.goal ?? ''),
       )
     )
       return;

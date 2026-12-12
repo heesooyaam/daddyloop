@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { UpdateMonitor } from '../src/core/updates.js';
@@ -42,9 +42,22 @@ it.each([
   { name: 'topic after cleanup' },
   { name: 'equivalent confirmations after cleanup', accepted: false },
   { name: 'equivalent confirmations after cleanup', accepted: true },
+  { name: 'alias competing before cleanup', scope: 'src', alias: 'unchanged' },
+  { name: 'alias competing before cleanup', scope: 'src', alias: 'removed' },
+  { name: 'alias competing before cleanup', scope: 'src', alias: 'retargeted' },
+  { name: 'alias competing after cleanup', scope: 'src', alias: 'removed' },
+  { name: 'alias competing after cleanup', scope: 'src', alias: 'retargeted' },
+  { name: 'different goal in 19', scope: 'src', continueOriginal: true },
+  { name: 'different goal in 20', scope: 'src', continueOriginal: true },
+  { name: 'different goal and scope', scope: '', continueOriginal: true },
+  { name: 'same path second pressed', retained: true },
+  { name: 'same path first pressed', retained: true },
+  { name: 'same path second pressed after cleanup', retained: false },
+  { name: 'alias first pressed', retained: true },
+  { name: 'alias first pressed after cleanup', retained: false },
 ])(
-  'restores Telegram creation from main only for its own confirmation ($name, accepted $accepted)',
-  async ({ name, scope, accepted }) => {
+  'restores Telegram creation from main only for its own confirmation ($name, accepted $accepted, alias $alias)',
+  async ({ name, scope, accepted, alias, continueOriginal, retained }) => {
     const f = daddyFixture(true);
     const local = join(f.dir, 'local');
     mkdirSync(join(local, 'src'), { recursive: true });
@@ -69,14 +82,29 @@ it.each([
       }
       row.value = JSON.stringify(delivery);
     }
-    const sent: string[] = [];
+    if (alias === 'removed' || alias === 'retargeted') unlinkSync(join(f.dir, 'alias'));
+    if (alias === 'retargeted') {
+      const alternate = join(f.dir, 'alternate');
+      mkdirSync(join(alternate, 'src'), { recursive: true });
+      execFileSync('git', ['init', '--quiet', alternate]);
+      execFileSync('git', [
+        '-C',
+        alternate,
+        'remote',
+        'add',
+        'origin',
+        'https://github.com/test/alternate',
+      ]);
+      symlinkSync(alternate, join(f.dir, 'alias'));
+    }
+    const sent: { text: string; reply_markup?: { inline_keyboard: { url?: string }[][] } }[] = [];
     let messageId = 500;
     const fetchApi: typeof fetch = async (url, options) => {
       const method = String(url).split('/').at(-1);
       const body = JSON.parse(String(options?.body));
       let result: unknown = true;
       if (method === 'sendMessage') {
-        sent.push(body.text);
+        sent.push(body);
         result = { message_id: ++messageId };
       } else if (method === 'createForumTopic') result = { message_thread_id: 45 };
       return new Response(JSON.stringify({ ok: true, result }));
@@ -108,28 +136,52 @@ it.each([
       const choiceId = update.callback_query!.data!.split(':')[2];
       if (scope === undefined) {
         expect(!!f.store.setting('telegram.repo:' + choiceId)).toBe(
-          name.endsWith('without cleanup'),
+          retained ?? name.endsWith('without cleanup'),
         );
+      }
+      if (continueOriginal) {
+        await bot.handle(previouslyAccepted!);
+        expect(f.daddy.sessions().map(({ id }) => id)).toEqual([originalId]);
+        expect(f.store.messages(originalId)).toMatchObject([
+          {
+            text: 'Independent',
+            origin: {
+              threadId: previouslyAccepted!.callback_query!.message!.message_thread_id,
+            },
+          },
+        ]);
+        expect(f.store.daddyJobs(originalId)).toHaveLength(1);
       }
       await bot.handle(update);
       const sessions = f.daddy.sessions();
+      const goal = continueOriginal ? 'Other goal' : 'Independent';
       let expectedRun = originalId;
       if (scope !== undefined) {
-        expect(f.store.messages(originalId)).toHaveLength(0);
-        expect(f.store.daddyJobs(originalId)).toHaveLength(0);
+        expect(f.store.messages(originalId)).toHaveLength(continueOriginal ? 1 : 0);
+        expect(f.store.daddyJobs(originalId)).toHaveLength(continueOriginal ? 1 : 0);
         expect(sessions).toHaveLength(2);
         const created = sessions.find(({ id }) => id !== originalId)!;
         expect(created.workspace).toMatchObject({ repoPath: realpathSync(local), scope });
         expect(f.store.messages(created.id)).toMatchObject([
           {
-            text: 'Independent',
-            origin: { channel: 'telegram', chatId: -10042, threadId: 19 },
+            text: goal,
+            origin: {
+              channel: 'telegram',
+              chatId: -10042,
+              threadId: update.callback_query!.message!.message_thread_id,
+            },
           },
         ]);
         expect(f.store.daddyJobs(created.id)).toHaveLength(1);
         expectedRun = created.id;
       } else {
-        expect(sent.at(-1)).toContain('expired');
+        expect(sent.at(-1)?.text).toContain('expired');
+        expect(
+          sent
+            .at(-1)
+            ?.reply_markup?.inline_keyboard.flat()
+            .some(({ url }) => url),
+        ).toBeFalsy();
         expect(sessions.map(({ id }) => id)).toEqual([originalId]);
         expect(f.store.messages(originalId)).toHaveLength(1);
         expect(f.store.daddyJobs(originalId)).toHaveLength(1);
@@ -142,12 +194,30 @@ it.each([
         ).toBeUndefined();
       }
       vi.useRealTimers();
-      await f.daddy.tick();
-      await vi.waitFor(() => expect(f.runtime.runSession).toHaveBeenCalledOnce());
-      expect(f.runtime.runSession.mock.calls[0]![0]).toMatchObject({
-        owner: { groupId: expectedRun },
-        prompt: expect.stringContaining('Independent'),
+      await vi.waitFor(() => {
+        f.daddy.tick();
+        expect(f.runtime.runSession).toHaveBeenCalledTimes(continueOriginal ? 2 : 1);
       });
+      const coordinatorTurns = f.runtime.runSession.mock.calls.map(([call]) => call);
+      expect(coordinatorTurns).toEqual(
+        continueOriginal
+          ? expect.arrayContaining([
+              expect.objectContaining({
+                owner: expect.objectContaining({ groupId: originalId }),
+                prompt: expect.stringContaining('Independent'),
+              }),
+              expect.objectContaining({
+                owner: expect.objectContaining({ groupId: expectedRun }),
+                prompt: expect.stringContaining(goal),
+              }),
+            ])
+          : [
+              expect.objectContaining({
+                owner: expect.objectContaining({ groupId: expectedRun }),
+                prompt: expect.stringContaining(goal),
+              }),
+            ],
+      );
     } finally {
       vi.useRealTimers();
       await bot.stop();

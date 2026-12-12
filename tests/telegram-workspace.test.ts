@@ -1693,9 +1693,12 @@ it.each(
           expect(restored.store.setting('telegram.newSession:7:7:0')).toMatchObject({
             text: 'Still pending',
           });
+        const unprovenConfirmation = legacy && topic && cut === 'card';
         if (cut === 'card')
-          expect(reopened.sent.map(({ text }) => text).join('\n')).toContain('Separate feature');
-        if (topic)
+          expect(reopened.sent.map(({ text }) => text).join('\n')).toContain(
+            unprovenConfirmation ? 'expired' : 'Separate feature',
+          );
+        if (topic && !unprovenConfirmation)
           expect(reopened.sent.flatMap(({ buttons }) => buttons?.flat() ?? [])).toContainEqual(
             expect.objectContaining({ url: 'https://t.me/c/42/44' }),
           );
@@ -2221,7 +2224,7 @@ it.each(
           ]);
           expect(f.store.daddyJobs(created.id)).toHaveLength(1);
           if (scenario.includes('after ')) {
-            const unprovenConfirmation = topic && scenario.includes('after cleanup');
+            const unprovenConfirmation = topic;
             expect(sent.at(-1)?.text).toContain(
               unprovenConfirmation ? 'expired' : 'Separate feature',
             );
@@ -2330,6 +2333,7 @@ it.each(
                   'same goal both active local slash',
                   'same goal both active local nested',
                   'same goal both active local nested explicit',
+                  'same goal both active local with different scopes',
                   'same goal both active URL with slash scope',
                   'same goal both active URL after registration command',
                   'same goal both active URL after registration button',
@@ -2540,6 +2544,7 @@ it.each(
         const localPath = extra.includes(' local ') ? join(f.dir, 'local-git') : undefined;
         if (localPath) {
           mkdirSync(join(localPath, 'src'), { recursive: true });
+          mkdirSync(join(localPath, 'docs'), { recursive: true });
           execFileSync('git', ['init', '--quiet', localPath]);
           execFileSync('git', [
             '-C',
