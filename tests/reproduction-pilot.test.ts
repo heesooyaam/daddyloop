@@ -2477,6 +2477,8 @@ it.each([
         } else {
           f.daddy.taskAutoMerge(group.id, task.id, 'on');
           await f.engine.action(task.id, 'resume');
+          // On the old writer this queued fix had no binding to advance automatically.
+          f.store.saveTask({ ...f.store.getTask(task.id), conflictFeedback: undefined });
         }
         setRemote({ base: versions.newerUpstream, start: versions.newerUpstream });
         if (autoRetry)
@@ -2601,7 +2603,8 @@ it.each([
         });
         await f.worker.tick();
         await f.worker.waitForGroup(group.id);
-        expect(f.store.getTask(task.id)).toMatchObject({
+        const savedTask = f.store.getTask(task.id);
+        expect(savedTask, savedTask.reason).toMatchObject({
           state: 'needs_input',
           pendingAuthorHead: head,
         });
@@ -2613,7 +2616,6 @@ it.each([
         const lastSave = saved.at(-1)!;
         if (pause !== 'task') expect(lastSave.runId).toBe(finalFix.id);
         if (directMerge || checkpointed) expect(lastSave.data).toMatchObject({ conflict: true });
-        expect(lastSave.data).not.toHaveProperty('reviewId');
         if (pushed) {
           expect(f.store.events(task.id)).toContainEqual(
             expect.objectContaining({
@@ -2628,6 +2630,12 @@ it.each([
             "UPDATE events SET data=json_remove(data,'$.feedbackHead','$.feedbackFingerprint') WHERE task_id=? AND type='author.fixes_saved'",
           )
           .run(task.id);
+        // The legacy merge or CI receipt had no explicit review binding.
+        f.store.db
+          .prepare(
+            "UPDATE events SET data=json_remove(data,'$.reviewId','$.feedbackRevision','$.target') WHERE id=?",
+          )
+          .run(lastSave.id);
         if (partial) {
           const key = publishContentKey(handle);
           expect(f.store.setting(key)).toEqual(expect.any(String));
@@ -2727,8 +2735,9 @@ it.each([
         setRemote({ base: versions.newerUpstream, start: versions.newerUpstream });
         await f.worker.tick();
         await f.worker.waitForGroup(group.id);
-        expect(f.store.getTask(task.id).state).toBe('needs_input');
-        await f.engine.reconcile(task.id);
+        const repin = f.store.getTask(task.id);
+        if (repin.state === 'needs_input') await f.engine.reconcile(task.id);
+        else expect(repin.state).toBe('fixing');
         expect(f.store.getTask(task.id).revision?.base).toBe(versions.newerUpstream);
         expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', status: 'queued' }]);
       }

@@ -1,3 +1,4 @@
+import { obsoleteConflictPins } from '../core/review-recovery.js';
 import { isDeepStrictEqual } from 'node:util';
 import { dynamicTools } from '../core/broker.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
@@ -532,6 +533,7 @@ export class Worker {
     this.active.set(job.taskId, abort);
     this.runningJobs.set(job.taskId, job);
     const store = this.engine.store;
+    let feedbackAdmissionStarted = false;
     try {
       let task = store.getTask(job.taskId);
       const isolatedReview =
@@ -614,6 +616,20 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
+      if (job.kind === 'fix' && startingPR && !sameOpenTarget(task.pr, startingPR)) {
+        await this.engine.reconcile(task.id);
+        job.status = 'cancelled';
+        return;
+      }
+      if (
+        job.kind === 'fix' &&
+        ((task.feedbackRecheck && task.partialReview) || task.fixingMergeConflict) &&
+        startingPR &&
+        (await this.engine.promotePublishedPartialFix(job, startingPR))
+      ) {
+        job.status = 'cancelled';
+        return;
+      }
       if (
         startingPR &&
         !sameRevision(startingPR, task.revision) &&
@@ -654,23 +670,20 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
-      if (
-        repairingConflict &&
-        (!autoMergeEnabled(store, task) ||
-          !startingPR ||
-          !sameOpenTarget(task.pr, startingPR) ||
-          startingPR.draft !== false)
-      )
-        throw new AppError(
-          'conflict_repair_unavailable',
-          'Check the PR branches and auto-merge setting before resuming conflict resolution.',
-        );
+      if (repairingConflict) this.engine.requireConflictRepair(task, startingPR);
       const demo = task.ref.provider === 'demo';
+      const oldConflictPins = job.kind === 'fix' ? obsoleteConflictPins(store, task) : [];
       const cwd = demo
         ? this.workspaces.dataDir
         : isTicket(task)
           ? await this.workspaces.prepareTicket(task, job.role, abort.signal)
-          : await this.workspaces.prepare(task, revisingPlan ? 'reviewer' : job.role, abort.signal);
+          : job.kind === 'fix' && task.ref.provider === 'github'
+            ? await this.workspaces.prepare(task, job.role, abort.signal, oldConflictPins)
+            : await this.workspaces.prepare(
+                task,
+                revisingPlan ? 'reviewer' : job.role,
+                abort.signal,
+              );
       if (task.kind === 'plan' && (job.kind === 'review' || job.kind === 'verify_merge')) {
         if (demo)
           task.planDocuments = [
@@ -719,6 +732,10 @@ export class Worker {
         throw new AppError('run_cancelled', 'Task changed while its workspace was being prepared');
       task.authorWorktree = prepared.authorWorktree;
       task.authorBaseHead = prepared.authorBaseHead;
+      if (job.kind === 'fix') {
+        task.obsoleteConflict = prepared.obsoleteConflict;
+        task.conflictCheckpoint = prepared.conflictCheckpoint;
+      }
       task.reviewerWorktree = prepared.reviewerWorktree;
       task.planDocuments = prepared.planDocuments;
       task.arcWorkspaces = prepared.arcWorkspaces;
@@ -735,9 +752,30 @@ export class Worker {
         return;
       }
 
+      const oldCopies =
+        job.kind === 'fix' && oldConflictPins.length
+          ? await this.workspaces.preservedConflictCopies(task, oldConflictPins, abort.signal)
+          : [];
       let preservedCopy: string | undefined;
       if (repairingConflict) {
+        if (!(await this.engine.admitConflictWork(job, startingPR!))) {
+          job.status = 'cancelled';
+          return;
+        }
+        task = store.getTask(job.taskId);
+        if (task.generation !== job.generation || abort.signal.aborted)
+          throw new AppError('run_cancelled', 'Task changed before the merge was prepared');
         preservedCopy = await this.workspaces.prepareConflict(task, abort.signal);
+        if (
+          abort.signal.aborted ||
+          !(await this.engine.admitConflictWork(job, startingPR!, true))
+        ) {
+          job.status = 'cancelled';
+          return;
+        }
+        task = store.getTask(job.taskId);
+        if (task.generation !== job.generation || abort.signal.aborted)
+          throw new AppError('run_cancelled', 'Task changed while the merge was being prepared');
       } else if ((job.kind === 'fix' && !repairingCI) || revisingPlan) {
         const actual = await this.engine.provider(prRef(task)).getReview(prRef(task), task.review!);
         if (actual.status !== 'published')
@@ -776,21 +814,30 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      const preservedCopies = [
+        ...new Set([...oldCopies, ...(preservedCopy ? [preservedCopy] : [])]),
+      ];
+      if (job.kind === 'review' && task.feedbackRecheck && startingPR) {
+        feedbackAdmissionStarted = true;
+        const ready = await this.engine.refreshFeedbackForReview(job, startingPR, () => {
+          feedbackAdmissionStarted = false;
+        });
+        if (!ready) return;
+        task = ready;
+        abort.signal.throwIfAborted();
+      }
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
         cwd: agentCwd,
         ...(readOnlyWork && { execution: 'sandbox' as const }),
-        readPaths: demo
-          ? []
-          : [
-              ...(this.workspaces.readPaths?.(task) ?? []),
-              ...(preservedCopy ? [preservedCopy] : []),
-            ],
+        readPaths: demo ? [] : [...(this.workspaces.readPaths?.(task) ?? []), ...preservedCopies],
         prompt: buildContext(store, task, job, [
-          preservedCopy &&
-            `Earlier uncommitted work is preserved at ${preservedCopy}. Inspect its Git diff and untracked files. Reconcile relevant changes with the current merge in your active checkout, leave unrelated files in the preserved copy, and account for the earlier work in your report.`,
+          ...preservedCopies.map(
+            (path) =>
+              `Earlier work is preserved at ${path}. Inspect the saved changes and carry forward what still applies to the current revision.`,
+          ),
           job.kind === 'review' &&
             task.draftRecheck &&
             `The target branch advanced. Independently recheck each remaining draft finding (${task.draftRecheck.commentIds.join(', ')}). For every finding still valid, call edit_comment with its native ID and the verified text (omit the service marker). Remove obsolete findings with a reason. Call set_summary with your current assessment. Publication waits for these checks.`,
@@ -959,17 +1006,22 @@ export class Worker {
         }
       }
       job.finishedAt = now();
-      const journal = () =>
-        store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
-      if (job.status === 'queued') {
-        store.transaction(() => {
-          store.saveJob(job);
-          journal();
-        });
-      } else {
+      store.transaction(() => {
         store.saveJob(job);
-        journal();
-      }
+        store.event(
+          job.taskId,
+          `job.${job.status}`,
+          {
+            kind: job.kind,
+            error: job.error,
+            reviewClaimId: job.reviewClaimId,
+            ...(job.kind === 'review' && job.status === 'queued' && !feedbackAdmissionStarted
+              ? { beforeFeedbackAdmission: true }
+              : {}),
+          },
+          job.id,
+        );
+      });
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);

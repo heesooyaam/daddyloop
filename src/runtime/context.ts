@@ -51,7 +51,11 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
 }
 
 export function publishedFixFeedback(task: Task, job: Job) {
-  if (job.kind === 'fix' && task.feedback?.status === 'published') return task.feedback;
+  if (job.kind !== 'fix') return;
+  const feedback = task.fixingMergeConflict
+    ? (task.conflictFeedback?.snapshot ?? task.feedback)
+    : task.feedback;
+  if (feedback?.status === 'published') return feedback;
 }
 
 export function buildContext(
@@ -96,6 +100,9 @@ export function buildContext(
     recovery?.plan &&
     task.pr?.branch === recovery.branch &&
     task.pr.targetBranch === recovery.targetBranch &&
+    (job.kind !== 'fix' ||
+      !task.fixingMergeConflict ||
+      task.conflictFeedback?.reviewId === recovery.reviewId) &&
     (recovery.revision.head === task.revision?.head ||
       recovery.revision.head === task.feedback?.revision.head);
   const applyingPlan =
@@ -178,7 +185,9 @@ export function buildContext(
           previousPublishedFeedback: task.feedback,
         }
       : {
-          publishedFeedback: publishedFixFeedback(task, job),
+          ...(task.fixingMergeConflict && !task.conflictFeedback
+            ? { previousPublishedFeedback: publishedFixFeedback(task, job) }
+            : { publishedFeedback: publishedFixFeedback(task, job) }),
         }),
   };
   const role = revisingPlan
