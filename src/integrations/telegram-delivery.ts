@@ -1,3 +1,8 @@
+import { isAbsolute, relative, resolve } from 'node:path';
+import { workspaceScope } from '../core/workspace-registry.js';
+import { locales, translator } from '../i18n/index.js';
+import { isGitAddress, parseGitSource } from '../modules/repositories/git-source.js';
+import { AppError } from '../core/types.js';
 import { notificationPreferences } from './notifications.js';
 import { reminderOpen, type OwnerQuestion } from './telegram-reminders.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -7,6 +12,7 @@ import { splitTelegramText, type TelegramCard, type FormattedText } from './tele
 
 export type TelegramDestination = { chatId: number; threadId?: number };
 export interface DeliveryOptions {
+  question?: OwnerQuestion;
   requestedMenu?: boolean;
   menuTopicGroupId?: string;
   reminder?: OwnerQuestion;
@@ -21,6 +27,7 @@ export interface DeliveryOptions {
   final?: boolean;
   notificationId?: string;
   deletePrevious?: { chatId: number; messageId: number };
+  workspacePicker?: 'creation' | 'view';
 }
 type Delivery = {
   id: string;
@@ -50,6 +57,107 @@ const prefix = 'telegram.delivery:';
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const isIndependent = ({ options }: Delivery) =>
   options.operation === 'reaction' || options.operation === 'pin';
+function repositoryAddress(path: string) {
+  if (isGitAddress(path)) {
+    try {
+      return parseGitSource(path).url;
+    } catch {
+      return undefined;
+    }
+  }
+  return isAbsolute(path) ? resolve(path) : path;
+}
+
+function storedScope(scope: unknown) {
+  try {
+    return typeof scope === 'string' ? workspaceScope(scope) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function selectedRepositoryMatches(
+  path: string,
+  scope: string | undefined,
+  root: string,
+  selectedScope: string,
+) {
+  const canonical = repositoryAddress(root);
+  if (canonical && repositoryAddress(path) === canonical) return (scope ?? '') === selectedScope;
+  if (!isAbsolute(path) || !isAbsolute(root)) return false;
+  const directory = relative(resolve(root), resolve(path));
+  return (
+    !!directory &&
+    !isAbsolute(directory) &&
+    directory !== '..' &&
+    !directory.startsWith('../') &&
+    (scope ?? directory) === selectedScope
+  );
+}
+
+function repositoryCardMatches(
+  text: unknown,
+  entities: unknown,
+  path: string,
+  scope: string,
+  resolveDirectory?: (path: string) => string,
+  historicalCompetition = false,
+) {
+  const repository = repositoryAddress(path);
+  if (!repository || typeof text !== 'string' || typeof entities !== 'string') return false;
+  const formatting = JSON.parse(entities) as { type: string; offset: number; length: number }[];
+  return formatting.some(({ type, offset, length }) => {
+    if (type !== 'code') return false;
+    let displayedPath = text.slice(offset, offset + length).trim();
+    // A delivered local path may have resolved to a different root when clicked.
+    if (
+      historicalCompetition &&
+      isAbsolute(path) &&
+      (isAbsolute(displayedPath) || displayedPath.startsWith('~/'))
+    )
+      return true;
+    if (resolveDirectory && isAbsolute(path)) {
+      try {
+        displayedPath = resolveDirectory(displayedPath);
+      } catch {
+        return false;
+      }
+    }
+    // Old override cards showed input.path alone, even for an explicit scope.
+    return (
+      repositoryAddress(displayedPath) === repository ||
+      (!!scope &&
+        (selectedRepositoryMatches(displayedPath, undefined, path, scope) ||
+          repositoryAddress(displayedPath) === repositoryAddress(path + '/' + scope)))
+    );
+  });
+}
+
+export function sessionCreationResultKey(
+  bot: string | number,
+  owner: number | undefined,
+  destination: TelegramDestination,
+  choiceId: string,
+) {
+  return (
+    'telegram.sessionCreate:' +
+    JSON.stringify([bot, owner, destination.chatId, destination.threadId, choiceId])
+  );
+}
+
+export function legacyCreationGoalKey(
+  bot: string | number,
+  owner: number,
+  destination: TelegramDestination,
+  workspaceId: string,
+  deadline: string,
+) {
+  return (
+    'telegram.legacyCreationGoal:' +
+    JSON.stringify([bot, owner, destination.chatId, destination.threadId, workspaceId, deadline])
+  );
+}
+
 export function deliveryStatus(result: unknown) {
   return (result as { status?: string })?.status ?? 'sent';
 }
@@ -75,7 +183,8 @@ export class TelegramDelivery {
       const value = JSON.parse(String(row.value)) as Delivery;
       if (!value || value.bot !== bot || !['queued', 'sending'].includes(value.status)) continue;
       value.status = 'queued';
-      this.pending.set(String(row.key), value);
+      if (this.promoteSessionChoice(value)) this.save(String(row.key), value);
+      else this.pending.set(String(row.key), value);
     }
     this.rateLimitUntil = store.setting<number>(`telegram.deliveryLimit:${bot}`) ?? 0;
   }
@@ -135,17 +244,20 @@ export class TelegramDelivery {
       (value.destination.chatId === room?.chatId && room.ownerId === pair.userId)
     );
   }
-  replySession(chatId: number, messageId: number, ownerId: number): string | undefined {
+  replyReceipt(chatId: number, messageId: number, ownerId: number) {
     // Telegram message IDs are scoped to a chat. Only trust our own delivery receipt.
-    const row = this.store.db
+    return this.store.db
       .prepare(
         `SELECT json_extract(value,'$.options.groupId') AS groupId,
-      json_extract(value,'$.options.key') AS deliveryKey FROM settings
+      json_extract(value,'$.options.key') AS deliveryKey, json_extract(value,'$.options.notificationId') AS notificationId, json_extract(value,'$.options.question') AS question, json_extract(value,'$.destination.threadId') AS threadId FROM settings
       WHERE key GLOB 'telegram.delivery:*' AND json_extract(value,'$.bot')=? AND json_extract(value,'$.ownerId')=?
         AND json_extract(value,'$.destination.chatId')=?
         AND EXISTS(SELECT 1 FROM json_each(settings.value,'$.messages') m WHERE json_extract(m.value,'$.id')=?) LIMIT 1`,
       )
       .get(this.bot, ownerId, chatId, messageId);
+  }
+  replySession(chatId: number, messageId: number, ownerId: number): string | undefined {
+    const row = this.replyReceipt(chatId, messageId, ownerId);
     if (typeof row?.groupId === 'string') return row.groupId;
     // Receipts from older installs identify the task or turn in the delivery key.
     const key = String(row?.deliveryKey ?? '');
@@ -207,6 +319,859 @@ export class TelegramDelivery {
       ),
     );
   }
+  // Older task and job action IDs carry the chat and message but no bot or owner.
+  // Use a receipt for this request first. Without one, require a single known identity.
+  legacyTaskOwner(requestId: string): 'current' | 'other' | 'unknown' | 'conflict' {
+    const owner = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
+    if (owner === undefined) return 'unknown';
+    const botId = this.store.setting<number>('telegram.botId');
+    const identities = (key?: string) =>
+      this.store.db
+        .prepare(
+          `SELECT DISTINCT
+      json_extract(value,'$.bot') AS bot, json_extract(value,'$.ownerId') AS owner
+      FROM settings WHERE key GLOB 'telegram.delivery:*' AND json_extract(value,'$.ownerId') IS NOT NULL
+      AND (? IS NULL OR json_extract(value,'$.options.key')=?)`,
+        )
+        .all(key ?? null, key ?? null);
+    const sameBot = (row: { bot?: unknown }) =>
+      row.bot === this.bot ||
+      (botId !== undefined && typeof row.bot === 'string' && row.bot.endsWith(':' + botId));
+    const ours = (row: { bot?: unknown; owner?: unknown }) => sameBot(row) && row.owner === owner;
+    const specific = identities(requestId);
+    if (specific.length) {
+      if (specific.every(ours)) return 'current';
+      return specific.some(sameBot) ? 'conflict' : 'other';
+    }
+    const original = this.store.setting<{ bot: number; owner: number }>(
+      'telegram.legacyQueueOwner',
+    );
+    if (original) {
+      if (original.bot !== botId) return 'other';
+      return original.owner === owner ? 'current' : 'conflict';
+    }
+    const known = identities();
+    return known.length && known.every(ours) ? 'current' : 'unknown';
+  }
+  queuedTaskReceipts(destination: TelegramDestination, requestId: string) {
+    const ownerId = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
+    if (ownerId === undefined) return { current: undefined, other: [] };
+    const botId = this.store.setting<number>('telegram.botId');
+    const rows = this.store.db
+      .prepare(
+        `SELECT DISTINCT substr(button.value, 10) AS taskId,
+         (json_extract(settings.value, '$.bot') = ?
+           OR json_extract(settings.value, '$.bot') LIKE '%:' || ?) AS currentBot
+       FROM settings, json_tree(settings.value, '$.content.buttons') AS button
+       WHERE settings.key GLOB 'telegram.delivery:*'
+         AND json_extract(settings.value, '$.ownerId') = ?
+         AND json_extract(settings.value, '$.destination.chatId') = ?
+         AND (COALESCE(json_extract(settings.value, '$.destination.threadId'), 0) = ?
+           OR EXISTS (SELECT 1 FROM tasks JOIN telegram_topics
+             ON telegram_topics.group_id=json_extract(tasks.data,'$.groupId')
+             WHERE tasks.id=substr(button.value,10)
+               AND json_extract(telegram_topics.data,'$.ownerId')=?
+               AND json_extract(telegram_topics.data,'$.chatId')=json_extract(settings.value,'$.destination.chatId')
+               AND json_extract(telegram_topics.data,'$.threadId')=json_extract(settings.value,'$.destination.threadId')))
+         AND json_extract(settings.value, '$.options.key') = ?
+         AND button.key = 'callback_data' AND button.value GLOB 'dad:task:*'`,
+      )
+      .all(
+        this.bot,
+        botId ?? null,
+        ownerId,
+        destination.chatId,
+        destination.threadId ?? 0,
+        ownerId,
+        requestId,
+      );
+    const current = rows.filter((row) => row.currentBot);
+    if (current.length > 1)
+      throw new AppError(
+        'ambiguous_queue_result',
+        'Telegram receipts identify multiple tasks for the same command.',
+      );
+    return {
+      current: current[0] && String(current[0].taskId),
+      other: rows.filter((row) => row.currentBot === 0).map((row) => String(row.taskId)),
+    };
+  }
+
+  hasCreationResetAfter(
+    key: string,
+    destination: TelegramDestination,
+    created = Number.MAX_SAFE_INTEGER,
+    existingGroupId?: string,
+  ) {
+    // Older wizards cleared their input without a receipt when the user exited
+    // to the session list. Its delivered menu can rule out a later group.
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM settings AS delivery
+      WHERE delivery.key GLOB 'telegram.delivery:*'
+        AND delivery.rowid > (SELECT rowid FROM settings WHERE key=?)
+        AND json_extract(delivery.value,'$.createdAt')<=?
+        AND coalesce(json_extract(delivery.value,'$.options.workspacePicker'),'')<>'view'
+        AND json_extract(delivery.value,'$.bot')=?
+        AND json_extract(delivery.value,'$.ownerId')=?
+        AND json_extract(delivery.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(delivery.value,'$.destination.threadId'),0)=?
+        AND NOT EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') r,json_each(r.value) b
+          WHERE json_extract(b.value,'$.callback_data')=?)
+        AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row,
+          json_each(row.value) button
+          WHERE json_extract(button.value,'$.callback_data')='dad:new'
+             OR (json_extract(button.value,'$.callback_data') GLOB 'dad:new:*'
+                 AND (json_extract(delivery.value,'$.options.workspacePicker')='creation'
+                 OR (coalesce(json_extract(delivery.value,'$.options.requestedMenu'),0)=0
+                 AND (EXISTS(SELECT 1 FROM settings AS choice
+                   WHERE choice.key GLOB 'telegram.repo:*' AND choice.rowid>delivery.rowid
+                     AND json_extract(choice.value,'$.creationExpiresAt') IS NOT NULL
+                     AND unixepoch(json_extract(choice.value,'$.expiresAt'),'subsec')*1000-600000<=?
+                     AND json_extract(choice.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+                     AND json_extract(choice.value,'$.destination')=json_extract(delivery.value,'$.destination')
+                     AND NOT EXISTS(SELECT 1 FROM settings AS preview,
+                         json_each(preview.value,'$.content.buttons') pr,json_each(pr.value) pb
+                       WHERE preview.key GLOB 'telegram.delivery:*'
+                         AND preview.rowid>choice.rowid
+                         AND json_extract(preview.value,'$.bot')=json_extract(delivery.value,'$.bot')
+                         AND json_extract(preview.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+                         AND json_extract(preview.value,'$.destination')=json_extract(delivery.value,'$.destination')
+                         AND json_extract(preview.value,'$.options.requestedMenu')=1
+                         AND json_extract(pb.value,'$.callback_data')=
+                           'dad:repo:'||substr(choice.key,length('telegram.repo:')+1)||':use')
+                     AND NOT EXISTS(SELECT 1 FROM settings AS next
+                        WHERE next.key GLOB 'telegram.delivery:*' AND next.rowid BETWEEN delivery.rowid+1 AND choice.rowid-1
+                          AND json_extract(next.value,'$.bot')=json_extract(delivery.value,'$.bot')
+                          AND json_extract(next.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+                          AND json_extract(next.value,'$.destination')=json_extract(delivery.value,'$.destination')
+                          AND EXISTS(SELECT 1 FROM json_each(next.value,'$.content.buttons') r,json_each(r.value) b
+                            WHERE json_extract(b.value,'$.callback_data') GLOB 'dad:new:*')))
+                 OR NOT EXISTS(SELECT 1 FROM settings AS previous
+                    WHERE previous.rowid=(
+                      SELECT max(before.rowid) FROM settings AS before
+                      WHERE before.key GLOB 'telegram.delivery:*' AND before.rowid<delivery.rowid
+                        AND json_extract(before.value,'$.bot')=json_extract(delivery.value,'$.bot')
+                        AND json_extract(before.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+                        AND json_extract(before.value,'$.destination')=json_extract(delivery.value,'$.destination')
+                        AND EXISTS(SELECT 1 FROM json_each(before.value,'$.content.buttons') br,
+                          json_each(br.value) bb WHERE json_extract(bb.value,'$.callback_data') GLOB 'dad:new*'
+                            OR json_extract(bb.value,'$.callback_data')='dad:workspaces'
+                            OR json_extract(bb.value,'$.callback_data') GLOB 'dad:repo:*:use'))
+                    AND EXISTS(SELECT 1 FROM json_each(previous.value,'$.content.buttons') r,json_each(r.value) b
+                      WHERE json_extract(b.value,'$.callback_data')='dad:workspaces'
+                        AND json_extract(b.value,'$.text') IN (?,?))))))))
+      LIMIT 1`,
+      )
+      .get(
+        key,
+        created,
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+        existingGroupId ? 'dad:open:' + existingGroupId : null,
+        created,
+        translator('en')('Cancel'),
+        translator('ru')('Cancel'),
+      );
+  }
+
+  hasRenameChoiceAfter(
+    key: string,
+    destination: TelegramDestination,
+    groupId: string,
+    commandPrefix: string,
+  ) {
+    const owner = this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0;
+    const committed = this.store.db
+      .prepare(
+        `SELECT 1 FROM settings AS invitation
+      JOIN settings AS receipt ON receipt.rowid>invitation.rowid AND (
+        receipt.key GLOB 'telegram.operationResult:*' OR (
+          receipt.key GLOB 'telegram.delivery:*'
+          AND json_extract(receipt.value,'$.bot')=json_extract(invitation.value,'$.bot')
+          AND json_extract(receipt.value,'$.options.key') GLOB 'telegram.operationResult:*'))
+      JOIN bot_receipts AS updateReceipt
+        ON coalesce(json_extract(receipt.value,'$.options.key'),receipt.key)='telegram.operationResult:'||updateReceipt.id
+      JOIN events AS rename ON rename.task_id=? AND rename.type='daddy.renamed'
+        AND julianday(rename.at) BETWEEN julianday(json_extract(invitation.value,'$.createdAt')/1000.0,'unixepoch')
+          AND julianday(updateReceipt.at)
+      WHERE invitation.key GLOB 'telegram.delivery:*'
+        AND invitation.rowid>(SELECT rowid FROM settings WHERE key=?)
+        AND json_extract(invitation.value,'$.options.key') GLOB 'session-choice:*'
+        AND json_extract(invitation.value,'$.bot')=?
+        AND json_extract(invitation.value,'$.ownerId')=?
+        AND json_extract(invitation.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(invitation.value,'$.destination.threadId'),0)=?
+        AND json_extract(receipt.value,'$.ownerId')=json_extract(invitation.value,'$.ownerId')
+        AND coalesce(json_extract(receipt.value,'$.destination.chatId'),json_extract(receipt.value,'$.chatId'))=json_extract(invitation.value,'$.destination.chatId')
+        AND coalesce(json_extract(receipt.value,'$.destination.threadId'),json_extract(receipt.value,'$.threadId'),0)=coalesce(json_extract(invitation.value,'$.destination.threadId'),0)
+        AND NOT EXISTS(SELECT 1 FROM settings AS command
+          WHERE command.key GLOB ? AND json_extract(command.value,'$.groupId')=?
+            AND command.rowid BETWEEN invitation.rowid+1 AND receipt.rowid-1)
+      LIMIT 1`,
+      )
+      .get(
+        groupId,
+        key,
+        this.bot,
+        owner,
+        destination.chatId,
+        destination.threadId ?? 0,
+        commandPrefix + '*',
+        groupId,
+      );
+    if (committed) return true;
+    const replies = this.store.db
+      .prepare(
+        `SELECT DISTINCT
+        json_extract(reply.value,'$.content.text') AS text,
+        json_extract(rename.data,'$.title') AS title
+      FROM settings AS reply
+      JOIN settings AS invitation
+        ON invitation.key GLOB 'telegram.delivery:*'
+        AND invitation.rowid < reply.rowid
+        AND json_extract(invitation.value,'$.options.key') GLOB 'session-choice:*'
+        AND json_extract(invitation.value,'$.destination')=json_extract(reply.value,'$.destination')
+        AND json_extract(invitation.value,'$.bot')=json_extract(reply.value,'$.bot')
+        AND json_extract(invitation.value,'$.ownerId')=json_extract(reply.value,'$.ownerId')
+      JOIN events AS rename ON rename.task_id=? AND rename.type='daddy.renamed'
+        AND julianday(rename.at) BETWEEN
+          julianday(json_extract(invitation.value,'$.createdAt')/1000.0,'unixepoch')
+          AND julianday(json_extract(reply.value,'$.createdAt')/1000.0,'unixepoch')
+
+      WHERE reply.key GLOB 'telegram.delivery:*'
+        AND reply.rowid > (SELECT rowid FROM settings WHERE key=?)
+        AND json_extract(reply.value,'$.bot')=?
+        AND json_extract(reply.value,'$.ownerId')=?
+        AND json_extract(reply.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(reply.value,'$.destination.threadId'),0)=?
+        AND NOT EXISTS(SELECT 1 FROM settings AS command
+          WHERE command.key GLOB ? AND json_extract(command.value,'$.groupId')=?
+            AND command.rowid BETWEEN invitation.rowid+1 AND reply.rowid-1)
+      `,
+      )
+      .all(
+        groupId,
+        key,
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+        commandPrefix + '*',
+        groupId,
+      );
+    return replies.some(
+      ({ text, title }) =>
+        typeof title === 'string' &&
+        locales.some(
+          (locale) => text === translator(locale)('Session renamed: {title}', { title }),
+        ),
+    );
+  }
+
+  private legacyCreationCards(destination: TelegramDestination, messageId: number) {
+    return this.store.db
+      .prepare(
+        `SELECT DISTINCT delivery.key,
+        json_extract(button.value,'$.callback_data') AS action,
+        json_extract(message.value,'$.id') AS messageId,
+        json_extract(delivery.value,'$.createdAt') AS createdAt,
+        json_extract(delivery.value,'$.content.text') AS text,
+        json_extract(delivery.value,'$.content.entities') AS entities
+      FROM settings AS delivery, json_each(delivery.value,'$.messages') message,
+        json_each(delivery.value,'$.content.buttons') row,
+        json_each(row.value) button
+      WHERE delivery.key GLOB 'telegram.delivery:*'
+        AND json_extract(delivery.value,'$.bot')=?
+        AND json_extract(delivery.value,'$.ownerId')=?
+        AND json_extract(delivery.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(delivery.value,'$.destination.threadId'),0)=?
+        AND json_extract(message.value,'$.id')>?
+        AND json_extract(button.value,'$.callback_data') GLOB 'dad:repo:*:use'
+        AND json_extract(button.value,'$.text') IN (?, ?)
+      `,
+      )
+      .all(
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+        messageId,
+        translator('en')('Start session'),
+        translator('ru')('Start session'),
+      );
+  }
+
+  hasLegacyCompetingCreation(
+    destination: TelegramDestination,
+    workspace: { id: string; path: string; scope: string },
+    groupId: string,
+    createdAt: number,
+    goal: string,
+    botIdentity: string | number,
+  ) {
+    const cards = this.store.db
+      .prepare(
+        `SELECT DISTINCT delivery.key,
+        json_extract(delivery.value,'$.destination.chatId') AS chatId,
+        json_extract(delivery.value,'$.destination.threadId') AS threadId,
+        json_extract(delivery.value,'$.content.text') AS text,
+        json_extract(delivery.value,'$.content.entities') AS entities,
+        json_extract(delivery.value,'$.createdAt') AS offeredAt,
+        json_extract(choice.value,'$.creationExpiresAt') AS deadline,
+        json_extract(choice.value,'$.workspace.id') AS workspaceId,
+        (SELECT json_extract(sibling.value,'$.workspace.id')
+          FROM json_each(delivery.value,'$.content.buttons') siblingRow,
+            json_each(siblingRow.value) siblingButton
+          JOIN settings AS sibling ON sibling.key='telegram.repo:'||
+            substr(json_extract(siblingButton.value,'$.callback_data'),10,
+              length(json_extract(siblingButton.value,'$.callback_data'))-16)
+          WHERE json_extract(siblingButton.value,'$.callback_data') GLOB 'dad:repo:*:browse'
+            AND json_extract(sibling.value,'$.destination.chatId')=json_extract(delivery.value,'$.destination.chatId')
+            AND coalesce(json_extract(sibling.value,'$.destination.threadId'),0)=
+                coalesce(json_extract(delivery.value,'$.destination.threadId'),0)
+            AND json_extract(sibling.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+            AND json_extract(sibling.value,'$.creationExpiresAt') IS NOT NULL
+          LIMIT 1) AS siblingWorkspaceId,
+        json_extract(choice.value,'$.input.path') AS inputPath,
+        substr(json_extract(button.value,'$.callback_data'),10,length(json_extract(button.value,'$.callback_data'))-13) AS choiceId,
+        CASE WHEN choice.value<>'null' THEN coalesce(json_extract(choice.value,'$.input.scope'),
+          CASE
+            WHEN json_extract(choice.value,'$.input.path') IS NULL THEN json_extract(choice.value,'$.workspace.scope')
+            WHEN json_extract(choice.value,'$.input.path') NOT GLOB '/*'
+              AND json_extract(choice.value,'$.input.path') NOT GLOB '~/*' THEN ''
+          END)
+        END AS selectedScope
+      FROM settings AS delivery, json_each(delivery.value,'$.content.buttons') row,
+        json_each(row.value) button
+        LEFT JOIN settings AS choice ON choice.key='telegram.repo:'||
+          substr(json_extract(button.value,'$.callback_data'),10,length(json_extract(button.value,'$.callback_data'))-13)
+      WHERE delivery.key GLOB 'telegram.delivery:*'
+        AND json_extract(delivery.value,'$.bot')=?
+        AND json_extract(delivery.value,'$.ownerId')=?
+        AND (json_extract(delivery.value,'$.destination.chatId')<>?
+          OR coalesce(json_extract(delivery.value,'$.destination.threadId'),0)<>?)
+        AND json_extract(delivery.value,'$.createdAt') BETWEEN ? AND ?
+        AND json_extract(button.value,'$.callback_data') GLOB 'dad:repo:*:use'
+        AND json_extract(button.value,'$.text') IN (?, ?)
+      `,
+      )
+      .all(
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+        createdAt - 600000,
+        createdAt,
+        translator('en')('Start session'),
+        translator('ru')('Start session'),
+      );
+    const owner = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
+    if (owner === undefined) return false;
+    return cards.some(
+      ({
+        key,
+        chatId,
+        threadId,
+        text,
+        entities,
+        selectedScope,
+        offeredAt,
+        deadline,
+        workspaceId,
+        siblingWorkspaceId,
+        inputPath,
+        choiceId,
+      }) => {
+        const competing = {
+          chatId: Number(chatId),
+          threadId: typeof threadId === 'number' ? threadId : undefined,
+        };
+        // Main clears the accepted button but other actions from that same
+        // card still identify its workspace. They do not prove acceptance.
+        const offeredWorkspaceId = workspaceId ?? siblingWorkspaceId;
+        if (typeof offeredWorkspaceId === 'string' && offeredWorkspaceId !== workspace.id)
+          return false;
+        if (
+          this.store.setting(
+            sessionCreationResultKey(botIdentity, owner, competing, String(choiceId)),
+          )
+        )
+          return false;
+        if (typeof workspaceId === 'string' && typeof deadline === 'string') {
+          const acceptedGoal = this.store.setting<string>(
+            legacyCreationGoalKey(botIdentity, owner, competing, workspaceId, deadline),
+          );
+          if (acceptedGoal !== undefined && acceptedGoal !== goal) return false;
+        }
+        const pending = this.store.setting<{ id?: string; expiresAt: string; text?: string }>(
+          'telegram.newSession:' + owner + ':' + competing.chatId + ':' + (competing.threadId ?? 0),
+        );
+        // Only a wizard that was active when the card was offered and the group
+        // was created can explain the historical goal of this choice.
+        const expires = Date.parse(pending?.expiresAt ?? '');
+        if (
+          pending &&
+          !pending.id &&
+          (deadline == null || deadline === pending.expiresAt) &&
+          expires >= createdAt &&
+          expires - 600000 <= Number(offeredAt) &&
+          (pending.text?.trim() ?? '') !== goal
+        )
+          return false;
+        return (
+          (selectedScope == null || storedScope(selectedScope) === workspace.scope) &&
+          repositoryCardMatches(
+            text,
+            entities,
+            workspace.path,
+            workspace.scope,
+            undefined,
+            workspaceId == null || typeof inputPath === 'string',
+          ) &&
+          !this.hasCreationResetAfter(String(key), competing, createdAt, groupId)
+        );
+      },
+    );
+  }
+
+  legacyCommittedCreation(
+    destination: TelegramDestination,
+    choiceId: string,
+    cardMessageId: number,
+    acceptedPrivateConfirmation: boolean,
+    botIdentity: string | number,
+    resolveDirectory: (path: string) => string,
+  ) {
+    // A delivery describes the choice offered to the owner. The first message
+    // describes the session created, but carries no ID of the old confirmation.
+    if (!acceptedPrivateConfirmation) return;
+    const cards = this.legacyCreationCards(destination, cardMessageId - 1).filter(
+      ({ action, messageId }) =>
+        action === 'dad:repo:' + choiceId + ':use' && messageId === cardMessageId,
+    );
+    if (!cards.length) return;
+    const candidates = this.store.db
+      .prepare(
+        `SELECT groups.id, first.rowid IS NULL AS unfinished,
+      json_extract(groups.data,'$.workspaceId') AS workspaceId,
+      json_extract(groups.data,'$.workspace.repoPath') AS path,
+      json_extract(groups.data,'$.workspace.scope') AS scope,
+      json_extract(groups.data,'$.createdAt') AS createdAt,
+      json_extract(groups.data,'$.requirements') AS goal
+      FROM review_groups AS groups
+      LEFT JOIN messages AS first ON first.rowid=(
+        SELECT min(message.rowid) FROM messages AS message
+        WHERE message.task_id=groups.id AND json_extract(message.data,'$.sender')='user')
+      WHERE NOT EXISTS(SELECT 1 FROM settings AS result
+        WHERE (result.key GLOB 'telegram.sessionCreate:*' AND result.value=json_quote(groups.id))
+           OR (result.key GLOB 'daddy.create:*' AND json_extract(result.value,'$.groupId')=groups.id))
+        AND ((first.rowid IS NULL AND json_extract(groups.data,'$.requirements')<>'')
+        OR (json_extract(first.data,'$.text')=json_extract(groups.data,'$.requirements')
+        AND json_extract(first.data,'$.origin.channel')='telegram'
+        AND json_extract(first.data,'$.origin.chatId')=?
+        AND coalesce(json_extract(first.data,'$.origin.threadId'),0)=?))
+      `,
+      )
+      .all(destination.chatId, destination.threadId ?? 0)
+      .filter(
+        ({ id, path, scope, createdAt }) =>
+          typeof path === 'string' &&
+          typeof createdAt === 'string' &&
+          cards.some(
+            (card) =>
+              Date.parse(createdAt) >= Number(card.createdAt) &&
+              Date.parse(createdAt) <= Number(card.createdAt) + 600000 &&
+              repositoryCardMatches(
+                card.text,
+                card.entities,
+                path,
+                String(scope ?? ''),
+                resolveDirectory,
+              ) &&
+              !this.hasCreationResetAfter(
+                String(card.key),
+                destination,
+                Date.parse(createdAt),
+                String(id),
+              ),
+          ),
+      );
+    if (candidates.length !== 1) return;
+    const candidate = candidates[0];
+    if (
+      candidate.unfinished &&
+      this.hasLegacyCompetingCreation(
+        destination,
+        {
+          id: String(candidate.workspaceId),
+          path: String(candidate.path),
+          scope: String(candidate.scope ?? ''),
+        },
+        String(candidate.id),
+        Date.parse(String(candidate.createdAt)),
+        String(candidate.goal ?? ''),
+        botIdentity,
+      )
+    )
+      return;
+    return String(candidate.id);
+  }
+
+  legacyCreationInputSeen(
+    destination: TelegramDestination,
+    messageId: number,
+    text: string,
+    resultPrefix: string,
+    botIdentity: string | number,
+  ) {
+    // Look up confirmation cards in this route first. A current message ID is
+    // above their message IDs, so regular chat never reads other histories.
+    const cards = this.legacyCreationCards(destination, messageId);
+    if (!cards.length) return false;
+    const owner = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
+    const route =
+      'telegram.newSession:' + owner + ':' + destination.chatId + ':' + (destination.threadId ?? 0);
+    const interrupted = this.store.setting(route) === null;
+    const origin = this.store.db
+      .prepare(
+        `SELECT groups.id,
+        json_extract(groups.data,'$.workspace.repoPath') AS path,
+        json_extract(groups.data,'$.workspace.scope') AS scope,
+        json_extract(groups.data,'$.createdAt') AS createdAt, first.rowid IS NULL AS unfinished
+      FROM review_groups AS groups
+      LEFT JOIN messages AS first ON first.rowid=(SELECT min(message.rowid) FROM messages AS message
+        WHERE message.task_id=groups.id AND json_extract(message.data,'$.sender')='user')
+      WHERE json_extract(groups.data,'$.requirements')=?
+        AND ((first.rowid IS NULL AND ?=1) OR (
+          json_extract(first.data,'$.text')=?
+          AND json_extract(first.data,'$.origin.channel')='telegram'
+          AND json_extract(first.data,'$.origin.chatId')=?
+          AND coalesce(json_extract(first.data,'$.origin.threadId'),0)=?))
+      `,
+      )
+      .all(text, interrupted ? 1 : 0, text, destination.chatId, destination.threadId ?? 0);
+    return cards.some(({ key, action, createdAt, text: cardText, entities, messageId: cardId }) => {
+      const choiceId = String(action).slice('dad:repo:'.length, -':use'.length);
+      const recorded = this.store.setting<string>(
+        resultPrefix + JSON.stringify(choiceId).slice(1) + ']',
+      );
+      if (recorded) return origin.some(({ id }) => id === recorded);
+      // A legacy confirmation stays in SQLite until its result is sent. The
+      // first committed message can identify the result before that delivery.
+      const legacyChoice = this.store.setting<{
+        creationId?: string;
+        input?: { path?: string; scope?: string };
+        workspace?: { scope?: string };
+        groupId?: string;
+        creationExpiresAt?: string;
+        ownerId: number;
+        destination: TelegramDestination;
+      }>('telegram.repo:' + choiceId);
+      const acceptedBeforeDelivery =
+        legacyChoice &&
+        !legacyChoice.groupId &&
+        !legacyChoice.creationId &&
+        !!legacyChoice.creationExpiresAt &&
+        legacyChoice.ownerId ===
+          this.store.setting<{ userId: number }>('telegram.pairing')?.userId &&
+        legacyChoice.destination.chatId === destination.chatId &&
+        legacyChoice.destination.threadId === destination.threadId;
+      if (legacyChoice && !acceptedBeforeDelivery) return false;
+      const pair = this.store.setting<{ chatId: number }>('telegram.pairing');
+      const legacyInterrupted = interrupted && !legacyChoice;
+      const selectionPrefix =
+        'telegram.selectionCallback:' +
+        JSON.stringify([
+          botIdentity,
+          owner,
+          destination.chatId,
+          destination.threadId,
+          cardId,
+        ]).slice(0, -1) +
+        ',';
+      const selectedBeforeCleanup =
+        legacyInterrupted &&
+        pair?.chatId === destination.chatId &&
+        this.store.db
+          .prepare("SELECT 1 FROM settings WHERE substr(key,1,?)=? AND value='true' LIMIT 1")
+          .get(selectionPrefix.length, selectionPrefix);
+      const candidates = origin.filter(({ id, path, scope, createdAt: groupTime, unfinished }) => {
+        if (typeof path !== 'string' || typeof groupTime !== 'string') return false;
+        if (legacyChoice) {
+          const selectedScope =
+            legacyChoice.input?.scope ??
+            (legacyChoice.input?.path ? '' : (legacyChoice.workspace?.scope ?? ''));
+          if (storedScope(selectedScope) !== scope) return false;
+        }
+        const created = Date.parse(groupTime);
+        return (
+          created >= Number(createdAt) &&
+          created <= Number(createdAt) + 600000 &&
+          repositoryCardMatches(cardText, entities, path, String(scope ?? '')) &&
+          typeof id === 'string' &&
+          (acceptedBeforeDelivery ||
+            (unfinished &&
+              legacyInterrupted &&
+              (pair?.chatId !== destination.chatId || selectedBeforeCleanup)) ||
+            (!unfinished && !this.hasCreationResetAfter(String(key), destination, created, id)))
+        );
+      });
+      // A repeat may wait for its confirmation without claiming an unfinished
+      // group. Only the confirmation path may resolve an ambiguous group ID.
+      return candidates.some(({ unfinished }) => unfinished === 1) || candidates.length === 1;
+    });
+  }
+
+  legacyCreationInputBounds(
+    destination: TelegramDestination,
+    request: string | undefined,
+    deadline: string,
+    inputPrefix: string,
+  ) {
+    // Pre-3b21299b cards have no request ID. Their input deadline and
+    // the scoped choice saved by /repo identify the last picker for the request.
+    const row = this.store.db
+      .prepare(
+        `WITH pickers AS (
+      SELECT delivery.rowid, delivery.value, max(json_extract(part.value,'$.id')) AS id
+      FROM settings AS delivery, json_each(delivery.value,'$.messages') part
+      WHERE delivery.key GLOB 'telegram.delivery:*'
+        AND json_extract(delivery.value,'$.bot')=?
+        AND json_extract(delivery.value,'$.ownerId')=?
+        AND json_extract(delivery.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(delivery.value,'$.destination.threadId'),0)=?
+        AND coalesce(json_extract(delivery.value,'$.options.requestedMenu'),0)=0
+        AND coalesce(json_extract(delivery.value,'$.options.workspacePicker'),'')<>'view'
+        AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') r,json_each(r.value) b
+          WHERE json_extract(b.value,'$.callback_data') GLOB 'dad:new:*')
+      GROUP BY delivery.rowid
+    ), current_picker AS (
+      SELECT pickers.rowid, pickers.id, pickers.value FROM pickers
+      WHERE (? IS NOT NULL AND EXISTS(
+          SELECT 1 FROM json_each(pickers.value,'$.content.buttons') r,json_each(r.value) b
+          WHERE json_extract(b.value,'$.callback_data') GLOB ?))
+         OR (? IS NULL
+          AND json_extract(pickers.value,'$.createdAt')>=?
+          AND pickers.rowid<(
+            SELECT max(choice.rowid) FROM settings AS choice
+            WHERE choice.key GLOB 'telegram.repo:*'
+              AND json_extract(choice.value,'$.creationExpiresAt')=?
+              AND json_extract(choice.value,'$.ownerId')=json_extract(pickers.value,'$.ownerId')
+              AND json_extract(choice.value,'$.destination')=json_extract(pickers.value,'$.destination')))
+      ORDER BY CASE WHEN ? IS NULL THEN -pickers.rowid ELSE pickers.rowid END LIMIT 1
+    ), command_picker AS (
+      SELECT pickers.rowid, pickers.id, pickers.value FROM pickers JOIN current_picker
+        ON pickers.rowid<current_picker.rowid
+      WHERE json_extract(pickers.value,'$.options.key') GLOB 'session-creation-picker:*'
+      ORDER BY pickers.rowid DESC LIMIT 1
+    )
+    , button_home AS (
+      SELECT home.rowid, max(json_extract(part.value,'$.id')) AS id
+      FROM settings AS home, json_each(home.value,'$.messages') part
+      JOIN current_picker ON home.rowid<current_picker.rowid
+      WHERE NOT EXISTS(SELECT 1 FROM command_picker)
+        AND home.key GLOB 'telegram.delivery:*'
+        AND json_extract(home.value,'$.bot')=json_extract(current_picker.value,'$.bot')
+        AND json_extract(home.value,'$.ownerId')=json_extract(current_picker.value,'$.ownerId')
+        AND json_extract(home.value,'$.destination')=json_extract(current_picker.value,'$.destination')
+        AND EXISTS(SELECT 1 FROM json_each(home.value,'$.content.buttons') r,json_each(r.value) b
+          WHERE json_extract(b.value,'$.callback_data')='dad:new')
+      GROUP BY home.rowid ORDER BY home.rowid DESC LIMIT 1
+    )
+    SELECT current_picker.id AS ceiling,
+      (SELECT max(pickers.id) FROM pickers WHERE pickers.rowid<current_picker.rowid) AS floor,
+      (SELECT count(*) FROM pickers
+        WHERE pickers.rowid BETWEEN command_picker.rowid+1 AND current_picker.rowid) AS count,
+      command_picker.id AS commandCard,
+      button_home.id AS buttonCard,
+      (SELECT count(*)-1 FROM pickers WHERE pickers.rowid BETWEEN button_home.rowid+1 AND current_picker.rowid) AS buttonCount,
+      (SELECT CAST(substr(input.key,length(?)+1) AS INTEGER) FROM settings AS input
+        WHERE substr(input.key,1,length(?))=?
+          AND input.value=json_quote(substr(json_extract(command_picker.value,'$.options.key'),25))
+        LIMIT 1) AS commandInput
+    FROM current_picker LEFT JOIN command_picker ON true LEFT JOIN button_home ON true`,
+      )
+      .get(
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+        request ?? null,
+        'dad:new:*:' + request,
+        request ?? null,
+        Date.parse(deadline) - 600000,
+        deadline,
+        request ?? null,
+        inputPrefix,
+        inputPrefix,
+        inputPrefix,
+      );
+    let inferredFloor = 0;
+    if (typeof row?.commandCard === 'number' || typeof row?.buttonCard === 'number') {
+      const first =
+        typeof row.commandInput === 'number' && row.commandInput > 0
+          ? row.commandInput
+          : Number(row.commandCard ?? row.buttonCard);
+      const accepted = Number(row.commandCard ? row.count : row.buttonCount);
+      const outgoing = new Set(
+        this.store.db
+          .prepare(
+            `SELECT DISTINCT json_extract(part.value,'$.id') AS id
+        FROM settings AS delivery,json_each(delivery.value,'$.messages') part
+        WHERE delivery.key GLOB 'telegram.delivery:*'
+          AND json_extract(delivery.value,'$.bot')=?
+          AND json_extract(delivery.value,'$.ownerId')=?
+          AND json_extract(delivery.value,'$.destination.chatId')=?
+          AND json_extract(part.value,'$.id') BETWEEN ? AND ?`,
+          )
+          .all(
+            this.bot,
+            this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+            destination.chatId,
+            first + 1,
+            Number(row.ceiling),
+          )
+          .map(({ id }) => Number(id)),
+      );
+      inferredFloor = first;
+      for (let remaining = accepted; remaining > 0; remaining--) {
+        do {
+          inferredFloor++;
+        } while (outgoing.has(inferredFloor));
+      }
+    }
+    return {
+      floor:
+        inferredFloor ||
+        (typeof row?.floor === 'number' &&
+        typeof row.ceiling === 'number' &&
+        row.ceiling > row.floor + 1
+          ? row.floor
+          : 0),
+      ceiling: typeof row?.ceiling === 'number' ? row.ceiling : 0,
+    };
+  }
+
+  hasSessionBoardAfter(
+    key: string,
+    destination: TelegramDestination,
+    groupId: string,
+    options?: { commandPrefix: string },
+  ) {
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM settings AS delivery
+      WHERE delivery.key GLOB 'telegram.delivery:*'
+        AND delivery.rowid > (SELECT rowid FROM settings WHERE key=?)
+        AND json_extract(delivery.value,'$.bot')=?
+        AND json_extract(delivery.value,'$.ownerId')=?
+        AND json_extract(delivery.value,'$.destination.chatId')=?
+        AND coalesce(json_extract(delivery.value,'$.destination.threadId'),0)=?
+        AND json_extract(delivery.value,'$.status') IN ('queued','sending','sent')
+        AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row,
+          json_each(row.value) button WHERE json_extract(button.value,'$.callback_data')=?)
+        AND EXISTS(SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row,
+          json_each(row.value) button WHERE json_extract(button.value,'$.callback_data')=?)
+        AND (?=0 OR EXISTS(SELECT 1 FROM settings AS menu, json_each(menu.value,'$.content.buttons') row,
+          json_each(row.value) button
+          WHERE menu.key GLOB 'telegram.delivery:*'
+            AND menu.rowid < delivery.rowid
+            AND json_extract(menu.value,'$.bot')=json_extract(delivery.value,'$.bot')
+            AND json_extract(menu.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+            AND json_extract(menu.value,'$.destination')=json_extract(delivery.value,'$.destination')
+            AND json_extract(menu.value,'$.status')='sent'
+            AND json_extract(button.value,'$.callback_data')=?
+            AND json_extract(button.value,'$.text') NOT LIKE '✓ %')
+          AND NOT EXISTS(SELECT 1 FROM settings AS command
+            WHERE command.key GLOB ? AND json_extract(command.value,'$.groupId')=?
+              AND command.rowid BETWEEN (SELECT rowid FROM settings WHERE key=?)+1 AND delivery.rowid-1
+              AND NOT EXISTS(SELECT 1 FROM settings AS earlier
+                WHERE earlier.key GLOB 'telegram.delivery:*'
+                  AND earlier.rowid BETWEEN command.rowid+1 AND delivery.rowid-1
+                  AND json_extract(earlier.value,'$.bot')=json_extract(delivery.value,'$.bot')
+                  AND json_extract(earlier.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+                  AND json_extract(earlier.value,'$.destination')=json_extract(delivery.value,'$.destination')
+                  AND (EXISTS(SELECT 1 FROM json_each(earlier.value,'$.content.buttons') r,json_each(r.value) b
+                    WHERE json_extract(b.value,'$.callback_data')=?)
+                    OR instr(json_extract(earlier.value,'$.content.text'),?)=1
+                    OR instr(json_extract(earlier.value,'$.content.text'),?)=1)))
+          AND NOT EXISTS(SELECT 1 FROM events AS change
+            WHERE change.task_id=? AND change.type IN ('daddy.paused','daddy.resumed')
+              AND julianday(change.at)<=julianday(json_extract(delivery.value,'$.createdAt')/1000.0,'unixepoch')
+              AND EXISTS(SELECT 1 FROM settings AS source,
+                json_each(source.value,'$.content.buttons') sourceRow,
+                json_each(sourceRow.value) sourceButton
+                LEFT JOIN bot_actions AS action ON 'dad:a:'||action.id=json_extract(sourceButton.value,'$.callback_data')
+                WHERE source.key GLOB 'telegram.delivery:*' AND source.rowid<delivery.rowid
+                  AND json_extract(source.value,'$.bot')=json_extract(delivery.value,'$.bot')
+                  AND json_extract(source.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+                  AND json_extract(source.value,'$.destination')=json_extract(delivery.value,'$.destination')
+                  AND ((action.consumed=1 AND json_extract(action.data,'$.groupId')=change.task_id
+                    AND json_extract(action.data,'$.data')=
+                      (CASE change.type WHEN 'daddy.paused' THEN 'dad:pause:' ELSE 'dad:resume:' END)||change.task_id)
+                    OR (action.id IS NULL AND json_extract(sourceButton.value,'$.callback_data') GLOB 'dad:a:*'
+                      AND EXISTS(SELECT 1 FROM json_each(source.value,'$.content.buttons') br,
+                        json_each(br.value) bb
+                        WHERE json_extract(bb.value,'$.callback_data')='dad:settings:'||change.task_id)
+                      AND json_extract(sourceButton.value,'$.text') IN (
+                        CASE change.type WHEN 'daddy.paused' THEN 'Pause' ELSE 'Resume' END,
+                        CASE change.type WHEN 'daddy.paused' THEN 'Пауза' ELSE 'Продолжить' END)))
+                  AND julianday(json_extract(source.value,'$.createdAt')/1000.0,'unixepoch')<=julianday(change.at)
+                  AND NOT EXISTS(SELECT 1 FROM settings AS middle
+                    WHERE middle.key GLOB 'telegram.delivery:*' AND middle.rowid BETWEEN source.rowid+1 AND delivery.rowid-1
+                      AND json_extract(middle.value,'$.destination')=json_extract(delivery.value,'$.destination')
+                      AND json_extract(middle.value,'$.bot')=json_extract(delivery.value,'$.bot')
+                      AND json_extract(middle.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+                      AND EXISTS(SELECT 1 FROM json_each(middle.value,'$.content.buttons') r,json_each(r.value) b
+                        WHERE json_extract(b.value,'$.callback_data')='dad:settings:'||change.task_id)))))
+      LIMIT 1`,
+      )
+      .get(
+        key,
+        this.bot,
+        this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
+        destination.chatId,
+        destination.threadId ?? 0,
+        'dad:settings:' + groupId,
+        'dad:home',
+        options ? 1 : 0,
+        'dad:open:' + groupId,
+        (options?.commandPrefix ?? '') + '*',
+        groupId,
+        key,
+        'dad:settings:' + groupId,
+        translator('en')('Session renamed: {title}', { title: '' }).trimEnd(),
+        translator('ru')('Session renamed: {title}', { title: '' }).trimEnd(),
+        groupId,
+      );
+  }
+
+  private promoteSessionChoice(value: Delivery) {
+    if (!value.options.key?.startsWith('session-choice:') || value.options.requestedMenu)
+      return false;
+    value.options.requestedMenu = true;
+    return true;
+  }
+  resumeMenu(destination: TelegramDestination, key: string) {
+    const id = this.deliveryKey(destination, key);
+    const pending = this.pending.get(id);
+    if (pending?.status === 'queued') {
+      if (this.promoteSessionChoice(pending)) this.save(id, pending);
+      const lane = laneFor(pending.options);
+      if (this.running.has(lane)) this.wake.add(lane);
+      else void this.flushLane(lane, 10);
+    }
+    const stored = this.store.setting<Delivery>(id);
+    return !!stored && stored.status !== 'cancelled';
+  }
+
+  private deliveryKey({ chatId, threadId }: TelegramDestination, key: string) {
+    return prefix + digest([this.bot, { chatId, threadId }, key]);
+  }
+
   async send(
     destination: TelegramDestination,
     content: TelegramCard | FormattedText,
@@ -216,7 +1181,7 @@ export class TelegramDelivery {
       chatId: destination.chatId,
       ...(destination.threadId === undefined ? {} : { threadId: destination.threadId }),
     };
-    const key = prefix + digest([this.bot, destination, options.key ?? randomUUID()]);
+    const key = this.deliveryKey(destination, options.key ?? randomUUID());
     let value = this.pending.get(key) ?? this.store.setting<Delivery>(key);
     if (value) {
       if (

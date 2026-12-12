@@ -282,3 +282,104 @@ it('uses the architect engine independently in a Telegram queue request', () => 
     parseTaskInput('--no-plan --architect-model design -- Fix search', 'codex'),
   ).toBeUndefined();
 });
+
+it.each(
+  [
+    'indented',
+    'fenced',
+    'comment',
+    'inline',
+    'title',
+    'definition',
+    'reference',
+    'quote',
+    'list',
+    'bom',
+    'heading',
+    'emphasis',
+    'strikethrough',
+    'hr multiline attributes',
+    'hr multiline',
+    'br attributed',
+    'hr attributed',
+    'br',
+    'hr',
+    'br blank',
+  ].flatMap((format) =>
+    [undefined, 'https://github.com/test/repo/issues/42'].map((source) => ({ format, source })),
+  ),
+)(
+  'records the architecture plan on the declared issue outside the example, $format with explicit source=$source',
+  async ({ format, source }) => {
+    const f = daddyFixture();
+    const writes: string[] = [];
+    const other = 'GitHub issue: https://github.com/test/repo/issues/73';
+    const example = {
+      bom: 'Overview',
+      indented: '    ' + other,
+      fenced: '```\n' + other + '\n```',
+      comment: '<!--\n' + other + '\n-->',
+      inline: 'Example `example starts\n' + other + '\nexample ends`',
+      title: '[Fixture](https://example.org "lead\n' + other + '\ntail")',
+      definition: '[ticket]: https://example.org "lead\n' + other + '\ntail"',
+      reference:
+        '[Fixture][lead\n' + other + '\ntail]\n\n[lead\n' + other + '\ntail]: https://example.org',
+      quote: '> Example ticket:\n' + other,
+      list: '1. Render this example verbatim:\n   ' + other,
+      heading: 'Example heading\n' + other + '\n---',
+      emphasis: '*Example start\n' + other + '\nexample end*',
+      strikethrough: '~~Example start\n' + other + '\nexample end~~',
+      'hr multiline attributes': '<hr class="rule"\n title="separator">',
+      'hr multiline': '<hr title="first\nsecond">',
+      'br attributed': '<br class="rule">',
+      'hr attributed': '<hr class="rule">',
+      br: '<br>',
+      hr: '<hr>',
+      'br blank': '<br>',
+    }[format]!;
+    const requirements =
+      (format === 'bom' ? '\uFEFF' : '') +
+      'Render this example verbatim:\n\n' +
+      example +
+      (/^(br|hr)/.test(format) && format !== 'br blank' ? '\n' : '\n\n') +
+      'GitHub issue: https://github.com/test/repo/issues/42';
+    const http = new ProviderHttp('https://api.github.com', {}, async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/user') return Response.json({ id: 7 });
+      const issue = Number(path.match(/\/issues\/(\d+)/)?.[1]);
+      if (init?.method === 'POST') {
+        writes.push(path);
+        return Response.json({ id: 11, user: { id: 7 }, body: JSON.parse(String(init.body)).body });
+      }
+      if (path.endsWith('/comments')) return Response.json([]);
+      return Response.json({
+        id: issue,
+        number: issue,
+        body: 'Existing ticket',
+        title: 'Fixture',
+        state: 'open',
+        updated_at: '2026-01-01T00:00:00Z',
+      });
+    });
+    vi.spyOn(f.tickets.reader, 'github').mockReturnValue(http);
+    try {
+      const group = f.daddy.create({ workspaceId: f.workspace.id, message: 'Save the plan.' });
+      const job = f.store.daddyJobs(group.id)[0];
+      await f.daddy.call(
+        job,
+        'create_task',
+        {
+          title: 'Fixture',
+          source,
+          requirements,
+          architecturePlan: 'Keep the example.',
+        },
+        'save',
+        new AbortController().signal,
+      );
+      expect(writes).toEqual(['/repos/test/repo/issues/42/comments']);
+    } finally {
+      await f.close();
+    }
+  },
+);

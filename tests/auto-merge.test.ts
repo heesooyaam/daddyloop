@@ -1472,7 +1472,9 @@ describe('opt-in GitHub merging', () => {
           f.store.saveJob({ ...job, status: 'completed' });
         }
         const expected = order.at(-1)!;
-        expect(taskRequestKey(f.store, current())).toBe(expected.id);
+        const requestKey = taskRequestKey(f.store, current());
+        expect(requestKey).toBeDefined();
+        expect(current().inputRequest?.runId).toBe(expected.id);
         f.store.saveTask({ ...current(), inputRequest: undefined });
         f.store.db
           .prepare("UPDATE events SET run_id=NULL WHERE task_id=? AND type='task.state'")
@@ -1491,8 +1493,8 @@ describe('opt-in GitHub merging', () => {
         try {
           new Engine(reopened, () => f.provider).recoverInterruptedJobs();
           const restored = reopened.getTask(f.task.id);
-          expect(taskRequestKey(reopened, restored)).toBe(expected.id);
-          expect(restored.inputRequest?.role).toBe(expected.role);
+          expect(taskRequestKey(reopened, restored)).toBe(requestKey);
+          expect(restored.inputRequest).toMatchObject({ runId: expected.id, role: expected.role });
         } finally {
           reopened.close();
         }
@@ -1566,13 +1568,16 @@ describe('opt-in GitHub merging', () => {
             data: expect.objectContaining({ result: expect.objectContaining({ checkedHead }) }),
           }),
         );
-        expect(taskRequestKey(f.store, current())).toBe(retry.id);
+        const requestKey = taskRequestKey(f.store, current());
+        expect(requestKey).toBeDefined();
+        expect(current().inputRequest?.runId).toBe(retry.id);
         f.store.saveTask({ ...current(), inputRequest: undefined });
         const reopened = new Store(join(f.dir, 'state.sqlite'));
         try {
           new Engine(reopened, () => f.provider).recoverInterruptedJobs();
           const restored = reopened.getTask(f.task.id);
-          expect(taskRequestKey(reopened, restored)).toBe(wrongHead ? undefined : retry.id);
+          expect(taskRequestKey(reopened, restored)).toBe(wrongHead ? undefined : requestKey);
+          expect(restored.inputRequest?.runId).toBe(wrongHead ? undefined : retry.id);
           expect(restored.inputRequest?.role).toBe(wrongHead ? undefined : role);
         } finally {
           reopened.close();
@@ -1674,7 +1679,8 @@ describe('opt-in GitHub merging', () => {
             expect(reopened.activeJobs(task.id)).toHaveLength(0);
             return;
           }
-          expect(taskRequestKey(reopened, restored)).toBe(job.id);
+          expect(taskRequestKey(reopened, restored)).toBeDefined();
+          expect(restored.inputRequest?.runId).toBe(job.id);
           expect(engine.coordinationBlocker(restored)?.question).toBe(redactEvent(question));
           await engine.retryInterruptedStep(task.id);
           expect(reopened.getTask(task.id).state).toBe('awaiting_publication');

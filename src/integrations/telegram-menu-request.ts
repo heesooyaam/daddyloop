@@ -33,7 +33,7 @@ function opensMenu(text: string, username: string) {
 }
 function opensMenuButton(data: string) {
   return (
-    /^(?:dad:(?:queue|workers|task|status|settings|instructions|models|arch-task)(?::|$)|dad:pool:[a-f0-9-]{36}$)/.test(
+    /^(?:dad:(?:queue|workers|task|status|settings|instructions|models|arch-task|rl)(?::|$)|dad:pool:[a-f0-9-]{36}$)/.test(
       data,
     ) ||
     /^(?:dad:(?:home|sessions|workspaces|limits(?::refresh)?)|(?:notifications|language|cleanup|updates):show|models:(?:show|refresh)|tasks:\d+|task:[a-f0-9-]{36})$/.test(
@@ -96,7 +96,7 @@ export function menuDelivery(
     current.api !== api ||
     current.chatId !== dest.chatId ||
     current.threadId !== dest.threadId ||
-    options?.key ||
+    (options?.key && !options.requestedMenu) ||
     options?.notificationId ||
     options?.operation ||
     options?.reminder
@@ -106,6 +106,6 @@ export function menuDelivery(
     ...options,
     requestedMenu: true,
     menuTopicGroupId: current.groupId,
-    key: `${current.key}:${current.part++}`,
+    key: options?.key ?? `${current.key}:${current.part++}`,
   };
 }
