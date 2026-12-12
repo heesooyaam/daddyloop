@@ -588,6 +588,7 @@ function measuredGrowth(
             ((zeroReports?.has(countsKey(call.start)) && containsSpan(other, call)) ||
               (zeroReports?.has(countsKey(call.end)) &&
                 !sameCounts(other.end, call.end) &&
+                !endsBefore(call, other) &&
                 !countsRegressed(call.end, other.start) &&
                 !countsRegressed(other.end, call.end))) &&
             spans.some(
@@ -630,7 +631,6 @@ function measuredGrowth(
               if (
                 !zeroReports?.has(key) ||
                 countsRegressed(point, junction.end) ||
-                sameCounts(point, junction.end) ||
                 countsRegressed(span.end, point)
               )
                 continue;
@@ -994,6 +994,7 @@ export function trackUsage(
   const workIncrements: UsageIncrements = new Map();
   const forward: UsageInterval[] = [];
   let forwardPoint: Counts | undefined;
+  let previousZeroReport: Counts | undefined;
   let provedEnd: UsageSnapshot | undefined;
   let beforeReset: ResetEvidence | undefined;
   const historicalIncrements = startingUsage?.increments ?? new Map();
@@ -1064,21 +1065,14 @@ export function trackUsage(
       workPoints.set(key, total);
       rememberWorkPoint(key, received);
       rememberIncrement(workIncrements, received);
-      const newCumulativeEnd =
-        lastIsZero === true &&
-        !zeroWorkPoints.has(key) &&
-        forwardPoint &&
-        zeroWorkPoints.has(countsKey(forwardPoint));
-      if (newPoint || newCumulativeEnd) {
-        if (
-          !stale &&
-          forwardPoint &&
-          !sameCounts(total, forwardPoint) &&
-          !countsRegressed(total, forwardPoint)
-        )
-          forward.push({ start: forwardPoint, end: total });
-        if (newPoint) forwardPoint = total;
-      }
+      // A repeated total can finish a newly observed cumulative interval.
+      // Keep that observation separate from deduplication of point totals.
+      const predecessor = lastIsZero ? previousZeroReport : undefined;
+      const start = predecessor ?? (newPoint ? forwardPoint : undefined);
+      if (!stale && start && !sameCounts(total, start) && !countsRegressed(total, start))
+        forward.push({ start, end: total });
+      if (newPoint) forwardPoint = total;
+      previousZeroReport = !stale && lastIsZero ? total : undefined;
       if (!stale && (!latest || !countsRegressed(total, latest.total))) {
         baseline ??= total;
         firstMeasured ??= received;
@@ -1489,6 +1483,7 @@ export function trackUsage(
         workIncrements.clear();
         forward.length = 0;
         forwardPoint = undefined;
+        previousZeroReport = undefined;
         provedEnd = undefined;
         coveredPoints.clear();
       }

@@ -138,11 +138,20 @@ const interleavedUsage = (id) => {
   windowUsage(id, 1);
   windowUsage(id, 2);
 };
+const paddingOrigin = {
+  inputTokens: 990,
+  cachedInputTokens: 248,
+  outputTokens: 298,
+  totalTokens: 9490,
+};
+const paddingEnd = {
+  inputTokens: 1210,
+  cachedInputTokens: 303,
+  outputTokens: 363,
+  totalTokens: 9775,
+};
 const cumulativePadding = (id) => {
-  sendUsage(id, {
-    total: { inputTokens: 990, cachedInputTokens: 248, outputTokens: 298, totalTokens: 9490 },
-    last: counts(0),
-  });
+  sendUsage(id, { total: paddingOrigin, last: counts(0) });
   sendUsage(id, {
     total: {
       inputTokens: 1210,
@@ -161,8 +170,16 @@ const returnBranch = (id) =>
 const paddingCall = (id, second = false) => {
   const outside = mode.includes(':five-outside') || (second && mode.includes(':five-two-outside'));
   let start;
+  const touching = mode.match(/:five-exact-(touch|gap)/)?.[1];
   const boundary = mode.match(/:five-boundary-(end|start|control)/)?.[1];
-  if (boundary)
+  if (touching)
+    start = {
+      inputTokens: 996,
+      cachedInputTokens: 249,
+      outputTokens: 299,
+      totalTokens: touching === 'touch' ? 9497 : 9496,
+    };
+  else if (boundary)
     start =
       boundary === 'start'
         ? { inputTokens: 1001, cachedInputTokens: 251, outputTokens: 301, totalTokens: 9503 }
@@ -259,6 +276,12 @@ const crossPaddingStart = {
   totalTokens: mode.includes(':pair-touch') ? 9450 : 9449,
 };
 const paddingStart = mode.includes(':partial-padding') ? partialPaddingStart : crossPaddingStart;
+const extraEnd = {
+  inputTokens: paddingStart.inputTokens + 40,
+  cachedInputTokens: paddingStart.cachedInputTokens + 10,
+  outputTokens: paddingStart.outputTokens + 12,
+  totalTokens: paddingStart.totalTokens + 52,
+};
 const extraPadding = (id) => {
   const partial = mode.includes(':partial-padding');
   const crossPadding = mode.includes('-cross-padding');
@@ -338,19 +361,33 @@ const nestedCalls = (id) => {
   const cross = mode.endsWith(':crossing');
   const start = cross ? 9700 : mode.endsWith(':separate') ? 9800 : 9570;
   if (mode.endsWith(':pad-first')) cumulativePadding(id);
-  windowUsage(id, 10);
+  windowUsage(id, 10, mode.includes(':five-exact-') ? 0 : 1);
   windowUsage(id, 12, mode.endsWith(':span') ? 0 : 2);
   const extraFirst = mode.includes(':pair-extra-first');
-  if (extraFirst) extraPadding(id);
-  if (mode.includes(':pad-last') && !mode.includes(':without-padding')) {
+  const otherPair = () => {
+    if (!mode.includes(':pad-last') || mode.includes(':without-padding')) return;
     if (mode.includes(':repeat-pair-start-before'))
       sendUsage(id, { total: paddingStart, last: counts(0) });
     cumulativePadding(id);
     if (mode.includes(':repeat-pair-start-after'))
       sendUsage(id, { total: paddingStart, last: counts(0) });
-  }
+  };
+  const duplicate = (position) => {
+    const report = mode.match(new RegExp(':duplicate-' + position + '-(extra|other|origin)'))?.[1];
+    if (report) {
+      const total = { extra: extraEnd, other: paddingEnd, origin: paddingOrigin }[report];
+      sendUsage(id, { total, last: counts(0) });
+    }
+  };
+  duplicate('before');
+  if (extraFirst) extraPadding(id);
+  else otherPair();
+  duplicate('between');
+  if (mode.includes(':boundary-between')) paddingCall(id);
+  if (extraFirst) otherPair();
   if (mode.includes(':five-') && mode.endsWith('-reverse')) paddingCalls(id);
-  if (mode.includes(':extra-') && !extraFirst) extraPadding(id);
+  if (!extraFirst && mode.includes(':extra-')) extraPadding(id);
+  duplicate('after');
   fullWindow(id);
   sendUsage(id, {
     total: {
@@ -372,7 +409,13 @@ const nestedCalls = (id) => {
   });
   windowUsage(id, 1);
   windowUsage(id, 2);
-  if (mode.includes(':five-') && !mode.endsWith('-reverse') && !process.argv[4]) paddingCalls(id);
+  if (
+    mode.includes(':five-') &&
+    !mode.endsWith('-reverse') &&
+    !process.argv[4] &&
+    !mode.includes(':boundary-between')
+  )
+    paddingCalls(id);
 };
 const gapBranch = (id) =>
   sendUsage(id, {

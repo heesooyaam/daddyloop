@@ -117,6 +117,28 @@ const pairBoundaryOrders = pairOrders.flatMap((order) => [
   ),
 ]);
 
+const repeatedEndOrders = pairOrders.flatMap((order) => [
+  ...['before', 'between', 'after'].flatMap((position) => [
+    ...['', ':pair-touch', ':partial-padding'].flatMap((shape) =>
+      ['', ':five-two-overlap', ':five-two-outside'].map(
+        (calls) =>
+          `pad-last:extra-span-cross-padding:${order}:duplicate-${position}-extra${shape}${calls}`,
+      ),
+    ),
+    ...['other', 'origin'].map(
+      (point) =>
+        `pad-last:extra-span-cross-padding:${order}:duplicate-${position}-${point}:five-two-overlap`,
+    ),
+  ]),
+  `pad-last:extra-span:partial-padding:${order}:boundary-between:five-boundary-start`,
+]);
+
+const touchingCallOrders = [
+  'pad-last:five-exact-touch',
+  'pad-last:five-exact-gap',
+  'pad-last:without-padding:five-exact-touch',
+];
+
 it.each([
   'pair',
   'maximum',
@@ -158,6 +180,8 @@ it.each([
     ...overlappingPairOrders,
     ...splitPairOrders,
     ...pairBoundaryOrders,
+    ...repeatedEndOrders,
+    ...touchingCallOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -180,7 +204,9 @@ it.each([
   const path = join(dir, 'daddyloop.sqlite');
   const f = await fixture({ reviewerThreadId: 'codex:thread-fixture' }, new Store(path));
   const resumeFile =
-    order.includes(':five-') && !order.endsWith('-reverse') ? join(dir, 'resume') : undefined;
+    order.includes(':five-') && !order.endsWith('-reverse') && !order.includes(':boundary-between')
+      ? join(dir, 'resume')
+      : undefined;
   const agent = registry(f.store, runtime('direct-usage:' + order, undefined, resumeFile));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   const events = on(f.store.changes, 'event', { signal: AbortSignal.timeout(12_000) });
@@ -200,7 +226,7 @@ it.each([
       throw new Error(`Missing usage marker ${delta}`);
     };
     const checkRecoveredUsage = async (label: string, expected: object) => {
-      if (!order.includes(':five-boundary-')) return;
+      if (!/:five-(boundary|exact)-/.test(order)) return;
       const path = join(dir, label + '.sqlite');
       await backup(f.store.db, path);
       const reopened = new Store(path);
@@ -212,11 +238,9 @@ it.each([
       }
     };
     if (resumeFile) {
-      const beforeCalls = windowEvidenceMeasurement(
-        order.includes(':partial-padding')
-          ? 'disjoint-breakdown:nested:pad-last:extra-span:partial-padding'
-          : 'disjoint-breakdown:nested:pad-last:extra-span',
-      );
+      const beforeCalls = order.includes(':five-exact-')
+        ? measurement(4)
+        : windowEvidenceMeasurement(order.replace(/:five-.*$/, ''));
       await waitForSamples('samples before padding calls sent');
       expect(f.store.db.prepare(query).get(id)).toMatchObject({
         ...beforeCalls,
@@ -655,6 +679,8 @@ it.each([
     ...overlappingPairOrders,
     ...splitPairOrders,
     ...pairBoundaryOrders,
+    ...repeatedEndOrders,
+    ...touchingCallOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -700,6 +726,10 @@ it.each([
   ),
   ...[
     ...splitPairOrders,
+    ...touchingCallOrders,
+    ...repeatedEndOrders.filter((order) =>
+      /duplicate-between.*overlap$|boundary-between/.test(order),
+    ),
     ...pairBoundaryOrders.filter(
       (order) =>
         order.includes(':pair-extra-first') && /five-boundary-end|five-two-outside$/.test(order),
@@ -878,6 +908,14 @@ function windowEvidenceMeasurement(mode: string) {
       ? measurement(4, mode.includes(':cancel-') ? 'partial' : 'complete')
       : measurement(mode.endsWith('-extend') ? 6 : 5);
   if (mode.includes(':isolated:own-zero:')) return measurement(mode.includes(':positive-') ? 2 : 0);
+  if (mode.includes(':five-exact-'))
+    return {
+      ...measurement(4),
+      input_tokens: 404,
+      cached_input_tokens: 101,
+      output_tokens: 121,
+      total_tokens: 529,
+    };
   if (mode.includes(':partial-padding')) {
     const outside = Number(mode.includes(':five-two-outside'));
     return {
