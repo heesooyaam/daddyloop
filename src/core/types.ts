@@ -432,6 +432,7 @@ export interface Job {
   startedAt?: string;
   firstStartedAt?: string;
   preparingCIFix?: boolean;
+  chatClaimEventId?: number;
   finishedAt?: string;
   createdAt: string;
   actionId?: string;

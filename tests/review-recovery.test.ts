@@ -12,6 +12,7 @@ import { taskCard } from '../src/integrations/telegram-tasks.js';
 import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
 import { prRef, type AgentResult, type Job } from '../src/core/types.js';
 import { repeatedReviewFindings } from '../src/core/review-recovery.js';
+import { buildContext } from '../src/runtime/context.js';
 
 async function scenario() {
   const f = daddyFixture(true);
@@ -262,6 +263,50 @@ it('preserves the architecture gate across restart, pause, a stale result and a 
   }
 });
 
+it('preserves failed examples across a plan handoff and shows the previous strategy only for the matching publication', async () => {
+  const { f, task, claimed, finish, current, reachArchitect, review, fix } = await scenario();
+  try {
+    await reachArchitect();
+    const planner = claimed();
+    const earlier = current();
+    const summary = 'Rely on the last write to src/queue.ts.';
+    await f.engine.completeJob(planner, {
+      status: 'completed',
+      summary,
+      checkedHead: earlier.revision!.head,
+    });
+    finish(planner);
+    const [worker] = f.store.activeJobs(task.id);
+    const firstHandoff = buildContext(f.store, current(), worker);
+    expect(firstHandoff).toContain('First counterexample');
+    expect(firstHandoff).toContain('Changed wording on a different source line');
+    const changed = current();
+    changed.review!.id = 'a different publication';
+    expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');
+    await fix('Tested the latest write');
+    await review('deliver', 'The retry still lost the earlier write');
+    await fix('Tested retries');
+    await review('deliver', 'The next delivery lost a concurrent write');
+    const [next] = f.store.activeJobs(task.id);
+    expect(next.kind).toBe('plan');
+    const retry = buildContext(f.store, current(), next);
+    expect(retry).toContain(summary);
+    expect(retry).toContain('The retry still lost the earlier write');
+    expect(retry).toContain('The next delivery lost a concurrent write');
+    const other = current();
+    other.reviewRecovery!.criteria = ['other'];
+    expect(buildContext(f.store, other, next)).not.toContain(summary);
+    f.store.db
+      .prepare(
+        "UPDATE events SET data=json_set(data,'$.fingerprint','edited') WHERE task_id=? AND type='review.architect_planned'",
+      )
+      .run(task.id);
+    expect(buildContext(f.store, current(), next)).not.toContain(summary);
+  } finally {
+    await f.close();
+  }
+});
+
 it('ignores a repeated read, unrelated criteria and a revision without both confirmed fix edges', async () => {
   const { f, task, current, review, fix } = await scenario();
   try {
@@ -402,6 +447,11 @@ it('hands off one plan per publication when two sets of recurring criteria alter
     await accept(['delivery']);
     await fix('Apply first architecture plan');
     await review(['delivery', 'ordering'], 'Fourth revision');
+    const [queued] = f.store.activeJobs(task.id);
+    const prompt = buildContext(f.store, current(), queued);
+    // Ordering triggered this plan. Delivery also failed, despite the preceding plan.
+    expect(prompt).toContain('Implement the plan for delivery');
+    expect(prompt).toContain('alsoRecurring');
     await accept(['ordering']);
     await f.daddy.pause(current().groupId!);
     await f.daddy.resume(current().groupId!);

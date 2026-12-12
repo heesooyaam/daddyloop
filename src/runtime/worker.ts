@@ -12,7 +12,7 @@ import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
 import { DemoProvider } from '../providers/demo.js';
-import { buildContext } from './context.js';
+import { buildContext, publishedFixFeedback } from './context.js';
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
 import { join, sep } from 'node:path';
@@ -815,6 +815,7 @@ export class Worker {
         delete job.preparingCIFix;
         store.saveJob(job);
       }
+      const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -956,7 +957,7 @@ export class Worker {
                 )
             : undefined;
         try {
-          await this.engine.completeJob(job, result, saveFix);
+          await this.engine.completeJob(job, result, saveFix, fixFeedback);
         } catch (error) {
           if (error instanceof GitHubRetryError) job.deferredResult = result;
           throw error;
@@ -998,8 +999,17 @@ export class Worker {
         }
       }
       job.finishedAt = now();
-      store.saveJob(job);
-      store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
+      const journal = () =>
+        store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
+      if (job.status === 'queued') {
+        store.transaction(() => {
+          store.saveJob(job);
+          journal();
+        });
+      } else {
+        store.saveJob(job);
+        journal();
+      }
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);
