@@ -14,9 +14,11 @@ import { DemoProvider } from '../src/providers/demo.js';
 import type { AgentInput, SessionInput } from '../src/runtime/agent.js';
 import type { AgentResult, Workspace, Task } from '../src/core/types.js';
 import { healthy, catalogue, profiles } from './planning-fixture.js';
-export function daddyFixture(persist = false) {
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-test-')),
-    store = new Store(persist ? join(dir, 'state.sqlite') : ':memory:');
+export function daddyFixture(
+  persist = false,
+  dir = mkdtempSync(join(tmpdir(), 'daddyloop-test-')),
+) {
+  const store = new Store(persist ? join(dir, 'state.sqlite') : ':memory:');
   const engine = new Engine(store, () => new DemoProvider(store), profiles),
     workspaces = new WorkspaceRegistry(store, [dir]);
   const workspace: Workspace = {
@@ -90,11 +92,11 @@ export function daddyFixture(persist = false) {
     worker,
     daddy,
     context,
-    async close() {
+    async close(keepFiles = false) {
       await daddy.stop();
       await worker.stop();
       store.close();
-      rmSync(dir, { recursive: true, force: true });
+      if (!keepFiles) rmSync(dir, { recursive: true, force: true });
     },
   };
 }

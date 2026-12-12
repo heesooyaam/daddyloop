@@ -1,3 +1,4 @@
+import { quotaExhausted, quotaWaitReason } from '../../../core/agent-quota.js';
 import { startReviewHistory } from './review-history.js';
 import { reviewDecisionTool } from '../../../core/review-decisions.js';
 import { codexExecutable } from './executable.js';
@@ -174,6 +175,13 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
               'Codex reached the context limit for this thread.',
             ),
           );
+          return;
+        }
+        if (
+          (turn.error as { codexErrorInfo?: unknown } | null)?.codexErrorInfo ===
+          'usageLimitExceeded'
+        ) {
+          rejectDone(new AppError(quotaExhausted, quotaWaitReason));
           return;
         }
         rejectDone(

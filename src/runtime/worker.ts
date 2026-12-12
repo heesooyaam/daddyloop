@@ -6,7 +6,7 @@ import { sameOpenTarget, staleConflictPreparation } from '../core/pr-routing.js'
 import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
 import { autoMergeEnabled, pollAutoMerge } from '../core/auto-merge.js';
 import { confirmedSupersededDraft, type Engine } from '../core/engine.js';
-import type { Job, ResourceStatus, Task } from '../core/types.js';
+import type { Job, ResourceStatus, ReviewSnapshot, Task } from '../core/types.js';
 import { AppError, now, sameRevision, sameAgentProfile, prRef, isTicket } from '../core/types.js';
 import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime } from './agent.js';
@@ -308,6 +308,17 @@ export class Worker {
           }
         }
       }
+      if (resources.ok && this.engine.codexQuota) {
+        for (const task of store.tasks()) {
+          if (!this.engine.quotaStoppedJob(task) || githubWait(store, task.ref)) continue;
+          try {
+            await this.engine.recoverQuotaJob(task.id);
+          } catch (error) {
+            store.event(task.id, 'job.quota_recovery_failed', { error: redact(String(error)) });
+          }
+          if (this.stopped) return;
+        }
+      }
       if (this.stopped) return;
       if (this.autoSubmit && resources.ok)
         for (const task of store.tasks()) {
@@ -425,6 +436,8 @@ export class Worker {
         const job = store.claim(
           (candidate) =>
             !this.active.has(candidate.taskId) &&
+            (!!candidate.deferredResult ||
+              !this.engine.codexQuota?.waiting(candidate.profile, candidate.quotaStoppedAt)) &&
             !githubWait(store, store.getTask(candidate.taskId).ref) &&
             (!candidate.groupId ||
               (() => {
@@ -735,7 +748,11 @@ export class Worker {
         return;
       }
 
+      const executionPR = job.quotaReview
+        ? await this.engine.provider(prRef(task)).getPR(prRef(task))
+        : startingPR;
       let preservedCopy: string | undefined;
+      let observedFeedback: ReviewSnapshot | undefined;
       if (repairingConflict) {
         preservedCopy = await this.workspaces.prepareConflict(task, abort.signal);
       } else if ((job.kind === 'fix' && !repairingCI) || revisingPlan) {
@@ -747,7 +764,10 @@ export class Worker {
         task = store.getTask(job.taskId);
         if (task.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');
-        if (!(await this.engine.admitReviewWork(job, actual, startingPR!))) {
+        observedFeedback = actual;
+        if (job.quotaReview && executionPR)
+          await this.engine.checkQuotaReview(task, job, executionPR, observedFeedback);
+        if (!(await this.engine.admitReviewWork(job, actual, executionPR!))) {
           job.status = 'cancelled';
           return;
         }
@@ -776,6 +796,18 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      if (job.quotaReview && executionPR) {
+        if (!observedFeedback) await this.engine.checkQuotaReview(task, job, executionPR);
+        if (abort.signal.aborted || store.getTask(task.id).generation !== job.generation)
+          throw new AppError(
+            'run_cancelled',
+            'Task changed while the native review was being read',
+          );
+      }
+      if (this.engine.codexQuota?.waiting(job.profile, job.quotaStoppedAt)) {
+        job.status = 'queued';
+        return;
+      }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,

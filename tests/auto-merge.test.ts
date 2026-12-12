@@ -1,3 +1,5 @@
+import { CodexQuota, quotaWaitReason } from '../src/core/agent-quota.js';
+import type { AgentUsageView } from '../src/core/usage.js';
 import { buildContext } from '../src/runtime/context.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -775,6 +777,247 @@ describe('opt-in GitHub merging', () => {
         expect(f.send).not.toHaveBeenCalled();
       } finally {
         await f.close();
+      }
+    },
+  );
+
+  it.each([
+    'same',
+    'empty draft',
+    'edited draft during review',
+    'edited feedback',
+    'changed base',
+    'changed after queue',
+    'changed during run',
+    'paused',
+    'generic error',
+    'owner question',
+  ] as const)(
+    'resumes the interrupted Codex fix once after the account allows usage again (%s)',
+    async (scenario) => {
+      const f = await setup(daddyFixture(true));
+      let reopened: ReturnType<typeof daddyFixture> | undefined;
+      let closed = false;
+      try {
+        const { id } = f.task;
+        const emptyDraft = scenario === 'empty draft' || scenario === 'edited draft during review';
+        const quotaError = new AppError(
+          'incomplete_turn',
+          'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+        );
+        let allowed: boolean | undefined;
+        let stale = false;
+        let age = 0;
+        const read = vi.fn(async (): Promise<AgentUsageView> => ({
+          engine: 'codex',
+          name: 'Codex',
+          source: 'fixture',
+          available: true,
+          stale,
+          ordinaryUsageAllowed: allowed,
+          retrievedAt: new Date(Date.now() - age).toISOString(),
+          buckets: [{ id: 'codex', name: 'Codex', windows: [{ remainingPercent: 95 }] }],
+          resets: { availableCount: 1, canUse: true, credits: [] },
+        }));
+        f.engine.codexQuota = new CodexQuota(f.store, { read });
+        vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+        await f.engine.review(id, true);
+        const reviewing = f.store.getTask(id);
+        const handle = { ...reviewing.review!, authorId: 'owner' };
+        f.store.saveTask({ ...reviewing, review: handle });
+        f.store.setSetting('demo-review:' + handle.id, {
+          ...(await f.provider.getReview(prRef(reviewing), handle)),
+          authorId: 'owner',
+          body: `Review in progress.\n\n<!-- ${handle.marker} -->`,
+        });
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          if (!emptyDraft) {
+            await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
+            await input.onTool('set_summary', { body: 'One verified finding' }, 'summary');
+          }
+          throw quotaError;
+        });
+        // Let the reviewer run out before the author's turn on the same publication.
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.store.jobs(id).at(-1)?.status).toBe('failed'));
+        await f.worker.tick();
+        expect(read).toHaveBeenCalledWith(true);
+        expect(f.daddy.board(f.group.id).tasks[0].statusLabel).toBe(quotaWaitReason);
+        expect(f.store.getTask(id)).toMatchObject({ state: 'needs_input', reviewFinished: false });
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+        await f.engine.action(id, 'resume');
+        await f.engine.review(id, true);
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+
+        if (emptyDraft) {
+          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            await input.onTool('set_summary', { body: 'Review complete' }, 'summary');
+            if (scenario === 'edited draft during review')
+              await f.provider.updateSummary(prRef(reviewing), handle, 'External draft change');
+            return { status: 'completed', checkedHead: reviewing.revision!.head, summary: 'Done' };
+          });
+          allowed = true;
+          vi.setSystemTime(Date.now() + 61_000);
+          await f.worker.tick();
+          await f.worker.tick();
+          await vi.waitFor(() => expect(f.store.busy(id)).toBe(false));
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(2);
+          expect(f.store.jobs(id).at(-1)).toMatchObject({
+            kind: 'review',
+            status: scenario === 'empty draft' ? 'completed' : 'failed',
+            firstAttemptId: f.store.jobs(id).find((job) => job.status === 'failed')?.id,
+          });
+          expect(f.store.getTask(id).state).toBe(
+            scenario === 'empty draft' ? 'awaiting_publication' : 'needs_input',
+          );
+          expect(f.send).not.toHaveBeenCalled();
+          return;
+        }
+
+        f.agentRuntime.run.mockImplementationOnce(async () => {
+          if (scenario === 'owner question')
+            return {
+              status: 'needs_input',
+              checkedHead: f.task.revision!.head,
+              summary: 'A decision is missing',
+              question: 'Which queue should own it?',
+            };
+          throw scenario === 'generic error'
+            ? new AppError('incomplete_turn', 'Codex turn failed: {"message":"usageLimitExceeded"}')
+            : quotaError;
+        });
+        allowed = true;
+        vi.setSystemTime(Date.now() + 61_000);
+        await f.worker.tick();
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.store.busy(id)).toBe(false));
+        const stopped = f.store.getTask(id);
+        expect(stopped).toMatchObject({
+          state: 'needs_input',
+          resumeState: 'fixing',
+          reviewFinished: false,
+          snapshot: { status: 'published' },
+        });
+        const failed = f.store.jobs(id).filter((job) => job.status === 'failed');
+        expect(failed.map((job) => [job.kind, job.generation])).toEqual(
+          (scenario === 'owner question' ? ['review'] : ['review', 'fix']).map((kind) => [
+            kind,
+            stopped.generation,
+          ]),
+        );
+        if (scenario === 'edited feedback')
+          await f.provider.updateSummary(prRef(stopped), handle, 'Different published evidence');
+        if (scenario === 'changed base') f.setRemote({ base: 'c'.repeat(40) });
+        if (scenario === 'paused') await f.engine.action(id, 'pause');
+        if (scenario === 'same') f.store.saveTask({ ...stopped, reason: failed[1].error! });
+
+        await f.close(true);
+        closed = true;
+        reopened = daddyFixture(true, f.dir);
+        const attach = (fixture: ReturnType<typeof daddyFixture>) => {
+          fixture.engine.codexQuota = new CodexQuota(fixture.store, { read });
+          const provider = new DemoProvider(fixture.store);
+          vi.spyOn(fixture.engine, 'provider').mockReturnValue(provider);
+          vi.spyOn(fixture.checkouts, 'prepare').mockResolvedValue(f.dir);
+          const commit = vi
+            .spyOn(fixture.checkouts, 'commitFix')
+            .mockResolvedValue(f.task.revision!.head);
+          fixture.engine.recoverInterruptedJobs();
+          return { provider, commit };
+        };
+        let recovered = reopened;
+        let { provider, commit } = attach(recovered);
+
+        stale = true;
+        read.mockClear();
+        await recovered.worker.tick();
+        await recovered.worker.tick();
+        expect(recovered.agentRuntime.run).not.toHaveBeenCalled();
+        if (scenario === 'same') {
+          expect(read).toHaveBeenCalledTimes(1);
+          expect(recovered.store.getTask(id).reason).toBe(quotaWaitReason);
+        }
+
+        stale = false;
+        age = 120_000;
+        vi.setSystemTime(Date.now() + 61_000);
+        await recovered.worker.tick();
+        await recovered.worker.tick();
+        expect(recovered.agentRuntime.run).not.toHaveBeenCalled();
+        age = 0;
+        vi.setSystemTime(Date.now() + 61_000);
+        if (scenario === 'same' || scenario === 'changed after queue') {
+          await recovered.engine.recoverQuotaJob(id);
+          await recovered.engine.recoverQuotaJob(id);
+          const [queued] = recovered.store.activeJobs(id);
+          expect(queued).toMatchObject({ status: 'queued', firstAttemptId: failed[1].id });
+          if (scenario === 'changed after queue') {
+            await provider.updateSummary(prRef(stopped), handle, 'Edited after queueing');
+          } else {
+            await recovered.close(true);
+            recovered = reopened = daddyFixture(true, f.dir);
+            ({ provider, commit } = attach(recovered));
+            allowed = false;
+            await recovered.worker.tick();
+            await recovered.worker.tick();
+            expect(recovered.agentRuntime.run).not.toHaveBeenCalled();
+            expect(recovered.store.activeJobs(id).map(({ id }) => id)).toEqual([queued.id]);
+            allowed = true;
+            vi.setSystemTime(Date.now() + 61_000);
+          }
+        }
+        if (scenario === 'changed during run') {
+          recovered.agentRuntime.run.mockImplementationOnce(async () => {
+            await provider.updateSummary(prRef(stopped), handle, 'Edited during the model turn');
+            return { status: 'completed', checkedHead: stopped.revision!.head, summary: 'Done' };
+          });
+        }
+        await recovered.worker.tick();
+        await recovered.worker.tick();
+        await vi.waitFor(() => expect(recovered.store.busy(id)).toBe(false));
+        if (scenario === 'same') {
+          await vi.waitFor(() => expect(recovered.store.getTask(id).state).toBe('queued'));
+          expect(commit).toHaveBeenCalledTimes(1);
+          expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(1);
+          expect(recovered.store.jobs(id).at(-1)).toMatchObject({
+            kind: 'fix',
+            firstAttemptId: failed[1].id,
+          });
+          // Poll the recovery entry point directly before the next independent review starts.
+          await recovered.engine.recoverQuotaJob(id);
+          expect(
+            recovered.store.jobs(id).filter((job) => job.firstAttemptId === failed[1].id),
+          ).toHaveLength(1);
+        } else {
+          expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(
+            scenario === 'changed during run' ? 1 : 0,
+          );
+          expect(commit).not.toHaveBeenCalled();
+          expect(recovered.store.getTask(id).state).toBe(
+            scenario === 'paused' ? 'paused' : 'needs_input',
+          );
+          if (scenario === 'owner question')
+            expect(recovered.store.getTask(id).reason).toBe('Which queue should own it?');
+          if (scenario === 'edited feedback' || scenario === 'changed base')
+            expect(recovered.store.getTask(id).reason).toContain('PR or review changed');
+        }
+        const beforeLateResult = recovered.store.getTask(id);
+        const previous = scenario === 'generic error' ? failed[0] : failed.at(-1)!;
+        await recovered.engine.completeJob(previous, {
+          status: 'completed',
+          checkedHead: stopped.revision!.head,
+          summary: 'Late result from a failed run',
+        });
+        expect(recovered.store.getTask(id)).toEqual(beforeLateResult);
+        expect(
+          recovered.store.jobs(id).filter((job) => failed.some(({ id }) => id === job.id)),
+        ).toEqual(failed);
+        expect(recovered.store.getTask(id).reviewFinished).toBe(false);
+        expect(f.send).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        await reopened?.close();
+        if (!closed) await f.close();
       }
     },
   );

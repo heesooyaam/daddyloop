@@ -78,6 +78,33 @@ it.each(['happy', 'tool'])(
     f.store.close();
   },
 );
+it.each([
+  ['usage-limit', 'agent_quota_exhausted'],
+  ['usage-limit-in-message', 'incomplete_turn'],
+])('classifies a failed Codex turn from the structured code (%s)', async (mode, code) => {
+  const f = await fixture();
+  try {
+    const runtime = new CodexRuntime({
+      executable: process.execPath,
+      args: [resolve('tests/fixtures/fake-codex.mjs'), mode],
+      timeoutMs: 5000,
+    });
+    await expect(
+      runtime.run({
+        task: f.task,
+        job: f.job(),
+        cwd: process.cwd(),
+        prompt: 'Review',
+        signal: new AbortController().signal,
+        onSession: () => {},
+        onEvent: () => {},
+        onTool: async () => ({}),
+      }),
+    ).rejects.toMatchObject({ code });
+  } finally {
+    f.store.close();
+  }
+});
 it.each(['compact-success', 'compact-fails', 'compact-overflows-again'])(
   'resumes the same review only after confirmed compaction (%s)',
   async (mode) => {

@@ -1,4 +1,5 @@
 export const daddyRu: Record<string, string> = {
+  'Waiting for Codex quota to recover': 'Ждём восстановления квоты Codex',
   Architect: 'Архитектор',
   'Use the shared reviewer profile': 'Как у общего ревьюера',
   'Use the session architect profile': 'Как у архитектора сессии',

@@ -1,3 +1,9 @@
+import {
+  codexQuotaFailure,
+  quotaExhausted,
+  quotaWaitReason,
+  type CodexQuota,
+} from './agent-quota.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
@@ -116,6 +122,7 @@ export function confirmedSupersededDraft(task: Task) {
 
 export class Engine {
   readonly broker: Broker;
+  codexQuota?: CodexQuota;
   private locks = new Map<string, Promise<unknown>>();
   onCancel: (id: string) => void = () => {};
   constructor(
@@ -270,7 +277,7 @@ export class Engine {
         throw new AppError('task_busy', 'Wait for the active session or pause it first');
       if (task.state === 'paused')
         throw new AppError('task_paused', 'Resume this task before starting a review');
-      if (this.reviewWaitingForResources(task)) return task;
+      if (this.quotaStoppedJob(task) || this.reviewWaitingForResources(task)) return task;
       if (task.draftStart && !this.currentReviewStart(task)) return task;
       if (task.partialReview && task.state === 'awaiting_publication')
         throw new AppError('publication_pending', 'The recorded findings are being published.');
@@ -841,7 +848,13 @@ export class Engine {
         'The PR changed before its recorded findings could be published.',
       );
     this.broker.reconcileDraftEdits(task, snapshot);
-    if (!this.recordedDraft(task, snapshot))
+    const failed = this.store.job(runId);
+    if (
+      !this.recordedDraft(task, snapshot) ||
+      (failed &&
+        codexQuotaFailure(failed) &&
+        (!sameRevision(pr, handle.revision) || !this.matchesLatestDraftWrites(task, snapshot)))
+    )
       throw new AppError('draft_changed', draftInspectionRequired);
     for (const row of this.store.pendingReviewWrites(task.id, handle.marker)) {
       const key = String(row.id);
@@ -1315,9 +1328,179 @@ export class Engine {
     });
     return true;
   }
+  quotaStoppedJob(task: Task) {
+    if (task.state !== 'needs_input' || task.inputRequest || this.store.busy(task.id)) return;
+    const job = this.store.jobs(task.id).at(-1);
+    if (
+      job &&
+      job.generation === task.generation &&
+      (job.error === task.reason || task.reason === quotaWaitReason) &&
+      codexQuotaFailure(job)
+    )
+      return job;
+  }
+
+  async recoverQuotaJob(id: string) {
+    return this.lock(id, async () => {
+      const task = this.store.getTask(id);
+      const job = this.quotaStoppedJob(task);
+      if (!job || !this.codexQuota || !task.resumeState || task.pendingFix) return;
+      const stoppedAt = job.finishedAt ?? job.createdAt;
+      const currentGroup = () => (task.groupId ? this.store.getGroup(task.groupId) : undefined);
+      const eligibleGroup = () => {
+        const group = currentGroup();
+        return (
+          group?.generation === job.groupGeneration &&
+          !group?.deletedAt &&
+          !group?.deletion &&
+          group?.daddyState !== 'paused' &&
+          group?.daddyState !== 'archived'
+        );
+      };
+      if (!eligibleGroup()) return;
+      if (this.codexQuota.waiting(job.profile, stoppedAt)) {
+        if (task.reason !== quotaWaitReason) this.state(task, 'needs_input', quotaWaitReason);
+        return;
+      }
+
+      let quotaReview: Job['quotaReview'];
+      if (!isTicket(task)) {
+        const ref = prRef(task),
+          provider = this.provider(ref);
+        const pr = await provider.getPR(ref);
+        const stale = () =>
+          this.state(
+            task,
+            'needs_input',
+            'The PR or review changed while waiting for Codex quota. Inspect the current evidence before resuming.',
+          );
+        if (
+          !sameOpenTarget(task.pr, pr) ||
+          !sameRevision(task.revision, pr) ||
+          pr.draft !== false
+        ) {
+          stale();
+          return;
+        }
+        const handle = task.review;
+        const usesPublishedFindings =
+          (job.kind === 'fix' &&
+            !task.fixingMergeConflict &&
+            !sameRevision(task.ciRepairRevision, task.revision)) ||
+          (job.kind === 'plan' && !!task.reviewRecovery);
+        if (job.kind === 'review' || usesPublishedFindings) {
+          if (
+            !handle ||
+            !sameRevision(handle.revision, pr) ||
+            (job.kind === 'review' && job.nativeReviewMarker !== handle.marker)
+          ) {
+            stale();
+            return;
+          }
+          const snapshot = await provider.getReview(ref, handle);
+          if (!sameRevision(snapshot.revision, pr)) {
+            stale();
+            return;
+          }
+          if (job.kind === 'review') {
+            if (snapshot.status !== 'draft' || (await this.draftCarryProblem(task, pr, snapshot))) {
+              stale();
+              return;
+            }
+            if (handle.authorId && !this.matchesLatestDraftWrites(task, snapshot)) {
+              stale();
+              return;
+            }
+            const result = {
+              status: 'incomplete' as const,
+              checkedHead: pr.head,
+              summary: quotaWaitReason,
+            };
+            // Release recorded findings through the ordinary publication path.
+            if (
+              eligibleGroup() &&
+              !this.codexQuota.waiting(job.profile, stoppedAt) &&
+              (await this.stageReviewFindings(task, job, result, pr))
+            )
+              return;
+            if (needsReviewChecks(task, pr)) return;
+          } else {
+            const own =
+              job.kind === 'fix' &&
+              this.store.db
+                .prepare(
+                  "SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' ORDER BY id DESC LIMIT 1",
+                )
+                .get(task.id, job.id);
+            const expected =
+              job.kind === 'plan'
+                ? task.reviewRecovery?.fingerprint
+                : own && feedbackFingerprint(JSON.parse(String(own.data)));
+            if (
+              !hasReleasedReview(task) ||
+              snapshot.status !== 'published' ||
+              !expected ||
+              feedbackFingerprint(snapshot) !== expected ||
+              (this.store.pendingReviewWrites(task.id, handle.marker).length &&
+                this.broker.hasUnsettledDraftWrites(task, snapshot))
+            ) {
+              stale();
+              return;
+            }
+          }
+          quotaReview = {
+            id: handle.id,
+            revision: revisionOf(pr),
+            fingerprint: feedbackFingerprint(snapshot),
+          };
+        }
+      }
+      if (!eligibleGroup() || this.codexQuota.waiting(job.profile, stoppedAt)) return;
+      this.store.transaction(() => {
+        this.state(
+          task,
+          task.resumeState!,
+          'Continuing the interrupted step after Codex quota recovered',
+        );
+        const retry = this.store.enqueue(task, job.role, job.kind, job.input, job.actionId);
+        retry.firstAttemptId = job.firstAttemptId ?? job.id;
+        retry.freshContextRetry = job.freshContextRetry;
+        retry.timeoutRetry = job.timeoutRetry;
+        retry.quotaReview = quotaReview;
+        retry.quotaStoppedAt = stoppedAt;
+        this.store.saveJob(retry);
+        this.store.event(task.id, 'job.quota_resumed', { previousRun: job.id }, retry.id);
+      });
+    });
+  }
+
+  async checkQuotaReview(task: Task, job: Job, pr: PullRequest, observed?: ReviewSnapshot) {
+    const expected = job.quotaReview;
+    if (!expected) return;
+    const handle = task.review;
+    if (
+      handle?.id === expected.id &&
+      sameRevision(expected.revision, pr) &&
+      sameRevision(task.revision, pr) &&
+      sameOpenTarget(task.pr, pr) &&
+      pr.draft === false
+    ) {
+      const snapshot =
+        observed ?? (await this.provider(prRef(task)).getReview(prRef(task), handle));
+      if (
+        snapshot.status === (job.kind === 'review' ? 'draft' : 'published') &&
+        sameRevision(snapshot.revision, pr) &&
+        feedbackFingerprint(snapshot) === expected.fingerprint
+      )
+        return;
+    }
+    throw new AppError('stale_revision', 'The PR or review changed after Codex quota recovered.');
+  }
+
   async retryInterruptedStep(id: string) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
+      if (this.quotaStoppedJob(task)) return;
       if (
         task.state !== 'needs_input' ||
         !task.groupId ||
@@ -2919,6 +3102,7 @@ export class Engine {
         });
         return task;
       }
+      if (this.quotaStoppedJob(task)) throw new AppError(quotaExhausted, quotaWaitReason);
       if (task.pendingFix || task.state === 'awaiting_push')
         throw new AppError(
           'fix_pending',
@@ -2998,10 +3182,16 @@ export class Engine {
   async completeJob(job: Job, result: AgentResult, saveFix?: (task: Task) => Promise<string>) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
-      if (task.generation !== job.generation || task.state === 'paused') {
+      if (
+        task.generation !== job.generation ||
+        task.state === 'paused' ||
+        codexQuotaFailure(this.store.job(job.id) ?? job)
+      ) {
         this.store.event(task.id, 'job.stale_result', { generation: job.generation }, job.id);
         return;
       }
+      if (job.quotaReview && job.kind !== 'review')
+        await this.checkQuotaReview(task, job, await this.provider(prRef(task)).getPR(prRef(task)));
       if (
         saveFix &&
         job.kind === 'fix' &&
@@ -3235,6 +3425,20 @@ export class Engine {
           return;
         }
         const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review!);
+        if (
+          job.quotaReview &&
+          (task.review?.id !== job.quotaReview.id ||
+            !sameOpenTarget(task.pr, pr) ||
+            pr.draft !== false ||
+            !sameRevision(job.quotaReview.revision, snapshot.revision) ||
+            (task.review?.authorId &&
+              (!this.matchesLatestDraftWrites(task, snapshot) ||
+                this.broker.hasUnsettledDraftWrites(task, snapshot))))
+        )
+          throw new AppError(
+            'stale_revision',
+            'The PR or review changed after Codex quota recovered.',
+          );
         const verified = new Set(result.verifiedCommentIds ?? []);
         if (!snapshot.comments.length && this.hasUnverifiedFindings(task, verified)) {
           this.state(
@@ -3401,6 +3605,7 @@ export class Engine {
           throw new AppError('cannot_resume', 'This task is not paused or waiting for input');
         if (this.store.busy(id))
           throw new AppError('task_busy', 'Wait for the active session to finish');
+        if (this.quotaStoppedJob(task)) return task;
         if (task.draftStart && !task.review) {
           this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
           return task;
@@ -3834,8 +4039,14 @@ export class Engine {
     );
   }
   failJob(job: Job, error: unknown) {
+    const quota = codexQuotaFailure(job);
+    if (quota) this.codexQuota?.hold();
     const task = this.store.getTask(job.taskId);
     if (task.generation !== job.generation || task.state === 'paused') return;
+    if (quota && task.state === 'needs_input' && task.inputRequest) {
+      this.store.event(task.id, 'job.failed', { error: job.error }, job.id);
+      return;
+    }
     task.resumeState = task.state;
     if (job.role === 'reviewer') task.reviewFinished = false;
     const reason = redact(String(error));
@@ -3848,7 +4059,7 @@ export class Engine {
         `Saved fix ${task.pendingAuthorHead} is preserved. ${reason}`,
       );
     } else {
-      this.state(task, 'needs_input', reason);
+      this.state(task, 'needs_input', quota ? quotaWaitReason : reason);
     }
     this.store.event(task.id, 'job.failed', { error: redact(String(error)) }, job.id);
   }

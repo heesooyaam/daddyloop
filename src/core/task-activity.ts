@@ -1,3 +1,4 @@
+import { quotaWaitReason } from './agent-quota.js';
 import {
   sameRevision,
   type AgentProfile,
@@ -29,6 +30,10 @@ export const draftInspectionRequired =
 
 export const disputedFindings =
   'Author disputes published findings; discuss them with the reviewer';
+
+export function waitingForCodexQuota(task: Task) {
+  return task.state === 'needs_input' && !task.inputRequest && task.reason === quotaWaitReason;
+}
 
 export function waitingForDaddy(task: Task) {
   return (
@@ -141,6 +146,7 @@ export function queueDetail(task: Task): string | undefined {
   if (task.prLink && task.state === 'submitting')
     return 'The PR already exists. daddy will connect it automatically.';
   if (task.state !== 'needs_input') return;
+  if (waitingForCodexQuota(task)) return quotaWaitReason;
   if (waitingForDaddy(task)) return activityReason(task);
   // Private reviewer reports are not group notifications. Show an explicit owner question or an operational error.
   if (task.inputRequest?.generation === task.generation || task.resumeState !== 'reviewing')
@@ -223,6 +229,7 @@ export function activityStatus({
   if (task.state === 'paused' && task.reason === repeatedArchitectureReason)
     return 'Paused after repeated planning';
   if (waitingFor?.length) return 'Waiting for prerequisite tasks';
+  if (waitingForCodexQuota(task)) return quotaWaitReason;
   if (waitingForDaddy(task)) return 'Waiting for daddy’s decision';
   if (
     task.state === 'needs_input' &&

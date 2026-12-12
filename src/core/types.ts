@@ -142,6 +142,8 @@ export interface Workspace {
   updatedAt: string;
 }
 export interface DaddyJob {
+  errorCode?: string;
+  quotaStoppedAt?: string;
   replyTo?: TelegramReply;
   firstAttemptId?: string;
   instructions?: import('./instructions.js').AgentInstructions;
@@ -414,6 +416,8 @@ export interface Job {
   generation: number;
   role: Role;
   kind: 'review' | 'fix' | 'chat' | 'plan' | 'implement' | 'verify_merge';
+  quotaReview?: { id: string; revision: Revision; fingerprint: string };
+  quotaStoppedAt?: string;
   nativeReviewMarker?: string;
   freshContextRetry?: boolean;
   timeoutRetry?: boolean;

@@ -1,3 +1,4 @@
+import { codexQuotaFailure, quotaStoppedTurn, quotaWaitReason } from './agent-quota.js';
 import { pauseSessionWork, restoreSessionWork } from './session-pause.js';
 import { githubBackoff } from '../providers/github-quota.js';
 import type { ResourceRecovery } from './resource-recovery.js';
@@ -49,6 +50,7 @@ import {
   activityReason,
   activityStatus,
   outstandingActivity,
+  waitingForCodexQuota,
   waitingForDaddy,
   taskActivity,
 } from './task-activity.js';
@@ -415,7 +417,7 @@ export class Daddy {
       return this.board(id);
     }
     this.store.transaction(() => {
-      group.daddyState = 'active';
+      if (!quotaStoppedTurn(group, this.store.daddyJobs(group.id))) group.daddyState = 'active';
       group.autoTurns = 0;
       this.store.saveGroup(group);
       if (group.titleSource === 'placeholder') {
@@ -773,7 +775,11 @@ export class Daddy {
         throw new AppError('daddy_stopping', 'Wait for the previous daddy turn to stop');
       this.store.transaction(() => {
         restoreSessionWork(this.store, group);
-        if (group.daddyState === 'active') return;
+        if (
+          group.daddyState === 'active' ||
+          quotaStoppedTurn(group, this.store.daddyJobs(group.id))
+        )
+          return;
         group.daddyState = 'active';
         group.autoTurns = 0;
         if (group.workspacePreparation?.state === 'error')
@@ -902,7 +908,7 @@ export class Daddy {
     if (!['job.completed', 'job.failed', 'task.state', 'ticket.imported'].includes(event.type))
       return;
     const task = this.store.tasks().find((task) => task.id === event.taskId);
-    if (!task?.groupId) return;
+    if (!task?.groupId || this.engine.quotaStoppedJob(task) || waitingForCodexQuota(task)) return;
     const group = this.store.getGroup(task.groupId);
     if (!group.orchestrated || group.daddyState !== 'active') return;
     if (waitingForDaddy(task)) {
@@ -1010,6 +1016,7 @@ export class Daddy {
             (job) =>
               job.groupId === group.id &&
               ['failed', 'cancelled'].includes(job.status) &&
+              !codexQuotaFailure(job) &&
               (job.finishedAt ?? '') > last,
           ) ||
         this.store.tasks().some((task) => task.groupId === group.id && task.state === 'submitting')
@@ -1104,6 +1111,40 @@ export class Daddy {
       });
     }
   }
+  private recoverQuotaTurns() {
+    const quota = this.engine.codexQuota;
+    if (!quota) return;
+    for (const group of this.sessions()) {
+      if (this.running.has(group.id)) continue;
+      const job = quotaStoppedTurn(group, this.store.daddyJobs(group.id));
+      if (
+        !job ||
+        !sameAgentProfile(group.daddy, job.profile) ||
+        quota.waiting(job.profile, job.finishedAt ?? job.createdAt)
+      )
+        continue;
+      const retry: DaddyJob = {
+        ...job,
+        id: randomUUID(),
+        firstAttemptId: job.firstAttemptId ?? job.id,
+        status: 'queued',
+        startedAt: undefined,
+        finishedAt: undefined,
+        notBefore: undefined,
+        error: undefined,
+        errorCode: undefined,
+        quotaStoppedAt: job.finishedAt ?? job.createdAt,
+        createdAt: now(),
+      };
+      this.store.transaction(() => {
+        group.daddyState = 'active';
+        this.store.saveGroup(group);
+        this.store.saveDaddyJob(retry);
+        this.store.event(group.id, 'daddy.quota_resumed', { previousRun: job.id }, retry.id);
+      });
+    }
+  }
+
   tick() {
     if (this.stopped) return;
     const resources = this.resources();
@@ -1118,6 +1159,7 @@ export class Daddy {
       if (!this.resourceRecovery?.canStart()) return;
     }
     if (this.running.size) return;
+    if (resources.ok) this.recoverQuotaTurns();
     for (const job of this.store.daddyJobs().filter((job) => job.status === 'queued')) {
       if (job.trigger === 'resources' && resources.ok) {
         job.status = 'cancelled';
@@ -1147,11 +1189,13 @@ export class Daddy {
           continue;
         }
       }
+      if (this.engine.codexQuota?.waiting(job.profile, job.quotaStoppedAt)) continue;
       if (!this.worker.reserveGroup(group.id)) continue;
       const controller = new AbortController();
       job.status = 'running';
       job.startedAt = now();
       delete job.error;
+      delete job.errorCode;
       delete job.finishedAt;
       this.store.saveDaddyJob(job);
       if (job.trigger === 'resources' && group.resourceWait) {
@@ -1345,6 +1389,9 @@ export class Daddy {
             ? 'cancelled'
             : 'failed';
       job.error = redact(String(error));
+      if (error instanceof AppError) job.errorCode = error.code;
+      const quota = codexQuotaFailure(job);
+      if (quota) this.engine.codexQuota?.hold();
       if (capacity) job.notBefore = new Date(Date.now() + 30000).toISOString();
       if (
         !capacity &&
@@ -1355,7 +1402,7 @@ export class Daddy {
       ) {
         group.daddyState = 'needs_input';
         this.store.saveGroup(group);
-        this.store.daddyMessage(group.id, 'system', job.error, job.id);
+        this.store.daddyMessage(group.id, 'system', quota ? quotaWaitReason : job.error, job.id);
       }
     } finally {
       await this.checkouts.release(this.group(job.groupId), job.workspace).catch((error) =>
