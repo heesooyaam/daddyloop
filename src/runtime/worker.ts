@@ -1,7 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { dynamicTools } from '../core/broker.js';
 import { assertReviewNotDismissed } from '../core/review-evidence.js';
-import { feedbackFingerprint, savedCorrectionPublication } from '../core/review-recovery.js';
+import {
+  feedbackFingerprint,
+  historicalPublicationChangeKey,
+  savedCorrectionPublication,
+} from '../core/review-recovery.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
 import { retryConfirmedSubmission } from '../core/ticket-workflow.js';
 import { sameOpenTarget, sameReviewTarget, staleConflictPreparation } from '../core/pr-routing.js';
@@ -961,18 +965,12 @@ export class Worker {
         const provider = this.engine.provider(ref);
         if (handle && (!provider.reviewAccount || handle.authorId)) {
           const fingerprint = feedbackFingerprint(historicalFeedback);
-          const evidenceKey =
-            'repair.historical-publication:' +
-            JSON.stringify([
-              task.id,
-              ref,
-              startingPR.branch,
-              startingPR.targetBranch,
-              startingPR.targetCloneUrl,
-              handle.id,
-              handle.revision,
-              fingerprint,
-            ]);
+          const evidenceKey = historicalPublicationChangeKey(
+            task,
+            startingPR,
+            handle,
+            historicalFeedback,
+          );
           const recordChange = () => store.setSetting(evidenceKey, true);
           const actual = await (async () => {
             if (store.setting(evidenceKey)) return;

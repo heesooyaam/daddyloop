@@ -4,6 +4,8 @@ import { matchesRecordedReplyText as matchesReplyText } from './security.js';
 import type { Store } from './store.js';
 import {
   requestsHumanInput,
+  prRef,
+  type PullRequest,
   sameRevision,
   type AgentResult,
   type ReviewComment,
@@ -33,6 +35,27 @@ export function feedbackFingerprint(snapshot: ReviewSnapshot) {
       ]),
     )
     .digest('hex');
+}
+
+export function historicalPublicationChangeKey(
+  task: Task,
+  pr: PullRequest,
+  handle: ReviewHandle,
+  snapshot: ReviewSnapshot,
+) {
+  return (
+    'repair.historical-publication:' +
+    JSON.stringify([
+      task.id,
+      prRef(task),
+      pr.branch,
+      pr.targetBranch,
+      pr.targetCloneUrl,
+      handle.id,
+      handle.revision,
+      feedbackFingerprint(snapshot),
+    ])
+  );
 }
 
 export function savedCorrectionPublication(store: Store, task: Task, feedback: ReviewSnapshot) {

@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { Daddy } from '../src/core/daddy.js';
 import { Engine } from '../src/core/engine.js';
+import { Worker } from '../src/runtime/worker.js';
 import { Store } from '../src/core/store.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { GitHubRetryError } from '../src/providers/github-quota.js';
@@ -100,7 +101,14 @@ it('keeps unpublished native review and reviewer chat out of the coordination co
 it.each(
   ['main', 'current'].flatMap((writer) =>
     [0, 1, 2].flatMap((retries) =>
-      ['unchanged', 'task pause', 'session pause'].map((transition) => ({
+      [
+        'unchanged',
+        'task pause',
+        'session pause',
+        ...(writer === 'main'
+          ? ['old task pause', 'old session pause', 'old task resume', 'old session resume']
+          : []),
+      ].map((transition) => ({
         writer,
         retries,
         transition,
@@ -193,15 +201,28 @@ it.each(
       );
       expect(review.status).toBe('completed');
 
+      if (transition.startsWith('old ')) {
+        // The target branch did not materialize the question before changing generation.
+        vi.spyOn(f.engine, 'preserveReviewQuestion').mockImplementation(() => {});
+        if (transition.includes('task')) {
+          await f.engine.action(task.id, 'pause');
+          if (transition.endsWith('resume')) await f.engine.action(task.id, 'resume');
+        } else {
+          await f.daddy.pause(group.id);
+          if (transition.endsWith('resume')) await f.daddy.resume(group.id);
+        }
+      }
+
       const reopened = new Store(join(f.dir, 'state.sqlite'));
       try {
         const engine = new Engine(reopened, () => new DemoProvider(reopened));
         engine.recoverInterruptedJobs();
-        expect(reopened.getTask(task.id)).toMatchObject({
-          state: 'needs_input',
-          reason: question,
-          inputRequest: { runId: review.id, role: 'reviewer', generation: review.generation },
-        });
+        if (!transition.startsWith('old '))
+          expect(reopened.getTask(task.id)).toMatchObject({
+            state: 'needs_input',
+            reason: question,
+            inputRequest: { runId: review.id, role: 'reviewer', generation: review.generation },
+          });
         const daddy = new Daddy(
           engine,
           f.workspaces,
@@ -219,6 +240,8 @@ it.each(
           await daddy.pause(group.id);
           await daddy.resume(group.id);
         }
+        if (transition === 'old task pause') await engine.action(task.id, 'resume');
+        if (transition === 'old session pause') await daddy.resume(group.id);
         const [coordinator] = reopened.daddyJobs(group.id);
         coordinator.generation = reopened.getGroup(group.id).generation;
         const signal = new AbortController().signal;
@@ -261,6 +284,29 @@ it.each(
           question,
           runId: review.id,
         });
+        const worker = new Worker(
+          engine,
+          f.checkouts,
+          f.agentRuntime,
+          f.agentRuntime,
+          healthy,
+          0,
+          1,
+        );
+        try {
+          await worker.tick();
+          await worker.waitForGroup(group.id);
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(2);
+          const input = f.agentRuntime.run.mock.lastCall![0];
+          expect(input.task.latestClarification).toMatchObject({
+            text: clarification,
+            question,
+            runId: review.id,
+          });
+          expect(input.prompt).toContain(question);
+        } finally {
+          await worker.stop();
+        }
       } finally {
         reopened.close();
       }
