@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -5,8 +6,12 @@ import { expect, it, vi } from 'vitest';
 import { dynamicTools } from '../src/core/broker.js';
 import { Engine } from '../src/core/engine.js';
 import { InstructionPresets } from '../src/core/instruction-presets.js';
-import { reviewDecisionTool } from '../src/core/review-decisions.js';
 import { Store } from '../src/core/store.js';
+import {
+  publishedReviewTool,
+  readPublishedReview,
+  reviewDecisionTool,
+} from '../src/core/review-decisions.js';
 import { codexInputLimit, taskSession } from '../src/runtime/agent.js';
 import { prRef, type Decision, type Job, type Task } from '../src/core/types.js';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
@@ -148,7 +153,10 @@ it.each([
       const engine = new Engine(store, () => provider);
       if (interrupted) {
         engine.recoverInterruptedJobs();
-        await engine.action(f.task.id, 'resume');
+        expect(store.getTask(f.task.id)).toMatchObject({
+          state: 'awaiting_push',
+          pendingAuthorHead: savedHead,
+        });
       }
       await expect(engine.review(f.task.id, true)).rejects.toMatchObject({ code: 'fix_pending' });
       const pr = await provider.getPR(prRef(f.task));
@@ -761,6 +769,89 @@ it('keeps linked task context and published findings on a correction without rep
     await f.close();
   }
 });
+
+it.each(['start', 'resume'] as const)(
+  'pages exact published findings in a Codex thread with earlier compaction (%s)',
+  async (threadAction) => {
+    const f = await fixture();
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-published-input-limit-'));
+    vi.stubEnv('DADDYLOOP_CODEX_COMPACT_AT', '110000');
+    try {
+      const trace = join(dir, 'requests.jsonl');
+      const task = f.task;
+      const job = f.job();
+      if (threadAction === 'resume') task.reviewerThreadId = 'thread-fixture';
+      const publications = ['earlier', 'latest'].map((label) => ({
+        status: 'published' as const,
+        revision: task.revision!,
+        body: label + ' summary',
+        url: 'https://demo.local/review/' + label,
+        comments: Array.from({ length: 9 }, (_, index) => ({
+          id: `${label}-${index}`,
+          body:
+            label +
+            ' [reference](https://demo.local/)\n```ts\n' +
+            'x'.repeat(60_000) +
+            '\n``` — 🧪\r\n',
+          url: '',
+        })),
+      }));
+      for (const publication of publications) {
+        task.feedback = publication;
+        expect(buildContext(f.store, task, job, [], [publication])).not.toContain(
+          'publishedReviewHistory',
+        );
+      }
+      const suffix = 'Service-supplied workspace and revision instructions.';
+      const prompt = buildContext(f.store, task, job, [suffix], publications);
+      expect(prompt.endsWith(suffix)).toBe(true);
+      expect(prompt.length).toBeLessThanOrEqual(codexInputLimit);
+      expect(prompt).toContain('publishedReviewHistory');
+      const runtime = new CodexRuntime({
+        executable: process.execPath,
+        args: [resolve('tests/fixtures/fake-codex.mjs'), 'published-review-history', trace],
+        timeoutMs: 15_000,
+      });
+      const result = await runtime.run({
+        task,
+        job,
+        cwd: dir,
+        prompt,
+        signal: new AbortController().signal,
+        tools: [publishedReviewTool],
+        onEvent: () => {},
+        onSession: () => {},
+        onTool: async (name, args) => {
+          expect(name).toBe(publishedReviewTool.name);
+          return readPublishedReview(publications, args);
+        },
+      });
+      expect(JSON.parse(result.summary)).toEqual(
+        publications.flatMap((publication) =>
+          publication.comments.map((comment) => ({
+            id: comment.id,
+            digest: createHash('sha256').update(comment.body).digest('hex'),
+          })),
+        ),
+      );
+      const packets = readFileSync(trace, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      const thread = packets.find((packet) => packet.method === `thread/${threadAction}`);
+      expect(thread.params.config.model_auto_compact_token_limit).toBe(110000);
+      expect(thread.params.config).not.toHaveProperty('model_context_window');
+      expect(thread.params.config.mcp_servers.daddyloop_history.url).toMatch(
+        /^http:\/\/127\.0\.0\.1:/,
+      );
+      if (threadAction === 'start') expect(thread.params.dynamicTools).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      f.store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it('routes a missing behavior test to the worker and reviews its correction on the next pinned head', async () => {
   const f = await fixture();

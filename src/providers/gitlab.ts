@@ -8,7 +8,13 @@ import {
   type ReviewComment,
   type Location,
 } from '../core/types.js';
-import { type ReviewProvider, tag } from './provider.js';
+import {
+  type PublishedReviewRead,
+  type ReviewProvider,
+  type ReviewReadOptions,
+  findingMarker,
+  tag,
+} from './provider.js';
 import { ProviderHttp, type Fetch } from './http.js';
 type Note = {
   id: number;
@@ -61,6 +67,7 @@ export class GitLabProvider implements ReviewProvider {
       source_branch: string;
       target_branch: string;
       source_project_id: number;
+      target_project_id?: number;
       diff_refs: { head_sha: string; base_sha: string; start_sha: string };
       merge_commit_sha?: string;
       squash_commit_sha?: string;
@@ -71,7 +78,7 @@ export class GitLabProvider implements ReviewProvider {
         web_url: string;
       } | null;
     }>('GET', path(ref));
-    if (!mr.diff_refs?.head_sha)
+    if (!mr.diff_refs?.head_sha || (mr.sha && mr.sha !== mr.diff_refs.head_sha))
       throw new AppError(
         'diff_unavailable',
         'GitLab has not prepared the merge request diff yet',
@@ -81,6 +88,13 @@ export class GitLabProvider implements ReviewProvider {
       'GET',
       `/projects/${mr.source_project_id}`,
     );
+    const target =
+      mr.target_project_id && mr.target_project_id !== mr.source_project_id
+        ? await this.http.request<{ http_url_to_repo: string }>(
+            'GET',
+            `/projects/${mr.target_project_id}`,
+          )
+        : undefined;
     const pipeline = mr.head_pipeline?.sha === mr.diff_refs.head_sha ? mr.head_pipeline : null;
     const status = pipeline?.status;
     return {
@@ -91,6 +105,7 @@ export class GitLabProvider implements ReviewProvider {
       title: mr.title,
       body: mr.description ?? '',
       cloneUrl: workspace.http_url_to_repo,
+      targetCloneUrl: target?.http_url_to_repo,
       branch: mr.source_branch,
       targetBranch: mr.target_branch,
       state: mr.state === 'merged' ? 'merged' : mr.state === 'opened' ? 'open' : 'closed',
@@ -119,10 +134,32 @@ export class GitLabProvider implements ReviewProvider {
         : [],
     };
   }
-  async findReview(ref: PRRef, marker: string) {
+  private readPublishedNotes(ref: PRRef, publications: readonly PublishedReviewRead[]) {
+    const visible = (notes: Note[], { handle, options }: PublishedReviewRead) => {
+      const known = new Set(options.knownCommentIds);
+      return notes
+        .filter(
+          (note) =>
+            String(note.author_id ?? note.author?.id) === handle.authorId &&
+            (known.has(String(note.id)) || findingMarker(handle.marker, body(note))),
+        )
+        .map((note) => mapComment(ref, note));
+    };
+    return this.http
+      .pages<Note>(`${path(ref)}/notes`, (notes) => {
+        for (const publication of publications)
+          publication.options.onPublishedFindings?.(visible(notes, publication));
+      })
+      .then((notes) => {
+        for (const publication of publications)
+          publication.options.onPublishedList?.(visible(notes, publication), 'all');
+        return notes;
+      });
+  }
+  async findReview(ref: PRRef, marker: string, publications: readonly PublishedReviewRead[] = []) {
     const [drafts, notes, user] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.http.pages<Note>(`${path(ref)}/notes`),
+      this.readPublishedNotes(ref, publications),
       this.http.request<{ id: number }>('GET', '/user'),
     ]);
     const item = [...drafts, ...notes].find(
@@ -140,10 +177,16 @@ export class GitLabProvider implements ReviewProvider {
         }
       : undefined;
   }
-  async createReview(ref: PRRef, revision: Revision, marker: string): Promise<ReviewHandle> {
+  async createReview(
+    ref: PRRef,
+    revision: Revision,
+    marker: string,
+    _confirmOwner?: (owner: string) => Promise<void>,
+    publications: readonly PublishedReviewRead[] = [],
+  ): Promise<ReviewHandle> {
     const [drafts, notes, user] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.http.pages<Note>(`${path(ref)}/notes`),
+      this.readPublishedNotes(ref, publications),
       this.http.request<{ id: number }>('GET', '/user'),
     ]);
     const existing = drafts.find((n) => body(n).includes(tag(marker)));
@@ -172,37 +215,62 @@ export class GitLabProvider implements ReviewProvider {
       baselineNoteId: Math.max(0, ...notes.map((n) => n.id)),
     };
   }
-  async getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot> {
+  async getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    options?: ReviewReadOptions,
+  ): Promise<ReviewSnapshot> {
+    const isSummary = (n: Note) => body(n).includes(tag(review.marker));
+    const isComment = (n: Note) => !!findingMarker(review.marker, body(n));
+    const ownAuthor = (n: Note) => String(n.author_id ?? n.author?.id) === review.authorId;
     const [drafts, notes] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.http.pages<Note>(`${path(ref)}/notes`),
+      this.readPublishedNotes(
+        ref,
+        options ? [{ handle: review, options }, ...(options.previousPublications ?? [])] : [],
+      ),
     ]);
-    const isSummary = (n: Note) => body(n).includes(tag(review.marker));
-    const isComment = (n: Note) => body(n).includes(`<!-- ${review.marker}:comment:`);
-    const ownAuthor = (n: Note) => String(n.author_id ?? n.author?.id) === review.authorId;
-    const summary = drafts.find(isSummary) ?? notes.find((n) => isSummary(n) && ownAuthor(n));
+    const draft = drafts.find(isSummary);
+    const summary = draft ?? notes.find((n) => isSummary(n) && ownAuthor(n));
+    const publishedEvidence = options?.publishedEvidence && summary && !draft;
+    const known = summary && !draft ? new Set(options?.knownCommentIds) : undefined;
     const draftComments = drafts.filter(isComment);
-    const published = notes.filter((n) => isComment(n) && ownAuthor(n));
-    const unknown =
-      drafts.some((n) => !isSummary(n) && !isComment(n)) ||
-      notes.some(
-        (n) =>
-          ownAuthor(n) &&
-          !n.system &&
-          n.id > (review.baselineNoteId ?? Infinity) &&
-          !isSummary(n) &&
-          !isComment(n),
+    // GitLab allocates draft and published IDs separately.
+    const published = notes.filter(
+      (n) => ownAuthor(n) && (isComment(n) || known?.has(String(n.id))),
+    );
+    const belongsToEarlierReview = (note: Note) =>
+      options?.previousPublications?.some(
+        ({ handle, options }) =>
+          String(note.author_id ?? note.author?.id) === handle.authorId &&
+          (options.knownCommentIds?.includes(String(note.id)) ||
+            !!findingMarker(handle.marker, body(note))),
       );
-    const stillDraft = drafts.some(isSummary);
+    const unresolvedIdentity = notes.some((n) => known?.has(String(n.id)) && !ownAuthor(n));
+    const unknown =
+      !publishedEvidence &&
+      (drafts.some((n) => !isSummary(n) && !isComment(n)) ||
+        notes.some(
+          (n) =>
+            ownAuthor(n) &&
+            !n.system &&
+            n.id > (review.baselineNoteId ?? Infinity) &&
+            !isSummary(n) &&
+            !isComment(n) &&
+            !known?.has(String(n.id)) &&
+            !belongsToEarlierReview(n),
+        ));
+    const partial =
+      unresolvedIdentity ||
+      unknown ||
+      ((!summary || !!draft) && published.length > 0) ||
+      (!draft && draftComments.length > 0);
     return {
-      status:
-        unknown || (stillDraft && published.length > 0) || (!stillDraft && draftComments.length > 0)
-          ? 'partial'
-          : !summary
-            ? 'missing'
-            : stillDraft
-              ? 'draft'
-              : 'published',
+      status: partial ? 'partial' : !summary ? 'missing' : draft ? 'draft' : 'published',
+      ...(partial &&
+        published.length && {
+          publishedCommentIds: published.map((note) => String(note.id)),
+        }),
       body: summary ? body(summary) : '',
       comments: [
         ...draftComments.map((n) => mapComment(ref, n, true)),
@@ -262,15 +330,26 @@ export class GitLabProvider implements ReviewProvider {
       note: `${text}\n\n${tag(review.marker)}`,
     });
   }
-  async publish(ref: PRRef, review: ReviewHandle) {
-    const drafts = await this.http.pages<Note>(`${path(ref)}/draft_notes`);
+  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
+    const [drafts] = await Promise.all([
+      this.http.pages<Note>(`${path(ref)}/draft_notes`),
+      options?.previousPublications?.length
+        ? this.readPublishedNotes(ref, options.previousPublications)
+        : undefined,
+    ]);
     const summary = drafts.find((n) => body(n).includes(tag(review.marker)));
     if (!summary)
       throw new AppError(
         'missing_summary',
         'The draft summary disappeared. Reconcile before publication.',
       );
-    const comments = drafts.filter((n) => body(n).includes(`<!-- ${review.marker}:comment:`));
+    const comments = drafts.filter((n) => !!findingMarker(review.marker, body(n)));
+    const ids = new Set(comments.map(({ id }) => String(id)));
+    if (options?.expectedDraftIds?.some((id) => !ids.has(id)))
+      throw new AppError(
+        'feedback_unconfirmed',
+        'Could not confirm all GitLab draft findings before sending the review.',
+      );
     if (comments.length + 1 !== drafts.length)
       throw new AppError(
         'untracked_drafts',

@@ -192,16 +192,43 @@ for (const exit of [
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     const title = `Voice before limits through ${exit}`;
     await page.getByLabel('Session name (optional)').fill(title);
-    await page.getByRole('button', { name: 'Start session', exact: true }).click();
-    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
-    const sessionId = new URL(page.url()).hash.slice('#session/'.length);
+    let releaseRefresh!: () => void;
+    const refreshHold = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let created = false;
+    let refreshing = false;
+    if (delayPermission) {
+      await page.route('**/api/daddy/sessions', async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        const response = await route.fetch();
+        created = response.ok();
+        await route.fulfill({ response });
+      });
+      await page.route('**/api/workspaces', async (route) => {
+        if (created) {
+          refreshing = true;
+          await refreshHold;
+        }
+        await route.continue();
+      });
+    }
     const message = page.getByLabel('Message daddy');
+    try {
+      await page.getByRole('button', { name: 'Start session', exact: true }).click();
+      await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+      if (delayPermission) await expect.poll(() => refreshing).toBe(true);
+      await message.fill('Preserved text');
+      await expect(message).toHaveValue('Preserved text');
+    } finally {
+      releaseRefresh();
+    }
+    const sessionId = new URL(page.url()).hash.slice('#session/'.length);
     const back = page.getByRole('link', { name: 'Back to workspace', exact: true });
     const visitLimitsFromHeader = async () => {
       await page.getByRole('button', { name: 'Agent limits', exact: true }).click();
       await page.getByRole('link', { name: 'Open limits page', exact: true }).click();
     };
-    await message.fill('Preserved text');
     if (exit === 'browser history') {
       await visitLimitsFromHeader();
       await back.click();

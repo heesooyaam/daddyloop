@@ -99,7 +99,12 @@ function queueVersions(directory: string) {
     if (!existsSync(cwd)) {
       mkdirSync(cwd);
       writeFileSync(join(cwd, 'store.ts'), git(['show', `${head}:store.ts`]));
-      for (const module of ['task-activity.ts', 'instructions.ts', 'types.ts'])
+      for (const module of [
+        'task-activity.ts',
+        'instructions.ts',
+        'types.ts',
+        'review-decisions.ts',
+      ])
         symlinkSync(resolve('src/core', module), join(cwd, module));
     }
     const result = spawnSync(
@@ -2869,14 +2874,19 @@ it.each([
         setRemote({ head: reviewedHead });
         await reviewEngine.reconcile(task.id);
         await reviewEngine.review(task.id);
-        const nextReview = reviewEngine.store.claim()!;
-        const newFinding = (await reviewEngine.broker.call(nextReview, 'add_comment', {
-          key: 'another-finding',
-          body: 'Check the return value when the queue is empty.',
-        })) as { id: string };
-        expect(newFinding.id).not.toBe(selected.id);
-        await reviewEngine.completeJob(nextReview, result('Checked a different finding'));
-        reviewEngine.store.saveJob({ ...nextReview, status: 'completed' });
+        let newFindingId: string | undefined;
+        f.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
+          const finding = (await reviewEngine.broker.call(job, 'add_comment', {
+            key: 'another-finding',
+            body: 'Check the return value when the queue is empty.',
+          })) as { id: string };
+          newFindingId = finding.id;
+          return result('Checked a different finding');
+        });
+        await reviewWorker.tick();
+        await reviewWorker.waitForGroup(group.id);
+        expect(newFindingId).toBeDefined();
+        expect(newFindingId).not.toBe(selected.id);
         await reviewEngine.publish(task.id);
         expect(reviewEngine.store.activeJobs(task.id)[0]).toMatchObject({
           kind: 'fix',
@@ -2891,7 +2901,7 @@ it.each([
         expect(newInput.job.role).toBe('reviewer');
         expect(newInput.task.review?.revision.head).toBe(head);
         expect(newInput.task.feedback?.revision.head).toBe(reviewedHead);
-        expect(newInput.task.feedback?.comments.map(({ id }) => id)).toEqual([newFinding.id]);
+        expect(newInput.task.feedback?.comments.map(({ id }) => id)).toEqual([newFindingId]);
         expect(newInput.prompt).not.toContain('"correctionReport"');
       }
     } finally {

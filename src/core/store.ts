@@ -1,3 +1,4 @@
+import { findingVersion } from './review-decisions.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -9,7 +10,10 @@ import {
   AppError,
   architectProfileFor,
   now,
+  revisionOf,
+  sameRevision,
   type Task,
+  type Revision,
   type AgentResult,
   type Event,
   type Job,
@@ -607,18 +611,45 @@ export class Store {
       .map((row) => JSON.parse(row.data as string));
   }
   decision(task: Task, data: Omit<Decision, 'id' | 'taskId' | 'head' | 'at'>) {
+    const finding =
+      task.feedback?.comments.find((comment) => comment.id === data.commentId) ??
+      task.snapshot?.comments.find((comment) => comment.id === data.commentId);
     const item: Decision = {
       ...data,
+      commentVersion: data.commentVersion ?? (finding && findingVersion(finding)),
       id: randomUUID(),
       taskId: task.id,
       head: task.revision?.head ?? '',
       at: now(),
     };
-    this.db
-      .prepare('INSERT INTO decisions VALUES(?,?,?)')
-      .run(item.id, task.id, JSON.stringify(item));
-    this.event(task.id, 'decision.recorded', item);
+    const record = () => {
+      this.db
+        .prepare('INSERT INTO decisions VALUES(?,?,?)')
+        .run(item.id, task.id, JSON.stringify(item));
+      this.event(task.id, 'decision.recorded', {
+        ...item,
+        ...(item.outcome === 'verified' &&
+          task.revision && { revision: revisionOf(task.revision) }),
+      });
+    };
+    if (this.transactionEvents) record();
+    else this.transaction(record);
     return item;
+  }
+  verifiedDecisionsOnRevision(task: Task) {
+    const rows = this.db
+      .prepare(
+        `SELECT json_extract(data,'$.id') AS id, json_extract(data,'$.revision') AS revision
+       FROM events WHERE task_id=? AND type='decision.recorded'
+       AND json_extract(data,'$.outcome')='verified'
+       AND json_extract(data,'$.head')=? AND json_type(data,'$.revision')='object'`,
+      )
+      .all(task.id, task.revision?.head ?? '');
+    return new Set(
+      rows
+        .filter((row) => sameRevision(JSON.parse(String(row.revision)) as Revision, task.revision))
+        .map(({ id }) => String(id)),
+    );
   }
   decisions(id: string): Decision[] {
     return this.db

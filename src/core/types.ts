@@ -168,6 +168,7 @@ export interface Revision {
   revisionId?: string;
 }
 export interface PullRequest extends Revision {
+  diffHead?: string;
   draft?: boolean;
   mergeable?: boolean | null;
   mergeConflict?: boolean;
@@ -213,9 +214,23 @@ export interface ReviewSnapshot {
   status: 'draft' | 'published' | 'missing' | 'partial';
   body: string;
   comments: ReviewComment[];
+  /** Identified published findings in a partial response. Draft IDs are excluded. */
+  publishedCommentIds?: string[];
   url: string;
   revision: Revision;
 }
+export interface FixSave {
+  runId: string;
+  generation: number;
+  revision: Revision;
+  pr: PullRequest;
+  ref: PRRef;
+  summary: string;
+  checkpointTarget?: Revision;
+  feedbackHead?: string | null;
+  feedbackFingerprint?: string;
+}
+
 /** Confirmed worker commits and the published feedback they were meant to fix. */
 export interface ReviewFixAttempt {
   runId: string;
@@ -295,7 +310,13 @@ export interface Task {
   authorThreadId?: string;
   reviewerThreadId?: string;
   reviewFinished?: boolean;
-  verifiedMerge?: Revision & { mergeCommit?: string };
+  verifiedMerge?: Revision & {
+    mergeCommit?: string;
+    publishedFindingReviews?: ReviewHandle[];
+    reviewFindingIds?: Record<string, string[]>;
+    findingVersions?: Record<string, string>;
+    mergeFindingVersions?: Record<string, string>;
+  };
   authorWorktree?: string;
   authorBaseHead?: string;
   pendingAuthorHead?: string;
@@ -320,6 +341,7 @@ export interface Task {
   fixingMergeConflict?: boolean;
   conflictCheckpoint?: string;
   deferredWorkerInstructions?: { id: string; text: string }[];
+  fixSave?: FixSave;
   pendingFix?: { revision: Revision; attempted?: boolean; confirmUntil?: string };
   reviewerWorktree?: string;
   arcWorkspaces?: Partial<
@@ -361,6 +383,8 @@ export interface Task {
   resumeState?: State;
   lastFeedbackHash?: string;
   feedback?: ReviewSnapshot;
+  feedbackReview?: ReviewHandle;
+  completedReview?: { runId: string; reviewId: string; revision: Revision };
   createdAt: string;
   updatedAt: string;
 }
@@ -402,12 +426,19 @@ export interface Decision {
   id: string;
   taskId: string;
   commentId?: string;
+  commentVersion?: string;
   outcome: 'withdrawn' | 'deferred' | 'rejected' | 'accepted' | 'verified' | 'disputed';
   reason: string;
   head: string;
   at: string;
 }
 export interface Job {
+  mergeFindingReview?: ReviewHandle;
+  publishedFindingReview?: ReviewHandle;
+  publishedFindingReviews?: ReviewHandle[];
+  reviewFindingIds?: Record<string, string[]>;
+  findingVersions?: Record<string, string>;
+  mergeFindingVersions?: Record<string, string>;
   instructions?: import('./instructions.js').AgentInstructions;
   id: string;
   taskId: string;
@@ -429,6 +460,7 @@ export interface Job {
   error?: string;
   startedAt?: string;
   firstStartedAt?: string;
+  agentDispatched?: boolean;
   chatClaimEventId?: number;
   finishedAt?: string;
   createdAt: string;

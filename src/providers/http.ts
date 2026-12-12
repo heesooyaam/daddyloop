@@ -50,7 +50,7 @@ export class ProviderHttp {
     }
     return bodyText ? (JSON.parse(bodyText) as T) : (undefined as T);
   }
-  async pages<T>(path: string): Promise<T[]> {
+  async pages<T>(path: string, onPage?: (items: T[]) => void | Promise<void>): Promise<T[]> {
     const all: T[] = [];
     for (let page = 1; page <= 100; page++) {
       const part = await this.request<T[]>(
@@ -59,6 +59,7 @@ export class ProviderHttp {
       );
       if (!Array.isArray(part))
         throw new AppError('provider_shape', 'Provider returned an unexpected list response', 502);
+      if (onPage) await onPage(part);
       all.push(...part);
       if (part.length < 100) return all;
     }

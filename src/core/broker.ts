@@ -1,3 +1,4 @@
+import { githubFindingLinkMatches, githubReviewIdFromUrl } from '../providers/github.js';
 import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -8,14 +9,22 @@ import {
   type Job,
   type PRRef,
   type ReviewSnapshot,
+  type ReviewComment,
   type ReviewHandle,
+  type Revision,
   type PullRequest,
 } from './types.js';
 import type { Store } from './store.js';
 import { readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
 import { sameOpenTarget } from './pr-routing.js';
-import { assertDraft, tag, type ReviewProvider } from '../providers/provider.js';
+import {
+  assertDraft,
+  findingMarker,
+  tag,
+  type ReviewProvider,
+  type ReviewReadOptions,
+} from '../providers/provider.js';
 
 const body = z.string().min(1).max(60000);
 const schemas = {
@@ -86,6 +95,29 @@ export const draftFingerprint = (s: ReviewSnapshot) =>
 export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
   'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 
+export function legacyDraftRemovals(store: Store, taskId: string) {
+  return new Map(
+    store.decisions(taskId).flatMap(({ commentId, reason, outcome }) =>
+      commentId && ['withdrawn', 'deferred', 'rejected'].includes(outcome)
+        ? [
+            [
+              createHash('sha256')
+                .update(JSON.stringify({ id: commentId, reason, outcome }))
+                .digest('hex'),
+              commentId,
+            ],
+          ]
+        : [],
+    ),
+  );
+}
+
+export type PublishedFindingObserver = (
+  handle: ReviewHandle,
+  comments: ReviewComment[],
+  missingId?: string,
+) => void;
+
 export class Broker {
   readonly outbox: Outbox;
   constructor(
@@ -93,6 +125,40 @@ export class Broker {
     private provider: (ref: PRRef) => ReviewProvider,
   ) {
     this.outbox = new Outbox(store);
+  }
+  private previousPublications(
+    task: Task,
+    current?: ReviewHandle,
+    observe?: PublishedFindingObserver,
+  ) {
+    if (task.ref.provider !== 'gitlab' && task.ref.provider !== 'arcadia') return undefined;
+    const handles = new Map<string, ReviewHandle>();
+    for (const publication of this.earlierPublications(task)) {
+      const handle = this.publicationHandle(task, publication);
+      if (handle) handles.set(handle.id, handle);
+    }
+    if (task.feedbackReview) handles.set(task.feedbackReview.id, task.feedbackReview);
+    return [...handles.values()]
+      .filter((handle) => handle.id !== current?.id)
+      .map((handle) => ({
+        handle,
+        options: this.reviewReadOptions(
+          task,
+          handle,
+          {
+            onPublishedList:
+              observe &&
+              ((comments, scope) => {
+                const visible = new Set(comments.map(({ id }) => id));
+                const missing = this.recordedFindings(task, handle).known.find(
+                  (id) => (scope === 'all' || id.startsWith(scope + ':')) && !visible.has(id),
+                );
+                observe(handle, comments, missing);
+              }),
+          },
+          false,
+        ),
+      }));
   }
   async ensureReview(task: Task) {
     if (task.review) return task.review;
@@ -141,6 +207,7 @@ export class Broker {
               }
             }
           : undefined,
+        this.previousPublications(task),
       );
     const review = await this.outbox.perform(
       task.id,
@@ -152,9 +219,27 @@ export class Broker {
         // reuses the marked draft and refuses to touch a different pending review.
         if (task.ref.provider === 'github' && task.draftStart)
           return { found: true, value: await create(true) };
-        const existing = await provider.findReview(prRef(task), marker);
+        const existing = await provider.findReview(
+          prRef(task),
+          marker,
+          this.previousPublications(task),
+        );
+        if (
+          task.ref.provider === 'arcadia' &&
+          existing &&
+          (existing.nodeId !== revision.revisionId || existing.revision.head !== revision.head)
+        )
+          throw new AppError(
+            'diff_unavailable',
+            'Arcanum has not confirmed the pinned diff for this review',
+            503,
+          );
         return existing ? { found: true, value: { ...existing, revision } } : { found: false };
       },
+      (error) =>
+        task.ref.provider === 'arcadia' &&
+        error instanceof AppError &&
+        error.code === 'diff_unavailable',
     );
     task.review = review;
     return review;
@@ -230,7 +315,7 @@ export class Broker {
       }
     });
   }
-  readDecisions(job: Job, pinned: Task, input: unknown) {
+  assertReviewHistoryAccess(job: Job, pinned: Task) {
     const task = this.store.getTask(job.taskId);
     if (
       task.id !== pinned.id ||
@@ -242,8 +327,11 @@ export class Broker {
     )
       throw new AppError(
         'stale_run',
-        'This run no longer has access to the pinned decision history',
+        'This run no longer has access to the pinned decision history or published review evidence',
       );
+  }
+  readDecisions(job: Job, pinned: Task, input: unknown) {
+    this.assertReviewHistoryAccess(job, pinned);
     return readReviewDecisions(this.store, pinned, job.role, reviewDecisionQuery.parse(input));
   }
   async call(
@@ -263,19 +351,24 @@ export class Broker {
       throw new AppError('unknown_tool', 'Unknown review tool', 400);
     if (job.role === 'author' && !['read_review', 'record_decision'].includes(tool))
       throw new AppError('role_forbidden', 'Only the reviewer can edit review comments', 403);
+    if (tool === 'read_review' && job.role === 'author') {
+      schemas.read_review.parse(input);
+      const { snapshot } = await this.readAuthorReview(task);
+      if (snapshot.status !== 'published')
+        throw new AppError('draft_private', 'Draft feedback has not been published', 403);
+      return snapshot;
+    }
     const provider = this.provider(prRef(task));
     if (!task.review)
       throw new AppError('review_missing', 'No native review is attached to this task');
-    const snapshot = await provider.getReview(prRef(task), task.review);
+    const snapshot = await this.observeReview(task, task.review, provider);
     if (tool === 'read_review') {
       schemas.read_review.parse(input);
-      if (job.role === 'author' && snapshot.status !== 'published')
-        throw new AppError('draft_private', 'Draft feedback has not been published', 403);
       return snapshot;
     }
     const current = await provider.getPR(prRef(task));
     if (
-      current.state !== 'open' ||
+      !sameOpenTarget(task.pr, current) ||
       !sameRevision(current, task.revision) ||
       this.store.getTask(task.id).generation !== job.generation
     )
@@ -296,7 +389,8 @@ export class Broker {
     assertDraft(snapshot);
     const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
     const key = `${task.review.marker}:${job.id}:${tool}:${callId}:${hash}`;
-    const refresh = () => provider.getReview(prRef(task), task.review!);
+    const refresh = () => this.observeReview(task, task.review!, provider);
+    const readOptions = () => this.reviewReadOptions(task, task.review!);
     if (tool === 'add_comment') {
       const data = schemas.add_comment.parse(input),
         marker = `${task.review.marker}:comment:${data.key}`;
@@ -349,7 +443,12 @@ export class Broker {
         task.id,
         marker,
         data,
-        () => provider.createComment(prRef(task), task.review!, data.body, marker, location),
+        () =>
+          provider.createComment(prRef(task), task.review!, data.body, marker, location, {
+            ...readOptions(),
+            onDraftCreated: (id) =>
+              this.store.event(task.id, 'review.draft_comment_created', { marker, id }, job.id),
+          }),
         async () => {
           const found = (await refresh()).comments.find((c) => c.body.includes(tag(marker)));
           return found ? { found: true, value: found } : { found: false };
@@ -369,7 +468,7 @@ export class Broker {
         async () =>
           old.body === next
             ? old
-            : provider.updateComment(prRef(task), task.review!, data.id, next, old),
+            : provider.updateComment(prRef(task), task.review!, data.id, next, old, readOptions()),
         async () => {
           const found = (await refresh()).comments.find((c) => c.id === data.id && c.body === next);
           return found ? { found: true, value: found } : { found: false };
@@ -386,13 +485,11 @@ export class Broker {
         key,
         data,
         async () => {
-          await provider.deleteComment(prRef(task), task.review!, data.id, old);
-          return { id: data.id };
+          await provider.deleteComment(prRef(task), task.review!, data.id, old, readOptions());
+          return { id: data.id, confirmed: true };
         },
-        async () => ({
-          found: !(await refresh()).comments.some((c) => c.id === data.id),
-          value: { id: data.id },
-        }),
+        // A missing list entry cannot confirm the outcome of an interrupted deletion.
+        async () => ({ found: false }),
       );
       this.store.decision(task, {
         commentId: data.id,
@@ -465,9 +562,740 @@ export class Broker {
         .get(task.id, marker + ':*:set_summary:*', digest, task.id, id);
     });
   }
+  private publications(task: Task) {
+    return this.store.db
+      .prepare(
+        "SELECT data FROM events WHERE task_id=? AND type IN ('review.published','review.findings_published') ORDER BY id DESC",
+      )
+      .all(task.id)
+      .map(
+        (event) =>
+          JSON.parse(String(event.data)) as {
+            reviewId?: string;
+            handle?: ReviewHandle;
+            snapshot?: ReviewSnapshot;
+            revision?: Revision;
+            comments?: number;
+          },
+      );
+  }
+
+  publicationHandle(task: Task, publication: ReturnType<Broker['publications']>[number]) {
+    const { reviewId, handle, snapshot } = publication;
+    const revision = snapshot?.revision ?? publication.revision;
+    if (!reviewId || !revision) return;
+    if (handle && handle.id === reviewId && sameRevision(handle.revision, revision)) return handle;
+    const record = this.store.db
+      .prepare(
+        `SELECT result FROM operations WHERE task_id=? AND status='done'
+        AND id GLOB ? AND json_extract(result,'$.id')=? AND json_extract(result,'$.marker')=id
+        LIMIT 1`,
+      )
+      .get(task.id, `daddyloop:${task.id}:*`, reviewId);
+    if (typeof record?.result === 'string') {
+      const saved = JSON.parse(record.result) as ReviewHandle;
+      if (sameRevision(saved.revision, revision)) return saved;
+    }
+    for (const { handle: observed } of this.observedPublications(task)) {
+      if (observed.id === reviewId && sameRevision(observed.revision, revision)) return observed;
+    }
+    // GitHub fetches directly by review ID. Other providers need the native marker.
+    if (task.ref.provider === 'github') return { id: reviewId, marker: '', revision };
+  }
+
+  private hasUnmatchedReviewLink(task: Task, snapshot: ReviewSnapshot, id?: string) {
+    if (!snapshot.url) return false;
+    let url: URL;
+    let expected: URL;
+    try {
+      url = new URL(snapshot.url);
+      expected = new URL(task.ref.url);
+    } catch {
+      return true;
+    }
+    const path = (value: URL) => {
+      const normalized = value.pathname.replace(/\/$/, '');
+      return task.ref.provider === 'github' ? normalized.toLowerCase() : normalized;
+    };
+    if (
+      url.origin !== expected.origin ||
+      path(url) !== path(expected) ||
+      url.username ||
+      url.password
+    )
+      return true;
+    if (task.ref.provider !== 'github' || !url.hash.startsWith('#pullrequestreview-')) return false;
+    const linkedId = githubReviewIdFromUrl(prRef(task), snapshot.url);
+    return !linkedId || !!(id && linkedId !== id);
+  }
+
+  hasRepairFeedback(task: Task) {
+    const feedback = task.feedback;
+    if (feedback?.status !== 'published') return false;
+    return (
+      !!task.feedbackReview ||
+      feedback.comments.length > 0 ||
+      !!githubReviewIdFromUrl(prRef(task), feedback.url) ||
+      this.publications(task).some((publication) => {
+        if (
+          !sameRevision(publication.snapshot?.revision ?? publication.revision, feedback.revision)
+        )
+          return false;
+        if (publication.snapshot?.comments.length || publication.comments) return true;
+        const handle = this.publicationHandle(task, publication);
+        return (
+          !!handle &&
+          (this.recordedFindings(task, handle).known.length > 0 ||
+            this.expectedDraftNotes(task, handle).size > 0)
+        );
+      })
+    );
+  }
+
+  async feedbackHandle(task: Task) {
+    const feedback = task.feedback;
+    if (
+      feedback?.status !== 'published' ||
+      this.hasUnmatchedReviewLink(task, feedback, task.feedbackReview?.id)
+    )
+      return;
+    if (task.feedbackReview)
+      return sameRevision(task.feedbackReview.revision, feedback.revision)
+        ? task.feedbackReview
+        : undefined;
+    const linkedId = githubReviewIdFromUrl(prRef(task), feedback.url);
+    const matches = (snapshot?: ReviewSnapshot) =>
+      snapshot?.status === 'published' &&
+      sameRevision(snapshot.revision, feedback.revision) &&
+      !this.hasUnmatchedReviewLink(task, snapshot, linkedId) &&
+      (!!linkedId ||
+        ((feedback.comments.length > 0 || snapshot.comments.length > 0) &&
+          feedback.comments.every((finding) =>
+            snapshot.comments.some((comment) => comment.id === finding.id),
+          )));
+    const handles = new Map<string, ReviewHandle | undefined>();
+    for (const publication of this.publications(task)) {
+      const { reviewId, snapshot } = publication;
+      if (
+        !reviewId ||
+        (linkedId && linkedId !== reviewId) ||
+        !sameRevision(snapshot?.revision ?? publication.revision, feedback.revision)
+      )
+        continue;
+      const handle = this.publicationHandle(task, publication);
+      if (matches(snapshot) || (linkedId && !snapshot)) handles.set(reviewId, handle);
+      else if (
+        handle &&
+        feedback.comments.length &&
+        (!snapshot || snapshot.status === 'published')
+      ) {
+        // A later author snapshot can include findings absent at publication time.
+        // Use only independently attributed IDs to read the native candidate.
+        const evidence = this.recordedFindings(task, handle);
+        for (const finding of feedback.comments)
+          if (this.hasFindingMarker(handle, finding)) evidence.known.push(finding.id);
+        const native = await this.readPublishedFindings(task, handle, evidence).catch(
+          (error: unknown) => {
+            if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
+            return undefined;
+          },
+        );
+        if (matches(native)) handles.set(reviewId, handle);
+      } else if (handle && !feedback.comments.length) {
+        const { known, minimumCount } = this.recordedFindings(task, handle);
+        if (known.length || minimumCount || this.expectedDraftNotes(task, handle).size)
+          handles.set(reviewId, handle);
+      }
+    }
+    if (
+      task.review &&
+      (!linkedId || linkedId === task.review.id) &&
+      sameRevision(task.review.revision, feedback.revision) &&
+      matches(task.snapshot)
+    )
+      handles.set(task.review.id, task.review);
+    if (handles.size === 1) return handles.values().next().value;
+  }
+
+  private hasFindingMarker(handle: ReviewHandle, finding: ReviewComment) {
+    return !!findingMarker(handle.marker, finding.body);
+  }
+
+  private draftReceipts(task: Task, handle: ReviewHandle) {
+    const notes = new Map<string, string>();
+    if (!handle.marker) return notes;
+    const prefix = handle.marker + ':comment:';
+    const added = this.store.db
+      .prepare(
+        `SELECT json_extract(result,'$.id') AS id, id AS marker FROM operations
+         WHERE task_id=? AND id GLOB ? AND status='done' AND json_type(result,'$.body')='text'
+         UNION
+         SELECT json_extract(data,'$.id'), json_extract(data,'$.marker') FROM events
+         WHERE task_id=? AND type='review.draft_comment_created'
+           AND json_extract(data,'$.marker') GLOB ?`,
+      )
+      .all(task.id, prefix + '*', task.id, prefix + '*');
+    for (const { id, marker } of added)
+      if (typeof id === 'string' && typeof marker === 'string') notes.set(id, tag(marker));
+    return notes;
+  }
+
+  private expectedDraftNotes(task: Task, handle: ReviewHandle, snapshots: ReviewSnapshot[] = []) {
+    const notes = this.draftReceipts(task, handle);
+    for (const snapshot of snapshots)
+      for (const comment of snapshot.comments) {
+        const marker = findingMarker(handle.marker, comment.body);
+        if (!notes.has(comment.id)) notes.set(comment.id, marker ?? '');
+      }
+    if (!notes.size || !handle.marker) return notes;
+    const removed = this.store.db
+      .prepare(
+        `SELECT json_extract(o.result,'$.id') AS id, o.request FROM operations o
+         WHERE o.task_id=? AND o.id GLOB ? AND o.status='done' AND (
+           json_extract(o.result,'$.confirmed')=1 OR EXISTS (
+             SELECT 1 FROM events e
+             WHERE e.task_id=o.task_id AND e.type='operation.completed'
+               AND json_extract(e.data,'$.operationId')=o.id
+           )
+         )`,
+      )
+      .all(task.id, handle.marker + ':*:remove_comment:*');
+    let legacy: Map<string, string> | undefined;
+    for (const removal of removed) {
+      const id =
+        typeof removal.id === 'string'
+          ? removal.id
+          : (legacy ??= legacyDraftRemovals(this.store, task.id)).get(String(removal.request));
+      if (id) notes.delete(id);
+    }
+    return notes;
+  }
+
+  private publicationAccountsForDraft(
+    task: Task,
+    handle: ReviewHandle,
+    native: ReviewSnapshot,
+    expected: ReadonlyMap<string, string>,
+  ) {
+    const provider = task.ref.provider;
+    if (!expected.size) return true;
+    if (handle.authorId && native.authorId && handle.authorId !== native.authorId) return false;
+    const { publishedMarkers } = this.recordedFindings(task, handle);
+    const matched = new Set<string>();
+    for (const [draftId, marker] of expected) {
+      const sameKind = (id: string) =>
+        provider !== 'arcadia' || id.split(':')[0] === draftId.split(':')[0];
+      const recordedId = provider !== 'github' ? publishedMarkers.get(marker) : undefined;
+      const mapped = recordedId && sameKind(recordedId) ? recordedId : undefined;
+      const stable =
+        provider === 'gitlab' ? [] : native.comments.filter(({ id }) => id === draftId);
+      const exactMatches = stable.length
+        ? stable
+        : native.comments.filter(({ id }) => id === mapped);
+      const candidates =
+        mapped || exactMatches.length || provider === 'github' || !marker
+          ? exactMatches
+          : native.comments.filter(
+              (note) => sameKind(note.id) && findingMarker(handle.marker, note.body) === marker,
+            );
+      if (candidates.length !== 1 || matched.has(candidates[0].id)) return false;
+      matched.add(candidates[0].id);
+    }
+    return true;
+  }
+
+  reviewReadOptions(
+    task: Task,
+    handle: ReviewHandle,
+    options: ReviewReadOptions = {},
+    includePrevious = true,
+    observePrevious?: PublishedFindingObserver,
+  ): ReviewReadOptions {
+    const recorded = this.recordedFindings(task, handle);
+    return {
+      ...options,
+      expectedDraftIds: options.expectedDraftIds ?? [
+        ...this.expectedDraftNotes(task, handle).keys(),
+      ],
+      previousPublications: includePrevious
+        ? this.previousPublications(task, handle, observePrevious)
+        : undefined,
+      knownCommentIds: options.knownCommentIds ?? recorded.known,
+      publicationConfirmed: recorded.publicationConfirmed,
+      onPublicationConfirmed: () => {
+        if (this.recordedFindings(task, handle).publicationConfirmed) return;
+        this.store.event(task.id, 'review.findings_observed', { handle, ids: [], confirmed: true });
+      },
+      onPublishedFindings: (comments: ReviewComment[], matchMarkers = true) => {
+        this.rememberPublishedFindings(
+          task,
+          handle,
+          {
+            status: 'partial',
+            comments,
+            publishedCommentIds: comments.map(({ id }) => id),
+            body: '',
+            revision: handle.revision,
+            url: prRef(task).url,
+          },
+          matchMarkers,
+        );
+        options.onPublishedFindings?.(comments, matchMarkers);
+      },
+    };
+  }
+
+  async observeReview(
+    task: Task,
+    handle: ReviewHandle,
+    provider = this.provider(prRef(task)),
+    options: ReviewReadOptions = {},
+    observePrevious?: PublishedFindingObserver,
+  ) {
+    const snapshot = await provider.getReview(
+      prRef(task),
+      handle,
+      this.reviewReadOptions(task, handle, options, true, observePrevious),
+    );
+    this.rememberPublishedFindings(task, handle, snapshot);
+    return snapshot;
+  }
+
+  private rememberPublishedFindings(
+    task: Task,
+    handle: ReviewHandle,
+    snapshot: ReviewSnapshot,
+    matchMarkers: boolean | 'same-kind' = true,
+  ) {
+    if (
+      !sameRevision(snapshot.revision, handle.revision) ||
+      this.hasUnmatchedReviewLink(task, snapshot, handle.id)
+    )
+      return;
+    const published =
+      snapshot.status === 'published'
+        ? snapshot.comments.map(({ id }) => id)
+        : snapshot.status === 'partial'
+          ? snapshot.publishedCommentIds
+          : undefined;
+    if (!published?.length && snapshot.status !== 'published') return;
+    const recorded = this.recordedFindings(task, handle);
+    const known = new Set(recorded.known);
+    const ids = published?.filter((id) => !known.has(id)) ?? [];
+    const positive = new Set(published);
+    const candidates = new Map<string, string[]>();
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    if (snapshot.status === 'partial')
+      for (const { id } of snapshot.comments) {
+        if (seen.has(id)) duplicates.add(id);
+        seen.add(id);
+      }
+    const draft =
+      task.review?.id === handle.id &&
+      task.snapshot?.status === 'draft' &&
+      sameRevision(task.snapshot.revision, handle.revision)
+        ? task.snapshot
+        : undefined;
+    const draftKinds = new Map<string, string>();
+    if (matchMarkers === 'same-kind')
+      for (const [id, marker] of this.expectedDraftNotes(task, handle, draft ? [draft] : []))
+        draftKinds.set(marker, id.split(':')[0]);
+    for (const comment of snapshot.comments) {
+      if (
+        !matchMarkers ||
+        task.ref.provider === 'github' ||
+        !positive.has(comment.id) ||
+        duplicates.has(comment.id)
+      )
+        continue;
+      const marker = findingMarker(handle.marker, comment.body);
+      if (
+        marker &&
+        !recorded.publishedMarkers.has(marker) &&
+        (matchMarkers !== 'same-kind' || draftKinds.get(marker) === comment.id.split(':')[0])
+      )
+        candidates.set(marker, [...(candidates.get(marker) ?? []), comment.id]);
+    }
+    const publishedMarkers = [...candidates]
+      .filter(([, matches]) => matches.length === 1)
+      .map(([marker, matches]) => [marker, matches[0]]);
+    const confirmed = snapshot.status === 'published' && !recorded.publicationConfirmed;
+    if (ids.length || publishedMarkers.length || confirmed)
+      this.store.event(task.id, 'review.findings_observed', {
+        handle,
+        ids,
+        publishedMarkers,
+        confirmed,
+      });
+  }
+
+  private *observedPublications(task: Task) {
+    const events = this.store.db
+      .prepare("SELECT data FROM events WHERE task_id=? AND type='review.findings_observed'")
+      .all(task.id);
+    for (const event of events)
+      yield JSON.parse(String(event.data)) as {
+        handle: ReviewHandle;
+        ids: string[];
+        publishedMarkers?: [string, string][];
+        confirmed?: boolean;
+      };
+    for (const job of this.store.jobs(task.id)) {
+      if (job.kind !== 'review' && job.kind !== 'verify_merge') continue;
+      const handles = [
+        ...(job.publishedFindingReviews ?? [job.publishedFindingReview]),
+        job.mergeFindingReview,
+      ];
+      for (const handle of handles) {
+        const ids = handle && job.reviewFindingIds?.[handle.id];
+        if (handle && ids?.length) yield { handle, ids };
+      }
+    }
+  }
+
+  earlierPublications(task: Task) {
+    const publications = this.publications(task).filter((publication) => {
+      if (publication.reviewId === task.review?.id) return false;
+      if (publication.snapshot?.comments.length || publication.comments) return true;
+      const revision = publication.snapshot?.revision ?? publication.revision;
+      if (!publication.reviewId || !revision) return false;
+      const handle = this.publicationHandle(task, publication) ?? {
+        id: publication.reviewId,
+        revision,
+        marker: '',
+      };
+      return (
+        this.recordedFindings(task, handle).known.length > 0 ||
+        this.expectedDraftNotes(task, handle).size > 0
+      );
+    });
+    for (const { handle } of this.observedPublications(task)) {
+      if (
+        handle.id !== task.review?.id &&
+        !publications.some((publication) => publication.reviewId === handle.id)
+      )
+        publications.push({ reviewId: handle.id, handle, revision: handle.revision });
+    }
+    return publications;
+  }
+
+  recordedFindings(task: Task, handle: ReviewHandle, linkedFeedback = false) {
+    const known = new Set<string>();
+    let minimumCount = 0;
+    let publicationConfirmed = false;
+    const remember = (snapshot?: ReviewSnapshot) => {
+      if (
+        snapshot?.status === 'published' &&
+        sameRevision(snapshot.revision, handle.revision) &&
+        !this.hasUnmatchedReviewLink(task, snapshot, handle.id)
+      ) {
+        publicationConfirmed = true;
+        for (const { id } of snapshot.comments) known.add(id);
+      }
+    };
+    for (const publication of this.publications(task)) {
+      if (publication.reviewId !== handle.id) continue;
+      remember(publication.snapshot);
+      // Old partial publications preserve a count without native IDs.
+      if (
+        !publication.snapshot &&
+        sameRevision(publication.revision, handle.revision) &&
+        typeof publication.comments === 'number' &&
+        Number.isSafeInteger(publication.comments)
+      )
+        minimumCount = Math.max(minimumCount, publication.comments);
+    }
+    if (task.feedbackReview?.id === handle.id || (!task.feedbackReview && linkedFeedback))
+      remember(task.feedback);
+    if (task.review?.id === handle.id) remember(task.snapshot);
+    // GitHub keeps a comment ID when publishing its draft. An old author
+    // snapshot without a review ID needs a completed write to this review.
+    const receipts = new Set(
+      (task.ref.provider === 'github' && handle.marker
+        ? this.store.db
+            .prepare(
+              `SELECT json_extract(result,'$.id') AS id FROM operations
+               WHERE task_id=? AND status='done' AND id GLOB ?`,
+            )
+            .all(task.id, handle.marker + ':comment:*')
+        : []
+      ).map((row) => String(row.id)),
+    );
+    const snapshots = this.store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND type='author.feedback_snapshot'
+         AND json_extract(data,'$.revision.head')=?`,
+      )
+      .all(task.id, handle.revision.head);
+    for (const row of snapshots) {
+      const snapshot = JSON.parse(String(row.data)) as ReviewSnapshot & { reviewId?: string };
+      if (snapshot.status !== 'published' || !sameRevision(snapshot.revision, handle.revision))
+        continue;
+      const linkedId = githubReviewIdFromUrl(prRef(task), snapshot.url);
+      if (this.hasUnmatchedReviewLink(task, snapshot, snapshot.reviewId)) continue;
+      const reviewId = snapshot.reviewId ?? linkedId;
+      for (const finding of snapshot.comments) {
+        if (
+          reviewId === handle.id ||
+          (!reviewId && (receipts.has(finding.id) || this.hasFindingMarker(handle, finding)))
+        )
+          known.add(finding.id);
+      }
+    }
+    const publishedMarkers = new Map<string, string>();
+    for (const {
+      handle: observed,
+      ids,
+      publishedMarkers: markers,
+      confirmed,
+    } of this.observedPublications(task)) {
+      if (observed.id !== handle.id || !sameRevision(observed.revision, handle.revision)) continue;
+      for (const id of ids) known.add(id);
+      publicationConfirmed ||= confirmed === true;
+      for (const [marker, id] of markers ?? [])
+        if (!publishedMarkers.has(marker)) publishedMarkers.set(marker, id);
+    }
+    if (['github', 'gitlab', 'arcadia'].includes(task.ref.provider)) {
+      // Old tool receipts can be the only durable record of a publication.
+      const legacy = this.store.db
+        .prepare(
+          `SELECT json_extract(e.data,'$.result') AS snapshot FROM events e
+         JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
+         WHERE e.task_id=? AND e.type='tool.completed'
+         AND (
+           (json_extract(j.data,'$.role')='reviewer' AND json_extract(j.data,'$.kind') IN ('review','chat'))
+           OR (json_extract(j.data,'$.role')='author' AND json_extract(j.data,'$.kind') IN ('fix','chat'))
+         )
+         AND json_extract(e.data,'$.tool')='read_review'
+         AND json_extract(e.data,'$.result.status') IN ('published','partial')
+         AND json_extract(e.data,'$.result.revision.head')=?`,
+        )
+        .all(task.id, handle.revision.head);
+      const candidates = new Map<string, Set<string>>();
+      const ref = prRef(task);
+      for (const row of legacy) {
+        const snapshot = JSON.parse(String(row.snapshot)) as ReviewSnapshot;
+        if (
+          !sameRevision(snapshot.revision, handle.revision) ||
+          this.hasUnmatchedReviewLink(task, snapshot, handle.id) ||
+          (snapshot.authorId && handle.authorId && snapshot.authorId !== handle.authorId)
+        )
+          continue;
+        const partial = snapshot.status === 'partial';
+        const published = new Set(snapshot.publishedCommentIds);
+        const drafts = new Set<string>();
+        const notes = snapshot.comments ?? [];
+        const linked =
+          ref.provider === 'github' && githubReviewIdFromUrl(ref, snapshot.url) === handle.id;
+        const markedSummary =
+          !!handle.marker && snapshot.body?.trimEnd().endsWith(tag(handle.marker));
+        if (!partial && (linked || markedSummary)) publicationConfirmed = true;
+        for (const comment of notes) {
+          const marker = findingMarker(handle.marker, comment.body);
+          if (!marker && !markedSummary && !linked) continue;
+          if (ref.provider === 'gitlab' && partial && comment.url === ref.url) {
+            if (marker) drafts.add(JSON.stringify([marker, comment.id]));
+            continue;
+          }
+          if (
+            (partial && !published.has(comment.id)) ||
+            !this.matchesLegacyFindingLink(ref, comment, handle)
+          )
+            continue;
+          known.add(comment.id);
+          if (!marker || ref.provider === 'github') continue;
+          const ids = candidates.get(marker) ?? new Set<string>();
+          ids.add(comment.id);
+          candidates.set(marker, ids);
+        }
+        // An older writer could attach a published number to the colliding draft's marker.
+        for (const [marker, id] of publishedMarkers) {
+          if (
+            drafts.has(JSON.stringify([marker, id])) &&
+            notes.some(
+              (note) =>
+                note.id === id &&
+                note.url === `${ref.url}#note_${id}` &&
+                published.has(id) &&
+                !!findingMarker(handle.marker, note.body) &&
+                findingMarker(handle.marker, note.body) !== marker,
+            )
+          )
+            publishedMarkers.delete(marker);
+        }
+      }
+      for (const [marker, ids] of candidates)
+        if (ids.size === 1 && !publishedMarkers.has(marker))
+          for (const id of ids) publishedMarkers.set(marker, id);
+    }
+    return { known: [...known], minimumCount, publishedMarkers, publicationConfirmed };
+  }
+
+  private matchesLegacyFindingLink(ref: PRRef, comment: ReviewComment, handle: ReviewHandle) {
+    if (ref.provider === 'gitlab')
+      return /^\d+$/.test(comment.id) && comment.url === `${ref.url}#note_${comment.id}`;
+    if (ref.provider === 'arcadia') {
+      const match = /^(pr|diff):(\d+)$/.exec(comment.id);
+      return (
+        !!match &&
+        comment.url === `${ref.url}#comment-${match[2]}` &&
+        (!handle.authorId || comment.author === handle.authorId)
+      );
+    }
+    return githubFindingLinkMatches(ref, comment.url, comment.id);
+  }
+
+  async readPublishedFindings(
+    task: Task,
+    handle: ReviewHandle,
+    { known, minimumCount }: Pick<ReturnType<Broker['recordedFindings']>, 'known' | 'minimumCount'>,
+    observePrevious?: PublishedFindingObserver,
+  ) {
+    const expected = this.expectedDraftNotes(task, handle);
+    const native = await this.observeReview(
+      task,
+      handle,
+      undefined,
+      {
+        publishedEvidence: true,
+        knownCommentIds: task.ref.provider === 'arcadia' ? [...known, ...expected.keys()] : known,
+      },
+      observePrevious,
+    );
+    const ids = new Set(native.comments.map((comment) => comment.id));
+    if (
+      native.status !== 'published' ||
+      !sameRevision(native.revision, handle.revision) ||
+      this.hasUnmatchedReviewLink(task, native, handle.id) ||
+      ids.size < minimumCount ||
+      known.some((id) => !ids.has(id)) ||
+      !this.publicationAccountsForDraft(task, handle, native, expected)
+    )
+      throw new AppError(
+        'feedback_unconfirmed',
+        `Could not confirm the recorded findings in review ${handle.id}. Its last snapshot was preserved.`,
+      );
+    return native;
+  }
+
+  async readAuthorReview(task: Task) {
+    const repair = task.fixingMergeConflict || sameRevision(task.ciRepairRevision, task.revision);
+    if (!repair) {
+      const handle = task.review;
+      const evidence = handle ? this.recordedFindings(task, handle) : undefined;
+      const snapshot = await this.readCurrentReview(task, evidence?.known);
+      if (
+        snapshot.status === 'published' &&
+        new Set(snapshot.comments.map(({ id }) => id)).size < (evidence?.minimumCount ?? 0)
+      )
+        throw new AppError(
+          'feedback_unconfirmed',
+          'The native review returned fewer findings than recorded. Its last snapshot was preserved.',
+        );
+      return { snapshot, handle };
+    }
+    const handle = await this.feedbackHandle(task);
+    if (!handle)
+      throw new AppError(
+        'feedback_unconfirmed',
+        'Could not identify the published review for repair. The author copy was preserved.',
+      );
+    const evidence = this.recordedFindings(task, handle, true);
+    return { snapshot: await this.readPublishedFindings(task, handle, evidence), handle };
+  }
+
+  async readCurrentReview(
+    task: Task,
+    confirmedPublishedIds: readonly string[] = [],
+    provider = this.provider(prRef(task)),
+    observePrevious?: PublishedFindingObserver,
+  ): Promise<ReviewSnapshot> {
+    const handle = task.review;
+    if (!handle) throw new AppError('review_missing', 'No native review to read');
+    const ref = prRef(task);
+    if (!['gitlab', 'arcadia', 'github'].includes(ref.provider))
+      return this.observeReview(task, handle, provider);
+
+    // A snapshot is evidence only for its own review and revision.
+    const snapshots = [
+      task.snapshot,
+      task.feedbackReview?.id === handle.id ? task.feedback : undefined,
+    ].filter(
+      (snapshot): snapshot is ReviewSnapshot =>
+        !!snapshot &&
+        sameRevision(snapshot.revision, handle.revision) &&
+        (snapshot.status === 'draft' || snapshot.status === 'published'),
+    );
+    const confirmedPublication =
+      snapshots.some((snapshot) => snapshot.status === 'published') ||
+      this.publications(task).some(
+        (publication) =>
+          publication.reviewId === handle.id &&
+          sameRevision(publication.snapshot?.revision ?? publication.revision, handle.revision) &&
+          (publication.snapshot?.status === 'published' ||
+            (!publication.snapshot && publication.comments)),
+      );
+    const recorded = this.recordedFindings(task, handle);
+    const nativeIds = new Set([...confirmedPublishedIds, ...recorded.known]);
+    for (const snapshot of snapshots)
+      if (snapshot.status === 'published')
+        for (const { id } of snapshot.comments) nativeIds.add(id);
+    // Publications can supersede an earlier draft snapshot, but receipts are
+    // independent evidence. A published summary alone cannot discharge them.
+    const draftNotes = this.expectedDraftNotes(
+      task,
+      handle,
+      confirmedPublication ? [] : snapshots.filter(({ status }) => status === 'draft'),
+    );
+    const requestedIds =
+      ref.provider === 'arcadia' ? [...nativeIds, ...draftNotes.keys()] : [...nativeIds];
+    // A known published ID does not prove that the entire draft was published.
+    const native = await this.observeReview(
+      task,
+      handle,
+      provider,
+      {
+        knownCommentIds: requestedIds,
+      },
+      observePrevious,
+    );
+    const hold = () => {
+      throw new AppError(
+        'feedback_unconfirmed',
+        'Could not account for the recorded findings in the native review. Inspect the preserved snapshot before continuing.',
+      );
+    };
+    if (native.status === 'partial' || native.status === 'missing') {
+      if (recorded.publicationConfirmed || nativeIds.size || draftNotes.size) hold();
+      return native;
+    }
+    const ids = new Set(native.comments.map((comment) => comment.id));
+    if (native.status === 'draft') {
+      if (
+        confirmedPublication ||
+        recorded.publicationConfirmed ||
+        nativeIds.size ||
+        [...draftNotes.keys()].some((id) => !ids.has(id))
+      )
+        hold();
+      return native;
+    }
+    if (
+      !sameRevision(native.revision, handle.revision) ||
+      (!snapshots.length && (task.state === 'awaiting_publication' || task.state === 'fixing')) ||
+      [...nativeIds].some((id) => !ids.has(id))
+    )
+      hold();
+
+    if (!this.publicationAccountsForDraft(task, handle, native, draftNotes)) hold();
+    return native;
+  }
+
   async publish(
     task: Task,
     verifyFindings?: (pr: PullRequest, snapshot: ReviewSnapshot) => Promise<void>,
+    observePrevious?: PublishedFindingObserver,
   ): Promise<ReviewSnapshot> {
     const provider = this.provider(prRef(task));
     if (!task.review) throw new AppError('review_missing', 'No review to publish');
@@ -485,7 +1313,7 @@ export class Broker {
           'stale_revision',
           'PR revision changed. This review cannot release feedback for the new revision.',
         );
-      const draft = await provider.getReview(ref, handle);
+      const draft = await this.readCurrentReview(task, [], provider, observePrevious);
       if (verifyFindings) await verifyFindings(pr, draft);
       return draft;
     };
@@ -507,8 +1335,29 @@ export class Broker {
     }
     assertDraft(draft);
     const baselineKey = publishContentKey(handle);
+    let preflightRefusal: unknown;
     const send = async () => {
-      await provider.publish(ref, handle);
+      await provider.publish(
+        ref,
+        handle,
+        this.reviewReadOptions(
+          task,
+          handle,
+          {
+            expectedDraftIds: [...this.expectedDraftNotes(task, handle, [draft]).keys()],
+          },
+          true,
+          (previous, comments, missingId) => {
+            try {
+              observePrevious?.(previous, comments, missingId);
+            } catch (error) {
+              // The adapter is still reading the draft before sending any writes.
+              preflightRefusal = error;
+              throw error;
+            }
+          },
+        ),
+      );
       return null;
     };
     await this.outbox.perform(
@@ -555,7 +1404,12 @@ export class Broker {
         this.store.setSetting(baselineKey, expected);
         return { found: true, value: await send() };
       },
+      (error) =>
+        (preflightRefusal !== undefined && error === preflightRefusal) ||
+        (['arcadia', 'gitlab'].includes(ref.provider) &&
+          error instanceof AppError &&
+          error.code === 'feedback_unconfirmed'),
     );
-    return provider.getReview(prRef(task), task.review);
+    return this.readCurrentReview(task);
   }
 }

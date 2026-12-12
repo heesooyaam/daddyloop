@@ -11,6 +11,7 @@ import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
 import { prRef, type AgentResult, type Job } from '../src/core/types.js';
 import { repeatedReviewFindings } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
+import { codexInputLimit } from '../src/runtime/agent.js';
 
 async function scenario() {
   const f = daddyFixture(true);
@@ -37,6 +38,7 @@ async function scenario() {
   const architect = { engine: 'codex', model: 'architect-test' };
   await f.daddy.taskArchitect(group.id, task.id, architect);
   const remote = new DemoProvider(f.store);
+  vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
   const prepared = vi.spyOn(f.checkouts, 'prepare').mockImplementation(async (t, role) => {
     if (role === 'reviewer') t.reviewerWorktree = f.dir;
     else t.authorWorktree = f.dir;
@@ -50,6 +52,9 @@ async function scenario() {
     await f.engine.review(task.id);
     const t = current(),
       job = claimed();
+    const evidence = await f.engine.refreshFindingEvidence(t, job);
+    f.store.saveTask(t);
+    f.store.saveJob(job);
     await f.engine.broker.call(job, 'set_summary', {
       body: 'Published evidence on the pinned revision. ' + text,
     });
@@ -64,7 +69,9 @@ async function scenario() {
       status: 'completed',
       checkedHead: t.revision!.head,
       summary: text || 'Verified with the regression test',
-      verifiedCommentIds: key ? [] : t.feedback?.comments.map((c) => c.id),
+      verifiedCommentIds: key
+        ? []
+        : evidence.flatMap((snapshot) => snapshot.comments.map((c) => c.id)),
     });
     finish(job);
     await f.engine.publish(task.id);
@@ -245,6 +252,13 @@ it('preserves failed examples across a plan handoff and shows the previous strat
     const firstHandoff = buildContext(f.store, current(), worker);
     expect(firstHandoff).toContain('First counterexample');
     expect(firstHandoff).toContain('Changed wording on a different source line');
+    const instructions = 'x'.repeat(codexInputLimit - firstHandoff.length + 100);
+    const tightHandoff = buildContext(f.store, current(), worker, [instructions]);
+    expect(tightHandoff.length).toBeLessThanOrEqual(codexInputLimit);
+    expect(tightHandoff.endsWith(instructions)).toBe(true);
+    expect(tightHandoff).not.toContain('"repeatedReviewCriteria"');
+    expect(tightHandoff).toContain(summary);
+    expect(tightHandoff).toContain(JSON.stringify(earlier.feedback!.comments[0].body));
     const changed = current();
     changed.review!.id = 'a different publication';
     expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');
@@ -403,10 +417,12 @@ it.each([
         expect(input.task.revision).toEqual(pinned);
         if (change === 'running') move();
         if (change === 'late push') {
-          const read = remote.getReview.bind(remote);
-          vi.spyOn(remote, 'getReview').mockImplementationOnce(async (ref, handle) => {
-            const snapshot = await read(ref, handle);
-            await remote.advance(ref);
+          const read = DemoProvider.prototype.getReview;
+          const spy = vi.spyOn(DemoProvider.prototype, 'getReview');
+          spy.mockImplementationOnce(async function (this: DemoProvider, ref, handle) {
+            spy.mockRestore();
+            const snapshot = await read.call(this, ref, handle);
+            await this.advance(ref);
             return snapshot;
           });
         }
