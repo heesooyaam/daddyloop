@@ -82,6 +82,7 @@ export interface TicketSource {
 export type PRTask = Task & { ref: PRRef };
 export type AutoMergeMode = 'inherit' | 'on' | 'off';
 export interface ReviewGroup {
+  quotaResumeRunId?: string;
   titleSource?: 'placeholder' | 'goal' | 'manual';
   resourceWait?: { reasons: string[]; since: string; state: 'waiting' | 'repairing' | 'blocked' };
   instructions?: import('./instructions.js').SessionInstructions;
@@ -144,6 +145,7 @@ export interface Workspace {
 export interface DaddyJob {
   errorCode?: string;
   quotaStoppedAt?: string;
+  acceptedDuringQuotaWait?: true;
   replyTo?: TelegramReply;
   firstAttemptId?: string;
   instructions?: import('./instructions.js').AgentInstructions;
@@ -282,6 +284,8 @@ export interface Task {
     | 'firstAttemptId'
   >;
   quotaResumeRunId?: string;
+  quotaPause?: { state: State; reason: string; resumeState?: State; jobId: string };
+  quotaReviewPublication?: { reviewId: string; fingerprint: string };
   /** Previously saved jobs held at CI admission. */
   reviewChecksJob?: string;
   ciRepairRevision?: Revision;
@@ -431,6 +435,7 @@ export interface Job {
   freshContextRetry?: boolean;
   timeoutRetry?: boolean;
   deferredResult?: AgentResult;
+  deferredResultRunId?: string;
   deferredFixFeedback?: ReviewSnapshot | null;
   errorCode?: string;
   profile?: AgentProfile;

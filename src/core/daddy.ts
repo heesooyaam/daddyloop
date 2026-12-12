@@ -492,11 +492,19 @@ export class Daddy {
     replyTo?: TelegramReply,
     disputeRunId?: string,
   ) {
-    const quotaWait =
-      trigger === 'user' && !!quotaStoppedTurn(group, this.store.daddyJobs(group.id));
+    const jobs = this.store.daddyJobs(group.id);
+    const quotaWait = trigger === 'user' && !!quotaStoppedTurn(group, jobs);
+    const acceptedDuringQuotaWait =
+      trigger === 'user' &&
+      (quotaWait ||
+        jobs.some(
+          (job) =>
+            job.generation === group.generation &&
+            job.quotaStoppedAt &&
+            (job.status === 'queued' || job.status === 'running'),
+        ));
     if (group.daddyState !== 'active' && !quotaWait) return;
-    const queued = this.store
-      .daddyJobs(group.id)
+    const queued = jobs
       .filter(
         (job) =>
           job.status === 'queued' &&
@@ -506,7 +514,8 @@ export class Daddy {
       .at(-1);
     const pending =
       queued &&
-      !quotaWait &&
+      !acceptedDuringQuotaWait &&
+      !queued.acceptedDuringQuotaWait &&
       !queued.quotaStoppedAt &&
       !disputeRunId &&
       !queued.disputeRunId &&
@@ -532,6 +541,7 @@ export class Daddy {
       trigger,
       waitingTaskId,
       disputeRunId,
+      ...(acceptedDuringQuotaWait ? { acceptedDuringQuotaWait: true } : {}),
       replyTo,
       input,
       profile: group.daddy,
@@ -672,6 +682,8 @@ export class Daddy {
             group.daddyThreadId = undefined;
             group.reviewerThreadId = undefined;
           }
+          const stopped = quotaStoppedTurn(group, this.store.daddyJobs(id));
+          if (stopped) group.quotaResumeRunId = stopped.id;
           const generation = group.generation++;
           group.daddy = nextDaddy;
           for (const task of tasks.filter((t) => t.state !== 'complete' || this.store.busy(t.id))) {
@@ -755,6 +767,8 @@ export class Daddy {
       if (group.deletion) throw new AppError('session_deleting', 'This session is being deleted');
       if (group.daddyState === 'paused') return;
       const stopped = this.store.transaction(() => {
+        const quota = quotaStoppedTurn(group, this.store.daddyJobs(id));
+        if (quota) group.quotaResumeRunId = quota.id;
         group.daddyState = 'paused';
         delete group.resourceWait;
         group.generation++;
@@ -779,21 +793,23 @@ export class Daddy {
         throw new AppError('daddy_stopping', 'Wait for the previous daddy turn to stop');
       this.store.transaction(() => {
         restoreSessionWork(this.store, group);
-        if (
-          group.daddyState === 'active' ||
-          quotaStoppedTurn(group, this.store.daddyJobs(group.id))
-        )
+        if (group.daddyState === 'active' || quotaStoppedTurn(group, this.store.daddyJobs(id)))
           return;
-        group.daddyState = 'active';
+        const awaitingQuota =
+          group.daddyState === 'paused' &&
+          group.quotaResumeRunId &&
+          quotaStoppedTurn({ ...group, daddyState: 'needs_input' }, this.store.daddyJobs(id));
+        group.daddyState = awaitingQuota ? 'needs_input' : 'active';
         group.autoTurns = 0;
         if (group.workspacePreparation?.state === 'error')
           group.workspacePreparation = { state: 'pending' };
         this.store.saveGroup(group);
-        this.enqueue(
-          group,
-          'recovery',
-          'The user resumed this session. Inspect preserved work and continue the original tasks.',
-        );
+        if (!awaitingQuota)
+          this.enqueue(
+            group,
+            'recovery',
+            'The user resumed this session. Inspect preserved work and continue the original tasks.',
+          );
         this.store.event(id, 'daddy.resumed');
       });
       for (const task of this.store.tasks(id)) this.queueDispute(group, task);
@@ -1140,16 +1156,13 @@ export class Daddy {
     for (const group of this.sessions()) {
       if (this.running.has(group.id)) continue;
       const job = quotaStoppedTurn(group, this.store.daddyJobs(group.id));
-      if (
-        !job ||
-        !sameAgentProfile(group.daddy, job.profile) ||
-        quota.waiting(job.profile, job.finishedAt ?? job.createdAt)
-      )
-        continue;
+      if (!job || quota.waiting(job.profile, job.finishedAt ?? job.createdAt)) continue;
       const retry: DaddyJob = {
         ...job,
         id: randomUUID(),
         firstAttemptId: job.firstAttemptId ?? job.id,
+        profile: group.daddy,
+        generation: group.generation,
         status: 'queued',
         startedAt: undefined,
         finishedAt: undefined,
@@ -1160,6 +1173,7 @@ export class Daddy {
         createdAt: now(),
       };
       this.store.transaction(() => {
+        delete group.quotaResumeRunId;
         group.daddyState = 'active';
         this.store.saveGroup(group);
         this.store.saveDaddyJob(retry);
@@ -1197,7 +1211,12 @@ export class Daddy {
         quotaStoppedTurn(group, this.store.daddyJobs(group.id))
       )
         continue;
-      if (job.generation !== group.generation || group.daddyState !== 'active') {
+      const deliverAcceptedRequest =
+        job.acceptedDuringQuotaWait && group.daddyState === 'needs_input';
+      if (
+        job.generation !== group.generation ||
+        (group.daddyState !== 'active' && !deliverAcceptedRequest)
+      ) {
         job.status = 'cancelled';
         this.store.saveDaddyJob(job);
         continue;
@@ -1225,7 +1244,13 @@ export class Daddy {
       delete job.error;
       delete job.errorCode;
       delete job.finishedAt;
-      this.store.saveDaddyJob(job);
+      this.store.transaction(() => {
+        if (deliverAcceptedRequest) {
+          group.daddyState = 'active';
+          this.store.saveGroup(group);
+        }
+        this.store.saveDaddyJob(job);
+      });
       if (job.trigger === 'resources' && group.resourceWait) {
         group.resourceWait.state = 'repairing';
         this.store.saveGroup(group);
@@ -1604,7 +1629,10 @@ export class Daddy {
       throw new AppError('action_identity_required', 'A stable tool call ID is required', 400);
     const prefix = `daddy:${job.firstAttemptId ?? job.id}:`;
     let actionId = prefix + callId;
-    if (job.quotaStoppedAt && ['retry_review', 'message_worker'].includes(name)) {
+    if (
+      job.quotaStoppedAt &&
+      ['retry_review', 'message_worker', 'create_task', 'dispatch'].includes(name)
+    ) {
       const digest = createHash('sha256').update(JSON.stringify({ name, input })).digest('hex');
       const earlier = this.store.db
         .prepare(

@@ -590,6 +590,7 @@ export class Worker {
           job.deferredFixFeedback,
         );
         delete job.deferredResult;
+        delete job.deferredResultRunId;
         delete job.deferredFixFeedback;
         job.status = 'completed';
         return;
@@ -970,6 +971,7 @@ export class Worker {
         } catch (error) {
           if (error instanceof GitHubRetryError) {
             job.deferredResult = result;
+            job.deferredResultRunId = job.id;
             job.deferredFixFeedback = fixFeedback;
           }
           throw error;

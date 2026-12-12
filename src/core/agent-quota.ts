@@ -21,6 +21,8 @@ export function codexQuotaFailure(job: Job | DaddyJob) {
 
 export function quotaStoppedTurn(group: ReviewGroup, jobs: DaddyJob[]) {
   if (group.daddyState !== 'needs_input' || group.deletion) return;
+  const pinned = jobs.find((job) => job.id === group.quotaResumeRunId);
+  if (pinned && codexQuotaFailure(pinned)) return pinned;
   const job = jobs
     .filter(({ status, generation }) => status !== 'queued' && generation === group.generation)
     .sort((a, b) => (a.finishedAt ?? a.createdAt).localeCompare(b.finishedAt ?? b.createdAt))
