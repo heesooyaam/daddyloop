@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
+import { prRef } from '../src/core/types.js';
 import { Store } from '../src/core/store.js';
 import { Engine } from '../src/core/engine.js';
 import { DemoProvider } from '../src/providers/demo.js';
@@ -88,6 +89,20 @@ const overlappingSplitOrders = [
   ),
 );
 
+const pairOrders = ['pair-padding-first', 'pair-extra-first'];
+const overlappingPairOrders = pairOrders.flatMap((order) =>
+  ['', ':repeat-pair-start-before', ':repeat-pair-start-after'].flatMap((repeat) =>
+    ['', ':five-two-overlap', ':five-two-overlap-swapped', ':five-two-outside'].map(
+      (calls) => `pad-last:extra-span:partial-padding:${order}${repeat}${calls}`,
+    ),
+  ),
+);
+
+const splitPairOrders = pairOrders.map(
+  (order) =>
+    `pad-last:extra-span:partial-padding:${order}:split-outside-overlap+interior:five-two-overlap`,
+);
+
 it.each([
   'pair',
   'maximum',
@@ -126,6 +141,8 @@ it.each([
     ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
     ...splitPaddingOrders,
     ...overlappingSplitOrders,
+    ...overlappingPairOrders,
+    ...splitPairOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -606,6 +623,8 @@ it.each([
     ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
     ...splitPaddingOrders,
     ...overlappingSplitOrders,
+    ...overlappingPairOrders,
+    ...splitPairOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -649,6 +668,9 @@ it.each([
   ...['forward', 'reverse', 'own-zero'].map(
     (order) => `compact-usage-window-handoff:boundary-variants:${order}`,
   ),
+  ...splitPairOrders.map(
+    (order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}:verify-merge`,
+  ),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
   ...[
@@ -661,14 +683,31 @@ it.each([
     'resumed-middle',
   ].map((order) => `compact-usage-overflow:${order}`),
 ])('keeps both review turns under one run across compaction (%s)', async (mode) => {
+  const verifyMerge = mode.endsWith(':verify-merge');
   const f = await fixture(
-    mode.includes('overflow:resumed-') ? { reviewerThreadId: 'codex:thread-fixture' } : {},
+    verifyMerge
+      ? { state: 'needs_input' }
+      : mode.includes('overflow:resumed-')
+        ? { reviewerThreadId: 'codex:thread-fixture' }
+        : {},
   );
   const agent = registry(f.store, runtime(mode));
   const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
   try {
+    if (verifyMerge) {
+      f.store.cancelJobs(f.task.id);
+      const ref = prRef(f.task);
+      const pr = await f.provider.getPR(ref);
+      f.store.setSetting('demo-pr:' + ref.number, {
+        ...pr,
+        state: 'merged',
+        mergeCommit: 'c'.repeat(40),
+      });
+      await f.engine.action(f.task.id, 'verify-merge');
+    }
     await worker.tick();
     const job = f.store.jobs(f.task.id)[0];
+    expect(job.kind).toBe(verifyMerge ? 'verify_merge' : 'review');
     await vi.waitFor(() => expect(f.store.jobs(f.task.id)[0].status).toBe('completed'));
     const continuation =
       [

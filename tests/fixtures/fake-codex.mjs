@@ -235,85 +235,104 @@ const joinPoint = (id) =>
     total: { inputTokens: 450, cachedInputTokens: 113, outputTokens: 135, totalTokens: 8791 },
     last: counts(0),
   });
+const partialPaddingStart = {
+  inputTokens: 961,
+  cachedInputTokens: 241,
+  outputTokens: 289,
+  totalTokens: 9451,
+};
+const extraPadding = (id) => {
+  const partial = mode.includes(':partial-padding');
+  const crossPadding = mode.includes('-cross-padding');
+  const start = partial
+    ? partialPaddingStart.totalTokens
+    : crossPadding
+      ? 9449
+      : mode.endsWith('-overlap')
+        ? 9439
+        : mode.endsWith('-touch')
+          ? 9438
+          : mode.endsWith('-shift')
+            ? 9437
+            : 9200;
+  const inputTokens = partial ? partialPaddingStart.inputTokens : crossPadding ? 960 : 700;
+  const cachedInputTokens = partial
+    ? partialPaddingStart.cachedInputTokens
+    : crossPadding
+      ? 240
+      : 175;
+  const outputTokens = partial ? partialPaddingStart.outputTokens : crossPadding ? 288 : 210;
+  sendUsage(id, {
+    total: { inputTokens, cachedInputTokens, outputTokens, totalTokens: start },
+    last: counts(0),
+  });
+  const splitPoints = {
+    interior: [[979, 244, 292, 9474]],
+    'copy-start': [[978, 244, 292, 9473]],
+    'copy-end': [
+      [
+        980,
+        245,
+        293,
+        9475,
+        { inputTokens: 4, cachedInputTokens: 1, outputTokens: 1, totalTokens: 5 },
+      ],
+    ],
+    two: [
+      [970, 243, 291, 9463],
+      [979, 244, 292, 9474],
+    ],
+    'outside-overlap': [[988, 247, 297, 9485]],
+  };
+  const interior = (mode.match(/:split-([^:]+):/)?.[1] ?? '')
+    .split('+')
+    .flatMap((point) => splitPoints[point] ?? []);
+  const emitInterior = () => {
+    for (const [
+      inputTokens,
+      cachedInputTokens,
+      outputTokens,
+      totalTokens,
+      last = counts(0),
+    ] of interior) {
+      sendUsage(id, {
+        total: { inputTokens, cachedInputTokens, outputTokens, totalTokens },
+        last,
+      });
+    }
+  };
+  if (!mode.includes(':split-late')) emitInterior();
+  const last = mode.includes(':extra-call')
+    ? { inputTokens: 40, cachedInputTokens: 10, outputTokens: 12, totalTokens: 52 }
+    : counts(0);
+  sendUsage(id, {
+    total: {
+      inputTokens: inputTokens + 40,
+      cachedInputTokens: cachedInputTokens + 10,
+      outputTokens: outputTokens + 12,
+      totalTokens: start + 52,
+    },
+    last,
+  });
+  if (mode.includes(':split-late')) emitInterior();
+};
 const nestedCalls = (id) => {
   const cross = mode.endsWith(':crossing');
   const start = cross ? 9700 : mode.endsWith(':separate') ? 9800 : 9570;
   if (mode.endsWith(':pad-first')) cumulativePadding(id);
   windowUsage(id, 10);
   windowUsage(id, 12, mode.endsWith(':span') ? 0 : 2);
-  if (mode.includes(':pad-last') && !mode.includes(':without-padding')) cumulativePadding(id);
-  if (mode.includes(':five-') && mode.endsWith('-reverse')) paddingCalls(id);
-  if (mode.includes(':extra-')) {
-    const partial = mode.includes(':partial-padding');
-    const crossPadding = mode.includes('-cross-padding');
-    const start = partial
-      ? 9451
-      : crossPadding
-        ? 9449
-        : mode.endsWith('-overlap')
-          ? 9439
-          : mode.endsWith('-touch')
-            ? 9438
-            : mode.endsWith('-shift')
-              ? 9437
-              : 9200;
-    const inputTokens = partial ? 961 : crossPadding ? 960 : 700;
-    const cachedInputTokens = partial ? 241 : crossPadding ? 240 : 175;
-    const outputTokens = partial ? 289 : crossPadding ? 288 : 210;
-    sendUsage(id, {
-      total: { inputTokens, cachedInputTokens, outputTokens, totalTokens: start },
-      last: counts(0),
-    });
-    const splitPoints = {
-      interior: [[979, 244, 292, 9474]],
-      'copy-start': [[978, 244, 292, 9473]],
-      'copy-end': [
-        [
-          980,
-          245,
-          293,
-          9475,
-          { inputTokens: 4, cachedInputTokens: 1, outputTokens: 1, totalTokens: 5 },
-        ],
-      ],
-      two: [
-        [970, 243, 291, 9463],
-        [979, 244, 292, 9474],
-      ],
-      'outside-overlap': [[988, 247, 297, 9485]],
-    };
-    const interior = (mode.match(/:split-([^:]+):/)?.[1] ?? '')
-      .split('+')
-      .flatMap((point) => splitPoints[point] ?? []);
-    const emitInterior = () => {
-      for (const [
-        inputTokens,
-        cachedInputTokens,
-        outputTokens,
-        totalTokens,
-        last = counts(0),
-      ] of interior) {
-        sendUsage(id, {
-          total: { inputTokens, cachedInputTokens, outputTokens, totalTokens },
-          last,
-        });
-      }
-    };
-    if (!mode.includes(':split-late')) emitInterior();
-    const last = mode.includes(':extra-call')
-      ? { inputTokens: 40, cachedInputTokens: 10, outputTokens: 12, totalTokens: 52 }
-      : counts(0);
-    sendUsage(id, {
-      total: {
-        inputTokens: inputTokens + 40,
-        cachedInputTokens: cachedInputTokens + 10,
-        outputTokens: outputTokens + 12,
-        totalTokens: start + 52,
-      },
-      last,
-    });
-    if (mode.includes(':split-late')) emitInterior();
+  const extraFirst = mode.includes(':pair-extra-first');
+  if (extraFirst) extraPadding(id);
+  if (mode.includes(':pad-last') && !mode.includes(':without-padding')) {
+    if (mode.includes(':repeat-pair-start-before'))
+      sendUsage(id, { total: partialPaddingStart, last: counts(0) });
+    cumulativePadding(id);
+    if (mode.includes(':repeat-pair-start-after'))
+      sendUsage(id, { total: partialPaddingStart, last: counts(0) });
   }
+  if (mode.includes(':five-') && mode.endsWith('-reverse')) paddingCalls(id);
+  if (mode.includes(':extra-') && !extraFirst) extraPadding(id);
   fullWindow(id);
   sendUsage(id, {
     total: {

@@ -572,8 +572,34 @@ function measuredGrowth(
     const modelCalls = range.filter((interval) => interval.modelCall);
     const compatibleSpans: UsageInterval[] = [];
     const coveringSpans: { span: UsageInterval; covered: Set<UsageInterval> }[] = [];
-    for (const span of range) {
-      if (span.modelCall) continue;
+    const spans = range.filter((span) => !span.modelCall);
+    if (allowSpanResiduals) {
+      // Recover a measured subrange that crossed into an exact call before
+      // coalescing. A call start alone does not establish a separate
+      // cumulative measurement: require an independent point inside it.
+      const callBoundaries = new Set(
+        modelCalls.flatMap(({ start, end }) => [countsKey(start), countsKey(end)]),
+      );
+      const measuredPoints = [...points].filter(([key]) => !callBoundaries.has(key));
+      for (const span of [...spans]) {
+        for (const call of modelCalls) {
+          const end = call.start;
+          if (
+            countsRegressed(end, span.start) ||
+            sameCounts(end, span.start) ||
+            !measuredPoints.some(
+              ([, point]) =>
+                !countsRegressed(point, end) &&
+                !countsRegressed(call.end, point) &&
+                !countsRegressed(span.end, point),
+            )
+          )
+            continue;
+          spans.push({ start: span.start, end });
+        }
+      }
+    }
+    for (const span of spans) {
       const overlapping = modelCalls.filter(
         (call) => !endsBefore(span, call) && !endsBefore(call, span),
       );
