@@ -78,7 +78,7 @@ export const dynamicTools = Object.entries(schemas).map(([name, schema]) => ({
   inputSchema: z.toJSONSchema(schema, { target: 'draft-7' }),
 }));
 
-const draftFingerprint = (s: ReviewSnapshot) =>
+export const draftFingerprint = (s: ReviewSnapshot) =>
   createHash('sha256')
     .update(
       JSON.stringify([
@@ -92,6 +92,9 @@ const draftFingerprint = (s: ReviewSnapshot) =>
     )
     .digest('hex');
 
+export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
+  'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
+
 export class Broker {
   readonly outbox: Outbox;
   constructor(
@@ -100,25 +103,27 @@ export class Broker {
   ) {
     this.outbox = new Outbox(store);
   }
+  private previousPublications(task: Task, current?: ReviewHandle) {
+    if (task.ref.provider !== 'gitlab' && task.ref.provider !== 'arcadia') return undefined;
+    const handles = new Map<string, ReviewHandle>();
+    for (const publication of this.earlierPublications(task)) {
+      const handle = this.publicationHandle(task, publication);
+      if (handle) handles.set(handle.id, handle);
+    }
+    if (task.feedbackReview) handles.set(task.feedbackReview.id, task.feedbackReview);
+    return [...handles.values()]
+      .filter((handle) => handle.id !== current?.id)
+      .map((handle) => ({
+        handle,
+        options: this.reviewReadOptions(task, handle, {}, false),
+      }));
+  }
   async ensureReview(task: Task) {
     if (task.review) return task.review;
     const marker =
       task.draftStart?.marker ?? `daddyloop:${task.id}:${task.generation}:${task.round}`;
     const provider = this.provider(prRef(task)),
       revision = task.revision!;
-    const previousPublications = () => {
-      if (task.ref.provider !== 'gitlab' && task.ref.provider !== 'arcadia') return undefined;
-      const handles = new Map<string, ReviewHandle>();
-      for (const publication of this.earlierPublications(task)) {
-        const handle = this.publicationHandle(task, publication);
-        if (handle) handles.set(handle.id, handle);
-      }
-      if (task.feedbackReview) handles.set(task.feedbackReview.id, task.feedbackReview);
-      return [...handles.values()].map((handle) => ({
-        handle,
-        options: this.reviewReadOptions(task, handle),
-      }));
-    };
     const create = (replay: boolean) =>
       provider.createReview(
         prRef(task),
@@ -160,7 +165,7 @@ export class Broker {
               }
             }
           : undefined,
-        previousPublications(),
+        this.previousPublications(task),
       );
     const review = await this.outbox.perform(
       task.id,
@@ -172,7 +177,11 @@ export class Broker {
         // reuses the marked draft and refuses to touch a different pending review.
         if (task.ref.provider === 'github' && task.draftStart)
           return { found: true, value: await create(true) };
-        const existing = await provider.findReview(prRef(task), marker, previousPublications());
+        const existing = await provider.findReview(
+          prRef(task),
+          marker,
+          this.previousPublications(task),
+        );
         if (
           task.ref.provider === 'arcadia' &&
           existing &&
@@ -674,10 +683,12 @@ export class Broker {
     task: Task,
     handle: ReviewHandle,
     options: ReviewReadOptions = {},
+    includePrevious = true,
   ): ReviewReadOptions {
     const recorded = this.recordedFindings(task, handle);
     return {
       ...options,
+      previousPublications: includePrevious ? this.previousPublications(task, handle) : undefined,
       knownCommentIds: options.knownCommentIds ?? recorded.known,
       publicationConfirmed: recorded.publicationConfirmed,
       onPublicationConfirmed: () => {
@@ -920,8 +931,10 @@ export class Broker {
           `SELECT json_extract(e.data,'$.result') AS snapshot FROM events e
          JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
          WHERE e.task_id=? AND e.type='tool.completed'
-         AND json_extract(j.data,'$.kind') IN ('review','chat')
-         AND json_extract(j.data,'$.role')='reviewer'
+         AND (
+           (json_extract(j.data,'$.role')='reviewer' AND json_extract(j.data,'$.kind') IN ('review','chat'))
+           OR (json_extract(j.data,'$.role')='author' AND json_extract(j.data,'$.kind') IN ('fix','chat'))
+         )
          AND json_extract(e.data,'$.tool')='read_review'
          AND json_extract(e.data,'$.result.status') IN ('published','partial')
          AND json_extract(e.data,'$.result.revision.head')=?`,
@@ -1201,8 +1214,7 @@ export class Broker {
       return draft;
     }
     assertDraft(draft);
-    const baselineKey =
-      'review.publish-content:' + key + ':' + handle.revision.head + ':' + handle.revision.base;
+    const baselineKey = publishContentKey(handle);
     const send = async () => {
       await provider.publish(ref, handle, this.reviewReadOptions(task, handle));
       return null;

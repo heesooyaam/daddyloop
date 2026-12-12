@@ -252,7 +252,11 @@ export class ArcadiaProvider implements ReviewProvider {
     const [general, inline] = await this.notes(
       ref,
       review.nodeId!,
-      this.observePublishedNotes(ref, review.nodeId!, options ? [{ handle: review, options }] : []),
+      this.observePublishedNotes(
+        ref,
+        review.nodeId!,
+        options ? [{ handle: review, options }, ...(options.previousPublications ?? [])] : [],
+      ),
     );
     const summary = general.find((n) => owned(n) && n.content.includes(tag(review.marker)));
     const publishedEvidence = options?.publishedEvidence && summary && !summary.is_draft;

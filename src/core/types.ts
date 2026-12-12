@@ -227,6 +227,8 @@ export interface FixSave {
   ref: PRRef;
   summary: string;
   checkpointTarget?: Revision;
+  feedbackHead?: string | null;
+  feedbackFingerprint?: string;
 }
 
 /** Confirmed worker commits and the published feedback they were meant to fix. */
@@ -459,6 +461,7 @@ export interface Job {
   startedAt?: string;
   firstStartedAt?: string;
   agentDispatched?: boolean;
+  chatClaimEventId?: number;
   finishedAt?: string;
   createdAt: string;
   actionId?: string;

@@ -838,6 +838,7 @@ async function publicationFixture(provider: string) {
     publishOnEdit: false,
     collision: false,
     quoteWithOwnMarker: false,
+    appendedMarkdown: '',
     stableRemap: false,
     sameNumberDraft: false,
     emptyReview: false,
@@ -882,13 +883,14 @@ async function publicationFixture(provider: string) {
       index === 3 && nativeState.quoteWithOwnMarker
         ? 'Earlier wording ' + tag(handle.marker + ':comment:1') + '\n\n' + ownBody
         : ownBody;
+    const fullBody = index === 3 ? body + nativeState.appendedMarkdown : body;
     return {
       id:
         (nativeState.collision && index === 3) || (nativeState.stableRemap && index === 1)
           ? 51
           : base + index,
-      body,
-      content: body,
+      body: fullBody,
+      content: fullBody,
       author: { id: 7, name: 'worker' },
       is_draft: !nativeState.published,
       html_url: ref.url,
@@ -2480,13 +2482,23 @@ it.each(['initial', 'prepare', 'findings'] as const)(
 
 it.each(
   ['github', 'gitlab', 'arcadia'].flatMap((provider) =>
-    [false, true].flatMap((manual) => [false, true].map((ci) => ({ provider, manual, ci }))),
+    [false, true].flatMap((manual) =>
+      [false, true].flatMap((ci) =>
+        ['', '  ', '\n\nAdded after publication'].map((suffix) => ({
+          provider,
+          manual,
+          ci,
+          suffix,
+        })),
+      ),
+    ),
   ),
 )(
-  'retains the $provider finding first seen by read_review (manual=$manual, ci=$ci)',
-  async ({ provider, manual, ci }) => {
+  'retains the $provider finding first seen by read_review (manual=$manual, ci=$ci, suffix=$suffix)',
+  async ({ provider, manual, ci, suffix }) => {
     const f = await publicationFixture(provider);
     const { task, store, engine, nativeState } = f;
+    nativeState.appendedMarkdown = suffix;
     const h2 = 'e'.repeat(40);
     const ids = provider === 'arcadia' ? ['pr:11', 'diff:12', 'pr:13'] : ['11', '12', '13'];
     const toolRejected = vi.fn();
@@ -2496,6 +2508,14 @@ it.each(
         const snapshot = await input.onTool('read_review', {});
         expect(snapshot).toMatchObject({
           comments: expect.arrayContaining(ids.map((id) => expect.objectContaining({ id }))),
+        });
+        expect(snapshot).toMatchObject({
+          comments: expect.arrayContaining([
+            expect.objectContaining({
+              id: ids[2],
+              body: expect.stringMatching(suffix ? new RegExp(suffix + '$') : / -->$/),
+            }),
+          ]),
         });
         nativeState.discovered = false;
         await Promise.resolve(input.onTool('read_review', {})).catch(toolRejected);
@@ -2634,6 +2654,8 @@ it.each(
       'publication',
       'failed sibling',
       'legacy chat with no ID journal',
+      'legacy author chat with no ID journal',
+      'legacy author fix with no ID journal',
       ...(provider === 'github' ? ['chained incomplete reads'] : []),
       ...(provider !== 'arcadia' ? ['failed page', 'successful page'] : []),
       ...(provider === 'gitlab'
@@ -2666,6 +2688,8 @@ it.each(
   let worker: Worker | undefined;
   const priorIds = f.expected.map(({ id }) => id);
   const collision = source.startsWith('draft ID collision') || source === 'legacy collision';
+  const legacyChat = source.includes('with no ID journal');
+  const legacyAuthor = source.startsWith('legacy author');
   const paged = source.endsWith('page');
   const copied = source === 'copied GitHub marker';
   const identity = collision || copied;
@@ -2677,12 +2701,12 @@ it.each(
     source === 'record_decision' ||
     source.endsWith('read_review') ||
     source === 'failed sibling' ||
+    legacyChat ||
     paged ||
     [
       'legacy receipt only',
       'legacy collision',
       'quoted marker',
-      'legacy chat with no ID journal',
       'chained incomplete reads',
     ].includes(source) ||
     source === 'adapter edit' ||
@@ -2691,7 +2715,7 @@ it.each(
   let checkpointTaken = false;
   const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
     const ids = Object.values(input.job.reviewFindingIds ?? {}).flat();
-    if ((paged || source === 'legacy chat with no ID journal') && verifyDiscovered)
+    if ((paged || legacyChat) && verifyDiscovered)
       expect(input.task.snapshot?.comments).toContainEqual(
         expect.objectContaining({ id: discoveredId, body: 'Updated discovered Markdown' }),
       );
@@ -2735,10 +2759,12 @@ it.each(
       store.saveTask(reviewing);
       store.enqueue(
         reviewing,
-        'reviewer',
-        source === 'legacy chat with no ID journal' || source === 'chained incomplete reads'
-          ? 'chat'
-          : 'review',
+        legacyAuthor ? 'author' : 'reviewer',
+        source === 'legacy author fix with no ID journal'
+          ? 'fix'
+          : legacyChat || source === 'chained incomplete reads'
+            ? 'chat'
+            : 'review',
         'Check the review',
       );
       const job = store.claim()!;
@@ -2786,11 +2812,7 @@ it.each(
             body: 'Edited draft',
           }),
         ).resolves.toMatchObject({ id: 'pr:11' });
-      } else if (
-        source === 'legacy receipt only' ||
-        source === 'legacy collision' ||
-        source === 'legacy chat with no ID journal'
-      ) {
+      } else if (source === 'legacy receipt only' || source === 'legacy collision' || legacyChat) {
         const result = await engine.broker.call(job, 'read_review', {});
         store.event(task.id, 'tool.completed', { tool: 'read_review', result }, job.id);
         store.db
@@ -2863,7 +2885,7 @@ it.each(
     expect(reopened.getTask(task.id).state).toBe('needs_input');
     nativeState.discovered = true;
     nativeState.omitted = -1;
-    if (paged || source === 'legacy chat with no ID journal') {
+    if (paged || legacyChat) {
       nativeState.edited = true;
       nativeState.editOnly = 3;
     }
@@ -3112,7 +3134,9 @@ it.each(
 
 it.each(
   ['gitlab', 'arcadia'].flatMap((provider) =>
-    ['before create', 'during create'].map((first) => ({ provider, first })),
+    ['before create', 'during create', 'later read_review', 'later record_decision'].map(
+      (first) => ({ provider, first }),
+    ),
   ),
 )(
   'retains a $provider finding first seen $first through the next review',
@@ -3147,9 +3171,22 @@ it.each(
       };
       store.setSetting('demo-pr:1', next);
       await engine.reconcile(task.id);
-      nativeState.createdWithFinding = true;
+      nativeState.createdWithFinding = !first.startsWith('later');
       await engine.review(task.id);
       expect(store.getTask(task.id).review?.id).toBe('30');
+      if (first.startsWith('later')) {
+        const job = store.claim()!;
+        expect(job.kind).toBe('review');
+        nativeState.discovered = true;
+        await engine.broker.call(
+          job,
+          first.slice('later '.length),
+          first.endsWith('decision')
+            ? { commentId: f.expected[0].id, outcome: 'verified', reason: 'One finding checked' }
+            : {},
+        );
+        nativeState.discovered = false;
+      }
       await backup(store.db, path);
       reopened = new Store(path);
       const recovered = new Engine(reopened, () => f.provider);
@@ -3166,9 +3203,12 @@ it.each(
       expect(run).not.toHaveBeenCalled();
       expect(reopened.getTask(task.id).state).toBe('needs_input');
       nativeState.discovered = true;
+      nativeState.edited = true;
+      nativeState.editOnly = 3;
       await attempt();
       expect(run).toHaveBeenCalledOnce();
       expect(Object.values(run.mock.calls[0][0].job.reviewFindingIds ?? {}).flat()).toContain(id);
+      expect(run.mock.calls[0][0].prompt).toContain('Updated discovered Markdown');
       expect(reopened.getTask(task.id).state).toBe('complete');
     } finally {
       await worker?.stop();

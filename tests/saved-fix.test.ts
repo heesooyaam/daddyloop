@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/core/store.js';
 import { Engine } from '../src/core/engine.js';
+import { feedbackFingerprint } from '../src/core/review-recovery.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { git, Workspaces } from '../src/runtime/workspaces.js';
 import { allRepositories } from '../src/modules/repositories/index.js';
@@ -420,13 +421,28 @@ it.each([
       const run = store.claim()!;
       writeFileSync(join(author, 'tracked'), 'corrected\n');
       let h2 = '';
+      const feedback =
+        scenario === 'restart onto H1'
+          ? {
+              status: 'published' as const,
+              body: 'Published review from the worker prompt',
+              comments: [{ id: '11', url: task.ref.url, body: 'Fix tracked file' }],
+              revision: task.revision!,
+              url: task.ref.url,
+            }
+          : undefined;
       const result = { status: 'completed' as const, summary: 'Saved the fix', checkedHead: h1 };
       await expect(
-        original.engine.completeJob(run, result, async (current, save) => {
-          expect(store.getTask(task.id).fixSave?.runId).toBe(run.id);
-          h2 = await original.workspaces.commitFix(current, 'H2', undefined, save);
-          throw new Error('Process interrupted before SQLite finalization');
-        }),
+        original.engine.completeJob(
+          run,
+          result,
+          async (current, save) => {
+            expect(store.getTask(task.id).fixSave?.runId).toBe(run.id);
+            h2 = await original.workspaces.commitFix(current, 'H2', undefined, save);
+            throw new Error('Process interrupted before SQLite finalization');
+          },
+          feedback,
+        ),
       ).rejects.toThrow('interrupted');
       expect(store.getTask(task.id).pendingAuthorHead).toBeUndefined();
       const portable = scenario === 'restore onto H3';
@@ -488,6 +504,19 @@ it.each([
       worker.autoSubmit = (id) => restarted.engine.submitSavedFix(id, send);
       await worker.tick();
       await vi.waitFor(() => expect(store.getTask(task.id).revision?.head).toBe(h2));
+      if (feedback) {
+        expect(store.events(task.id)).toContainEqual(
+          expect.objectContaining({
+            type: 'author.fixes_saved',
+            runId: run.id,
+            data: expect.objectContaining({
+              head: h2,
+              feedbackHead: h1,
+              feedbackFingerprint: feedbackFingerprint(feedback),
+            }),
+          }),
+        );
+      }
       if (gitlab) {
         const read = restarted.provider.getPR.bind(restarted.provider);
         const getPR = vi.spyOn(restarted.provider, 'getPR').mockImplementation(async (ref) => {

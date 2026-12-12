@@ -219,7 +219,10 @@ export class GitLabProvider implements ReviewProvider {
     const ownAuthor = (n: Note) => String(n.author_id ?? n.author?.id) === review.authorId;
     const [drafts, notes] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
-      this.readPublishedNotes(ref, options ? [{ handle: review, options }] : []),
+      this.readPublishedNotes(
+        ref,
+        options ? [{ handle: review, options }, ...(options.previousPublications ?? [])] : [],
+      ),
     ]);
     const draft = drafts.find(isSummary);
     const summary = draft ?? notes.find((n) => isSummary(n) && ownAuthor(n));
@@ -230,6 +233,13 @@ export class GitLabProvider implements ReviewProvider {
     const published = notes.filter(
       (n) => ownAuthor(n) && (isComment(n) || known?.has(String(n.id))),
     );
+    const belongsToEarlierReview = (note: Note) =>
+      options?.previousPublications?.some(
+        ({ handle, options }) =>
+          String(note.author_id ?? note.author?.id) === handle.authorId &&
+          (options.knownCommentIds?.includes(String(note.id)) ||
+            !!findingMarker(handle.marker, body(note))),
+      );
     const unresolvedIdentity = notes.some((n) => known?.has(String(n.id)) && !ownAuthor(n));
     const unknown =
       !publishedEvidence &&
@@ -241,7 +251,8 @@ export class GitLabProvider implements ReviewProvider {
             n.id > (review.baselineNoteId ?? Infinity) &&
             !isSummary(n) &&
             !isComment(n) &&
-            !known?.has(String(n.id)),
+            !known?.has(String(n.id)) &&
+            !belongsToEarlierReview(n),
         ));
     const partial =
       unresolvedIdentity ||

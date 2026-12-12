@@ -11,6 +11,7 @@ import {
 } from '../core/types.js';
 
 export interface ReviewReadOptions {
+  previousPublications?: readonly PublishedReviewRead[];
   publishedEvidence?: boolean;
   publicationConfirmed?: boolean;
   onPublicationConfirmed?: () => void;
@@ -74,8 +75,23 @@ export interface ReviewProvider {
 }
 export const tag = (marker: string) => `<!-- ${marker} -->`;
 export function findingMarker(marker: string, body: string | undefined) {
-  const footer = body?.trimEnd().match(/<!-- [^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/)?.[0];
-  return marker && footer?.startsWith(`<!-- ${marker}:comment:`) ? footer : undefined;
+  if (!marker || !body) return;
+  const markers = /<!-- [^<>\s]+:comment:[a-zA-Z0-9_-]+ -->/g;
+  const tail = body.trimEnd();
+  const footer = tail.match(/<!-- [^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/)?.[0];
+  const owned = (value: string) => value.startsWith(`<!-- ${marker}:comment:`);
+  if (footer && !/^\s*>/.test(tail.slice(tail.lastIndexOf('\n') + 1)))
+    return owned(footer) ? footer : undefined;
+  const candidates = new Set(
+    body
+      .split('\n')
+      .filter((line) => !/^\s*>/.test(line))
+      .flatMap((line) => line.match(markers) ?? []),
+  );
+  if (candidates.size === 1) {
+    const [candidate] = candidates;
+    if (owned(candidate)) return candidate;
+  }
 }
 export function parsePR(url: string, provider?: string): PRRef {
   let parsed: URL;
