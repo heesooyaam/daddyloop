@@ -607,6 +607,23 @@ const questionRecoveryCases = ['author', 'reviewer'].flatMap((role) => {
           `${base} legacy restart${count === 'two' ? ' twice' : ''} redacted codex rollback ${layout} main question without verification`,
       ),
     ),
+    ...[
+      ['none', 'one'],
+      ['completed chat', 'one'],
+      ['cancelled chat', 'one'],
+      ['completed chat', 'two'],
+      ['cancelled chat', 'two'],
+      ['task pause before', 'one'],
+      ['session pause before', 'one'],
+      ['task pause after', 'one'],
+      ['session pause after', 'one'],
+      ['profile without restart', 'zero'],
+      ['profile with restart', 'one'],
+      ['profile then task pause', 'one'],
+    ].map(
+      ([order, count]) =>
+        `${base} legacy restart${count === 'two' ? ' twice' : ''} redacted codex rollback single main question continuity ${order} without verification`,
+    ),
     ...['before save', 'after save', 'after state'].map(
       (cut) =>
         `${base} legacy restart twice redacted codex rollback single cut ${cut} without verification`,
@@ -4395,11 +4412,15 @@ it.each([
                   ? 'Which authorization rule should I verify?'
                   : 'Which correction should I verify?';
             if (variant.includes('chat interrupted after proof')) {
-              const interruptions = variant.includes('legacy restart twice')
-                ? 3
-                : variant.includes('after proof twice')
-                  ? 2
-                  : 1;
+              const continuity = variant.match(/continuity (.*?) without verification/)?.[1];
+              const interruptions =
+                continuity === 'profile without restart'
+                  ? 1
+                  : variant.includes('legacy restart twice')
+                    ? 3
+                    : variant.includes('after proof twice')
+                      ? 2
+                      : 1;
               const codexRollback = variant.includes('codex rollback');
 
               const chatRole = variant.includes('reviewer chat') ? 'reviewer' : 'author';
@@ -4448,13 +4469,25 @@ it.each([
                 store.saveTask(saved);
                 if (writeEvent) store.event(task.id, 'agents.updated', { role: 'author', profile });
               };
+              const pauseQuestion = async () => {
+                if (continuity?.startsWith('session')) {
+                  await f.daddy.pause(group.id);
+                  await f.daddy.resume(group.id);
+                } else {
+                  await f.engine.action(task.id, 'pause');
+                  await f.engine.action(task.id, 'resume');
+                }
+              };
               let requestKey: string | undefined;
               let questionRun: string | undefined;
               for (let i = 0; i < interruptions; i++) {
                 await f.engine.chat(task.id, chatRole, 'Explain the saved work');
-                expect(
-                  f.store.claim((job) => job.taskId === task.id && job.kind === 'chat'),
-                ).toBeTruthy();
+                const running = f.store.claim(
+                  (job) => job.taskId === task.id && job.kind === 'chat',
+                )!;
+                expect(running).toBeTruthy();
+                if (i > 0 && continuity === 'cancelled chat')
+                  await f.engine.chat(task.id, chatRole, 'Any update on checks?');
                 const opened = new Store(join(f.dir, 'state.sqlite'));
                 try {
                   if (
@@ -4464,7 +4497,7 @@ it.each([
                   ) {
                     // The recovery handler on a8bda4b8 saves these separately.
                     const previous = opened.getTask(task.id);
-                    const interrupted = opened.jobs(task.id).at(-1)!;
+                    const interrupted = running;
                     const reason =
                       'Server restarted during this run. Its external effects must be reconciled before retry.';
                     opened.saveJob({
@@ -4577,6 +4610,42 @@ it.each([
                     await f.engine.setTaskAgent(task.id, 'author', profile);
                   requestKey = taskRequestKey(f.store, current());
                   expect(requestKey).toBeTruthy();
+                  if (continuity === 'completed chat') {
+                    await f.engine.chat(task.id, chatRole, 'Explain current CI status');
+                    const chat = f.store.claim(
+                      (job) => job.taskId === task.id && job.kind === 'chat',
+                    )!;
+                    await f.engine.completeJob(chat, {
+                      status: 'completed',
+                      checkedHead: pr.head,
+                      summary: 'Checks are pending',
+                    });
+                    f.store.saveJob({
+                      ...chat,
+                      status: 'completed',
+                      finishedAt: new Date().toISOString(),
+                    });
+                    expect(current().inputRequest?.runId).toBe(questionRun);
+                  }
+                  if (continuity === 'profile then task pause') {
+                    await f.engine.action(task.id, 'pause');
+                    legacyProfileChange(f.store, true);
+                    await f.engine.action(task.id, 'resume');
+                  } else if (continuity?.startsWith('profile')) {
+                    legacyProfileChange(f.store, true);
+                    if (continuity === 'profile without restart') {
+                      const reopened = new Store(join(f.dir, 'state.sqlite'));
+                      try {
+                        new Engine(
+                          reopened,
+                          () => new DemoProvider(reopened),
+                        ).recoverInterruptedJobs();
+                      } finally {
+                        reopened.close();
+                      }
+                    }
+                  }
+                  if (continuity?.endsWith('pause before')) await pauseQuestion();
                 }
                 if (i === 0 && variant.includes('pause explicit retry')) {
                   if (variant.includes('session pause')) {
@@ -4588,6 +4657,7 @@ it.each([
                   }
                 }
               }
+              if (continuity?.endsWith('pause after')) await pauseQuestion();
               if (rollbackOrder?.endsWith('without event')) {
                 expect(current().inputRequest).toBeUndefined();
                 expect(taskRequestKey(f.store, current())).toBeUndefined();

@@ -2647,7 +2647,7 @@ function confirmedFix(
   if (pauses.size === gap) return legacy;
 }
 
-function sessionPauseRestored(
+export function sessionPauseRestored(
   store: Store,
   groupId: string,
   paused: number,

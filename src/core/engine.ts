@@ -6,6 +6,7 @@ import {
   recordedRecheckPublication,
   canResumeInterruptedReviewWait,
   profileGenerationContinues,
+  sessionPauseRestored,
   legacyRemovalIds,
   legacySavedFixReceipt,
   restoreFeedbackRecheck,
@@ -1911,6 +1912,12 @@ export class Engine {
     }
   }
 
+  private questionEventRun(inputRunId: unknown, runId: unknown) {
+    if (typeof inputRunId === 'string' && (runId == null || runId === inputRunId))
+      return inputRunId;
+    if (inputRunId == null && typeof runId === 'string') return runId;
+  }
+
   private restoreProfileQuestion(task: Task) {
     const request = task.inputRequest;
     if (
@@ -1925,7 +1932,7 @@ export class Engine {
       return;
     const history = this.store.db
       .prepare(
-        `SELECT type,data FROM events WHERE task_id=?
+        `SELECT type,run_id,data FROM events WHERE task_id=?
         AND type IN ('task.state','job.interrupted','agents.updated','job.queued',
           'revision.changed','ticket.pr_connected') ORDER BY id DESC`,
       )
@@ -1942,7 +1949,7 @@ export class Engine {
         data.generation === generation &&
         ((type === 'task.state' &&
           data.head === task.revision.head &&
-          data.inputRunId === request.runId &&
+          this.questionEventRun(data.inputRunId, event.run_id) === request.runId &&
           (data.state === 'needs_input' || data.state === 'paused')) ||
           (type === 'job.interrupted' && data.preservedRequest === request.runId));
       if (sameRequest && generation === request.generation) {
@@ -1979,6 +1986,8 @@ export class Engine {
     let interruptedRun: string | undefined;
     let restartState = false;
     let restoredState = false;
+    let resume: { eventId: number; runId?: string } | undefined;
+    let resumedQuestion: string | undefined;
     const restartQueues: number[] = [];
     for (const event of history) {
       const data = JSON.parse(String(event.data));
@@ -2015,6 +2024,20 @@ export class Engine {
       }
 
       if (event.type === 'job.queued' && !data.replaces) {
+        // A chat without a state transition does not replace the request.
+        // A cancelled queue entry can be newer than the running chat it followed.
+        if (
+          job?.kind === 'chat' &&
+          job.id !== interruptedRun &&
+          ((job.status === 'completed' &&
+            !restartState &&
+            !interruptedRun &&
+            job.generation === generation) ||
+            (job.status === 'cancelled' &&
+              !job.startedAt &&
+              (job.generation === generation || job.generation === generation - 1)))
+        )
+          continue;
         if (
           job?.kind !== 'chat' ||
           job.status !== 'failed' ||
@@ -2035,8 +2058,49 @@ export class Engine {
       }
 
       if (event.type === 'task.state') {
-        if (data.generation !== generation || data.head !== head || data.state !== 'needs_input')
-          return;
+        if (data.generation !== generation) return;
+        const namedRun = this.questionEventRun(data.inputRunId, event.run_id);
+        if (resume) {
+          if (data.state !== 'paused') return;
+          const samePause = resume.runId
+            ? data.previousState === 'needs_input' &&
+              data.head === head &&
+              namedRun === resume.runId
+            : data.reason === 'Paused with the session' &&
+              !!task.groupId &&
+              sessionPauseRestored(
+                this.store,
+                task.groupId,
+                Number(event.id),
+                resume.eventId,
+                Number.MAX_SAFE_INTEGER,
+              );
+          if (!samePause) return;
+          resume = undefined;
+          generation--;
+          continue;
+        }
+        if (data.state !== 'needs_input') return;
+        const taskResume = data.previousState === 'paused' && data.head === head && !!namedRun;
+        const sessionResume =
+          data.previousState === undefined &&
+          data.head === undefined &&
+          data.inputRunId === undefined &&
+          event.run_id == null &&
+          !!task.groupId;
+        if (!restoredState && !interruptedRun && !restartState && (taskResume || sessionResume)) {
+          if (
+            typeof data.reason !== 'string' ||
+            (resumedQuestion !== undefined && resumedQuestion !== data.reason) ||
+            (taskResume && preservedRun !== undefined && preservedRun !== namedRun)
+          )
+            return;
+          resumedQuestion = data.reason;
+          if (taskResume) preservedRun = namedRun;
+          resume = { eventId: Number(event.id), runId: taskResume ? namedRun : undefined };
+          continue;
+        }
+        if (data.head !== head) return;
         if (restoredState) {
           if (job?.id !== preservedRun || data.inputRunId !== preservedRun) return;
           restoredState = false;
@@ -2051,11 +2115,12 @@ export class Engine {
           interruptedRun ||
           restartState ||
           !restartQueues.length ||
+          (resumedQuestion !== undefined && resumedQuestion !== data.reason) ||
           typeof data.reason !== 'string'
         )
           return;
-        if (data.inputRunId && job && data.inputRunId !== job.id) return;
-        const acceptedRun = data.inputRunId ?? event.run_id;
+        if (!namedRun && (data.inputRunId != null || event.run_id != null)) return;
+        const acceptedRun = namedRun;
         const runId =
           acceptedRun ??
           this.store.db
