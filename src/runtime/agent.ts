@@ -1,3 +1,4 @@
+import { withReviewChecks } from './review-ci.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
 import { z } from 'zod';
 import { withInstructions } from '../core/instructions.js';
@@ -109,6 +110,7 @@ export function taskSession(input: AgentInput): SessionInput {
   );
   return {
     ...input,
+    prompt: withReviewChecks(input, codexInputLimit),
     threadId:
       input.job.kind === 'plan'
         ? input.task.planning?.threadId
