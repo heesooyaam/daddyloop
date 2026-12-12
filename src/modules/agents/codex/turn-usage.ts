@@ -455,6 +455,22 @@ function hasUnresolvedTerminal(
   return false;
 }
 
+function containsSpan(outer: UsageInterval, inner: UsageInterval) {
+  return !countsRegressed(inner.start, outer.start) && !countsRegressed(outer.end, inner.end);
+}
+
+function joinSpans(previous: UsageInterval, next: UsageInterval) {
+  if (containsSpan(previous, next)) return previous;
+  if (containsSpan(next, previous)) return next;
+  if (
+    countsRegressed(next.start, previous.start) ||
+    countsRegressed(previous.end, next.start) ||
+    countsRegressed(next.end, previous.end)
+  )
+    return;
+  return { start: previous.start, end: next.end };
+}
+
 function measuredGrowth(
   points: Map<string, Counts>,
   increments: UsageIncrements,
@@ -470,31 +486,26 @@ function measuredGrowth(
       if (points.has(endKey)) intervals.push({ start, end: sample.total, modelCall: true });
     }
   }
-  // Delayed interior reports can split a cumulative measurement into
-  // overlapping spans. Extend each consecutive range while its boundaries
-  // remain ordered across all four counters.
+  // Keep the observed order: ranges from different series may overlap.
+  // Fold contained pieces as we go so they cannot hide a larger predecessor
+  // from the next part of the same cumulative measurement.
   const spans: UsageInterval[] = [];
-  for (const span of forward) {
-    let start = span.start;
+  for (const observed of forward) {
+    let span = observed;
     for (let previous = spans.at(-1); previous; previous = spans.at(-1)) {
-      if (
-        countsRegressed(start, previous.start) ||
-        countsRegressed(previous.end, start) ||
-        countsRegressed(span.end, previous.end)
-      )
-        break;
-      start = previous.start;
+      const joined = joinSpans(previous, span);
+      if (!joined) break;
       spans.pop();
+      span = joined;
     }
-    spans.push({ start, end: span.end });
+    spans.push(span);
   }
   for (const span of spans) {
     if (
       spans.some(
         (other) =>
           other !== span &&
-          !countsRegressed(span.start, other.start) &&
-          !countsRegressed(other.end, span.end) &&
+          containsSpan(other, span) &&
           !(sameCounts(span.start, other.start) && sameCounts(span.end, other.end)),
       )
     )
@@ -579,10 +590,7 @@ function measuredGrowth(
       if (!overlapping.length || (allowSpanResiduals && compatible)) {
         compatibleSpans.push(span);
       } else if (allowSpanResiduals) {
-        const covered = overlapping.filter(
-          (call) =>
-            !countsRegressed(call.start, span.start) && !countsRegressed(span.end, call.end),
-        );
+        const covered = overlapping.filter((call) => containsSpan(span, call));
         // The span can replace the calls it contains. Union keeps the other
         // calls and clips the span at their comparable boundaries.
         if (covered.length) coveringSpans.push({ span, covered: new Set(covered) });

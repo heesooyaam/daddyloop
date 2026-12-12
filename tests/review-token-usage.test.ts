@@ -75,11 +75,14 @@ const overlappingSplitOrders = [
   ['copy-end', 'copy-start'],
   ['interior', 'copy-start'],
   ['outside-overlap', 'two', 'copy-end'],
+  // The short range 9474 → 9475 is contained in both surrounding spans.
+  ['outside-overlap', 'interior', 'copy-end', 'copy-start'],
 ].flatMap((points) =>
   [points, [...points].reverse()].flatMap((ordered) =>
     ['', ':split-late'].flatMap((timing) =>
       ['five-two-overlap', 'five-two-overlap-swapped', 'five-two-outside'].map(
-        (calls) => `pad-last:extra-span:partial-padding:split-${ordered.join('+')}${timing}:${calls}`,
+        (calls) =>
+          `pad-last:extra-span:partial-padding:split-${ordered.join('+')}${timing}:${calls}`,
       ),
     ),
   ),
