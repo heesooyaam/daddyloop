@@ -1,5 +1,5 @@
 import type { Store } from '../core/store.js';
-import type { Task } from '../core/types.js';
+import type { Message, ReviewGroup, Task } from '../core/types.js';
 import {
   draftInspectionRequired,
   heldAtReviewLimit,
@@ -30,6 +30,135 @@ export function taskRequestKey(store: Store, task: Task) {
     request.reviewDispute !== 'daddy'
   )
     return request.reviewDispute === 'owner' ? 'dispute:' + request.runId : request.runId;
+}
+
+// A reservation records which phase the Telegram handler observed. Only
+// delivery acknowledgements elsewhere can prove that Telegram received it.
+const legacyProgressStatuses = ['pending', 'queued', 'sent', 'superseded'];
+export const observedLegacyProgress = (status: unknown) =>
+  typeof status === 'string' && legacyProgressStatuses.includes(status);
+
+// The terminal job and its event both follow finishDaddyReply in the released coordinator.
+// Identify its last conversation event in the same run, even if Telegram
+// never observed the progress or the final. Aborted attempts can be retried.
+export const legacyRunFinalEvent = (group: string, message: string) => `COALESCE((
+  SELECT e.id FROM events f JOIN events e ON e.id=(
+    SELECT last.id FROM events last
+    WHERE last.task_id=f.task_id AND last.run_id=f.run_id
+      AND last.type='daddy.message' AND last.id<f.id
+    ORDER BY last.id DESC LIMIT 1
+  )
+  WHERE f.task_id=${group} AND f.type='daddy.finished'
+    AND f.run_id=(SELECT json_extract(stored.data,'$.runId') FROM messages stored WHERE stored.id=${message})
+    AND json_extract(f.data,'$.status') IN ('completed','failed')
+    AND json_extract(e.data,'$.messageId')=${message}
+  ORDER BY f.id LIMIT 1
+), (
+  SELECT e.id FROM messages run_message
+  JOIN daddy_jobs j ON j.group_id=run_message.task_id AND j.id=json_extract(run_message.data,'$.runId')
+  JOIN events e ON e.id=(
+    SELECT last.id FROM events last
+    WHERE last.task_id=j.group_id AND last.run_id=j.id AND last.type='daddy.message'
+    ORDER BY last.id DESC LIMIT 1
+  )
+  WHERE run_message.task_id=${group} AND run_message.id=${message}
+    AND json_extract(run_message.data,'$.phase')='final'
+    AND j.status IN ('completed','failed') AND json_extract(j.data,'$.finishedAt') IS NOT NULL
+    AND json_extract(e.data,'$.messageId')=run_message.id
+))`;
+
+const legacyFinalEvent = (group: string, message: string) => `COALESCE(
+  (SELECT e.id FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
+     AND json_extract(e.data,'$.messageId')=${message}
+     AND json_extract(e.data,'$.finalized')=1 ORDER BY e.id LIMIT 1),
+  ${legacyRunFinalEvent(group, message)},
+  (SELECT e.id FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
+     AND json_extract(e.data,'$.messageId')=${message}
+     AND EXISTS (
+       SELECT 1 FROM notifications n WHERE n.id GLOB 'telegram:dialog:*:'||${message}||':progress'
+         AND n.status IN (${legacyProgressStatuses.map((status) => `'${status}'`).join(',')})
+     )
+     ORDER BY e.id LIMIT 1 OFFSET 1),
+  (SELECT MIN(e.id) FROM events e WHERE e.task_id=${group} AND e.type='daddy.message'
+     AND json_extract(e.data,'$.messageId')=${message})
+)`;
+
+function questionEvent(store: Store, message: Message) {
+  if (message.questionStartedEvent !== undefined) return message.questionStartedEvent;
+  const row = store.db
+    .prepare(
+      `SELECT ${legacyFinalEvent('m.task_id', 'm.id')} AS id
+       FROM messages m WHERE m.task_id=? AND m.id=?`,
+    )
+    .get(message.taskId, message.id);
+  return row?.id == null ? undefined : Number(row.id);
+}
+
+export function latestDialogQuestionId(store: Store, groupId: string) {
+  const questions = store.db
+    .prepare(
+      `SELECT m.id, json_extract(m.data,'$.questionStartedEvent') AS started FROM messages m
+       WHERE m.task_id=? AND json_extract(m.data,'$.sender')='agent'
+         AND json_extract(m.data,'$.phase')='final' AND json_extract(m.data,'$.needsReply')=1
+       ORDER BY m.rowid DESC`,
+    )
+    .all(groupId);
+  if (questions.length <= 1) return questions[0]?.id as string | undefined;
+  const events = new Map(
+    store.db
+      .prepare(
+        `SELECT json_extract(data,'$.messageId') AS messageId, MIN(id) AS first,
+           MIN(CASE WHEN json_extract(data,'$.finalized')=1 THEN id END) AS finalized,
+           COUNT(*) AS count
+         FROM events WHERE task_id=? AND type='daddy.message'
+         GROUP BY json_extract(data,'$.messageId')`,
+      )
+      .all(groupId)
+      .map((row) => [row.messageId, row]),
+  );
+  const legacyStart = store.db.prepare(`SELECT ${legacyFinalEvent('$group', '$message')} AS id`);
+  let latest = questions[0];
+  let latestEvent = -Infinity;
+  for (const question of questions) {
+    const history = events.get(question.id);
+    const event =
+      question.started ??
+      history?.finalized ??
+      (Number(history?.count) > 1
+        ? legacyStart.get({ $group: groupId, $message: String(question.id) })?.id
+        : history?.first);
+    if (event != null && Number(event) > latestEvent) {
+      latest = question;
+      latestEvent = Number(event);
+    }
+  }
+  return String(latest.id);
+}
+
+export function hasReplyAfterQuestion(store: Store, message: Message) {
+  const started = questionEvent(store, message);
+  if (started !== undefined)
+    return !!store.db
+      .prepare(
+        `SELECT 1 FROM events e CROSS JOIN messages m
+         WHERE e.task_id=? AND e.id>? AND e.type='daddy.message'
+           AND m.id=json_extract(e.data,'$.messageId') AND m.task_id=e.task_id AND m.id<>?
+           AND (
+             json_extract(m.data,'$.sender')='user'
+             OR json_extract(m.data,'$.questionStartedEvent')>?
+             OR CASE json_extract(m.data,'$.phase') WHEN 'final' THEN
+                 COALESCE(json_extract(e.data,'$.finalized'),
+                   e.id=${legacyFinalEvent('m.task_id', 'm.id')})
+               ELSE 0 END
+           ) LIMIT 1`,
+      )
+      .get(message.taskId, started, message.id, started);
+  return !!store.db
+    .prepare(
+      `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
+    (json_extract(data,'$.sender')='user' OR json_extract(data,'$.phase')='final') LIMIT 1`,
+    )
+    .get(message.taskId, message.id);
 }
 
 export function reminderOpen(store: Store, question: OwnerQuestion) {
@@ -65,18 +194,27 @@ export function reminderOpen(store: Store, question: OwnerQuestion) {
   }
   const message = store.messageById(group.id, question.messageId);
   if (!message?.needsReply || message.phase !== 'final' || message.sender !== 'agent') return false;
-  const later = store.db
-    .prepare(
-      `SELECT 1 FROM messages WHERE task_id=? AND rowid>(SELECT rowid FROM messages WHERE id=?) AND
-    (json_extract(data,'$.sender')='user' OR json_extract(data,'$.phase')='final') LIMIT 1`,
-    )
-    .get(group.id, message.id);
-  if (later) return false;
+  if (hasReplyAfterQuestion(store, message)) return false;
   if (group.daddyState === 'needs_input') return true;
   const job = store.daddyJobs(group.id).find((j) => j.id === message.runId);
   if (!job?.waitingTaskId) return false;
   const task = store.tasks(group.id).find((t) => t.id === job.waitingTaskId);
   return task?.state === 'needs_input' && !taskRequestKey(store, task);
+}
+
+export function privateAgentReplyAllowed(store: Store, group: ReviewGroup, message: Message) {
+  const job = message.runId && store.daddyJobs(group.id).find((job) => job.id === message.runId);
+  if (job && job.trigger === 'user') return true;
+  const prefs = notificationPreferences(store);
+  if (!prefs.enabled) return false;
+  if (
+    prefs.mode !== 'attention' ||
+    group.daddyState === 'needs_input' ||
+    (message.needsReply && reminderOpen(store, { groupId: group.id, messageId: message.id }))
+  )
+    return true;
+  const tasks = store.tasks(group.id);
+  return tasks.length > 0 && tasks.every((task) => task.state === 'complete');
 }
 
 export function nextReminderId(store: Store, originalId: string, time: number) {
