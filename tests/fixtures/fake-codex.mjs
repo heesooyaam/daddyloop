@@ -161,7 +161,15 @@ const returnBranch = (id) =>
 const paddingCall = (id, second = false) => {
   const outside = mode.includes(':five-outside') || (second && mode.includes(':five-two-outside'));
   let start;
-  if (outside)
+  const boundary = mode.match(/:five-boundary-(end|start|control)/)?.[1];
+  if (boundary)
+    start =
+      boundary === 'start'
+        ? { inputTokens: 1001, cachedInputTokens: 251, outputTokens: 301, totalTokens: 9503 }
+        : boundary === 'end'
+          ? { inputTokens: 997, cachedInputTokens: 250, outputTokens: 300, totalTokens: 9498 }
+          : { inputTokens: 996, cachedInputTokens: 249, outputTokens: 299, totalTokens: 9496 };
+  else if (outside)
     start = { inputTokens: 950, cachedInputTokens: 237, outputTokens: 400, totalTokens: 9440 };
   else if (!second)
     start = { inputTokens: 976, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9470 };
@@ -244,13 +252,20 @@ const partialPaddingStart = {
   outputTokens: 289,
   totalTokens: 9451,
 };
+const crossPaddingStart = {
+  inputTokens: 960,
+  cachedInputTokens: 240,
+  outputTokens: 288,
+  totalTokens: mode.includes(':pair-touch') ? 9450 : 9449,
+};
+const paddingStart = mode.includes(':partial-padding') ? partialPaddingStart : crossPaddingStart;
 const extraPadding = (id) => {
   const partial = mode.includes(':partial-padding');
   const crossPadding = mode.includes('-cross-padding');
   const start = partial
     ? partialPaddingStart.totalTokens
     : crossPadding
-      ? 9449
+      ? crossPaddingStart.totalTokens
       : mode.endsWith('-overlap')
         ? 9439
         : mode.endsWith('-touch')
@@ -329,10 +344,10 @@ const nestedCalls = (id) => {
   if (extraFirst) extraPadding(id);
   if (mode.includes(':pad-last') && !mode.includes(':without-padding')) {
     if (mode.includes(':repeat-pair-start-before'))
-      sendUsage(id, { total: partialPaddingStart, last: counts(0) });
+      sendUsage(id, { total: paddingStart, last: counts(0) });
     cumulativePadding(id);
     if (mode.includes(':repeat-pair-start-after'))
-      sendUsage(id, { total: partialPaddingStart, last: counts(0) });
+      sendUsage(id, { total: paddingStart, last: counts(0) });
   }
   if (mode.includes(':five-') && mode.endsWith('-reverse')) paddingCalls(id);
   if (mode.includes(':extra-') && !extraFirst) extraPadding(id);

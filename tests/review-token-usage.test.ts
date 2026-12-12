@@ -104,6 +104,19 @@ const splitPairOrders = pairOrders.flatMap((order) => [
   `pad-last:extra-span:partial-padding:${order}:five-two-straddle`,
 ]);
 
+const pairBoundaryOrders = pairOrders.flatMap((order) => [
+  ...['', ':pair-touch'].flatMap((touch) =>
+    ['', ':repeat-pair-start-before', ':repeat-pair-start-after'].flatMap((repeat) =>
+      ['', ':five-two-overlap', ':five-two-outside'].map(
+        (calls) => `pad-last:extra-span-cross-padding:${order}${touch}${repeat}${calls}`,
+      ),
+    ),
+  ),
+  ...['end', 'start', 'control'].map(
+    (boundary) => `pad-last:extra-span:partial-padding:${order}:five-boundary-${boundary}`,
+  ),
+]);
+
 it.each([
   'pair',
   'maximum',
@@ -144,6 +157,7 @@ it.each([
     ...overlappingSplitOrders,
     ...overlappingPairOrders,
     ...splitPairOrders,
+    ...pairBoundaryOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -185,6 +199,18 @@ it.each([
       }
       throw new Error(`Missing usage marker ${delta}`);
     };
+    const checkRecoveredUsage = async (label: string, expected: object) => {
+      if (!order.includes(':five-boundary-')) return;
+      const path = join(dir, label + '.sqlite');
+      await backup(f.store.db, path);
+      const reopened = new Store(path);
+      try {
+        new Engine(reopened, () => f.provider).recoverInterruptedJobs();
+        expect.soft(reopened.db.prepare(query).get(id)).toMatchObject(expected);
+      } finally {
+        reopened.close();
+      }
+    };
     if (resumeFile) {
       const beforeCalls = windowEvidenceMeasurement(
         order.includes(':partial-padding')
@@ -196,6 +222,7 @@ it.each([
         ...beforeCalls,
         status: 'running',
       });
+      await checkRecoveredUsage('before-call', { ...beforeCalls, turn_id: 'turn-fixture' });
       writeFileSync(resumeFile, '');
       if (order.includes(':five-two-')) {
         await waitForSamples('first padding call sent');
@@ -220,6 +247,7 @@ it.each([
     expect
       .soft(f.store.db.prepare(query).get(id))
       .toMatchObject({ ...expected, status: 'running' });
+    await checkRecoveredUsage('after-call', expected);
     await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
     await worker.stop();
     const copyPath = join(dir, 'copy.sqlite');
@@ -626,6 +654,7 @@ it.each([
     ...overlappingSplitOrders,
     ...overlappingPairOrders,
     ...splitPairOrders,
+    ...pairBoundaryOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -669,9 +698,13 @@ it.each([
   ...['forward', 'reverse', 'own-zero'].map(
     (order) => `compact-usage-window-handoff:boundary-variants:${order}`,
   ),
-  ...splitPairOrders.map(
-    (order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}:verify-merge`,
-  ),
+  ...[
+    ...splitPairOrders,
+    ...pairBoundaryOrders.filter(
+      (order) =>
+        order.includes(':pair-extra-first') && /five-boundary-end|five-two-outside$/.test(order),
+    ),
+  ].map((order) => `compact-usage-window-handoff:disjoint-breakdown:nested:${order}:verify-merge`),
   'compact-usage-overflow:marker-last',
   'compact-usage-overflow:marker-middle',
   ...[

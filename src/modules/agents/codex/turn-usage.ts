@@ -213,6 +213,7 @@ interface ResetEvidence {
   marker: Counts;
   start?: Counts;
   points: Map<string, Counts>;
+  zeroReports: Set<string>;
   increments: UsageIncrements;
   forward: UsageInterval[];
   afterMarker: Map<string, Counts>;
@@ -489,6 +490,7 @@ function measuredGrowth(
   forward: UsageInterval[],
   replayStarts?: ReadonlyMap<string, Counts>,
   allowSpanResiduals = true,
+  zeroReports?: ReadonlySet<string>,
 ) {
   const intervals: UsageInterval[] = [];
   for (const [key, targets] of increments) {
@@ -502,11 +504,14 @@ function measuredGrowth(
   // Fold contained pieces as we go so they cannot hide a larger predecessor
   // from the next part of the same cumulative measurement.
   const spans: UsageInterval[] = [];
+  const joins: UsageInterval[] = [];
   for (const observed of forward) {
     let span = observed;
     for (let previous = spans.at(-1); previous; previous = spans.at(-1)) {
       const joined = joinSpans(previous, span);
       if (!joined) break;
+      if (joined !== previous && joined !== span)
+        joins.push({ start: joined.start, end: span.start });
       spans.pop();
       span = joined;
     }
@@ -571,11 +576,28 @@ function measuredGrowth(
   }
   const disjoint: UsageInterval[] = [];
   const alternatives = ranges.map((range) => {
-    const mixed = union(range);
-    const modelCalls = range.filter((interval) => interval.modelCall);
+    const exact = range.filter((interval) => interval.modelCall);
+    const spans = range.filter((span) => !span.modelCall);
+    // When a later call shares an independently reported cumulative
+    // boundary, the span and the enclosing call can already cover it.
+    const modelCalls = exact.filter(
+      (call) =>
+        !exact.some(
+          (other) =>
+            other !== call &&
+            ((zeroReports?.has(countsKey(call.start)) && containsSpan(other, call)) ||
+              (zeroReports?.has(countsKey(call.end)) &&
+                !sameCounts(other.end, call.end) &&
+                !countsRegressed(call.end, other.start) &&
+                !countsRegressed(other.end, call.end))) &&
+            spans.some(
+              (span) =>
+                containsSpan(span, call) && !endsBefore(other, span) && !endsBefore(span, other),
+            ),
+        ),
+    );
     const compatibleSpans: UsageInterval[] = [];
     const coveringSpans: { span: UsageInterval; covered: Set<UsageInterval> }[] = [];
-    const spans = range.filter((span) => !span.modelCall);
     if (allowSpanResiduals) {
       // Recover a measured subrange that crossed into an exact call before
       // coalescing. A call start alone does not establish a separate
@@ -587,18 +609,41 @@ function measuredGrowth(
       for (const span of [...spans]) {
         for (const call of modelCalls) {
           const end = call.start;
+          if (countsRegressed(end, span.start) || sameCounts(end, span.start)) continue;
           if (
-            countsRegressed(end, span.start) ||
-            sameCounts(end, span.start) ||
-            !measuredPoints.some(
+            measuredPoints.some(
               ([, point]) =>
                 !countsRegressed(point, end) &&
                 !countsRegressed(call.end, point) &&
                 !countsRegressed(span.end, point),
             )
           )
-            continue;
-          spans.push({ start: span.start, end });
+            spans.push({ start: span.start, end });
+
+          // Keep the endpoints within a coalesced measurement available for
+          // alternative coverage. A zero-last report remains cumulative
+          // evidence when a later last-call report uses the same boundary.
+          for (const junction of joins) {
+            if (!sameCounts(junction.start, span.start) || countsRegressed(end, junction.end))
+              continue;
+            for (const [key, point] of points) {
+              if (
+                !zeroReports?.has(key) ||
+                countsRegressed(point, junction.end) ||
+                sameCounts(point, junction.end) ||
+                countsRegressed(span.end, point)
+              )
+                continue;
+              if (countsRegressed(point, end) && countsRegressed(end, point)) continue;
+              const prefixEnd = countsRegressed(point, end) ? point : end;
+              if (
+                !countsRegressed(prefixEnd, junction.end) &&
+                !countsRegressed(call.end, point) &&
+                !sameCounts(prefixEnd, span.start)
+              )
+                spans.push({ start: span.start, end: prefixEnd });
+            }
+          }
         }
       }
     }
@@ -626,6 +671,7 @@ function measuredGrowth(
       }
     }
     const largest = maximalSpans(compatibleSpans);
+    const mixed = union(range.filter((span) => !span.modelCall || modelCalls.includes(span)));
     const calls = union([...modelCalls, ...largest]);
     const options = [
       mixed,
@@ -1018,10 +1064,20 @@ export function trackUsage(
       workPoints.set(key, total);
       rememberWorkPoint(key, received);
       rememberIncrement(workIncrements, received);
-      if (newPoint) {
-        if (!stale && forwardPoint && !countsRegressed(total, forwardPoint))
+      const newCumulativeEnd =
+        lastIsZero === true &&
+        !zeroWorkPoints.has(key) &&
+        forwardPoint &&
+        zeroWorkPoints.has(countsKey(forwardPoint));
+      if (newPoint || newCumulativeEnd) {
+        if (
+          !stale &&
+          forwardPoint &&
+          !sameCounts(total, forwardPoint) &&
+          !countsRegressed(total, forwardPoint)
+        )
           forward.push({ start: forwardPoint, end: total });
-        forwardPoint = total;
+        if (newPoint) forwardPoint = total;
       }
       if (!stale && (!latest || !countsRegressed(total, latest.total))) {
         baseline ??= total;
@@ -1029,7 +1085,14 @@ export function trackUsage(
         latest = received;
       }
       const zeroPoint = observeLast(key, received);
-      const growth = measuredGrowth(workPoints, workIncrements, forward, replayStarts);
+      const growth = measuredGrowth(
+        workPoints,
+        workIncrements,
+        forward,
+        replayStarts,
+        true,
+        new Set(zeroWorkPoints.keys()),
+      );
       const growthEnd = growth && workSamples.get(countsKey(growth.end));
       for (const point of [growthEnd, zeroPoint]) {
         if (point && (!provedEnd || !countsRegressed(point.total, provedEnd.total)))
@@ -1269,6 +1332,8 @@ export function trackUsage(
       evidence.increments,
       beforeWindow,
       earlierStarts,
+      true,
+      evidence.zeroReports,
     );
     const laterGrowth = measuredGrowth(laterPoints, evidence.increments, [], laterStarts);
     if (laterGrowth) {
@@ -1407,6 +1472,7 @@ export function trackUsage(
           marker: total,
           start,
           points,
+          zeroReports: new Set([...zeroWorkPoints.keys()].filter((key) => points.has(key))),
           increments: ownIncrements,
           forward: forward.filter(
             ({ start, end }) => !copied.has(countsKey(start)) && !copied.has(countsKey(end)),
