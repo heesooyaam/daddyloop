@@ -1,3 +1,4 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import { allRepositories } from '../modules/repositories/index.js';
 import {
   AppError,
@@ -75,23 +76,19 @@ export interface ReviewProvider {
 }
 export const tag = (marker: string) => `<!-- ${marker} -->`;
 export function findingMarker(marker: string, body: string | undefined) {
-  if (!marker || !body) return;
-  const markers = /<!-- [^<>\s]+:comment:[a-zA-Z0-9_-]+ -->/g;
-  const tail = body.trimEnd();
-  const footer = tail.match(/<!-- [^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/)?.[0];
-  const owned = (value: string) => value.startsWith(`<!-- ${marker}:comment:`);
-  if (footer && !/^\s*>/.test(tail.slice(tail.lastIndexOf('\n') + 1)))
-    return owned(footer) ? footer : undefined;
-  const candidates = new Set(
-    body
-      .split('\n')
-      .filter((line) => !/^\s*>/.test(line))
-      .flatMap((line) => line.match(markers) ?? []),
-  );
-  if (candidates.size === 1) {
-    const [candidate] = candidates;
-    if (owned(candidate)) return candidate;
+  if (!marker || !body?.includes(`<!-- ${marker}:comment:`)) return;
+  const markerPattern = /^<!-- [^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/;
+  let last: string | undefined;
+  // Only top-level HTML comments carry identity. Markdown quotes and code can
+  // contain copies of earlier findings, and later prose can follow our marker.
+  for (const block of fromMarkdown(body).children) {
+    for (const node of block.type === 'paragraph' ? block.children : [block]) {
+      if (node.type !== 'html') continue;
+      const value = node.value.trim();
+      if (markerPattern.test(value)) last = value;
+    }
   }
+  if (last?.startsWith(`<!-- ${marker}:comment:`)) return last;
 }
 export function parsePR(url: string, provider?: string): PRRef {
   let parsed: URL;

@@ -31,7 +31,7 @@ import {
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
-import { Broker } from './broker.js';
+import { Broker, type PublishedFindingObserver } from './broker.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -2492,14 +2492,27 @@ export class Engine {
         handles.set(handle.id, handle);
       }
     }
+    const laterFindings = new Map<string, Map<string, string>>();
+    const observePrevious: PublishedFindingObserver = (handle, comments) => {
+      if (!comments.length) return;
+      const versions = laterFindings.get(handle.id) ?? new Map<string, string>();
+      for (const comment of comments) versions.set(comment.id, findingVersion(comment));
+      laterFindings.set(handle.id, versions);
+    };
     const readFindingReview = async (handle: ReviewHandle) => {
       const recorded = this.broker.recordedFindings(task, handle, latest?.id === handle.id);
       const known = [...new Set([...recorded.known, ...(job.reviewFindingIds?.[handle.id] ?? [])])];
       const { minimumCount } = recorded;
       const checkingMerge = job.kind === 'verify_merge';
       const current = checkingMerge && task.review?.id === handle.id;
-      if (!current) return this.broker.readPublishedFindings(task, handle, { known, minimumCount });
-      const native = await this.broker.readCurrentReview(task, known);
+      if (!current)
+        return this.broker.readPublishedFindings(
+          task,
+          handle,
+          { known, minimumCount },
+          observePrevious,
+        );
+      const native = await this.broker.readCurrentReview(task, known, undefined, observePrevious);
       const ids = new Set(native.comments.map((comment) => comment.id));
       const expectsPublished =
         known.length > 0 || minimumCount > 0 || task.snapshot?.status === 'published';
@@ -2518,20 +2531,37 @@ export class Engine {
       return native;
     };
     const read = new Map<string, ReviewSnapshot>();
-    for (const handle of handles.values()) read.set(handle.id, await readFindingReview(handle));
+    for (const handle of handles.values()) {
+      read.set(handle.id, await readFindingReview(handle));
+      laterFindings.delete(handle.id);
+    }
+    const mergeHandle = job.kind === 'verify_merge' ? task.review : undefined;
+    let mergeSnapshot = mergeHandle && read.get(mergeHandle.id);
+    if (mergeHandle && !mergeSnapshot) {
+      mergeSnapshot = await readFindingReview(mergeHandle);
+      laterFindings.delete(mergeHandle.id);
+    }
+    // A shared provider list can update an earlier publication while reading a
+    // different review. Do not hand off or accept a snapshot behind that read.
+    for (const [id, observed] of laterFindings) {
+      const versions = this.findingVersions([read.get(id)]);
+      if ([...observed].some(([commentId, version]) => versions[commentId] !== version))
+        throw new AppError(
+          'published_findings_changed',
+          'Published findings changed while reading other reviews. Read the updated findings again.',
+        );
+    }
     job.publishedFindingReview = latest;
     job.publishedFindingReviews = [...handles.values()];
     job.findingVersions = this.findingVersions([...read.values()]);
-    job.mergeFindingVersions = {};
+    job.mergeFindingVersions = this.findingVersions([mergeSnapshot]);
     delete job.mergeFindingReview;
     if (latest) this.setFeedback(task, read.get(latest.id)!, latest);
-    if (job.kind === 'verify_merge' && task.review) {
-      const current = read.get(task.review.id) ?? (await readFindingReview(task.review));
-      task.snapshot = current;
-      job.mergeFindingVersions = this.findingVersions([current]);
-      if (current.status === 'published') {
-        read.set(task.review.id, current);
-        job.mergeFindingReview = task.review;
+    if (mergeHandle && mergeSnapshot) {
+      task.snapshot = mergeSnapshot;
+      if (mergeSnapshot.status === 'published') {
+        read.set(mergeHandle.id, mergeSnapshot);
+        job.mergeFindingReview = mergeHandle;
       }
     }
     // Retain attribution for IDs first seen in this run as well as archived IDs.
@@ -2559,7 +2589,11 @@ export class Engine {
     const before = job.findingVersions ?? this.findingVersions([task.feedback]);
     const beforeMerge = job.mergeFindingVersions ?? this.findingVersions([task.snapshot]);
     const current = { ...job };
-    const evidence = await this.refreshFindingEvidence(task, current);
+    const evidence = await this.refreshFindingEvidence(task, current).catch((error: unknown) => {
+      if (error instanceof AppError && error.code === 'published_findings_changed') return;
+      throw error;
+    });
+    if (!evidence) return;
     const matches = (before: Record<string, string>, after: Record<string, string> = {}) =>
       Object.entries(after).every(([id, version]) => before[id] === version) &&
       Object.keys(before).length === Object.keys(after).length;
@@ -2589,15 +2623,7 @@ export class Engine {
       (receipt.reviewId !== task.review?.id || !sameRevision(receipt.revision, task.revision))
     )
       return false;
-    const jobs = this.store.jobs(task.id);
-    const review = receipt
-      ? jobs.find((job) => job.id === receipt.runId && job.kind === 'review')
-      : jobs.findLast(
-          (job) =>
-            job.kind === 'review' &&
-            job.status === 'completed' &&
-            job.generation <= task.generation,
-        );
+    const review = this.completedReviewJob(task);
     if (receipt && !review) return false;
     const earlier = this.broker.earlierPublications(task);
     const known = new Set(review?.publishedFindingReviews?.map((handle) => handle.id));
@@ -2606,6 +2632,19 @@ export class Engine {
       return false;
     if (!review?.findingVersions) return !task.feedback?.comments.length && known.size === 0;
     return !!(await this.currentFindingEvidence({ ...task }, review));
+  }
+
+  private completedReviewJob(task: Task) {
+    const receipt = task.completedReview;
+    const jobs = this.store.jobs(task.id);
+    return receipt
+      ? jobs.find((job) => job.id === receipt.runId && job.kind === 'review')
+      : jobs.findLast(
+          (job) =>
+            job.kind === 'review' &&
+            job.status === 'completed' &&
+            job.generation <= task.generation,
+        );
   }
 
   private async confirmCompletedReview(task: Task) {
@@ -3307,7 +3346,21 @@ export class Engine {
       try {
         if (task.partialReview) return await this.releaseReviewFindings(task);
         if (!(await this.confirmCompletedReview(task))) return task;
-        const publication = await this.broker.publish(task);
+        const review = this.completedReviewJob(task);
+        const publication = await this.broker.publish(task, undefined, (handle, comments) => {
+          const ids = review?.reviewFindingIds?.[handle.id];
+          if (
+            comments.some(
+              (comment) =>
+                (ids && !ids.includes(comment.id)) ||
+                review?.findingVersions?.[comment.id] !== findingVersion(comment),
+            )
+          )
+            throw new AppError(
+              'feedback_unconfirmed',
+              'Published findings changed. Retry review before publishing.',
+            );
+        });
         return await this.reconcileLocked(id, publication);
       } catch (error) {
         const current = this.store.getTask(id);

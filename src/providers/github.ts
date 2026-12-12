@@ -13,7 +13,7 @@ import { AppError } from '../core/types.js';
 import { type ReviewReadOptions, type ReviewProvider, tag } from './provider.js';
 import { ProviderHttp, type Fetch } from './http.js';
 
-export function githubReviewIdFromUrl(ref: PRRef, value: string | undefined) {
+function githubPullRequestUrl(ref: PRRef, value: string | undefined) {
   if (ref.provider !== 'github' || !value) return;
   let url: URL;
   try {
@@ -29,7 +29,17 @@ export function githubReviewIdFromUrl(ref: PRRef, value: string | undefined) {
     url.pathname.toLowerCase() !== `/${ref.repo.toLowerCase()}/pull/${ref.number}`
   )
     return;
-  return /^#pullrequestreview-([1-9][0-9]*)$/.exec(url.hash)?.[1];
+  return url;
+}
+
+export function githubReviewIdFromUrl(ref: PRRef, value: string | undefined) {
+  const url = githubPullRequestUrl(ref, value);
+  return url && /^#pullrequestreview-([1-9][0-9]*)$/.exec(url.hash)?.[1];
+}
+
+export function githubFindingLinkMatches(ref: PRRef, value: string, id: string) {
+  const url = githubPullRequestUrl(ref, value);
+  return !!url && /^\d+$/.test(id) && (!url.hash || url.hash === `#discussion_r${id}`);
 }
 
 type GHReview = {

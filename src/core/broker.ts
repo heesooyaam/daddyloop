@@ -1,4 +1,4 @@
-import { githubReviewIdFromUrl } from '../providers/github.js';
+import { githubFindingLinkMatches, githubReviewIdFromUrl } from '../providers/github.js';
 import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -95,6 +95,8 @@ export const draftFingerprint = (s: ReviewSnapshot) =>
 export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
   'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 
+export type PublishedFindingObserver = (handle: ReviewHandle, comments: ReviewComment[]) => void;
+
 export class Broker {
   readonly outbox: Outbox;
   constructor(
@@ -103,7 +105,11 @@ export class Broker {
   ) {
     this.outbox = new Outbox(store);
   }
-  private previousPublications(task: Task, current?: ReviewHandle) {
+  private previousPublications(
+    task: Task,
+    current?: ReviewHandle,
+    observe?: PublishedFindingObserver,
+  ) {
     if (task.ref.provider !== 'gitlab' && task.ref.provider !== 'arcadia') return undefined;
     const handles = new Map<string, ReviewHandle>();
     for (const publication of this.earlierPublications(task)) {
@@ -115,7 +121,14 @@ export class Broker {
       .filter((handle) => handle.id !== current?.id)
       .map((handle) => ({
         handle,
-        options: this.reviewReadOptions(task, handle, {}, false),
+        options: this.reviewReadOptions(
+          task,
+          handle,
+          {
+            onPublishedFindings: (comments) => observe?.(handle, comments),
+          },
+          false,
+        ),
       }));
   }
   async ensureReview(task: Task) {
@@ -684,11 +697,14 @@ export class Broker {
     handle: ReviewHandle,
     options: ReviewReadOptions = {},
     includePrevious = true,
+    observePrevious?: PublishedFindingObserver,
   ): ReviewReadOptions {
     const recorded = this.recordedFindings(task, handle);
     return {
       ...options,
-      previousPublications: includePrevious ? this.previousPublications(task, handle) : undefined,
+      previousPublications: includePrevious
+        ? this.previousPublications(task, handle, observePrevious)
+        : undefined,
       knownCommentIds: options.knownCommentIds ?? recorded.known,
       publicationConfirmed: recorded.publicationConfirmed,
       onPublicationConfirmed: () => {
@@ -709,6 +725,7 @@ export class Broker {
           },
           matchMarkers,
         );
+        options.onPublishedFindings?.(comments, matchMarkers);
       },
     };
   }
@@ -718,11 +735,12 @@ export class Broker {
     handle: ReviewHandle,
     provider = this.provider(prRef(task)),
     options: ReviewReadOptions = {},
+    observePrevious?: PublishedFindingObserver,
   ) {
     const snapshot = await provider.getReview(
       prRef(task),
       handle,
-      this.reviewReadOptions(task, handle, options),
+      this.reviewReadOptions(task, handle, options, true, observePrevious),
     );
     this.rememberPublishedFindings(task, handle, snapshot);
     return snapshot;
@@ -1011,22 +1029,25 @@ export class Broker {
         (!handle.authorId || comment.author === handle.authorId)
       );
     }
-    return (
-      ref.provider === 'github' &&
-      /^\d+$/.test(comment.id) &&
-      (comment.url === ref.url || comment.url === `${ref.url}#discussion_r${comment.id}`)
-    );
+    return githubFindingLinkMatches(ref, comment.url, comment.id);
   }
 
   async readPublishedFindings(
     task: Task,
     handle: ReviewHandle,
     { known, minimumCount }: Pick<ReturnType<Broker['recordedFindings']>, 'known' | 'minimumCount'>,
+    observePrevious?: PublishedFindingObserver,
   ) {
-    const native = await this.observeReview(task, handle, undefined, {
-      publishedEvidence: true,
-      knownCommentIds: known,
-    });
+    const native = await this.observeReview(
+      task,
+      handle,
+      undefined,
+      {
+        publishedEvidence: true,
+        knownCommentIds: known,
+      },
+      observePrevious,
+    );
     const ids = new Set(native.comments.map((comment) => comment.id));
     if (
       native.status !== 'published' ||
@@ -1072,6 +1093,7 @@ export class Broker {
     task: Task,
     confirmedPublishedIds: readonly string[] = [],
     provider = this.provider(prRef(task)),
+    observePrevious?: PublishedFindingObserver,
   ): Promise<ReviewSnapshot> {
     const handle = task.review;
     if (!handle) throw new AppError('review_missing', 'No native review to read');
@@ -1111,9 +1133,15 @@ export class Broker {
     const requestedIds =
       ref.provider === 'arcadia' ? [...nativeIds, ...draftNotes.keys()] : [...nativeIds];
     // A known published ID does not prove that the entire draft was published.
-    const native = await this.observeReview(task, handle, provider, {
-      knownCommentIds: requestedIds,
-    });
+    const native = await this.observeReview(
+      task,
+      handle,
+      provider,
+      {
+        knownCommentIds: requestedIds,
+      },
+      observePrevious,
+    );
     const hold = () => {
       throw new AppError(
         'feedback_unconfirmed',
@@ -1176,6 +1204,7 @@ export class Broker {
   async publish(
     task: Task,
     verifyFindings?: (pr: PullRequest, snapshot: ReviewSnapshot) => Promise<void>,
+    observePrevious?: PublishedFindingObserver,
   ): Promise<ReviewSnapshot> {
     const provider = this.provider(prRef(task));
     if (!task.review) throw new AppError('review_missing', 'No review to publish');
@@ -1193,7 +1222,7 @@ export class Broker {
           'stale_revision',
           'PR revision changed. This review cannot release feedback for the new revision.',
         );
-      const draft = await this.readCurrentReview(task);
+      const draft = await this.readCurrentReview(task, [], provider, observePrevious);
       if (verifyFindings) await verifyFindings(pr, draft);
       return draft;
     };
@@ -1215,8 +1244,21 @@ export class Broker {
     }
     assertDraft(draft);
     const baselineKey = publishContentKey(handle);
+    let preflightRefusal: unknown;
     const send = async () => {
-      await provider.publish(ref, handle, this.reviewReadOptions(task, handle));
+      await provider.publish(
+        ref,
+        handle,
+        this.reviewReadOptions(task, handle, {}, true, (previous, comments) => {
+          try {
+            observePrevious?.(previous, comments);
+          } catch (error) {
+            // The adapter is still reading the draft before sending any writes.
+            preflightRefusal = error;
+            throw error;
+          }
+        }),
+      );
       return null;
     };
     await this.outbox.perform(
@@ -1263,6 +1305,7 @@ export class Broker {
         this.store.setSetting(baselineKey, expected);
         return { found: true, value: await send() };
       },
+      (error) => preflightRefusal !== undefined && error === preflightRefusal,
     );
     return this.readCurrentReview(task);
   }
