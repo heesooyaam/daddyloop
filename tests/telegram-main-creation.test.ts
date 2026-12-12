@@ -40,6 +40,8 @@ type Scenario = {
   neighborFirst?: boolean;
   cleared?: boolean;
   distinctWorkspace?: boolean;
+  completedOnMain?: boolean;
+  sameGoal?: boolean;
   refuseOriginal?: boolean;
   beforeFirst?: boolean;
   callbackExpired?: boolean;
@@ -87,6 +89,22 @@ it.each<Scenario>([
       cleared,
     })),
   ),
+  ...[false, true].map((cleared) => ({
+    name: 'different goal in 19',
+    scope: 'src',
+    continueOriginal: true,
+    distinctWorkspace: true,
+    neighborFirst: true,
+    completedOnMain: true,
+    cleared,
+  })),
+  ...['retargeted', 'retargeted within root', 'unchanged'].map((alias) => ({
+    name: 'different goal in 19',
+    alias,
+    sameGoal: true,
+    refuseOriginal: alias !== 'unchanged',
+    scope: alias === 'unchanged' ? 'src' : undefined,
+  })),
   { name: 'different goal in 19', alias: 'retargeted', refuseOriginal: true },
   { name: 'different goal in 19', alias: 'retargeted within root', refuseOriginal: true },
   ...['same path first pressed', 'same path second pressed'].flatMap((name) =>
@@ -105,7 +123,7 @@ it.each<Scenario>([
   { name: 'alias first pressed', retained: true },
   { name: 'alias first pressed after cleanup', retained: false },
 ])(
-  'restores Telegram creation from main only for its own confirmation ($name, accepted $accepted, alias $alias, neighbor first $neighborFirst, cleared $cleared, distinct workspace $distinctWorkspace, before first message $beforeFirst, old callback $callbackExpired, repository expired $repositoryExpired)',
+  'restores Telegram creation from main only for its own confirmation ($name, accepted $accepted, alias $alias, neighbor first $neighborFirst, cleared $cleared, distinct workspace $distinctWorkspace, before first message $beforeFirst, old callback $callbackExpired, repository expired $repositoryExpired, completed on main $completedOnMain, same goal $sameGoal)',
   async ({
     name,
     scope,
@@ -116,6 +134,8 @@ it.each<Scenario>([
     neighborFirst,
     cleared,
     distinctWorkspace,
+    completedOnMain,
+    sameGoal,
     refuseOriginal,
     beforeFirst,
     callbackExpired,
@@ -198,16 +218,18 @@ it.each<Scenario>([
       if (cleared && row.key === 'telegram.newSession:7:-10042:' + originalTopic) {
         row.value = 'null';
       }
-      if (!distinctWorkspace) continue;
-      if (row.key === 'telegram.newSession:7:-10042:' + otherTopic) {
+      if (
+        (distinctWorkspace || sameGoal) &&
+        row.key === 'telegram.newSession:7:-10042:' + otherTopic
+      ) {
         const pending = JSON.parse(String(row.value));
         row.value = JSON.stringify({
           ...pending,
           text: group.requirements,
-          workspaceId: altWorkspace.id,
+          workspaceId: distinctWorkspace ? altWorkspace.id : pending.workspaceId,
         });
       }
-      if (!String(row.key).startsWith('telegram.repo:')) continue;
+      if (!distinctWorkspace || !String(row.key).startsWith('telegram.repo:')) continue;
       const choice = JSON.parse(String(row.value));
       if (!choice) continue;
       const workspace = choice.destination.threadId === otherTopic ? altWorkspace : localWorkspace;
@@ -316,7 +338,23 @@ it.each<Scenario>([
           retained ?? name.endsWith('without cleanup'),
         );
       }
-      if (neighborFirst) await bot.handle(update);
+      let completedId: string | undefined;
+      if (completedOnMain) {
+        // main writes the first turn and clears only the action that was used.
+        const neighbor = f.daddy.create({
+          workspaceId: altWorkspace.id,
+          workspace: altWorkspace,
+          requirements: group.requirements,
+        });
+        completedId = neighbor.id;
+        f.store.setSetting('telegram.newSession:7:-10042:' + otherTopic, null);
+        f.daddy.chat(neighbor.id, group.requirements, undefined, undefined, {
+          channel: 'telegram',
+          chatId: -10042,
+          threadId: otherTopic,
+        });
+        f.store.setSetting('telegram.repo:' + choiceId, null);
+      } else if (neighborFirst) await bot.handle(update);
       if (continueOriginal) {
         await bot.handle(previouslyAccepted!);
         if (!neighborFirst) expect(f.daddy.sessions().map(({ id }) => id)).toEqual([originalId]);
@@ -354,6 +392,7 @@ it.each<Scenario>([
           },
         ]);
         expect(f.store.daddyJobs(created.id)).toHaveLength(1);
+        if (completedId) expect(created.id).toBe(completedId);
         expectedRun = created.id;
       } else {
         expect(sent.at(-1)?.text).toContain('expired');
@@ -385,7 +424,7 @@ it.each<Scenario>([
         f.daddy.tick();
         expect(f.runtime.runSession).toHaveBeenCalledTimes(continueOriginal ? 2 : 1);
       });
-      if (scope !== undefined) {
+      if (scope !== undefined && !completedOnMain) {
         expect(f.context.prepare).toHaveBeenCalledWith(
           expect.objectContaining({ id: expectedRun }),
           expect.anything(),

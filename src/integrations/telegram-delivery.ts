@@ -622,6 +622,19 @@ export class TelegramDelivery {
         json_extract(delivery.value,'$.createdAt') AS offeredAt,
         json_extract(choice.value,'$.creationExpiresAt') AS deadline,
         json_extract(choice.value,'$.workspace.id') AS workspaceId,
+        (SELECT json_extract(sibling.value,'$.workspace.id')
+          FROM json_each(delivery.value,'$.content.buttons') siblingRow,
+            json_each(siblingRow.value) siblingButton
+          JOIN settings AS sibling ON sibling.key='telegram.repo:'||
+            substr(json_extract(siblingButton.value,'$.callback_data'),10,
+              length(json_extract(siblingButton.value,'$.callback_data'))-16)
+          WHERE json_extract(siblingButton.value,'$.callback_data') GLOB 'dad:repo:*:browse'
+            AND json_extract(sibling.value,'$.destination.chatId')=json_extract(delivery.value,'$.destination.chatId')
+            AND coalesce(json_extract(sibling.value,'$.destination.threadId'),0)=
+                coalesce(json_extract(delivery.value,'$.destination.threadId'),0)
+            AND json_extract(sibling.value,'$.ownerId')=json_extract(delivery.value,'$.ownerId')
+            AND json_extract(sibling.value,'$.creationExpiresAt') IS NOT NULL
+          LIMIT 1) AS siblingWorkspaceId,
         json_extract(choice.value,'$.input.path') AS inputPath,
         substr(json_extract(button.value,'$.callback_data'),10,length(json_extract(button.value,'$.callback_data'))-13) AS choiceId,
         CASE WHEN choice.value<>'null' THEN coalesce(json_extract(choice.value,'$.input.scope'),
@@ -668,6 +681,7 @@ export class TelegramDelivery {
         offeredAt,
         deadline,
         workspaceId,
+        siblingWorkspaceId,
         inputPath,
         choiceId,
       }) => {
@@ -675,7 +689,11 @@ export class TelegramDelivery {
           chatId: Number(chatId),
           threadId: typeof threadId === 'number' ? threadId : undefined,
         };
-        if (typeof workspaceId === 'string' && workspaceId !== workspace.id) return false;
+        // Main clears the accepted button but other actions from that same
+        // card still identify its workspace. They do not prove acceptance.
+        const offeredWorkspaceId = workspaceId ?? siblingWorkspaceId;
+        if (typeof offeredWorkspaceId === 'string' && offeredWorkspaceId !== workspace.id)
+          return false;
         if (
           this.store.setting(
             sessionCreationResultKey(botIdentity, owner, competing, String(choiceId)),

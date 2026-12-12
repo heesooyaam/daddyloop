@@ -2378,6 +2378,13 @@ export class TelegramWorkspace {
         group.workspace.base === selected.base &&
         group.workspace.copyMode === selected.copyMode;
       if (!sameRepository && !(mutableLocalPath && isAbsolute(group.workspace.repoPath))) continue;
+      const first = this.store.messages(group.id).find((message) => message.sender === 'user');
+      // Competition can make the historical owner uncertain. It cannot
+      // authorize replaying an unresolved local choice at a different path.
+      if (!sameRepository) {
+        if (!first) throw new Error(this.t('This selection expired. Start a new session again.'));
+        continue;
+      }
       const competingWizard = competitors.some(
         ({ key, destination, deadline, goal }) =>
           (goal === undefined || goal === group.requirements) &&
@@ -2387,7 +2394,6 @@ export class TelegramWorkspace {
       );
       if (competingWizard && !pending)
         throw new Error(this.t('This selection expired. Start a new session again.'));
-      const first = this.store.messages(group.id).find((message) => message.sender === 'user');
       // Main can persist the first turn before clearing the accepted button.
       // An unconsumed sibling can have the same route, goal and repository.
       if (!first) {
@@ -2418,14 +2424,9 @@ export class TelegramWorkspace {
             group.requirements,
             this.botIdentity,
           )
-        ) {
-          if (sameRepository) groups.push(group);
-          // The old request may already own this group. A changed resolution
-          // of its local path cannot authorize another group.
-          else ambiguousEmptySession = true;
-        }
+        )
+          groups.push(group);
       } else if (
-        sameRepository &&
         this.update.getStore()?.legacyCreationSelection &&
         first.text === group.requirements &&
         first.origin?.channel === 'telegram' &&
