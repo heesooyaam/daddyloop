@@ -387,6 +387,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           'Codex did not return a complete, valid review result. See run events; the workflow was not advanced.',
         );
       }
+      input.onEvent('runtime.result', parsed);
       return { ...parsed, question: parsed.question ?? undefined };
     } finally {
       clearTimeout(timer);
