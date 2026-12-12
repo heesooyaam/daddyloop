@@ -1116,9 +1116,23 @@ export async function recordedRecheckPublication(
 
 export function profileGenerationContinues(
   type: unknown,
-  data: { replaces?: unknown; previousGeneration?: unknown; generation?: unknown },
+  data: {
+    replaces?: unknown;
+    previousGeneration?: unknown;
+    generation?: unknown;
+    role?: unknown;
+    groupId?: unknown;
+  },
   generation: number,
 ) {
+  if (
+    type === 'agents.updated' &&
+    data.previousGeneration === undefined &&
+    data.generation === undefined
+  ) {
+    // Older setters advanced the task only for a task-scoped profile.
+    return data.role === 'author' || (data.role === 'reviewer' && data.groupId === undefined);
+  }
   return (
     (type === 'agents.updated' || (type === 'job.queued' && typeof data.replaces === 'string')) &&
     data.previousGeneration === generation &&
@@ -1165,11 +1179,7 @@ function feedbackReceiptContinues(store: Store, task: Task, after: number, gener
           event.job.errorCode === 'server_restarted' &&
           event.job.generation === generation &&
           data.previousGeneration === generation &&
-          data.generation === generation + 1) ||
-        (event.type === 'agents.updated' &&
-          data.role === 'author' &&
-          data.previousGeneration === undefined &&
-          data.generation === undefined)
+          data.generation === generation + 1)
       )
         generation++;
       continue;

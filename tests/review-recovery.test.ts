@@ -576,12 +576,20 @@ const questionRecoveryCases = ['author', 'reviewer'].flatMap((role) => {
       'during without evidence',
       'saved stale request during',
       'saved stale request during without evidence',
+      'legacy idle',
+      'legacy during',
+      'legacy twice during',
+      'legacy during without evidence',
     ].map((order) => `${base} task pause question profile ${order} without verification`),
     ...['one', 'two'].flatMap((count) =>
-      ['single', 'multiline'].map(
+      ['single', 'multiline', 'quoted single', 'quoted multiline'].map(
         (layout) =>
           `${base} legacy restart${count === 'two' ? ' twice' : ''} redacted codex rollback ${layout} without verification`,
       ),
+    ),
+    ...['before save', 'after save', 'after state'].map(
+      (cut) =>
+        `${base} legacy restart twice redacted codex rollback single cut ${cut} without verification`,
     ),
   ];
 });
@@ -4350,6 +4358,13 @@ it.each([
                 )
                 .run(task.id);
             }
+            const question = variant.includes('rollback quoted')
+              ? `Which authorization "rule"${variant.includes('quoted multiline') ? '\n' : ' '}should I verify?`
+              : variant.includes('rollback multiline')
+                ? 'Which authorization rule\nshould I verify?'
+                : variant.includes('redacted')
+                  ? 'Which authorization rule should I verify?'
+                  : 'Which correction should I verify?';
             if (variant.includes('chat interrupted after proof')) {
               const interruptions = variant.includes('legacy restart twice')
                 ? 3
@@ -4357,18 +4372,19 @@ it.each([
                   ? 2
                   : 1;
               const codexRollback = variant.includes('codex rollback');
-              const question = variant.includes('rollback multiline')
-                ? 'Which authorization rule\nshould I verify?'
-                : variant.includes('redacted')
-                  ? 'Which authorization rule should I verify?'
-                  : 'Which correction should I verify?';
+
               const chatRole = variant.includes('reviewer chat') ? 'reviewer' : 'author';
               const profileOrder = variant.match(
                 /question profile (.*?) without verification/,
               )?.[1];
               const missingProfileEvidence = profileOrder?.endsWith('without evidence');
               const staleProfileRequest = profileOrder?.startsWith('saved stale request');
-              if (profileOrder?.includes('during') || profileOrder === 'unchanged') {
+              const legacyProfile = profileOrder?.startsWith('legacy ');
+              if (
+                (profileOrder?.includes('during') &&
+                  (!legacyProfile || profileOrder === 'legacy during')) ||
+                profileOrder === 'unchanged'
+              ) {
                 // Exercise the held admission receipt independently of the direct source.
                 f.store.db
                   .prepare("DELETE FROM events WHERE task_id=? AND type='review.recheck_source'")
@@ -4397,20 +4413,24 @@ it.each([
                 const opened = new Store(join(f.dir, 'state.sqlite'));
                 try {
                   if (i > 0 && variant.includes('legacy restart')) {
-                    // Reproduce the supported main rollback's committed interruption transaction.
+                    // The recovery handler on a8bda4b8 saves these separately.
                     const previous = opened.getTask(task.id);
                     const interrupted = opened.jobs(task.id).at(-1)!;
                     const reason =
                       'Server restarted during this run. Its external effects must be reconciled before retry.';
-                    opened.transaction(() => {
-                      opened.saveJob({
-                        ...interrupted,
-                        status: 'failed',
-                        error: reason,
-                        errorCode: 'server_restarted',
-                        finishedAt: new Date().toISOString(),
-                      });
-                      opened.cancelJobs(task.id);
+                    opened.saveJob({
+                      ...interrupted,
+                      status: 'failed',
+                      error: reason,
+                      errorCode: 'server_restarted',
+                      finishedAt: new Date().toISOString(),
+                    });
+                    opened.cancelJobs(task.id);
+                    const cut =
+                      i === interruptions - 1
+                        ? variant.match(/ cut (.*?) without/)?.[1]
+                        : undefined;
+                    if (cut !== 'before save')
                       opened.saveTask({
                         ...previous,
                         inputRequest: undefined,
@@ -4418,6 +4438,7 @@ it.each([
                         generation: previous.generation + 1,
                         resumeState: codexRollback ? previous.state : 'awaiting_review_checks',
                       });
+                    if (cut !== 'before save' && cut !== 'after save')
                       opened.event(task.id, 'task.state', {
                         state: 'needs_input',
                         previousState: 'needs_input',
@@ -4425,8 +4446,7 @@ it.each([
                         head: previous.revision!.head,
                         generation: previous.generation + 1,
                       });
-                      opened.event(task.id, 'job.interrupted', {}, interrupted.id);
-                    });
+                    if (!cut) opened.event(task.id, 'job.interrupted', {}, interrupted.id);
                   }
                   if (i === interruptions - 1 || !variant.includes('legacy restart') || i === 0)
                     new Engine(opened, () => new DemoProvider(opened)).recoverInterruptedJobs();
@@ -4497,6 +4517,17 @@ it.each([
                 }
               }
               if (profileOrder) {
+                const oldSetProfile = (effort: 'medium' | 'max') => {
+                  // a8bda4b8 setTaskAgent saved a new generation without rebinding the request.
+                  const saved = current();
+                  const profile = { engine: 'codex' as const, model: 'gpt-5.6-sol', effort };
+                  f.engine.applyAuthorProfile(saved, profile);
+                  if (saved.workerRequest) saved.workerRequest.profile = profile;
+                  saved.contextVersion++;
+                  saved.generation++;
+                  f.store.saveTask(saved);
+                  f.store.event(task.id, 'agents.updated', { role: 'author', profile });
+                };
                 await coordinate(async (tool) => {
                   const setProfile = (effort: 'medium' | 'max') =>
                     tool(
@@ -4507,15 +4538,25 @@ it.each([
                       },
                       `profile-${effort}`,
                     );
+                  if (profileOrder === 'legacy idle') {
+                    oldSetProfile('medium');
+                    return;
+                  }
                   if (profileOrder === 'before') await setProfile('medium');
                   await tool(
                     'pause_task',
                     { taskId: task.id, reason: 'Pausing this review' },
                     'pause',
                   );
-                  if (profileOrder.includes('during')) await setProfile('medium');
+                  if (legacyProfile) {
+                    oldSetProfile('medium');
+                    if (profileOrder === 'legacy twice during') oldSetProfile('max');
+                    if (!missingProfileEvidence)
+                      new Engine(f.store, () => new DemoProvider(f.store)).recoverInterruptedJobs();
+                  } else if (profileOrder.includes('during')) await setProfile('medium');
                   if (profileOrder === 'twice during') await setProfile('max');
-                  await tool('resume_task', { taskId: task.id }, 'resume');
+                  if (!legacyProfile || !missingProfileEvidence)
+                    await tool('resume_task', { taskId: task.id }, 'resume');
                   if (profileOrder === 'after') await setProfile('medium');
                 });
                 if (staleProfileRequest) {
@@ -4532,7 +4573,7 @@ it.each([
                 const reopened = new Store(join(f.dir, 'state.sqlite'));
                 try {
                   new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
-                  if (staleProfileRequest && missingProfileEvidence) {
+                  if ((staleProfileRequest || legacyProfile) && missingProfileEvidence) {
                     expect(taskRequestKey(reopened, reopened.getTask(task.id))).toBeUndefined();
                     return;
                   }
@@ -4559,11 +4600,7 @@ it.each([
                 (f.worker as unknown as { lastPoll: number }).lastPoll = 0;
                 await runWorkerTurn();
                 expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
-                const question = variant.includes('rollback multiline')
-                  ? 'Which authorization rule\nshould I verify?'
-                  : variant.includes('redacted')
-                    ? 'Which authorization rule should I verify?'
-                    : 'Which correction should I verify?';
+
                 expect(current()).toMatchObject({ state: 'needs_input', reason: question });
                 expect(current().inputRequest).toBeTruthy();
                 if (variant.includes('coordinator retry')) {

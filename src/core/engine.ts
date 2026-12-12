@@ -1905,7 +1905,8 @@ export class Engine {
       task.state !== 'needs_input' ||
       task.reason !== interruptedByRestart ||
       !task.feedbackRecheck ||
-      !task.reviewAfterChecks
+      !task.reviewAfterChecks ||
+      !task.revision
     )
       return;
     const history = this.store.db
@@ -1916,30 +1917,60 @@ export class Engine {
       )
       .all(task.id);
     const jobs = this.store.jobs(task.id);
-    const head = task.revision?.head;
+    const head = task.revision.head;
     let generation = task.generation;
     let index = 0;
+    const matchesRestart = (data: Record<string, unknown>, at: number) =>
+      data.state === 'needs_input' &&
+      data.previousState === 'needs_input' &&
+      data.reason === interruptedByRestart &&
+      data.generation === at &&
+      data.head === head;
+    const interruptedChat = (job: Job | undefined, at: number): job is Job =>
+      job?.kind === 'chat' &&
+      job.status === 'failed' &&
+      job.errorCode === 'server_restarted' &&
+      job.error === interruptedByRestart &&
+      job.generation === at - 1;
+
+    // Older recovery saved the failed job, task and two journal entries separately.
+    // Only the latest interruption can be missing its final writes at this boundary.
+    const lastJob = jobs.at(-1);
+    const partial =
+      task.resumeState === 'needs_input' &&
+      interruptedChat(lastJob, generation) &&
+      !(history[0]?.type === 'job.interrupted' && history[0].run_id === lastJob.id)
+        ? lastJob
+        : undefined;
+    let missingState = false;
+    if (partial) {
+      const latest = history[0];
+      if (
+        latest?.type === 'task.state' &&
+        matchesRestart(JSON.parse(String(latest.data)), generation)
+      )
+        index++;
+      else missingState = true;
+      generation--;
+    }
+    const interruptions: number[] = [];
     for (; history[index]?.type === 'job.interrupted'; index += 2) {
       const interruption = history[index];
       const restart = history[index + 1];
-      if (restart?.type !== 'task.state') return;
-      const restarted = JSON.parse(String(restart.data));
-      const job = jobs.find((entry) => entry.id === interruption.run_id);
       if (
-        restarted.state !== 'needs_input' ||
-        restarted.previousState !== 'needs_input' ||
-        restarted.reason !== interruptedByRestart ||
-        restarted.generation !== generation ||
-        restarted.head !== head ||
-        job?.kind !== 'chat' ||
-        job.errorCode !== 'server_restarted' ||
-        job.generation !== generation - 1
+        restart?.type !== 'task.state' ||
+        !matchesRestart(JSON.parse(String(restart.data)), generation) ||
+        !interruptedChat(
+          jobs.find((entry) => entry.id === interruption.run_id),
+          generation,
+        )
       )
         return;
+      interruptions.push(Number(interruption.id));
       generation--;
     }
     const question = history[index];
-    if (!index || question?.type !== 'task.state') return;
+    if ((!index && !partial) || question?.type !== 'task.state') return;
     const requested = JSON.parse(String(question.data));
     if (
       requested.state !== 'needs_input' ||
@@ -1948,43 +1979,65 @@ export class Engine {
       typeof requested.reason !== 'string'
     )
       return;
-    // The question's final answer must predate the transition that displayed it.
-    const answer = this.store.db
-      .prepare(
-        `SELECT run_id FROM events WHERE task_id=? AND id<?
+    if (
+      partial &&
+      !this.store.db
+        .prepare("SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type='job.queued' AND id>?")
+        .get(task.id, partial.id, interruptions[0] ?? question.id)
+    )
+      return;
+
+    // Modern question transitions record the run that supplied the accepted text.
+    // The redacted runtime transcript can be unreadable JSON.
+    const runId =
+      requested.inputRunId ??
+      this.store.db
+        .prepare(
+          `SELECT run_id FROM events WHERE task_id=? AND id<?
         AND type='runtime.item' AND json_extract(data,'$.type')='agentMessage'
         AND json_extract(data,'$.phase')='final_answer' ORDER BY id DESC LIMIT 1`,
-      )
-      .get(task.id, question.id);
-    const job = jobs.find((job) => job.id === answer?.run_id);
+        )
+        .get(task.id, question.id)?.run_id;
+    const job = jobs.find((entry) => entry.id === runId);
     if (job?.status !== 'completed' || job.generation !== requested.generation) return;
-    const result = this.recordedAgentResult(task.id, job.id);
-    const recorded = result && (result.question || result.summary);
-    // Worker redacts the final-answer protocol text while the question is still JSON-encoded.
-    if (
-      result &&
-      requestsHumanInput(result) &&
-      result.checkedHead === head &&
-      (recorded === requested.reason ||
-        recorded === redact(requested.reason) ||
-        JSON.stringify(recorded) === redact(JSON.stringify(requested.reason)))
-    )
-      this.store.transaction(() => {
-        this.state(task, 'needs_input', requested.reason, job);
-        this.store.event(
-          task.id,
-          'review.question_restored',
-          {
-            interruptions: history
-              .slice(0, index)
-              .filter((row) => row.type === 'job.interrupted')
-              .map((row) => Number(row.id)),
+    if (requested.inputRunId === undefined) {
+      const result = this.recordedAgentResult(task.id, job.id);
+      const recorded = result && (result.question || result.summary);
+      if (
+        !result ||
+        !requestsHumanInput(result) ||
+        result.checkedHead !== head ||
+        (recorded !== requested.reason &&
+          recorded !== redact(requested.reason) &&
+          JSON.stringify(recorded) !== redact(JSON.stringify(requested.reason)))
+      )
+        return;
+    }
+    this.store.transaction(() => {
+      if (partial) {
+        if (missingState)
+          this.store.event(task.id, 'task.state', {
+            state: 'needs_input',
+            previousState: 'needs_input',
+            reason: interruptedByRestart,
             generation: task.generation,
-            target: reviewTarget(task),
-          },
-          job.id,
-        );
-      });
+            head,
+          });
+        const event = this.store.event(task.id, 'job.interrupted', {}, partial.id);
+        interruptions.unshift(event.id);
+      }
+      this.state(task, 'needs_input', requested.reason, job);
+      this.store.event(
+        task.id,
+        'review.question_restored',
+        {
+          interruptions,
+          generation: task.generation,
+          target: reviewTarget(task),
+        },
+        job.id,
+      );
+    });
   }
 
   async recoverInterruptedFix(id: string, checkpoint: (task: Task) => Promise<string>) {
