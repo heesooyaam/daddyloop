@@ -8,6 +8,7 @@ import {
   type Job,
   type PRRef,
   type ReviewSnapshot,
+  type ReviewHandle,
   type PullRequest,
 } from './types.js';
 import type { Store } from './store.js';
@@ -81,6 +82,9 @@ export const draftFingerprint = (s: ReviewSnapshot) =>
       ]),
     )
     .digest('hex');
+
+export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
+  'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 
 export class Broker {
   readonly outbox: Outbox;
@@ -502,8 +506,7 @@ export class Broker {
       return draft;
     }
     assertDraft(draft);
-    const baselineKey =
-      'review.publish-content:' + key + ':' + handle.revision.head + ':' + handle.revision.base;
+    const baselineKey = publishContentKey(handle);
     const send = async () => {
       await provider.publish(ref, handle);
       return null;

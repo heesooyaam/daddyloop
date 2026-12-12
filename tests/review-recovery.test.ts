@@ -1103,6 +1103,11 @@ it.each([
       await f.engine.review(task.id);
       const job = f.store.claim()!;
       expect(job.kind).toBe('review');
+      if (finding === 'second failure' && ['confirmed merge', 'mixed repair'].includes(variant)) {
+        expect(buildContext(f.store, current(), job)).toContain(
+          '"correctionReport": "merge resolution"',
+        );
+      }
       if (incomplete) await setReviewOwner();
       await f.engine.broker.call(job, 'set_summary', { body: finding ?? 'Clean review' });
       if (finding)
@@ -2417,6 +2422,10 @@ it.each([
     const mergeReceipt = f.store
       .events(task.id)
       .find((e) => e.type === 'author.fixes_saved' && (e.data as { head: string }).head === merge)!;
+    if (variant === 'mixed repair')
+      expect(mergeReceipt.data).toMatchObject({ feedbackRevision: { head: a } });
+    if (variant === 'confirmed merge')
+      expect(mergeReceipt.data).not.toHaveProperty('feedbackRevision');
     const changeReceipt = (patch: string, ...args: string[]) =>
       f.store.db
         .prepare(`UPDATE events SET data=${patch} WHERE id=?`)
