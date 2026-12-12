@@ -97,7 +97,7 @@ export class CodexUsage implements AgentUsage {
   private async fetch(rpc: Rpc) {
     return usageSchema.parse(await rpc.request('account/rateLimits/read', {}, 20000));
   }
-  private view(data: RawUsage, cliVersion?: string): AgentUsageView {
+  private view(data: RawUsage, cliVersion?: string, retrievedAt = now()): AgentUsageView {
     // The named map is authoritative for matching IDs; retain a base bucket
     // when the server's map only contains model-specific quotas.
     const merged = new Map<string, z.infer<typeof bucketSchema>>();
@@ -118,7 +118,7 @@ export class CodexUsage implements AgentUsage {
       source: 'codex-app-server:account/rateLimits/read',
       available: true,
       stale: false,
-      retrievedAt: now(),
+      retrievedAt,
       cliVersion,
       ordinaryUsageAllowed: data.ordinaryUsageAllowed,
       buckets: buckets.map(([key, bucket]) => ({
@@ -163,11 +163,12 @@ export class CodexUsage implements AgentUsage {
       return Promise.resolve(this.cached.view);
     if (this.pending?.epoch === epoch && this.pending.executable === executable)
       return this.pending.result;
+    const retrievedAt = now();
     const result = this.withRpc(async (rpc, selected, version) => {
       const data = await this.fetch(rpc);
       if (selected !== codexExecutable(this.executable) || epoch !== this.epoch)
         return this.read(true);
-      const view = this.view(data, version);
+      const view = this.view(data, version, retrievedAt);
       if (epoch === this.epoch) this.cached = { at: Date.now(), executable: selected, view };
       return view;
     })

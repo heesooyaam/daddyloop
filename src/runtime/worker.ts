@@ -6,7 +6,7 @@ import { sameOpenTarget, staleConflictPreparation } from '../core/pr-routing.js'
 import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
 import { autoMergeEnabled, pollAutoMerge } from '../core/auto-merge.js';
 import { confirmedSupersededDraft, type Engine } from '../core/engine.js';
-import type { Job, ResourceStatus, Task } from '../core/types.js';
+import type { Job, ResourceStatus, ReviewSnapshot, Task } from '../core/types.js';
 import { AppError, now, sameRevision, sameAgentProfile, prRef, isTicket } from '../core/types.js';
 import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime } from './agent.js';
@@ -308,6 +308,17 @@ export class Worker {
           }
         }
       }
+      if (resources.ok && this.engine.codexQuota) {
+        for (const task of store.tasks()) {
+          if (!this.engine.quotaStoppedJob(task) || githubWait(store, task.ref)) continue;
+          try {
+            await this.engine.recoverQuotaJob(task.id);
+          } catch (error) {
+            store.event(task.id, 'job.quota_recovery_failed', { error: redact(String(error)) });
+          }
+          if (this.stopped) return;
+        }
+      }
       if (this.stopped) return;
       if (this.autoSubmit && resources.ok)
         for (const task of store.tasks()) {
@@ -425,6 +436,8 @@ export class Worker {
         const job = store.claim(
           (candidate) =>
             !this.active.has(candidate.taskId) &&
+            (!!candidate.deferredResult ||
+              !this.engine.codexQuota?.waiting(candidate.profile, candidate.quotaStoppedAt)) &&
             !githubWait(store, store.getTask(candidate.taskId).ref) &&
             (!candidate.groupId ||
               (() => {
@@ -557,23 +570,40 @@ export class Worker {
           job,
           job.deferredResult,
           job.kind === 'fix' &&
-            job.deferredResult.status === 'incomplete' &&
-            !task.fixingMergeConflict
+            ((job.deferredResult.status === 'incomplete' && !task.fixingMergeConflict) ||
+              (job.deferredResult.status === 'completed' &&
+                job.quotaStoppedAt &&
+                task.ref.provider !== 'demo'))
             ? (t) =>
                 this.workspaces.commitFix(
                   t,
-                  'Preserve review fixes before conflict resolution',
+                  job.deferredResult?.status === 'completed'
+                    ? t.fixingMergeConflict
+                      ? 'Resolve conflict with the target branch'
+                      : sameRevision(t.ciRepairRevision, t.revision)
+                        ? 'Fix failing CI'
+                        : `Address review feedback (round ${t.round})`
+                    : 'Preserve review fixes before conflict resolution',
                   abort.signal,
                 )
             : undefined,
+          job.deferredFixFeedback,
         );
         delete job.deferredResult;
+        delete job.deferredResultRunId;
+        delete job.deferredFixFeedback;
         job.status = 'completed';
         return;
       }
       const startingPR = isTicket(task)
         ? undefined
         : await this.engine.provider(prRef(task)).getPR(prRef(task));
+      if (
+        startingPR &&
+        job.quotaStoppedAt &&
+        !this.engine.quotaTargetMatches(task, job, startingPR)
+      )
+        throw new AppError('stale_revision', 'The PR changed after Codex quota recovered.');
       if (
         startingPR &&
         task.pendingAuthorHead &&
@@ -735,7 +765,11 @@ export class Worker {
         return;
       }
 
+      const executionPR = job.quotaReview
+        ? await this.engine.provider(prRef(task)).getPR(prRef(task))
+        : startingPR;
       let preservedCopy: string | undefined;
+      let observedFeedback: ReviewSnapshot | undefined;
       if (repairingConflict) {
         preservedCopy = await this.workspaces.prepareConflict(task, abort.signal);
       } else if ((job.kind === 'fix' && !repairingCI) || revisingPlan) {
@@ -747,7 +781,10 @@ export class Worker {
         task = store.getTask(job.taskId);
         if (task.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');
-        if (!(await this.engine.admitReviewWork(job, actual, startingPR!))) {
+        observedFeedback = actual;
+        if (job.quotaReview && executionPR)
+          await this.engine.checkQuotaReview(task, job, executionPR, observedFeedback);
+        if (!(await this.engine.admitReviewWork(job, actual, executionPR!))) {
           job.status = 'cancelled';
           return;
         }
@@ -776,6 +813,18 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      if (job.quotaReview && executionPR) {
+        if (!observedFeedback) await this.engine.checkQuotaReview(task, job, executionPR);
+        if (abort.signal.aborted || store.getTask(task.id).generation !== job.generation)
+          throw new AppError(
+            'run_cancelled',
+            'Task changed while the native review was being read',
+          );
+      }
+      if (this.engine.codexQuota?.waiting(job.profile, job.quotaStoppedAt)) {
+        job.status = 'queued';
+        return;
+      }
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
@@ -920,7 +969,11 @@ export class Worker {
         try {
           await this.engine.completeJob(job, result, saveFix, fixFeedback);
         } catch (error) {
-          if (error instanceof GitHubRetryError) job.deferredResult = result;
+          if (error instanceof GitHubRetryError) {
+            job.deferredResult = result;
+            job.deferredResultRunId = job.id;
+            job.deferredFixFeedback = fixFeedback;
+          }
           throw error;
         }
       }
@@ -958,7 +1011,7 @@ export class Worker {
           }
         }
       }
-      job.finishedAt = now();
+      job.finishedAt ??= now();
       const journal = () =>
         store.event(job.taskId, `job.${job.status}`, { kind: job.kind, error: job.error }, job.id);
       if (job.status === 'queued') {

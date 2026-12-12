@@ -11,13 +11,17 @@ import { TicketWorkflow } from '../src/core/ticket-workflow.js';
 import { Workspaces } from '../src/runtime/workspaces.js';
 import { Worker } from '../src/runtime/worker.js';
 import { DemoProvider } from '../src/providers/demo.js';
+import type { ReviewProvider } from '../src/providers/provider.js';
 import type { AgentInput, SessionInput } from '../src/runtime/agent.js';
 import type { AgentResult, Workspace, Task } from '../src/core/types.js';
 import { healthy, catalogue, profiles } from './planning-fixture.js';
-export function daddyFixture(persist = false) {
-  const dir = mkdtempSync(join(tmpdir(), 'daddyloop-test-')),
-    store = new Store(persist ? join(dir, 'state.sqlite') : ':memory:');
-  const engine = new Engine(store, () => new DemoProvider(store), profiles),
+export function daddyFixture(
+  persist = false,
+  dir = mkdtempSync(join(tmpdir(), 'daddyloop-test-')),
+  provider?: () => ReviewProvider,
+) {
+  const store = new Store(persist ? join(dir, 'state.sqlite') : ':memory:');
+  const engine = new Engine(store, provider ?? (() => new DemoProvider(store)), profiles),
     workspaces = new WorkspaceRegistry(store, [dir]);
   const workspace: Workspace = {
     id: randomUUID(),
@@ -90,11 +94,11 @@ export function daddyFixture(persist = false) {
     worker,
     daddy,
     context,
-    async close() {
+    async close(keepFiles = false) {
       await daddy.stop();
       await worker.stop();
       store.close();
-      rmSync(dir, { recursive: true, force: true });
+      if (!keepFiles) rmSync(dir, { recursive: true, force: true });
     },
   };
 }

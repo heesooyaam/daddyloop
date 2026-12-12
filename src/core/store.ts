@@ -260,6 +260,10 @@ export class Store {
       )
       .run(job.id, job.taskId, job.status, JSON.stringify(job));
   }
+  job(id: string): Job | undefined {
+    const row = this.db.prepare('SELECT data FROM jobs WHERE id=?').get(id);
+    return row && JSON.parse(String(row.data));
+  }
   jobs(taskId?: string): Job[] {
     return (
       taskId

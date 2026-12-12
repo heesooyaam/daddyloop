@@ -1,3 +1,4 @@
+import { codexQuotaFailure, quotaWaitReason } from './agent-quota.js';
 import { randomUUID } from 'node:crypto';
 import { type Store } from './store.js';
 import { needsReviewChecks } from './pr-routing.js';
@@ -150,8 +151,17 @@ export function restoreSessionWork(store: Store, group: ReviewGroup, legacyOnly 
     task.resumeState = item.resumeState;
     if (task.inputRequest) task.inputRequest.generation = task.generation;
     if (task.resourcePause) task.resourcePause.generation = task.generation;
+    const jobs = store.jobs(task.id);
+    const stopped = jobs.at(-1);
+    if (
+      item.state === 'needs_input' &&
+      stopped?.generation === item.generation - 1 &&
+      codexQuotaFailure(stopped) &&
+      (item.reason === quotaWaitReason || item.reason === stopped.error)
+    )
+      task.quotaResumeRunId = stopped.id;
     store.saveTask(task);
-    const history = new Map(store.jobs(task.id).map((job) => [job.id, job]));
+    const history = new Map(jobs.map((job) => [job.id, job]));
     for (const id of item.jobs) {
       const job = history.get(id);
       if (!job || job.generation !== task.generation - 1) continue;
@@ -166,6 +176,9 @@ export function restoreSessionWork(store: Store, group: ReviewGroup, legacyOnly 
           input: job.input,
           freshContextRetry: job.freshContextRetry,
           timeoutRetry: job.timeoutRetry,
+          quotaReview: job.quotaReview,
+          quotaStoppedAt: job.quotaStoppedAt,
+          firstAttemptId: job.firstAttemptId ?? job.id,
         };
         task.state = 'awaiting_review_checks';
         task.reason = 'Waiting for CI results before review';

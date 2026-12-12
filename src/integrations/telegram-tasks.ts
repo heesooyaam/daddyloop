@@ -1,3 +1,4 @@
+import { quotaWaitReason } from '../core/agent-quota.js';
 import { parseArgs } from 'node:util';
 import { redact } from '../core/security.js';
 import { clipTitle } from '../core/session-title.js';
@@ -136,7 +137,7 @@ function queueStatus(item: TaskActivity) {
     return { label };
   }
   if (task.state === 'needs_input') {
-    if (label === 'Checking the GitHub draft') return { label };
+    if (label === 'Checking the GitHub draft' || label === quotaWaitReason) return { label };
     return { label: 'Action needed', detail: label === 'Action needed' ? detail : label };
   }
   if (task.state === 'paused') return { label };

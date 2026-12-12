@@ -434,7 +434,7 @@ export class Broker {
     // earlier uncertain edit. Keep both operation receipts for the audit trail.
     return this.store.pendingReviewWrites(task.id, marker).some((row) => {
       const id = String(row.id);
-      if (id === publish && draft.status === 'draft')
+      if (id === publish && (publishing || draft.status === 'draft'))
         return !publishing && this.outbox.isActive(id);
       if (this.outbox.isActive(id)) return true;
       if (!reviewed) return true;

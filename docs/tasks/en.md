@@ -91,6 +91,8 @@ Use the main daddy chat for instructions. Task reports show progress and offer p
 
 `/pause` pauses the session; `/resume` resumes it. Closing the CLI/browser only disconnects the client. Stopping the service is different: interrupted work is recorded and must be resumed after inspection. See [operations](../operations/en.md).
 
+When Codex reports that its usage limit is exhausted, the interrupted step waits for a fresh account check to confirm that ordinary usage is allowed again. The service keeps failed attempts in history and checks the current PR and review before continuing. Questions and pauses still wait for the user. Spending a reset requires a separate confirmation.
+
 ## Auto-merge on GitHub
 
 On the web or in Telegram, open the session settings to enable **Auto-merge GitHub PRs**. This includes existing reviewed open PRs and future tasks in that session. In a task card choose **Session default**, **On** or **Off**. An explicit task choice takes precedence.

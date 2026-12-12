@@ -1,3 +1,4 @@
+import { quotaStoppedTurn, quotaWaitReason } from '../core/agent-quota.js';
 import { githubBackoff } from '../providers/github-quota.js';
 import { randomUUID } from 'node:crypto';
 import { workerSlots } from '../core/worker-pool.js';
@@ -13,6 +14,7 @@ import { TelegramText } from './telegram-text.js';
 import {
   activityStatus,
   draftSyncPending,
+  waitingForCodexQuota,
   waitingForDaddy,
   outstandingActivity,
   taskActivity,
@@ -71,7 +73,10 @@ function snapshot(store: Store, group: ReviewGroup, jobs: Job[], coordination: D
     (preparing || !!activeTask || turns.length > 0 || workers.length > 0);
   const attention = tasks.find(
     (task) =>
-      task.state === 'needs_input' && task.reason !== draftSyncPending && !waitingForDaddy(task),
+      task.state === 'needs_input' &&
+      task.reason !== draftSyncPending &&
+      !waitingForDaddy(task) &&
+      !waitingForCodexQuota(task),
   );
   const outstanding = taskActivity(
     [...tasks].reverse(),
@@ -93,6 +98,7 @@ function snapshot(store: Store, group: ReviewGroup, jobs: Job[], coordination: D
     label = 'Could not prepare the session copy';
   else if (preparing) label = 'Preparing the session copy';
   else if (running.length) label = 'Work in progress';
+  else if (quotaStoppedTurn(group, store.daddyJobs(group.id))) label = quotaWaitReason;
   else if (turns.length) label = 'Request saved. Waiting to start.';
   else if (workers.length) label = 'Waiting for a worker';
   else if (activeTask)

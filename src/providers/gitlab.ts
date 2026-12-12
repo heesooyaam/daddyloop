@@ -194,6 +194,11 @@ export class GitLabProvider implements ReviewProvider {
           !isComment(n),
       );
     const stillDraft = drafts.some(isSummary);
+    // Draft notes are scoped to the authenticated user and can omit their author.
+    const author =
+      summary?.author_id ??
+      summary?.author?.id ??
+      (stillDraft ? (await this.http.request<{ id: number }>('GET', '/user')).id : undefined);
     return {
       status:
         unknown || (stillDraft && published.length > 0) || (!stillDraft && draftComments.length > 0)
@@ -203,6 +208,7 @@ export class GitLabProvider implements ReviewProvider {
             : stillDraft
               ? 'draft'
               : 'published',
+      authorId: author === undefined ? undefined : String(author),
       body: summary ? body(summary) : '',
       comments: [
         ...draftComments.map((n) => mapComment(ref, n, true)),

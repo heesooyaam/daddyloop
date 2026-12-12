@@ -77,6 +77,24 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       });
       return;
     }
+    if (mode === 'usage-limit' || mode === 'usage-limit-in-message') {
+      send({ id: m.id, result: { turn: { id: turnId } } });
+      send({
+        method: 'turn/completed',
+        params: {
+          threadId,
+          turn: {
+            id: turnId,
+            status: 'failed',
+            error: {
+              message: 'usageLimitExceeded',
+              codexErrorInfo: mode === 'usage-limit' ? 'usageLimitExceeded' : 'other',
+            },
+          },
+        },
+      });
+      return;
+    }
     if (mode === 'exit') {
       process.exit(2);
     }

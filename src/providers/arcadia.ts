@@ -180,6 +180,7 @@ export class ArcadiaProvider implements ReviewProvider {
       unknown || (!!summary && notes.some((n) => !!n.is_draft !== !!summary.is_draft));
     return {
       status: partial ? 'partial' : !summary ? 'missing' : summary.is_draft ? 'draft' : 'published',
+      authorId: summary?.author?.name,
       body: summary?.content ?? '',
       comments: [
         ...general.filter(isFinding).map((n) => this.map(ref, n, 'pr')),
