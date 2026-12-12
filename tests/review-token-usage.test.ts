@@ -70,6 +70,21 @@ const splitPaddingOrders = [
   ].map((order) => `pad-last:extra-span:partial-padding:${points}:${order}`),
 );
 
+const overlappingSplitOrders = [
+  ['outside-overlap', 'interior'],
+  ['copy-end', 'copy-start'],
+  ['interior', 'copy-start'],
+  ['outside-overlap', 'two', 'copy-end'],
+].flatMap((points) =>
+  [points, [...points].reverse()].flatMap((ordered) =>
+    ['', ':split-late'].flatMap((timing) =>
+      ['five-two-overlap', 'five-two-overlap-swapped', 'five-two-outside'].map(
+        (calls) => `pad-last:extra-span:partial-padding:split-${ordered.join('+')}${timing}:${calls}`,
+      ),
+    ),
+  ),
+);
+
 it.each([
   'pair',
   'maximum',
@@ -107,6 +122,7 @@ it.each([
     ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
     ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
     ...splitPaddingOrders,
+    ...overlappingSplitOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',
@@ -586,6 +602,7 @@ it.each([
     ...paddingOrders.map((order) => `pad-last:extra-span-cross-padding:${order}`),
     ...paddingOrders.map((order) => `pad-last:extra-span:partial-padding:${order}`),
     ...splitPaddingOrders,
+    ...overlappingSplitOrders,
     'pad-last:extra-span:without-padding:partial-padding:five-two-overlap',
     'pad-last:extra-span:partial-padding',
     'pad-last:extra-span:without-padding:partial-padding',

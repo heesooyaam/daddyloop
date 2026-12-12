@@ -470,16 +470,23 @@ function measuredGrowth(
       if (points.has(endKey)) intervals.push({ start, end: sample.total, modelCall: true });
     }
   }
-  // Interior reports split a cumulative measurement without adding a call.
-  // Join only spans with a common boundary across all four counters.
+  // Delayed interior reports can split a cumulative measurement into
+  // overlapping spans. Extend each consecutive range while its boundaries
+  // remain ordered across all four counters.
   const spans: UsageInterval[] = [];
   for (const span of forward) {
-    const previous = spans.at(-1);
-    if (previous && sameCounts(previous.end, span.start)) {
-      previous.end = span.end;
-    } else {
-      spans.push({ ...span });
+    let start = span.start;
+    for (let previous = spans.at(-1); previous; previous = spans.at(-1)) {
+      if (
+        countsRegressed(start, previous.start) ||
+        countsRegressed(previous.end, start) ||
+        countsRegressed(span.end, previous.end)
+      )
+        break;
+      start = previous.start;
+      spans.pop();
     }
+    spans.push({ start, end: span.end });
   }
   for (const span of spans) {
     if (

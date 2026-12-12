@@ -264,25 +264,27 @@ const nestedCalls = (id) => {
       total: { inputTokens, cachedInputTokens, outputTokens, totalTokens: start },
       last: counts(0),
     });
-    const interior =
-      {
-        interior: [[979, 244, 292, 9474]],
-        'copy-start': [[978, 244, 292, 9473]],
-        'copy-end': [
-          [
-            980,
-            245,
-            293,
-            9475,
-            { inputTokens: 4, cachedInputTokens: 1, outputTokens: 1, totalTokens: 5 },
-          ],
+    const splitPoints = {
+      interior: [[979, 244, 292, 9474]],
+      'copy-start': [[978, 244, 292, 9473]],
+      'copy-end': [
+        [
+          980,
+          245,
+          293,
+          9475,
+          { inputTokens: 4, cachedInputTokens: 1, outputTokens: 1, totalTokens: 5 },
         ],
-        two: [
-          [970, 243, 291, 9463],
-          [979, 244, 292, 9474],
-        ],
-        'outside-overlap': [[988, 247, 297, 9485]],
-      }[mode.match(/:split-([^:]+):/)?.[1]] ?? [];
+      ],
+      two: [
+        [970, 243, 291, 9463],
+        [979, 244, 292, 9474],
+      ],
+      'outside-overlap': [[988, 247, 297, 9485]],
+    };
+    const interior = (mode.match(/:split-([^:]+):/)?.[1] ?? '')
+      .split('+')
+      .flatMap((point) => splitPoints[point] ?? []);
     const emitInterior = () => {
       for (const [
         inputTokens,
