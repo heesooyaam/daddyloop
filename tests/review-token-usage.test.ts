@@ -98,10 +98,11 @@ const overlappingPairOrders = pairOrders.flatMap((order) =>
   ),
 );
 
-const splitPairOrders = pairOrders.map(
-  (order) =>
-    `pad-last:extra-span:partial-padding:${order}:split-outside-overlap+interior:five-two-overlap`,
-);
+const splitPairOrders = pairOrders.flatMap((order) => [
+  `pad-last:extra-span:partial-padding:${order}:split-outside-overlap+interior:five-two-overlap`,
+  // The second call crosses the other span's start only on the total counter.
+  `pad-last:extra-span:partial-padding:${order}:five-two-straddle`,
+]);
 
 it.each([
   'pair',

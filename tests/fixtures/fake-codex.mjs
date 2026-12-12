@@ -160,15 +160,18 @@ const returnBranch = (id) =>
   });
 const paddingCall = (id, second = false) => {
   const outside = mode.includes(':five-outside') || (second && mode.includes(':five-two-outside'));
-  const start = outside
-    ? { inputTokens: 950, cachedInputTokens: 237, outputTokens: 400, totalTokens: 9440 }
-    : second
-      ? mode.includes(':five-two-touch')
-        ? { inputTokens: 980, cachedInputTokens: 245, outputTokens: 293, totalTokens: 9475 }
-        : mode.includes(':five-two-overlap')
-          ? { inputTokens: 978, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9473 }
-          : { inputTokens: 986, cachedInputTokens: 246, outputTokens: 295, totalTokens: 9482 }
-      : { inputTokens: 976, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9470 };
+  let start;
+  if (outside)
+    start = { inputTokens: 950, cachedInputTokens: 237, outputTokens: 400, totalTokens: 9440 };
+  else if (!second)
+    start = { inputTokens: 976, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9470 };
+  else if (mode.includes(':five-two-touch'))
+    start = { inputTokens: 980, cachedInputTokens: 245, outputTokens: 293, totalTokens: 9475 };
+  else if (mode.includes(':five-two-overlap'))
+    start = { inputTokens: 978, cachedInputTokens: 244, outputTokens: 292, totalTokens: 9473 };
+  else if (mode.includes(':five-two-straddle'))
+    start = { inputTokens: 985, cachedInputTokens: 246, outputTokens: 294, totalTokens: 9487 };
+  else start = { inputTokens: 986, cachedInputTokens: 246, outputTokens: 295, totalTokens: 9482 };
   sendUsage(id, { total: start, last: counts(0) });
   sendUsage(id, {
     total: {

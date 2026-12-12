@@ -459,6 +459,18 @@ function containsSpan(outer: UsageInterval, inner: UsageInterval) {
   return !countsRegressed(inner.start, outer.start) && !countsRegressed(outer.end, inner.end);
 }
 
+// Subtracting exact calls can fragment an outer measurement. Drop contained
+// spans before that subtraction so a derived prefix cannot be added twice.
+function maximalSpans(spans: UsageInterval[]) {
+  return spans.filter(
+    (span, index) =>
+      !spans.some(
+        (other, i) =>
+          i !== index && containsSpan(other, span) && (i < index || !containsSpan(span, other)),
+      ),
+  );
+}
+
 function joinSpans(previous: UsageInterval, next: UsageInterval) {
   if (containsSpan(previous, next)) return previous;
   if (containsSpan(next, previous)) return next;
@@ -500,16 +512,7 @@ function measuredGrowth(
     }
     spans.push(span);
   }
-  for (const span of spans) {
-    if (
-      spans.some(
-        (other) =>
-          other !== span &&
-          containsSpan(other, span) &&
-          !(sameCounts(span.start, other.start) && sameCounts(span.end, other.end)),
-      )
-    )
-      continue;
+  for (const span of maximalSpans(spans)) {
     if (
       !intervals.some(
         ({ start, end }) => sameCounts(start, span.start) && sameCounts(end, span.end),
@@ -622,12 +625,13 @@ function measuredGrowth(
         if (covered.length) coveringSpans.push({ span, covered: new Set(covered) });
       }
     }
-    const calls = union([...modelCalls, ...compatibleSpans]);
+    const largest = maximalSpans(compatibleSpans);
+    const calls = union([...modelCalls, ...largest]);
     const options = [
       mixed,
       calls,
       ...coveringSpans.map(({ span, covered }) =>
-        union([...modelCalls.filter((call) => !covered.has(call)), span, ...compatibleSpans]),
+        union([...modelCalls.filter((call) => !covered.has(call)), span, ...largest]),
       ),
     ];
     let best = mixed;
