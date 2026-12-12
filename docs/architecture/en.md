@@ -190,6 +190,8 @@ flowchart TB
 
 For PRs with required CI, [Engine](../../src/core/engine.ts) checks the pinned revision before allocating a round. [Worker](../../src/runtime/worker.ts) repeats admission when a queued review starts. Waiting for CI occupies no reviewer slot.
 
+When all reported checks succeeded, the [review context](../../src/runtime/review-ci.ts) can include their names for that exact revision. The reviewer can reuse a full CI run after confirming its coverage and environment. The reviewer still reproduces each behavioral finding independently and tests the fix. Skipped checks and waivers provide no such evidence.
+
 **From review to fixes.** The reviewer prepares native comments during a turn. When a GitHub review is incomplete, daddy can publish its confirmed findings on the original PR commit and assign the worker to address them. With auto-merge enabled, a confirmed merge conflict goes to the assigned worker first. The next commit still requires a full independent review. The coordinator can read the actual question using read_task.
 
 **From a fix to another review.** Suppose a bug was found in commit H1 and the fix is saved in H2. After H2 is pushed, `Engine.completeJob()` makes the task ready for review. The scheduler starts it after CI passes for H2. This transition closes the loop.
