@@ -1473,20 +1473,43 @@ for (const action of ['settings', 'tasks', 'session'] as const) {
   });
 }
 
-for (const fromNewSession of [true, false]) {
-  test(`a pending workspace save preserves a different editor (from new session: ${fromNewSession})`, async ({
-    page,
-  }) => {
-    await login(page);
-    const name = `Workspace saved in background ${fromNewSession}`;
+for (const entry of ['new session', 'workspace list', 'before workspaces load']) {
+  test(`a pending workspace save preserves a different editor (${entry})`, async ({ page }) => {
+    const fromNewSession = entry === 'new session';
+    const beforeLoad = entry === 'before workspaces load';
+    const name = `Workspace saved in background from ${entry}`;
+    let releaseList = () => {};
+    if (beforeLoad) {
+      const holdList = new Promise<void>((done) => {
+        releaseList = done;
+      });
+      await page.route('**/api/workspaces', async (route) => {
+        await holdList;
+        await route.continue();
+      });
+    }
+    const dialog = page.getByRole('dialog', { name: 'Workspaces on this server' });
+    const workspaces = page.getByRole('button', { name: /^Workspaces [1-9][0-9]*$/ });
+    try {
+      await login(page);
+      if (!beforeLoad) await expect(workspaces).toBeVisible();
+      if (beforeLoad) {
+        await page.getByRole('button', { name: 'Workspaces 0', exact: true }).click();
+        await expect(dialog.getByRole('heading', { name: 'Add workspace' })).toBeVisible();
+      }
+    } finally {
+      releaseList();
+    }
+    if (beforeLoad) await expect(workspaces).toBeVisible();
     if (fromNewSession) {
       await page.getByRole('link', { name: 'Limits', exact: true }).click();
       await page.getByRole('button', { name: 'New session', exact: true }).click();
       await page.getByRole('button', { name: 'Add another workspace', exact: true }).click();
-    } else {
-      await page.getByRole('button', { name: /^Workspaces/ }).click();
+    } else if (!beforeLoad) {
+      await workspaces.click();
     }
-    await page.getByRole('button', { name: 'Add workspace', exact: true }).click();
+    if (!beforeLoad)
+      await dialog.getByRole('button', { name: 'Add workspace', exact: true }).click();
     const workspaceName = page.getByLabel('Workspace name', { exact: true });
     await workspaceName.fill(name);
     await page

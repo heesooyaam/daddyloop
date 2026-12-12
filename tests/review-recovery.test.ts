@@ -624,6 +624,22 @@ const questionRecoveryCases = ['author', 'reviewer'].flatMap((role) => {
       ([order, count]) =>
         `${base} legacy restart${count === 'two' ? ' twice' : ''} redacted codex rollback single main question continuity ${order} without verification`,
     ),
+    ...['current question', 'main question'].flatMap((source) =>
+      [
+        'no chats unmodified',
+        'no chats profile before',
+        'no chats profile after',
+        'same chat profile before',
+        'other chat profile after',
+        'same chat profile after',
+        'mixed chats profile before',
+        'mixed chats profile after',
+        'mixed chats profile after replaced question',
+      ].map(
+        (order) =>
+          `${base} legacy restart redacted codex rollback single ${source} question owner ${order} without verification`,
+      ),
+    ),
     ...['before save', 'after save', 'after state'].map(
       (cut) =>
         `${base} legacy restart twice redacted codex rollback single cut ${cut} without verification`,
@@ -4404,7 +4420,7 @@ it.each([
                 )
                 .run(task.id);
             }
-            const question = variant.includes('rollback quoted')
+            let question = variant.includes('rollback quoted')
               ? `Which authorization "rule"${variant.includes('quoted multiline') ? '\n' : ' '}should I verify?`
               : variant.includes('rollback multiline')
                 ? 'Which authorization rule\nshould I verify?'
@@ -4413,6 +4429,7 @@ it.each([
                   : 'Which correction should I verify?';
             if (variant.includes('chat interrupted after proof')) {
               const continuity = variant.match(/continuity (.*?) without verification/)?.[1];
+              const ownerOrder = variant.match(/question owner (.*?) without verification/)?.[1];
               const interruptions =
                 continuity === 'profile without restart'
                   ? 1
@@ -4480,6 +4497,23 @@ it.each([
               };
               let requestKey: string | undefined;
               let questionRun: string | undefined;
+              const finishChat = async (role: 'author' | 'reviewer', replacement?: string) => {
+                await f.engine.chat(task.id, role, 'Explain current CI status');
+                const chat = f.store.claim((job) => job.taskId === task.id && job.kind === 'chat')!;
+                const status = replacement ? 'needs_input' : 'completed';
+                await f.engine.completeJob(chat, {
+                  status,
+                  checkedHead: pr.head,
+                  summary: 'Checks are pending',
+                  question: replacement,
+                });
+                f.store.saveJob({
+                  ...chat,
+                  status: 'completed',
+                  finishedAt: new Date().toISOString(),
+                });
+                return chat.id;
+              };
               for (let i = 0; i < interruptions; i++) {
                 await f.engine.chat(task.id, chatRole, 'Explain the saved work');
                 const running = f.store.claim(
@@ -4611,21 +4645,26 @@ it.each([
                   requestKey = taskRequestKey(f.store, current());
                   expect(requestKey).toBeTruthy();
                   if (continuity === 'completed chat') {
-                    await f.engine.chat(task.id, chatRole, 'Explain current CI status');
-                    const chat = f.store.claim(
-                      (job) => job.taskId === task.id && job.kind === 'chat',
-                    )!;
-                    await f.engine.completeJob(chat, {
-                      status: 'completed',
-                      checkedHead: pr.head,
-                      summary: 'Checks are pending',
-                    });
-                    f.store.saveJob({
-                      ...chat,
-                      status: 'completed',
-                      finishedAt: new Date().toISOString(),
-                    });
+                    await finishChat(chatRole);
                     expect(current().inputRequest?.runId).toBe(questionRun);
+                  }
+                  if (ownerOrder) {
+                    const other = chatRole === 'author' ? 'reviewer' : 'author';
+                    if (ownerOrder.includes('profile before')) legacyProfileChange(f.store, true);
+                    if (ownerOrder.startsWith('same') || ownerOrder.startsWith('mixed'))
+                      await finishChat(chatRole);
+                    if (ownerOrder.startsWith('other') || ownerOrder.startsWith('mixed'))
+                      await finishChat(other);
+                    expect(current().inputRequest?.runId).toBe(questionRun);
+                    if (ownerOrder.endsWith('replaced question')) {
+                      question = 'Which correction in the CI log should I verify?';
+                      questionRun = await finishChat(other, question);
+                      expect(current().inputRequest?.runId).toBe(questionRun);
+                      expect(taskRequestKey(f.store, current())).not.toBe(requestKey);
+                      requestKey = taskRequestKey(f.store, current());
+                      expect(requestKey).toBeTruthy();
+                    }
+                    if (ownerOrder.includes('profile after')) legacyProfileChange(f.store, true);
                   }
                   if (continuity === 'profile then task pause') {
                     await f.engine.action(task.id, 'pause');
