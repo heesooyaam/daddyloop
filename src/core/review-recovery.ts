@@ -1018,6 +1018,87 @@ export function repeatedReviewFindings(
   };
 }
 
+/** A former worker cancelled a pending plan on a base-only change before calling the model. */
+export function cancelledReviewPlan(store: Store, task: Task) {
+  const feedback = task.feedback;
+  if (
+    task.ref.provider !== 'github' ||
+    task.ref.kind === 'ticket' ||
+    task.review ||
+    task.reviewRecovery ||
+    task.draftStart ||
+    task.pendingFix ||
+    task.fixingMergeConflict ||
+    task.ciRepairRevision ||
+    !task.pr ||
+    feedback?.status !== 'published' ||
+    !task.revision ||
+    task.revision.head !== feedback.revision.head ||
+    task.revision.base === feedback.revision.base
+  )
+    return;
+  const marker = `daddyloop:${task.id}:${task.generation - 1}:${task.round}`;
+  const row = store.db
+    .prepare(
+      `
+    SELECT o.result, j.id, q.data FROM operations o
+    JOIN jobs j ON j.task_id=o.task_id
+    JOIN events q ON q.task_id=j.task_id AND q.run_id=j.id AND q.type='review.architect_requested'
+    WHERE o.id=? AND o.task_id=? AND o.status='done'
+      AND j.rowid=(SELECT max(rowid) FROM jobs WHERE task_id=o.task_id)
+      AND j.status='cancelled' AND json_extract(j.data,'$.kind')='plan'
+      AND json_extract(j.data,'$.generation')=?
+      AND EXISTS (SELECT 1 FROM events p WHERE p.task_id=o.task_id AND p.id<q.id
+        AND p.type='review.published' AND json_extract(p.data,'$.reviewId')=json_extract(q.data,'$.reviewId')
+        AND json_extract(p.data,'$.snapshot.revision.head')=?)
+      AND EXISTS (SELECT 1 FROM events r WHERE r.task_id=o.task_id AND r.id>q.id
+        AND r.type='revision.changed' AND json_extract(r.data,'$.generation')=?
+        AND json_extract(r.data,'$.revision.head')=?)
+      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id=o.task_id AND e.run_id=j.id
+        AND e.type IN ('runtime.execution','session.attached','review.architect_planned'))
+  `,
+    )
+    .get(
+      marker,
+      task.id,
+      task.generation - 1,
+      feedback.revision.head,
+      task.generation,
+      task.revision.head,
+    );
+  if (typeof row?.result !== 'string' || typeof row.id !== 'string') return;
+  const review = JSON.parse(row.result) as ReviewHandle | null;
+  const requested = JSON.parse(String(row.data)) as ReviewRecovery;
+  if (
+    review?.marker !== marker ||
+    review.id !== requested.reviewId ||
+    !sameRevision(review.revision, requested.revision) ||
+    !sameRevision(review.revision, feedback.revision) ||
+    requested.fingerprint !== feedbackFingerprint(feedback)
+  )
+    return;
+  const restored = {
+    ...task,
+    revision: review.revision,
+    review,
+    snapshot: feedback,
+    reviewFinished: true,
+  };
+  const evidence = repeatedReviewFindings(store, restored, feedback);
+  if (
+    !evidence ||
+    JSON.stringify(evidence.attempts) !== JSON.stringify(requested.attempts) ||
+    !Array.isArray(requested.criteria) ||
+    !requested.criteria.length ||
+    !requested.criteria.every((key) => evidence.criteria.includes(key))
+  )
+    return;
+  return {
+    ...restored,
+    reviewRecovery: { ...evidence, criteria: requested.criteria, runId: row.id },
+  };
+}
+
 /** Recover a previously completed handoff on stores affected by repeated planning. */
 export function completedArchitectPlan(store: Store, task: Task, recovery: ReviewRecovery) {
   const row = store.db
