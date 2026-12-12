@@ -420,7 +420,7 @@ export class Engine {
       }
       const parked =
         task.reviewAfterChecks ??
-        (task.reviewChecksJob && this.store.jobs(id).find((j) => j.id === task.reviewChecksJob));
+        (task.reviewChecksJob ? this.store.job(task.reviewChecksJob) : undefined);
       delete task.ciRepairRevision;
       if (!task.review && task.ref.provider === 'github') {
         if (!task.draftStart) {
@@ -492,6 +492,9 @@ export class Engine {
           input,
           freshContextRetry: parked ? parked.freshContextRetry : undefined,
           timeoutRetry: parked ? parked.timeoutRetry : undefined,
+          quotaReview: parked?.quotaReview,
+          quotaStoppedAt: parked?.quotaStoppedAt,
+          firstAttemptId: parked?.firstAttemptId,
         });
       });
       return task;
@@ -528,6 +531,9 @@ export class Engine {
           input: job.input,
           freshContextRetry: job.freshContextRetry,
           timeoutRetry: job.timeoutRetry,
+          quotaReview: job.quotaReview,
+          quotaStoppedAt: job.quotaStoppedAt,
+          firstAttemptId: job.firstAttemptId,
         };
         this.parkForCI(task, job);
       });
@@ -590,6 +596,7 @@ export class Engine {
         task.review = undefined;
         task.snapshot = undefined;
         task.draftRecheck = undefined;
+        delete task.reviewAfterChecks;
       }
       this.store.transaction(() => {
         task.ciRepairRevision = revisionOf(pr);
@@ -858,7 +865,7 @@ export class Engine {
     if (
       !this.recordedDraft(task, snapshot) ||
       (failed &&
-        codexQuotaFailure(failed) &&
+        (failed.quotaReview || codexQuotaFailure(failed)) &&
         (!sameRevision(pr, handle.revision) || !this.matchesLatestDraftWrites(task, snapshot)))
     )
       throw new AppError('draft_changed', draftInspectionRequired);
@@ -885,7 +892,7 @@ export class Engine {
     const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
     if (snapshot.status !== 'draft') return false;
     const action = this.prAction(task, pr, { ...evidence, nativeReview: snapshot });
-    if (action.kind === 'repair')
+    if (action.kind === 'repair' && !job.quotaReview && !codexQuotaFailure(job))
       return this.applyRepair(task, pr, action, { snapshot, finishingRun: true });
     if (action.kind !== 'publish-findings') return false;
     try {
@@ -1121,11 +1128,15 @@ export class Engine {
     delete task.reviewAfterChecks;
     this.state(task, 'reviewing', reason);
     const job = this.store.enqueue(task, 'reviewer', 'review', turn.input);
-    if (turn.freshContextRetry || turn.timeoutRetry) {
-      job.freshContextRetry = turn.freshContextRetry;
-      job.timeoutRetry = turn.timeoutRetry;
-      this.store.saveJob(job);
-    }
+    if (turn.quotaStoppedAt || turn.freshContextRetry || turn.timeoutRetry)
+      this.store.saveJob({
+        ...job,
+        freshContextRetry: turn.freshContextRetry,
+        timeoutRetry: turn.timeoutRetry,
+        quotaReview: turn.quotaReview,
+        quotaStoppedAt: turn.quotaStoppedAt,
+        firstAttemptId: turn.firstAttemptId,
+      });
   }
   private restartNativeReview(
     task: Task,
@@ -1373,7 +1384,7 @@ export class Engine {
     const job = this.store.jobs(task.id).at(-1);
     if (
       job &&
-      job.generation === task.generation &&
+      (job.generation === task.generation || job.id === task.quotaResumeRunId) &&
       (job.error === task.reason || task.reason === quotaWaitReason) &&
       codexQuotaFailure(job)
     )
@@ -1386,11 +1397,9 @@ export class Engine {
       const job = this.quotaStoppedJob(task);
       if (!job || !this.codexQuota || !task.resumeState || task.pendingFix) return;
       const stoppedAt = job.finishedAt ?? job.createdAt;
-      const currentGroup = () => (task.groupId ? this.store.getGroup(task.groupId) : undefined);
       const eligibleGroup = () => {
-        const group = currentGroup();
+        const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
         return (
-          group?.generation === job.groupGeneration &&
           !group?.deletedAt &&
           !group?.deletion &&
           group?.daddyState !== 'paused' &&
@@ -1403,36 +1412,67 @@ export class Engine {
         return;
       }
 
+      const actionId = job.actionId;
+      let step = job;
+      let input = job.input;
+      let resumeState = task.resumeState;
+      if (
+        job.kind === 'chat' &&
+        task.resumeState === 'needs_input' &&
+        actionId?.startsWith('daddy:')
+      ) {
+        const earlier = this.store.jobs(id).at(-2);
+        // Pre-upgrade message_worker could enqueue chat over a stopped fix.
+        const request = createHash('sha256')
+          .update(
+            JSON.stringify({
+              name: 'message_worker',
+              input: { taskId: id, instruction: job.input },
+            }),
+          )
+          .digest('hex');
+        if (
+          earlier?.kind === 'fix' &&
+          earlier.generation === job.generation &&
+          codexQuotaFailure(earlier) &&
+          this.store.db
+            .prepare('SELECT 1 FROM operations WHERE id=? AND request=?')
+            .get(actionId, request)
+        ) {
+          step = earlier;
+          input = [earlier.input, job.input].filter(Boolean).join('\n\n');
+          resumeState = 'fixing';
+        }
+      }
       let quotaReview: Job['quotaReview'];
       if (!isTicket(task)) {
         const ref = prRef(task),
           provider = this.provider(ref);
         const pr = await provider.getPR(ref);
-        const stale = () =>
+        const stale = () => {
+          delete task.quotaResumeRunId;
+          task.resumeState = resumeState;
           this.state(
             task,
             'needs_input',
             'The PR or review changed while waiting for Codex quota. Inspect the current evidence before resuming.',
           );
-        if (
-          !sameOpenTarget(task.pr, pr) ||
-          !sameRevision(task.revision, pr) ||
-          pr.draft !== false
-        ) {
+        };
+        if (!this.quotaTargetMatches(task, step, pr)) {
           stale();
           return;
         }
         const handle = task.review;
         const usesPublishedFindings =
-          (job.kind === 'fix' &&
+          (step.kind === 'fix' &&
             !task.fixingMergeConflict &&
             !sameRevision(task.ciRepairRevision, task.revision)) ||
-          (job.kind === 'plan' && !!task.reviewRecovery);
-        if (job.kind === 'review' || usesPublishedFindings) {
+          (step.kind === 'plan' && !!task.reviewRecovery);
+        if (step.kind === 'review' || usesPublishedFindings) {
           if (
             !handle ||
             !sameRevision(handle.revision, pr) ||
-            (job.kind === 'review' && job.nativeReviewMarker !== handle.marker)
+            (step.kind === 'review' && step.nativeReviewMarker !== handle.marker)
           ) {
             stale();
             return;
@@ -1442,7 +1482,7 @@ export class Engine {
             stale();
             return;
           }
-          if (job.kind === 'review') {
+          if (step.kind === 'review') {
             if (snapshot.status !== 'draft' || (await this.draftCarryProblem(task, pr, snapshot))) {
               stale();
               return;
@@ -1463,17 +1503,16 @@ export class Engine {
               (await this.stageReviewFindings(task, job, result, pr))
             )
               return;
-            if (needsReviewChecks(task, pr)) return;
           } else {
             const own =
-              job.kind === 'fix' &&
+              step.kind === 'fix' &&
               this.store.db
                 .prepare(
                   "SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' ORDER BY id DESC LIMIT 1",
                 )
-                .get(task.id, job.id);
+                .get(task.id, step.id);
             const expected =
-              job.kind === 'plan'
+              step.kind === 'plan'
                 ? task.reviewRecovery?.fingerprint
                 : own && feedbackFingerprint(JSON.parse(String(own.data)));
             if (
@@ -1497,21 +1536,45 @@ export class Engine {
       }
       if (!eligibleGroup() || this.codexQuota.waiting(job.profile, stoppedAt)) return;
       this.store.transaction(() => {
+        delete task.quotaResumeRunId;
+        if (step.kind === 'fix' && task.deferredWorkerInstructions?.length) {
+          input = [input, ...task.deferredWorkerInstructions.map((instruction) => instruction.text)]
+            .filter(Boolean)
+            .join('\n\n');
+          delete task.deferredWorkerInstructions;
+        }
+        task.resumeState = resumeState;
         this.state(
           task,
-          task.resumeState!,
+          resumeState,
           'Continuing the interrupted step after Codex quota recovered',
         );
-        const retry = this.store.enqueue(task, job.role, job.kind, job.input, job.actionId);
-        retry.firstAttemptId = job.firstAttemptId ?? job.id;
-        retry.freshContextRetry = job.freshContextRetry;
-        retry.timeoutRetry = job.timeoutRetry;
+        const retry = this.store.enqueue(task, step.role, step.kind, input, actionId);
+        retry.firstAttemptId = step.firstAttemptId ?? step.id;
+        retry.freshContextRetry = step.freshContextRetry;
+        retry.timeoutRetry = step.timeoutRetry;
         retry.quotaReview = quotaReview;
         retry.quotaStoppedAt = stoppedAt;
         this.store.saveJob(retry);
         this.store.event(task.id, 'job.quota_resumed', { previousRun: job.id }, retry.id);
       });
     });
+  }
+
+  quotaTargetMatches(task: Task, job: Job, pr: PullRequest) {
+    if (!sameRevision(task.revision, pr)) return false;
+    if (job.kind === 'verify_merge')
+      return (
+        pr.state === 'merged' &&
+        !!pr.mergeCommit &&
+        pr.mergeCommit === task.pr?.mergeCommit &&
+        sameOpenTarget(task.pr, { ...pr, state: 'open' })
+      );
+    return (
+      sameOpenTarget(task.pr, pr) &&
+      pr.draft !== true &&
+      (task.ref.provider !== 'github' || pr.draft === false)
+    );
   }
 
   async checkQuotaReview(task: Task, job: Job, pr: PullRequest, observed?: ReviewSnapshot) {
@@ -1521,9 +1584,7 @@ export class Engine {
     if (
       handle?.id === expected.id &&
       sameRevision(expected.revision, pr) &&
-      sameRevision(task.revision, pr) &&
-      sameOpenTarget(task.pr, pr) &&
-      pr.draft === false
+      this.quotaTargetMatches(task, job, pr)
     ) {
       const snapshot =
         observed ?? (await this.provider(prRef(task)).getReview(prRef(task), handle));
@@ -3120,9 +3181,13 @@ export class Engine {
   ) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
+      const quotaStop = this.quotaStoppedJob(task);
       if (
         role === 'author' &&
-        (deferUntilPublished || task.pendingFix || task.state === 'awaiting_push')
+        ((actionId && quotaStop?.kind === 'fix') ||
+          deferUntilPublished ||
+          task.pendingFix ||
+          task.state === 'awaiting_push')
       ) {
         const key = actionId ?? randomUUID();
         this.store.transaction(() => {
@@ -3139,7 +3204,7 @@ export class Engine {
         });
         return task;
       }
-      if (this.quotaStoppedJob(task)) throw new AppError(quotaExhausted, quotaWaitReason);
+      if (quotaStop) throw new AppError(quotaExhausted, quotaWaitReason);
       if (task.pendingFix || task.state === 'awaiting_push')
         throw new AppError(
           'fix_pending',
@@ -3232,9 +3297,18 @@ export class Engine {
         this.store.event(task.id, 'job.stale_result', { generation: job.generation }, job.id);
         return;
       }
-      if (job.quotaReview && job.kind !== 'review')
+      const saved =
+        job.deferredResult &&
+        job.kind === 'fix' &&
+        this.store.db
+          .prepare(
+            "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type='author.fixes_saved'",
+          )
+          .get(task.id, job.id);
+      if (!saved && job.quotaReview && job.kind !== 'review')
         await this.checkQuotaReview(task, job, await this.provider(prRef(task)).getPR(prRef(task)));
       if (
+        !saved &&
         saveFix &&
         job.kind === 'fix' &&
         result.status === 'completed' &&
@@ -3249,6 +3323,13 @@ export class Engine {
           this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
           task.pendingAuthorHead = head;
           task.pendingFix = head === result.checkedHead ? undefined : { revision: task.revision! };
+          if (
+            job.quotaReview &&
+            feedback?.status === 'published' &&
+            sameRevision(feedback.revision, job.quotaReview.revision) &&
+            feedbackFingerprint(feedback) === job.quotaReview.fingerprint
+          )
+            task.feedback = feedback;
           this.store.saveTask(task);
           this.store.event(
             task.id,
@@ -3519,8 +3600,7 @@ export class Engine {
         if (
           job.quotaReview &&
           (task.review?.id !== job.quotaReview.id ||
-            !sameOpenTarget(task.pr, pr) ||
-            pr.draft !== false ||
+            !this.quotaTargetMatches(task, job, pr) ||
             !sameRevision(job.quotaReview.revision, snapshot.revision) ||
             (task.review?.authorId &&
               (!this.matchesLatestDraftWrites(task, snapshot) ||
@@ -4098,6 +4178,31 @@ export class Engine {
       ) {
         const pending = this.store.getTask(job.taskId);
         if (
+          job.status === 'running' &&
+          pending.state === 'needs_input' &&
+          !pending.inputRequest &&
+          job.generation === pending.generation
+        ) {
+          const refusal = this.store.db
+            .prepare(
+              "SELECT at,json_extract(data,'$.error') AS error FROM events WHERE task_id=? AND run_id=? AND type='job.failed' ORDER BY id DESC LIMIT 1",
+            )
+            .get(job.taskId, job.id);
+          // Match the exact failed run of the older service, even before its final job save.
+          if (refusal && refusal.error === pending.reason) {
+            const stopped = {
+              ...job,
+              status: 'failed' as const,
+              error: pending.reason,
+              finishedAt: String(refusal.at),
+            };
+            if (codexQuotaFailure(stopped)) {
+              this.store.saveJob(stopped);
+              continue;
+            }
+          }
+        }
+        if (
           job.kind === 'plan' &&
           !isTicket(pending) &&
           pending.state === 'fixing' &&
@@ -4255,8 +4360,16 @@ export class Engine {
     );
   }
   failJob(job: Job, error: unknown) {
-    const quota = codexQuotaFailure(job);
-    if (quota) this.codexQuota?.hold();
+    if (codexQuotaFailure(job)) {
+      this.store.transaction(() => {
+        job.finishedAt = now();
+        this.store.saveJob(job);
+        this.codexQuota?.hold();
+        this.recordJobFailure(job, error, true);
+      });
+    } else this.recordJobFailure(job, error, false);
+  }
+  private recordJobFailure(job: Job, error: unknown, quota: boolean) {
     const task = this.store.getTask(job.taskId);
     if (task.generation !== job.generation || task.state === 'paused') return;
     if (quota && task.state === 'needs_input' && task.inputRequest) {

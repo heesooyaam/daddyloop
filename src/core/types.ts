@@ -272,7 +272,16 @@ export interface Task {
   round: number;
   noProgress: number;
   reviewRoundLimit?: number;
-  reviewAfterChecks?: Pick<Job, 'input' | 'freshContextRetry' | 'timeoutRetry'>;
+  reviewAfterChecks?: Pick<
+    Job,
+    | 'input'
+    | 'freshContextRetry'
+    | 'timeoutRetry'
+    | 'quotaReview'
+    | 'quotaStoppedAt'
+    | 'firstAttemptId'
+  >;
+  quotaResumeRunId?: string;
   /** Previously saved jobs held at CI admission. */
   reviewChecksJob?: string;
   ciRepairRevision?: Revision;
@@ -422,6 +431,7 @@ export interface Job {
   freshContextRetry?: boolean;
   timeoutRetry?: boolean;
   deferredResult?: AgentResult;
+  deferredFixFeedback?: ReviewSnapshot | null;
   errorCode?: string;
   profile?: AgentProfile;
   groupId?: string;
