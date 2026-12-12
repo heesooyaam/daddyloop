@@ -59,13 +59,15 @@ it.each([
   'restores Telegram creation from main only for its own confirmation ($name, accepted $accepted, alias $alias)',
   async ({ name, scope, accepted, alias, continueOriginal, retained }) => {
     const f = daddyFixture(true);
-    const local = join(f.dir, 'local');
+    // The released workspace registry persisted canonical roots even when TMPDIR was a symlink.
+    const directory = realpathSync(f.dir);
+    const local = join(directory, 'local');
     mkdirSync(join(local, 'src'), { recursive: true });
     symlinkSync(local, join(f.dir, 'alias'));
     execFileSync('git', ['init', '--quiet', local]);
     execFileSync('git', ['-C', local, 'remote', 'add', 'origin', 'https://github.com/test/local']);
     const { rows, replay, previouslyAccepted, originalId, time } = (
-      JSON.parse(snapshot.replaceAll('<fixture-directory>', f.dir)) as Record<string, Capture>
+      JSON.parse(snapshot.replaceAll('<fixture-directory>', directory)) as Record<string, Capture>
     )[name]!;
     // The recorded code entity includes the newline before the repository path.
     // Its UTF-16 length must follow the temporary directory used for this replay.
@@ -74,7 +76,7 @@ it.each([
       const delivery = JSON.parse(String(row.value));
       const { text, entities } = delivery.content;
       for (const entity of entities) {
-        const start = text.indexOf(f.dir);
+        const start = text.indexOf(directory);
         if (entity.type !== 'code' || start < entity.offset || start > entity.offset + 1) continue;
         const end = text.indexOf('\n', start);
         expect(end).toBeGreaterThan(start);
