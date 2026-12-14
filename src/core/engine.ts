@@ -31,7 +31,7 @@ import {
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
-import { Broker, draftFingerprint } from './broker.js';
+import { Broker, draftFingerprint, markedDraftFingerprint } from './broker.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -65,7 +65,7 @@ import {
   type Workspace,
   type WorkerRequest,
 } from './types.js';
-import type { ReviewProvider } from '../providers/provider.js';
+import { tag, type ReviewProvider } from '../providers/provider.js';
 import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
 import { inheritedProfiles } from './agents.js';
 
@@ -1529,10 +1529,24 @@ export class Engine {
                   "SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' ORDER BY id DESC LIMIT 1",
                 )
                 .get(task.id, step.id);
+            const recorded = own && (JSON.parse(String(own.data)) as ReviewSnapshot);
+            if (
+              recorded &&
+              recorded.authorId === undefined &&
+              (ref.provider === 'gitlab' || ref.provider === 'arcadia') &&
+              handle.authorId &&
+              snapshot.authorId === handle.authorId &&
+              recorded.status === 'published' &&
+              sameRevision(recorded.revision, handle.revision) &&
+              recorded.body.endsWith(tag(handle.marker))
+            ) {
+              // The old adapters filtered notes by the handle's owner but omitted it from the snapshot.
+              recorded.authorId = handle.authorId;
+            }
             const expected =
               step.kind === 'plan'
                 ? task.reviewRecovery?.fingerprint
-                : own && feedbackFingerprint(JSON.parse(String(own.data)));
+                : recorded && feedbackFingerprint(recorded);
             if (
               !hasReleasedReview(task) ||
               snapshot.status !== 'published' ||
@@ -3130,12 +3144,17 @@ export class Engine {
   }
   private verifyQuotaPublication(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     const expected = task.quotaReviewPublication!;
+    const matches =
+      snapshot.status === 'published' && task.ref.provider === 'gitlab'
+        ? !!expected.markedFingerprint &&
+          markedDraftFingerprint(snapshot, task.review!.marker) === expected.markedFingerprint
+        : expected.fingerprint === draftFingerprint(snapshot);
     if (
       task.review?.id !== expected.reviewId ||
       !sameOpenTarget(task.pr, pr) ||
       !sameRevision(task.review.revision, pr) ||
       !sameRevision(task.review.revision, snapshot.revision) ||
-      expected.fingerprint !== draftFingerprint(snapshot) ||
+      !matches ||
       this.broker.hasUnsettledDraftWrites(task, snapshot, true)
     )
       throw new AppError('draft_changed', draftInspectionRequired);
@@ -3346,7 +3365,8 @@ export class Engine {
         job.kind === 'fix' &&
         this.store.db
           .prepare(
-            "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type='author.fixes_saved'",
+            `SELECT 1 FROM events WHERE task_id=? AND type='author.fixes_saved'
+             AND coalesce(json_extract(data,'$.resultRunId'), run_id)=?`,
           )
           .get(task.id, job.deferredResultRunId ?? job.id);
       if (!saved && job.quotaReview && job.kind !== 'review')
@@ -3380,6 +3400,7 @@ export class Engine {
             'author.fixes_saved',
             {
               head,
+              resultRunId: job.deferredResultRunId ?? job.id,
               revision: task.revision,
               reviewId: task.review?.id,
               branch: task.pr?.branch,
@@ -3701,7 +3722,14 @@ export class Engine {
         task.reviewLessonProof = await attestReviewLesson(this.store, task, job, snapshot);
         task.reviewFinished = true;
         task.quotaReviewPublication = job.quotaReview
-          ? { reviewId: task.review!.id, fingerprint: draftFingerprint(snapshot) }
+          ? {
+              reviewId: task.review!.id,
+              fingerprint: draftFingerprint(snapshot),
+              markedFingerprint:
+                task.ref.provider === 'gitlab'
+                  ? markedDraftFingerprint(snapshot, task.review!.marker)
+                  : undefined,
+            }
           : undefined;
         delete task.openReviewQuestion;
         for (const id of verified)
@@ -3851,6 +3879,7 @@ export class Engine {
                 id: randomUUID(),
                 firstAttemptId: job.firstAttemptId ?? job.id,
                 generation: task.generation,
+                profile: this.store.jobProfile(task, job.role, job.kind),
                 groupGeneration: task.groupId
                   ? this.store.getGroup(task.groupId).generation
                   : undefined,

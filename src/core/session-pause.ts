@@ -191,8 +191,9 @@ export function restoreSessionWork(store: Store, group: ReviewGroup, legacyOnly 
         firstAttemptId: job.firstAttemptId ?? job.id,
         generation: task.generation,
         groupGeneration: group.generation,
-        profile:
-          job.kind === 'plan'
+        profile: job.quotaStoppedAt
+          ? store.jobProfile(task, job.role, job.kind)
+          : job.kind === 'plan'
             ? architectProfileFor(task, group)
             : job.role === 'reviewer'
               ? group.daddy

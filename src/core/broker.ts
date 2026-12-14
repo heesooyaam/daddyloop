@@ -83,6 +83,24 @@ export const draftFingerprint = (s: ReviewSnapshot) =>
     )
     .digest('hex');
 
+// GitLab publishes draft notes as new notes. Their exact per-review markers survive.
+export function markedDraftFingerprint(snapshot: ReviewSnapshot, marker: string) {
+  if (!snapshot.authorId || !snapshot.body.endsWith(tag(marker))) return;
+  const comments = new Map<string, ReviewSnapshot['comments'][number]>();
+  const prefix = '<!-- ' + marker + ':comment:';
+  for (const comment of snapshot.comments) {
+    const start = comment.body.lastIndexOf(prefix);
+    if (start < 0 || !comment.body.endsWith(' -->')) return;
+    const key = comment.body.slice(start + prefix.length, -4);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key) || comments.has(key)) return;
+    comments.set(key, comment);
+  }
+  return draftFingerprint({
+    ...snapshot,
+    comments: [...comments].map(([key, comment]) => ({ ...comment, id: key })),
+  });
+}
+
 export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
   'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 

@@ -794,22 +794,62 @@ describe('opt-in GitHub merging', () => {
 
   it.each(
     (['gitlab', 'arcadia'] as const).flatMap((host) =>
-      (['same draft', 'foreign draft', 'changed target'] as const).map(
-        (change) => [host, change] as const,
-      ),
+      [
+        'same draft',
+        'reviewer profile before queue',
+        'reviewer profile after queue',
+        'foreign draft',
+        'changed target',
+        'upgrade unchanged',
+        'upgrade changed',
+        'current unchanged',
+        'current changed',
+        'upgrade foreign',
+        ...(host === 'gitlab'
+          ? [
+              'renumbered',
+              'same IDs',
+              'removed',
+              'edited',
+              'duplicate',
+              'reordered',
+              'lost response',
+            ]
+          : []),
+      ].map((change) => [host, change] as const),
     ),
   )('recovers quota on a native %s draft (%s)', async (host, change) => {
     let provider: GitLabProvider | ArcadiaProvider;
     const f = daddyFixture(true, undefined, () => provider);
+    let reopened: ReturnType<typeof daddyFixture> | undefined;
     try {
       const head = 'a'.repeat(40),
         base = 'b'.repeat(40);
       let branch = 'main',
         user = 12,
         allowed = false;
-      let gitlabNote: { id: number; note: string } | undefined;
-      let arcNote:
-        { id: number; content: string; author: { name: string }; is_draft: boolean } | undefined;
+      const drafts: { id: number; note: string }[] = [];
+      const notes: { id: number; body: string; author: { id: number } }[] = [];
+      const arcNotes: {
+        id: number;
+        content: string;
+        author: { name: string };
+        is_draft: boolean;
+      }[] = [];
+      let publicationResponseLost = false;
+      const upgrade = change.startsWith('upgrade');
+      const publishedFix = upgrade || change.startsWith('current');
+      const publishesFindings =
+        publishedFix ||
+        [
+          'renumbered',
+          'same IDs',
+          'removed',
+          'edited',
+          'duplicate',
+          'reordered',
+          'lost response',
+        ].includes(change);
       const ref = {
         provider: host,
         host: host === 'gitlab' ? 'gitlab.example.com' : 'a.yandex-team.ru',
@@ -840,17 +880,27 @@ describe('opt-in GitHub merging', () => {
       vi.spyOn(bridge, 'api').mockImplementation(async (args) => {
         if (args[1] === 'checks')
           return { checks: [{ required: true, satisfied: true, status: 'success' }] } as never;
-        if (args[1] === 'comments') return (args[0] === 'pr' && arcNote ? [arcNote] : []) as never;
+        if (args[1] === 'comments') return (args[0] === 'pr' ? arcNotes : []) as never;
         if (args[1] === 'create-comment') {
-          arcNote = {
-            id: -7,
+          const arcNote = {
+            id: -7 - arcNotes.length,
             content: args[args.indexOf('--content') + 1],
             author: { name: 'tester' },
             is_draft: true,
           };
+          arcNotes.push(arcNote);
           return arcNote as never;
         }
-        throw new Error('Unexpected Arcanum test request');
+        if (args[1] === 'update-comment') {
+          arcNotes.find((note) => note.id === Number(args[3]))!.content =
+            args[args.indexOf('--content') + 1];
+          return {} as never;
+        }
+        if (args[0] === 'draft-comment' && args[1] === 'publish') {
+          for (const note of arcNotes) note.is_draft = false;
+          return {} as never;
+        }
+        throw new Error('Unexpected Arcanum test request ' + args.slice(0, 2).join(' '));
       });
       provider =
         host === 'arcadia'
@@ -860,12 +910,40 @@ describe('opt-in GitHub merging', () => {
               if (path.endsWith('/user')) return Response.json({ id: user });
               if (path.endsWith('/draft_notes')) {
                 if (init?.method === 'POST') {
-                  gitlabNote = { id: 8, note: JSON.parse(String(init.body)).note };
-                  return Response.json(gitlabNote);
+                  const note = { id: 8 + drafts.length, note: JSON.parse(String(init.body)).note };
+                  drafts.push(note);
+                  return Response.json(note);
                 }
-                return Response.json(gitlabNote ? [gitlabNote] : []);
+                return Response.json(drafts);
               }
-              if (path.endsWith('/notes')) return Response.json([]);
+              const update = path.match(/draft_notes\/(\d+)$/);
+              if (update && init?.method === 'PUT') {
+                const note = drafts.find((item) => item.id === Number(update[1]))!;
+                note.note = JSON.parse(String(init.body)).note;
+                return Response.json(note);
+              }
+              const publishing = path.match(/draft_notes\/(\d+)\/publish$/);
+              if (publishing) {
+                const index = drafts.findIndex((note) => note.id === Number(publishing[1]));
+                const [note] = drafts.splice(index, 1);
+                const finding = note.id > 8;
+                if (!finding || change !== 'removed')
+                  notes.unshift({
+                    id: note.id + (change === 'same IDs' ? 0 : 100),
+                    body:
+                      finding && change === 'edited'
+                        ? note.note.replace('Fix the queue', 'Edited')
+                        : note.note,
+                    author: { id: 12 },
+                  });
+                if (finding && change === 'duplicate') notes.push({ ...notes[0], id: 209 });
+                if (!finding && change === 'lost response' && !publicationResponseLost) {
+                  publicationResponseLost = true;
+                  return Response.json({ message: 'Response lost' }, { status: 503 });
+                }
+                return Response.json({});
+              }
+              if (path.endsWith('/notes')) return Response.json(notes);
               if (path.endsWith('/projects/1'))
                 return Response.json({
                   http_url_to_repo: 'https://gitlab.example.com/test/repo.git',
@@ -883,7 +961,7 @@ describe('opt-in GitHub merging', () => {
               throw new Error('Unexpected GitLab test request ' + path);
             });
       vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
-      f.engine.codexQuota = new CodexQuota(f.store, {
+      const allowance = {
         read: async () => ({
           engine: 'codex',
           name: 'Codex',
@@ -895,7 +973,8 @@ describe('opt-in GitHub merging', () => {
           buckets: [],
           resets: { availableCount: null, canUse: false, credits: [] },
         }),
-      });
+      };
+      f.engine.codexQuota = new CodexQuota(f.store, allowance);
       vi.useFakeTimers({ toFake: ['Date'] });
       const group = f.daddy.create({ workspaceId: f.workspace.id });
       const task = await f.engine.create({
@@ -907,6 +986,128 @@ describe('opt-in GitHub merging', () => {
       await f.engine.review(task.id);
       const handle = f.store.getTask(task.id).review!;
       expect(handle.authorId).toBe(host === 'gitlab' ? '12' : 'tester');
+      if (publishesFindings) {
+        const review = async (input: Parameters<typeof f.agentRuntime.run>[0]) => {
+          expect(input.job.kind).toBe('review');
+          await input.onTool('set_summary', { body: 'Final' }, 'summary');
+          await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
+          if (change === 'reordered')
+            await input.onTool('add_comment', { key: 'other', body: 'Add tests' }, 'other');
+          return { status: 'completed' as const, checkedHead: head, summary: 'Reviewed' };
+        };
+        if (publishedFix) f.agentRuntime.run.mockImplementationOnce(review);
+        else
+          f.agentRuntime.run
+            .mockImplementationOnce(async () => {
+              throw new AppError(
+                'incomplete_turn',
+                'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+              );
+            })
+            .mockImplementationOnce(review);
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
+        if (!publishedFix) {
+          allowed = true;
+          vi.setSystemTime(Date.now() + 61_000);
+          await vi.waitFor(async () => {
+            if (f.agentRuntime.run.mock.calls.length < 2) await f.worker.tick();
+            expect(f.store.getTask(task.id).state).toBe('awaiting_publication');
+          });
+        }
+        if (change === 'lost response') await expect(f.engine.publish(task.id)).rejects.toThrow();
+        await f.engine.publish(task.id);
+        const accepted = !['edited', 'removed', 'duplicate'].includes(change);
+        if (!accepted) {
+          expect(f.store.getTask(task.id).state).toBe('needs_input');
+          expect(f.store.jobs(task.id).some((job) => job.kind === 'fix')).toBe(false);
+          return;
+        }
+        expect(f.store.getTask(task.id).state).toBe('fixing');
+        if (!publishedFix) {
+          f.agentRuntime.run.mockImplementationOnce(async ({ job, task: current }) => {
+            expect(job.kind).toBe('fix');
+            expect(
+              current.feedback?.comments.find((comment) => comment.body.includes('Fix the queue'))
+                ?.id,
+            ).toBe(change === 'same IDs' ? '9' : '109');
+            return {
+              status: 'needs_input',
+              question: 'Which queue?',
+              checkedHead: head,
+              summary: 'Found the queue',
+            };
+          });
+          await f.worker.tick();
+          await vi.waitFor(() => expect(f.store.getTask(task.id).reason).toBe('Which queue?'));
+          expect(f.store.jobs(task.id).filter((job) => job.kind === 'fix')).toHaveLength(1);
+          return;
+        }
+        // Both adapters in main c8bedcd7 returned this shape to admitReviewWork.
+        const getReview = provider.getReview.bind(provider);
+        const olderAdapter = upgrade
+          ? vi.spyOn(provider, 'getReview').mockImplementation(async (...args) => {
+              const snapshot = await getReview(...args);
+              delete snapshot.authorId;
+              return snapshot;
+            })
+          : undefined;
+        f.agentRuntime.run.mockRejectedValueOnce(
+          new AppError(
+            'incomplete_turn',
+            'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+          ),
+        );
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.store.jobs(task.id).at(-1)?.status).toBe('failed'));
+        const original = f.store
+          .events(task.id)
+          .find((event) => event.type === 'author.feedback_snapshot');
+        expect(original?.data).toMatchObject({
+          status: 'published',
+          comments: [expect.objectContaining({ body: expect.stringContaining('Fix the queue') })],
+        });
+        expect((original!.data as { authorId?: string }).authorId).toBe(
+          upgrade ? undefined : handle.authorId,
+        );
+        olderAdapter?.mockRestore();
+        if (change.endsWith(' changed')) {
+          if (host === 'gitlab')
+            notes.find((note) => note.body.includes('Fix the queue'))!.body += 'Edited';
+          else arcNotes.find((note) => note.content.includes('Fix the queue'))!.content += 'Edited';
+        }
+        if (change === 'upgrade foreign') {
+          if (host === 'gitlab') for (const note of notes) note.author.id = 19;
+          else for (const note of arcNotes) note.author.name = 'other';
+        }
+        await f.close(true);
+        const reader = (reopened = daddyFixture(true, f.dir, () => provider));
+        reader.engine.codexQuota = new CodexQuota(reader.store, allowance);
+        vi.spyOn(reader.checkouts, 'prepare').mockResolvedValue(f.dir);
+        reader.agentRuntime.run.mockImplementationOnce(async ({ job, task: current }) => {
+          expect(job.kind).toBe('fix');
+          expect(current.feedback?.comments[0].body).toContain('Fix the queue');
+          return {
+            status: 'needs_input',
+            question: 'Which queue?',
+            checkedHead: head,
+            summary: 'Found the queue',
+          };
+        });
+        allowed = true;
+        vi.setSystemTime(Date.now() + 61_000);
+        await vi.waitFor(async () => {
+          await reader.worker.tick();
+          expect(reader.store.busy(task.id)).toBe(false);
+          expect(reader.store.getTask(task.id).reason).not.toBe(quotaWaitReason);
+        });
+        const unchanged = change.endsWith('unchanged');
+        expect(reader.agentRuntime.run, reader.store.getTask(task.id).reason).toHaveBeenCalledTimes(
+          unchanged ? 1 : 0,
+        );
+        if (unchanged) expect(reader.store.getTask(task.id).reason).toBe('Which queue?');
+        return;
+      }
       f.agentRuntime.run.mockRejectedValueOnce(
         new AppError(
           'incomplete_turn',
@@ -915,23 +1116,45 @@ describe('opt-in GitHub merging', () => {
       );
       await f.worker.tick();
       await vi.waitFor(() => expect(f.store.jobs(task.id).at(-1)?.status).toBe('failed'));
+      const changeReviewer = change.startsWith('reviewer profile');
+      const queueBeforePause = change === 'reviewer profile after queue';
+      if (queueBeforePause) {
+        allowed = true;
+        vi.setSystemTime(Date.now() + 61_000);
+        await vi.waitFor(async () => {
+          await f.engine.recoverQuotaJob(task.id);
+          expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'review', quotaReview: {} }]);
+        });
+      }
+      if (changeReviewer) {
+        await f.engine.action(task.id, 'pause');
+        await f.daddy.settings(group.id, {
+          profiles: { daddy: { ...group.daddy, effort: 'medium' } },
+        });
+        await f.engine.action(task.id, 'resume');
+        f.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
+          expect(job.profile?.effort).toBe('medium');
+          expect(job.quotaReview).toBeDefined();
+          return { status: 'completed', checkedHead: head, summary: 'Reviewed' };
+        });
+      }
       if (change === 'changed target') branch = 'release';
       if (change === 'foreign draft') {
         user = 19;
-        if (arcNote) arcNote.author.name = 'other';
+        if (arcNotes.length) arcNotes[0].author.name = 'other';
       }
       allowed = true;
       vi.setSystemTime(Date.now() + 61_000);
       await f.worker.tick();
       await f.worker.tick();
       await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
-      expect(f.agentRuntime.run).toHaveBeenCalledTimes(change === 'same draft' ? 2 : 1);
-      expect(f.store.getTask(task.id).state).toBe(
-        change === 'same draft' ? 'awaiting_publication' : 'needs_input',
-      );
+      const resumed = change === 'same draft' || changeReviewer;
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(resumed ? 2 : 1);
+      expect(f.store.getTask(task.id).state).toBe(resumed ? 'awaiting_publication' : 'needs_input');
     } finally {
       vi.useRealTimers();
-      await f.close();
+      if (reopened) await reopened.close();
+      else await f.close();
     }
   });
 
@@ -953,6 +1176,11 @@ describe('opt-in GitHub merging', () => {
     '503 PR before save with pause',
     '503 review before save with pause',
     '503 PR after save with pause',
+    ...(['PR', 'review'] as const).flatMap((read) =>
+      (['session', 'task', 'both', 'none'] as const).map(
+        (pause) => `503 ${read} before save then after save ${pause}` as const,
+      ),
+    ),
     'session pause before queue',
     'session pause after queue',
     'reviewer profile changed',
@@ -961,6 +1189,8 @@ describe('opt-in GitHub merging', () => {
     'task pause before queue unchanged',
     'task pause before queue edited',
     'task pause after queue unchanged',
+    'task pause after queue settings',
+    'task pause after queue slot',
     'task pause after queue edited',
     'legacy directed message',
     'legacy directed twice',
@@ -1013,6 +1243,7 @@ describe('opt-in GitHub merging', () => {
           f.store.saveTask({ ...task, policy: { ...task.policy, requireChecks: true } });
         }
         const interruptedFix = scenario.startsWith('503 ');
+        const twice = scenario.includes('then after save');
         const legacyChat =
           scenario.startsWith('legacy ') && scenario !== 'legacy crash before final save';
         const directed =
@@ -1039,6 +1270,28 @@ describe('opt-in GitHub merging', () => {
         const individualPause = (fixture: ReturnType<typeof daddyFixture>) =>
           coordinate(fixture, async (input) => {
             await input.onTool('pause_task', { taskId: id, reason: 'Pausing this task' }, 'pause');
+            if (scenario.startsWith('task pause')) {
+              const profile = {
+                ...fixture.store.getTask(id).agents!.worker,
+                effort: 'medium' as const,
+              };
+              if (scenario.endsWith(' settings'))
+                await fixture.daddy.settings(f.group.id, {
+                  profiles: { worker: profile },
+                  applyWorkers: true,
+                });
+              else if (scenario.endsWith(' slot'))
+                await fixture.daddy.configureWorker(f.group.id, 1, profile, {
+                  force: true,
+                  expectedTaskId: id,
+                });
+              else
+                await input.onTool(
+                  'set_worker_model',
+                  { taskId: id, profile },
+                  'profile-during-pause',
+                );
+            }
             await input.onTool('resume_task', { taskId: id }, 'resume');
           });
         const pause = async () => {
@@ -1467,6 +1720,8 @@ describe('opt-in GitHub merging', () => {
           'worker profile unchanged feedback',
           'task pause before queue unchanged',
           'task pause after queue unchanged',
+          'task pause after queue settings',
+          'task pause after queue slot',
           'directed message parked',
           'legacy crash before final save',
         ].includes(scenario);
@@ -1520,6 +1775,7 @@ describe('opt-in GitHub merging', () => {
           scenario === 'legacy ordinary chat'
         ) {
           recovered.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
+            if (scenario.startsWith('task pause')) expect(job.profile?.effort).toBe('medium');
             if (successfulFix && directed) {
               expect(job.kind).toBe('fix');
               expect(job.input).toContain('Address A');
@@ -1551,22 +1807,50 @@ describe('opt-in GitHub merging', () => {
           expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(1);
           const alreadySaved = scenario.startsWith('503 PR after save');
           expect(commit).toHaveBeenCalledTimes(alreadySaved ? 1 : 0);
-          if (scenario.endsWith('with pause')) {
+          if (scenario.endsWith('with pause') || (twice && scenario.endsWith(' session'))) {
             await recovered.daddy.pause(f.group.id);
             await recovered.daddy.resume(f.group.id);
           }
+          if (twice && (scenario.endsWith(' task') || scenario.endsWith(' both')))
+            await individualPause(recovered);
           await recovered.close(true);
           recovered = reopened = daddyFixture(true, f.dir);
           ({ provider, commit } = attach(recovered));
-          commit.mockResolvedValue(savedHead);
+          commit.mockImplementation(async () => {
+            if (twice) vi.spyOn(provider, 'getPR').mockRejectedValueOnce(unavailable());
+            return savedHead;
+          });
           if (scenario === '503 then edited feedback')
             await provider.updateSummary(prRef(stopped), handle, 'Edited during the backoff');
           vi.setSystemTime(Date.now() + 61_000);
           await recovered.worker.tick();
-          await vi.waitFor(() => expect(recovered.store.busy(id)).toBe(false));
+          await vi.waitFor(() => {
+            if (twice)
+              expect(recovered.store.jobs(id).at(-1)).toMatchObject({
+                status: 'queued',
+                deferredResult: { status: 'completed' },
+              });
+            else expect(recovered.store.busy(id)).toBe(false);
+          });
           expect(recovered.agentRuntime.run).not.toHaveBeenCalled();
+          if (twice) {
+            expect(commit).toHaveBeenCalledTimes(1);
+            expect(recovered.store.jobs(id).at(-1)?.deferredResult?.status).toBe('completed');
+            if (scenario.endsWith(' both')) {
+              await recovered.daddy.pause(f.group.id);
+              await recovered.daddy.resume(f.group.id);
+            }
+            await recovered.close(true);
+            recovered = reopened = daddyFixture(true, f.dir);
+            ({ provider, commit } = attach(recovered));
+            commit.mockResolvedValue(savedHead);
+            vi.setSystemTime(Date.now() + 61_000);
+            await recovered.worker.tick();
+            await vi.waitFor(() => expect(recovered.store.busy(id)).toBe(false));
+            expect(recovered.agentRuntime.run).not.toHaveBeenCalled();
+          }
           const edited = scenario === '503 then edited feedback';
-          expect(commit).toHaveBeenCalledTimes(alreadySaved || edited ? 0 : 1);
+          expect(commit).toHaveBeenCalledTimes(alreadySaved || edited || twice ? 0 : 1);
           expect(recovered.store.getTask(id)).toMatchObject(
             edited
               ? { state: 'needs_input' }

@@ -178,6 +178,121 @@ it.each([
 );
 
 it.each([
+  ['same', 'confirmed'],
+  ['same', 'pending'],
+  ['new', 'confirmed'],
+  ['new', 'pending'],
+  ['new', 'changed goal'],
+  ['new', 'ambiguous'],
+] as const)(
+  'deduplicates create_session with %s call IDs (%s operation)',
+  async (ids, confirmation) => {
+    const f = daddyFixture(true);
+    let current = f;
+    const ordinary = {
+      read: async () => ({
+        engine: 'codex',
+        name: 'Codex',
+        source: 'fixture',
+        available: true,
+        stale: false,
+        ordinaryUsageAllowed: true,
+        retrievedAt: new Date().toISOString(),
+        buckets: [],
+        resets: { availableCount: null, canUse: false, credits: [] },
+      }),
+    };
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const results: string[] = [];
+    const delivered: string[] = [];
+    const instruction = (input: SessionInput) =>
+      (JSON.parse(input.prompt.slice(input.prompt.indexOf('{'))) as { currentInstruction?: string })
+        .currentInstruction;
+    const create = async (input: SessionInput, callId: string, goal = 'Check the queue') => {
+      const reply = (await input.onTool('create_session', { title: 'Queue', goal }, callId)) as {
+        sessionId: string;
+      };
+      results.push(reply.sessionId);
+    };
+    try {
+      f.engine.codexQuota = new CodexQuota(f.store, ordinary);
+      f.runtime.runSession.mockImplementation(async (input) => {
+        if (instruction(input) === 'Check the queue') delivered.push('Check the queue');
+        else if (instruction(input) === 'Create a separate session') {
+          await create(input, 'original');
+          if (confirmation === 'ambiguous') await create(input, 'second-original');
+          throw new AppError(quotaExhausted, 'Codex quota exhausted');
+        }
+        return { status: 'completed', checkedHead: '', summary: 'Done' };
+      });
+      f.daddy.chat(group.id, 'Create a separate session', 'first-request');
+      f.daddy.tick();
+      await vi.waitFor(() => expect(f.store.daddyJobs(group.id)[0]?.status).toBe('failed'));
+      const [first] = results;
+      if (confirmation === 'pending')
+        f.store.db
+          .prepare("UPDATE operations SET status='pending', result=NULL WHERE task_id=?")
+          .run(group.id);
+      await f.close(true);
+      current = daddyFixture(true, f.dir);
+      current.engine.codexQuota = new CodexQuota(current.store, ordinary);
+      const resumed = vi.fn();
+      current.runtime.runSession.mockImplementation(async (input) => {
+        const goal = instruction(input);
+        if (goal === 'Check the queue' || goal === 'Check another queue') delivered.push(goal);
+        else if (goal === 'Create a separate session') {
+          if (confirmation === 'ambiguous')
+            await expect(create(input, 'resumed')).rejects.toMatchObject({
+              code: 'ambiguous_write',
+            });
+          else {
+            await create(input, ids === 'new' ? 'resumed' : 'original');
+            if (confirmation === 'changed goal')
+              await create(input, 'changed', 'Check another queue');
+          }
+          resumed();
+        }
+        return { status: 'completed', checkedHead: '', summary: 'Done' };
+      });
+      const extra = confirmation === 'changed goal' || confirmation === 'ambiguous';
+      await vi.waitFor(() => {
+        current.daddy.tick();
+        expect(resumed).toHaveBeenCalledTimes(1);
+        expect(delivered).toHaveLength(extra ? 2 : 1);
+      });
+      if (extra) {
+        expect(
+          current.daddy.sessions().filter((session) => session.parentGroupId === group.id),
+        ).toHaveLength(2);
+        expect(results).toHaveLength(confirmation === 'ambiguous' ? 2 : 3);
+        expect(delivered.sort()).toEqual(
+          confirmation === 'ambiguous'
+            ? ['Check the queue', 'Check the queue']
+            : ['Check another queue', 'Check the queue'],
+        );
+        return;
+      }
+      expect(results).toEqual([first, first]);
+      expect(
+        current.daddy
+          .sessions()
+          .filter((session) => session.parentGroupId === group.id)
+          .map((session) => session.id),
+      ).toEqual([first]);
+      current.daddy.chat(group.id, 'Create a separate session', 'second-request');
+      await vi.waitFor(() => {
+        current.daddy.tick();
+        expect(results).toHaveLength(3);
+        expect(delivered).toHaveLength(2);
+      });
+      expect(results[2]).not.toBe(first);
+    } finally {
+      await current.close();
+    }
+  },
+);
+
+it.each([
   ['before', 'completed'],
   ['after', 'completed'],
   ['before', 'question'],

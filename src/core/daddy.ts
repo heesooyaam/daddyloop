@@ -1629,18 +1629,22 @@ export class Daddy {
       throw new AppError('action_identity_required', 'A stable tool call ID is required', 400);
     const prefix = `daddy:${job.firstAttemptId ?? job.id}:`;
     let actionId = prefix + callId;
-    if (
-      job.quotaStoppedAt &&
-      ['retry_review', 'message_worker', 'create_task', 'dispatch'].includes(name)
-    ) {
+    if (job.quotaStoppedAt) {
       const digest = createHash('sha256').update(JSON.stringify({ name, input })).digest('hex');
       const earlier = this.store.db
         .prepare(
-          'SELECT id FROM operations WHERE task_id=? AND substr(id,1,?)=? AND request=? ORDER BY rowid LIMIT 1',
+          'SELECT id FROM operations WHERE task_id=? AND substr(id,1,?)=? AND request=? ORDER BY id=? DESC LIMIT 2',
         )
-        .get(group.id, prefix.length, prefix, digest);
-      // The app-server assigns a new call ID on a resumed turn.
-      actionId = earlier ? String(earlier.id) : prefix + 'quota:' + digest;
+        .all(group.id, prefix.length, prefix, digest, actionId);
+      // A replacement turn can issue new transport IDs for actions already recorded.
+      if (!earlier.some(({ id }) => id === actionId)) {
+        if (earlier.length > 1)
+          throw new AppError(
+            'ambiguous_write',
+            'Several earlier actions match this request. Inspect their results before repeating it.',
+          );
+        actionId = earlier.length ? String(earlier[0].id) : prefix + 'quota:' + digest;
+      }
     }
     if (name === 'create_task') {
       const options = daddySchemas.create_task.parse(input);

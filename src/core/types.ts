@@ -285,7 +285,7 @@ export interface Task {
   >;
   quotaResumeRunId?: string;
   quotaPause?: { state: State; reason: string; resumeState?: State; jobId: string };
-  quotaReviewPublication?: { reviewId: string; fingerprint: string };
+  quotaReviewPublication?: { reviewId: string; fingerprint: string; markedFingerprint?: string };
   /** Previously saved jobs held at CI admission. */
   reviewChecksJob?: string;
   ciRepairRevision?: Revision;
