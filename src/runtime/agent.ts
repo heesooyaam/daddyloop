@@ -1,4 +1,5 @@
 import { withReviewChecks } from './review-ci.js';
+import type { ReviewSteps } from '../providers/provider.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
 import { z } from 'zod';
 import { withInstructions } from '../core/instructions.js';
@@ -55,6 +56,7 @@ export const resultSchema = z
   })
   .strict();
 export interface AgentInput {
+  reviewSteps?: ReviewSteps;
   processScope?: RunProcessScope;
   execution?: SessionInput['execution'];
   readPaths?: string[];

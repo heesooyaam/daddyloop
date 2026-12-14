@@ -10,8 +10,25 @@ import {
   type Revision,
 } from '../core/types.js';
 
+export interface ReviewSteps {
+  head: string;
+  workflow: string;
+  runId: number;
+  jobId: number;
+  attempt: number;
+  runner: string;
+  container?: string;
+  commands: string[];
+}
+
 export interface ReviewProvider {
   getPR(ref: PRRef): Promise<PullRequest>;
+  reviewSteps?(
+    ref: PRRef,
+    pr: PullRequest,
+    root: string,
+    signal: AbortSignal,
+  ): Promise<ReviewSteps | undefined>;
   targetAdvanced?(ref: PRRef, before: string, after: string): Promise<boolean>;
   prepareMerge?(ref: PRRef): Promise<(expectedHead: string) => Promise<string>>;
   findReview(ref: PRRef, marker: string): Promise<ReviewHandle | undefined>;

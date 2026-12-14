@@ -9,7 +9,7 @@ export class ProviderHttp {
     readonly fetcher: Fetch = fetch,
     readonly quota?: GitHubQuota,
   ) {}
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     if (!path.startsWith('/') || path.startsWith('//'))
       throw new AppError('invalid_path', 'Invalid provider API path', 400);
     this.quota?.check(method);
@@ -19,11 +19,11 @@ export class ProviderHttp {
         method,
         headers: { ...this.headers, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(30000),
+        signal: signal ?? AbortSignal.timeout(30000),
         redirect: 'error',
       });
     } catch (error) {
-      this.quota?.unavailable(method);
+      if (!signal?.aborted) this.quota?.unavailable(method);
       throw new AppError(
         'provider_unreachable',
         `Provider request did not finish: ${redact(String(error))}`,
@@ -32,7 +32,7 @@ export class ProviderHttp {
     }
     if (response.status === 204) return undefined as T;
     const bodyText = await response.text().catch((error) => {
-      this.quota?.unavailable(method);
+      if (!signal?.aborted) this.quota?.unavailable(method);
       throw new AppError(
         'provider_unreachable',
         `Provider response did not finish: ${redact(String(error))}`,

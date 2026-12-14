@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { dynamicTools } from '../core/broker.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
 import { retryConfirmedSubmission } from '../core/ticket-workflow.js';
+import { reviewCheckNames } from './review-ci.js';
 import { sameOpenTarget, staleConflictPreparation } from '../core/pr-routing.js';
 import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
 import { autoMergeEnabled, pollAutoMerge } from '../core/auto-merge.js';
@@ -777,10 +778,25 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
+      // Use the check snapshot from this claim. A restored job may still carry an earlier attempt.
+      if (job.kind === 'review' && startingPR && sameRevision(startingPR, task.revision))
+        task = { ...task, pr: startingPR };
+      const reviewSteps =
+        startingPR && reviewCheckNames(task, job)
+          ? await this.engine
+              .provider(prRef(task))
+              .reviewSteps?.(prRef(task), startingPR, cwd, abort.signal)
+          : undefined;
+      if (
+        job.kind === 'review' &&
+        (abort.signal.aborted || store.getTask(job.taskId).generation !== job.generation)
+      )
+        throw new AppError('run_cancelled', 'Task changed while checking review evidence');
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
+        reviewSteps,
         cwd: agentCwd,
         ...(readOnlyWork && { execution: 'sandbox' as const }),
         readPaths: demo
