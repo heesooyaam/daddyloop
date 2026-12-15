@@ -316,7 +316,10 @@ it('keeps whole decisions, limits distinct entries and pages history within the 
     const reviewer = f.job();
     const author = f.job('author');
     const reviewerPrompt = buildContext(f.store, task, reviewer);
-    expect(reviewerPrompt.length).toBeLessThan(70_000);
+    const inlineDecisions = reviewerPrompt.match(/^  "decisions": (\[\n[\s\S]*?^  \]),$/m);
+    expect(inlineDecisions?.[1]).toBeDefined();
+    expect(inlineDecisions![1].length).toBeLessThanOrEqual(64 * 1024);
+    expect(reviewerPrompt.length).toBeLessThanOrEqual(codexInputLimit);
     expect(reviewerPrompt).toContain('"moreDecisions": true');
     expect(reviewerPrompt).toContain(current.id);
     expect(reviewerPrompt).toContain(historical.id);
