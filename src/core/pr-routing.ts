@@ -48,6 +48,7 @@ export function staleConflictPreparation(task: Task) {
 
 export interface PrEvidence {
   admittingRepairId?: string;
+  retainedReviewIsAcceptedPublication?: boolean;
   // Supplied after reading the native review. Cached task.snapshot is not fresh publication evidence.
   nativeReview?: ReviewSnapshot;
   resumeRepair?: boolean;
@@ -144,7 +145,7 @@ export function nextPrAction(
     if (
       conflict &&
       task.state === 'fixing' &&
-      !task.review &&
+      (!task.review || facts.retainedReviewIsAcceptedPublication) &&
       !task.inputRequest &&
       pinned.base !== pr.base &&
       task.pr?.targetCloneUrl === pr.targetCloneUrl &&

@@ -1878,7 +1878,6 @@ export class Engine {
   }
 
   async refreshWaitingConflict(job: Job, pr: PullRequest) {
-    const admission = { admittingRepairId: job.id };
     const eligible = (task: Task) => {
       if (
         task.generation !== job.generation ||
@@ -1886,8 +1885,29 @@ export class Engine {
         task.state !== 'fixing'
       )
         return;
-      const action = this.prAction(task, pr, admission);
-      if (action.kind === 'repair' && action.preparation === 'preserve-checkpoint') return action;
+      const { review, conflictFeedback, reviewRecovery } = task;
+      // The review handle can still point to the publication that the plan accepted.
+      // The replacement job will recheck that publication before starting the worker.
+      const publication =
+        review &&
+        reviewRecovery?.plan &&
+        review.id === reviewRecovery.reviewId &&
+        conflictFeedback?.reviewId === review.id &&
+        reviewRecovery.branch === pr.branch &&
+        reviewRecovery.targetBranch === pr.targetBranch &&
+        reviewRecovery.revision.head === pr.head &&
+        sameRevision(review.revision, reviewRecovery.revision) &&
+        conflictFeedback.snapshot.status === 'published' &&
+        sameRevision(conflictFeedback.snapshot.revision, reviewRecovery.revision) &&
+        feedbackFingerprint(conflictFeedback.snapshot) === reviewRecovery.fingerprint
+          ? conflictFeedback
+          : undefined;
+      const action = this.prAction(task, pr, {
+        admittingRepairId: job.id,
+        retainedReviewIsAcceptedPublication: !!publication,
+      });
+      if (action.kind === 'repair' && action.preparation === 'preserve-checkpoint')
+        return { action, publication };
     };
     const task = this.store.getTask(job.taskId);
     if (task.ref.provider !== 'github' || !task.revision || !eligible(task)) return false;
@@ -1896,9 +1916,13 @@ export class Engine {
       return false;
     return this.lock(job.taskId, async () => {
       const current = this.store.getTask(job.taskId);
-      const action = eligible(current);
-      if (!action || !sameRevision(current.revision, task.revision)) return false;
-      return this.applyRepair(current, pr, action, { finishingRun: true, replace: job });
+      const admission = eligible(current);
+      if (!admission || !sameRevision(current.revision, task.revision)) return false;
+      return this.applyRepair(current, pr, admission.action, {
+        finishingRun: true,
+        replace: job,
+        publication: admission.publication,
+      });
     });
   }
 
@@ -1912,6 +1936,7 @@ export class Engine {
       checkpoint?: (task: Task) => Promise<string>;
       finishingRun?: boolean;
       replace?: Job;
+      publication?: NonNullable<Task['conflictFeedback']>;
     } = {},
   ) {
     if (
@@ -1944,10 +1969,11 @@ export class Engine {
         throw new Error('Conflict repair requires a checkpoint of the author changes');
       checkpoint = await options.checkpoint(task);
     }
-    const feedback = options.snapshot ?? task.snapshot;
+    const feedback = options.publication?.snapshot ?? options.snapshot ?? task.snapshot;
     const review = task.review;
     const conflictFeedback =
-      review &&
+      options.publication ??
+      (review &&
       feedback?.status === 'published' &&
       feedback.comments.length &&
       sameRevision(review.revision, feedback.revision) &&
@@ -1957,7 +1983,7 @@ export class Engine {
           ? task.conflictFeedback === undefined
             ? legacyConflictFeedback(this.store, task)
             : task.conflictFeedback
-          : undefined;
+          : undefined);
     this.store.transaction(() => {
       if (options.replace) {
         this.retireRecoveryJob(options.replace);

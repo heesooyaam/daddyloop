@@ -1560,7 +1560,13 @@ it.each([
     ['before', 'after'].map((boundary) => `${order} / restart ${boundary} plan commit`),
   ),
   'new conflict during the architect runs / restart with deferred plan',
-  'new conflict during the architect runs / restart after queued fix base advances',
+  ...[
+    'new conflict during the architect runs',
+    'conflict at third publication',
+    'conflict with base advancing at publication',
+  ].map((order) => `${order} / restart after queued fix base advances`),
+  'conflict at third publication / restart with deferred plan and queued fix base advance',
+  'conflict with base advancing at publication / restart after queued fix base advances with edited review',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const [order, interruption] = variant.split(' / ');
   variant = order;
@@ -2028,8 +2034,11 @@ it.each([
       variant === 'new head with failed CI after feedback recheck' || legacyRecheck;
     const advancesAfterRecheck = variant === 'accepted conflict recheck after target advance';
     const recheckSessionPause = variant.endsWith('recheck restored from session pause');
+    const editBeforeQueuedRefresh =
+      interruption === 'restart after queued fix base advances with edited review';
     const editedFeedback =
       variant === 'accepted conflict plan with edited feedback' ||
+      editBeforeQueuedRefresh ||
       editedDuringPreparation ||
       partialAfterRecheck ||
       failedNewHead ||
@@ -3171,7 +3180,10 @@ it.each([
     const exposeConflict = () =>
       update({ base: lastBase, start: lastBase, mergeable: false, mergeConflict: true });
     if (newConflict && variant.includes(' before ')) exposeConflict();
-    const advanceQueuedFix = interruption === 'restart after queued fix base advances';
+    const advanceQueuedFix =
+      interruption === 'restart after queued fix base advances' ||
+      interruption === 'restart with deferred plan and queued fix base advance' ||
+      editBeforeQueuedRefresh;
     if (advanceQueuedFix)
       await f.daddy.settings(group.id, {
         instructions: { daddy: {}, worker: { prompt: 'Instructions for this queued fix' } },
@@ -3187,7 +3199,8 @@ it.each([
         checkedHead: b,
         summary: 'Revised plan for the same worker',
       } satisfies AgentResult;
-      const deferredPlan = interruption === 'restart with deferred plan';
+      const deferredPlan = interruption?.startsWith('restart with deferred plan');
+      const planCalls = f.agentRuntime.run.mock.calls.length;
       const runPlan = async () => {
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.kind).toBe('plan');
@@ -3325,11 +3338,25 @@ it.each([
       expect(
         restarted.events(task.id).filter((e) => e.type === 'review.architect_requested'),
       ).toHaveLength(1);
+      if (advanceQueuedFix) expect(f.agentRuntime.run).toHaveBeenCalledTimes(planCalls + 1);
     } finally {
       restarted.close();
     }
+    const editAcceptedPublication = async () => {
+      const handle = current().review!;
+      const native = await provider.getReview(ref, handle);
+      native.comments[0] = { ...native.comments[0], body: 'Edited after the plan was accepted' };
+      f.store.setSetting('demo-review:' + handle.id, native);
+    };
     if (advanceQueuedFix) {
       const [queued] = f.store.activeJobs(task.id);
+      const publication = current().conflictFeedback!;
+      expect(publication.reviewId).toBe(t.reviewRecovery!.reviewId);
+      expect(queued.input).toContain('Apply the task architect’s revised plan');
+      expect(queued.initialConflictBase).toBe(lastBase);
+      expect(queued.instructions).toMatchObject({
+        prompt: 'Instructions for this queued fix',
+      });
       await f.daddy.settings(group.id, {
         instructions: { daddy: {}, worker: { prompt: 'Instructions for later jobs' } },
       });
@@ -3337,6 +3364,7 @@ it.each([
       await command('commit', '-am', 'advance before the queued fix starts');
       lastBase = await command('rev-parse', 'HEAD');
       exposeConflict();
+      if (editBeforeQueuedRefresh) await editAcceptedPublication();
       const reopened = new Store(join(f.dir, 'state.sqlite'));
       try {
         new Engine(reopened, () => localProvider(reopened)).recoverInterruptedJobs();
@@ -3353,10 +3381,19 @@ it.each([
           runId: t.reviewRecovery!.runId,
           plan: 'Revised plan for the same worker',
         },
+        conflictFeedback: publication,
       });
       expect(f.store.activeJobs(task.id)).toMatchObject([
-        { kind: 'fix', input: queued.input, instructions: queued.instructions },
+        {
+          kind: 'fix',
+          input: queued.input,
+          instructions: queued.instructions,
+          initialConflictBase: lastBase,
+        },
       ]);
+      expect(f.store.jobs(task.id).find(({ id }) => id === queued.id)).toMatchObject({
+        status: 'cancelled',
+      });
     }
     if (blockConflict) {
       if (blockDuringRead) {
@@ -3414,21 +3451,15 @@ it.each([
       return;
     }
     if (editedFeedback) {
-      const edit = async () => {
-        const pinned = current();
-        const native = await provider.getReview(ref, pinned.review!);
-        native.comments[0] = { ...native.comments[0], body: 'Edited after the plan was accepted' };
-        f.store.setSetting('demo-review:' + pinned.review!.id, native);
-      };
       if (editedDuringPreparation) {
         const prepare = f.checkouts.prepareConflict.bind(f.checkouts);
         vi.spyOn(f.checkouts, 'prepareConflict').mockImplementationOnce(async (...args) => {
           const preserved = await prepare(...args);
-          await edit();
+          await editAcceptedPublication();
           return preserved;
         });
-      } else {
-        await edit();
+      } else if (!editBeforeQueuedRefresh) {
+        await editAcceptedPublication();
       }
       const calls = f.agentRuntime.run.mock.calls.length;
       const admissions = () =>
@@ -5738,7 +5769,7 @@ it.each([
         const publishedRevision = worker.task.conflictFeedback!.snapshot.revision;
         expect(publishedRevision).toEqual(t.reviewRecovery!.revision);
         expect(publishedRevision.base === lastBase).toBe(
-          variant === 'conflict at third publication',
+          variant === 'conflict at third publication' && !advanceQueuedFix,
         );
         expect.soft(examples(worker.prompt)).toMatchObject([
           {
