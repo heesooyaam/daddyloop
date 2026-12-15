@@ -18,6 +18,7 @@ export interface ReviewReadOptions {
   onPublicationConfirmed?: () => void;
   onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean | 'same-kind') => void;
   onPublishedList?: (comments: ReviewComment[], scope: 'all' | 'pr' | 'diff') => void;
+  onDraftFindings?: (comments: ReviewComment[]) => void;
   expectedDraftIds?: readonly string[];
   onDraftCreated?: (id: string) => void;
   knownCommentIds?: readonly string[];

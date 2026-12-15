@@ -345,7 +345,13 @@ export class Engine {
           this.holdSavedFix(task, pr);
           return task;
         }
-        if (!(await this.retireSupersededDraft(task, provider))) return task;
+        try {
+          if (!(await this.retireSupersededDraft(task, provider, 'review-saved-head'))) return task;
+        } catch (error) {
+          if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
+          // Keep the saved head and the earlier review attached for the next reconciliation.
+          return task;
+        }
         this.invalidate(task, pr);
         task.pendingFix = undefined;
       }
@@ -1037,12 +1043,29 @@ export class Engine {
     };
   }
 
-  private async retireSupersededDraft(task: Task, provider: ReviewProvider) {
+  private async retireSupersededDraft(
+    task: Task,
+    provider: ReviewProvider,
+    next: 'review-saved-head' | 'discard' = 'discard',
+  ) {
     const handle = task.review!,
       ref = prRef(task);
-    const snapshot = await this.broker.observeReview(task, handle, provider);
-    if (snapshot.status === 'published') return true;
-    if (this.broker.hasRecordedDraftFindings(task, handle)) {
+    const snapshot =
+      next === 'review-saved-head'
+        ? await this.broker.readCurrentReview(task, [], provider)
+        : await this.broker.observeReview(task, handle, provider);
+    if (snapshot.status === 'published' && next === 'review-saved-head') {
+      // The fix is already on the PR. Carry the confirmed publication into the
+      // independent review of the saved head.
+      this.setFeedback(task, snapshot, handle);
+      return true;
+    }
+    // An earlier empty draft cannot authorize an author run once publication was observed.
+    if (
+      snapshot.status === 'published' ||
+      this.broker.recordedFindings(task, handle).publicationConfirmed ||
+      this.broker.hasRecordedDraftFindings(task, handle)
+    ) {
       this.state(task, 'needs_input', draftInspectionRequired);
       return false;
     }

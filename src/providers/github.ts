@@ -382,25 +382,32 @@ export class GitHubProvider implements ReviewProvider {
   }
   private reviewDetails(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
     const url = `${path(ref)}/reviews/${review.id}`;
-    const isPublished = (value: GHReview) =>
+    const matchesReview = (value: GHReview) =>
       String(value.id) === review.id &&
-      value.state !== 'PENDING' &&
-      value.state !== 'DISMISSED' &&
       value.commit_id === review.revision.head &&
       (!review.authorId || String(value.user.id) === review.authorId);
+    const isPublished = (value: GHReview) =>
+      matchesReview(value) && value.state !== 'PENDING' && value.state !== 'DISMISSED';
     const metadata = this.http.request<GHReview>('GET', url).then((value) => {
       if (isPublished(value)) options?.onPublicationConfirmed?.();
       return value;
     });
-    const observe = options?.onPublishedFindings;
+    const observePublished = options?.onPublishedFindings;
+    const observeDraft = options?.onDraftFindings;
     return Promise.all([
       metadata,
       this.http.pages<GHComment>(
         url + '/comments',
-        observe &&
+        (observePublished || observeDraft) &&
           (async (items) => {
-            if (!options?.publicationConfirmed && !isPublished(await metadata)) return;
-            observe(items.map(comment));
+            if (options?.publicationConfirmed) {
+              observePublished?.(items.map(comment));
+              return;
+            }
+            const value = await metadata;
+            if (value.state === 'PENDING' && review.authorId && matchesReview(value))
+              observeDraft?.(items.map(comment));
+            if (isPublished(value)) observePublished?.(items.map(comment));
           }),
       ),
     ]);

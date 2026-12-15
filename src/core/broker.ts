@@ -737,7 +737,63 @@ export class Broker {
       .all(task.id, prefix + '*', task.id, prefix + '*');
     for (const { id, marker } of added)
       if (typeof id === 'string' && typeof marker === 'string') notes.set(id, tag(marker));
+    if (task.ref.provider === 'github') {
+      for (const id of this.githubDraftFindingIds(task, handle))
+        if (!notes.has(id)) notes.set(id, '');
+    }
     return notes;
+  }
+
+  private *githubDraftFindingIds(task: Task, handle: ReviewHandle) {
+    const observed = this.store.db
+      .prepare(
+        `SELECT value AS id FROM events, json_each(events.data, '$.ids')
+         WHERE task_id=? AND events.type='review.draft_findings_observed'
+           AND json_extract(data,'$.reviewId')=? AND json_extract(data,'$.marker')=?
+           AND json_extract(data,'$.head')=?
+         UNION
+         SELECT json_extract(result,'$.id') FROM operations
+         WHERE task_id=? AND id GLOB ? AND status='done' AND json_type(result,'$.body')='text'`,
+      )
+      .all(
+        task.id,
+        handle.id,
+        handle.marker,
+        handle.revision.head,
+        task.id,
+        handle.marker + ':*:edit_comment:*',
+      );
+    for (const { id } of observed) if (typeof id === 'string' && /^\d+$/.test(id)) yield id;
+
+    // The deployed worker could have returned a draft before this journal existed.
+    // Bind that receipt to the native review by its URL or its unique summary marker.
+    if (!handle.authorId) return;
+    const ref = prRef(task);
+    const receipts = this.store.db
+      .prepare(
+        `SELECT json_extract(e.data,'$.result') AS snapshot FROM events e
+         JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
+         WHERE e.task_id=? AND e.type='tool.completed'
+           AND json_extract(e.data,'$.tool')='read_review'
+           AND json_extract(e.data,'$.result.status')='draft'
+           AND json_extract(e.data,'$.result.revision.head')=?
+           AND json_extract(j.data,'$.role')='reviewer'
+           AND json_extract(j.data,'$.kind') IN ('review','chat')
+           AND COALESCE(json_extract(j.data,'$.nativeReviewMarker'), ?)=?`,
+      )
+      .all(task.id, handle.revision.head, handle.marker, handle.marker);
+    for (const row of receipts) {
+      const snapshot = JSON.parse(String(row.snapshot)) as ReviewSnapshot;
+      if (
+        snapshot.authorId !== handle.authorId ||
+        this.hasUnmatchedReviewLink(task, snapshot, handle.id) ||
+        (githubReviewIdFromUrl(ref, snapshot.url) !== handle.id &&
+          !snapshot.body?.trimEnd().endsWith(tag(handle.marker)))
+      )
+        continue;
+      for (const { id, url } of snapshot.comments)
+        if (githubFindingLinkMatches(ref, url, id)) yield id;
+    }
   }
 
   private expectedDraftNotes(task: Task, handle: ReviewHandle, snapshots: ReviewSnapshot[] = []) {
@@ -823,16 +879,34 @@ export class Broker {
     observePrevious?: PublishedFindingObserver,
   ): ReviewReadOptions {
     const recorded = this.recordedFindings(task, handle);
+    const expectedDraftIds = options.expectedDraftIds ?? [
+      ...this.expectedDraftNotes(task, handle).keys(),
+    ];
+    const observedDraftIds = new Set(expectedDraftIds);
     return {
       ...options,
-      expectedDraftIds: options.expectedDraftIds ?? [
-        ...this.expectedDraftNotes(task, handle).keys(),
-      ],
+      expectedDraftIds,
       previousPublications: includePrevious
         ? this.previousPublications(task, handle, observePrevious)
         : undefined,
       knownCommentIds: options.knownCommentIds ?? recorded.known,
       publicationConfirmed: recorded.publicationConfirmed,
+      onDraftFindings:
+        task.ref.provider === 'github' && handle.marker
+          ? (comments) => {
+              const ids = [...new Set(comments.map(({ id }) => id))].filter(
+                (id) => !observedDraftIds.has(id) && /^\d+$/.test(id),
+              );
+              if (!ids.length) return;
+              this.store.event(task.id, 'review.draft_findings_observed', {
+                reviewId: handle.id,
+                marker: handle.marker,
+                head: handle.revision.head,
+                ids,
+              });
+              for (const id of ids) observedDraftIds.add(id);
+            }
+          : undefined,
       onPublicationConfirmed: () => {
         if (this.recordedFindings(task, handle).publicationConfirmed) return;
         this.store.event(task.id, 'review.findings_observed', { handle, ids: [], confirmed: true });

@@ -1048,6 +1048,12 @@ async function publicationFixture(provider: string) {
     ...note(1),
     id: github || !nativeState.published ? 56 : 16,
     body: nativeState.addedDraft,
+    ...(github && {
+      node_id: 'node56',
+      path: 'a.ts',
+      line: 4,
+      html_url: ref.url + '#discussion_r56',
+    }),
   });
   const visibleAddedNote = (published: boolean) =>
     nativeState.addedDraft && !nativeState.hideAddedDraft && nativeState.published === published
@@ -1057,6 +1063,21 @@ async function publicationFixture(provider: string) {
     if (github) {
       if (method === 'POST' && path.endsWith('/graphql')) {
         const { input } = data.variables as { input: { body: string } };
+        const query = String(data.query);
+        if (query.includes('updatePullRequestReviewComment')) {
+          nativeState.addedDraft = input.body;
+          return {
+            data: {
+              updatePullRequestReviewComment: {
+                pullRequestReviewComment: { id: 'node56', body: input.body, url: ref.url },
+              },
+            },
+          };
+        }
+        if (query.includes('deletePullRequestReviewComment')) {
+          nativeState.addedDraft = '';
+          return { data: { deletePullRequestReviewComment: { clientMutationId: 'node56' } } };
+        }
         nativeState.addedDraft = input.body;
         return {
           data: {
@@ -1291,6 +1312,16 @@ it.each(
       'visible',
       'empty',
       'before snapshot',
+      ...(provider === 'github'
+        ? [
+            'owner read',
+            'owner edit',
+            'owner removal',
+            'owner early publish',
+            'owner legacy read',
+            'owner legacy edit',
+          ]
+        : []),
       ...(provider === 'gitlab'
         ? ['inside publish', 'after deletion', 'legacy deletion', 'uncertain deletion']
         : []),
@@ -1304,8 +1335,30 @@ it.each(
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-add-receipt-'));
     const publishedId = provider === 'arcadia' ? 'pr:6' : provider === 'gitlab' ? '16' : '56';
     const location = provider === 'github' ? { path: 'a.ts', line: 4, side: 'RIGHT' } : {};
+    const owner = phase.startsWith('owner ');
+    const edited = phase.endsWith(' edit');
+    const legacy = phase.startsWith('owner legacy ');
     const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
-      if (phase !== 'empty')
+      if (owner) {
+        nativeState.addedDraft = 'Owner finding';
+        const draft = await input.onTool('read_review', {});
+        expect(draft).toMatchObject({
+          status: 'draft',
+          comments: [{ id: '56' }],
+        });
+        // The current main records tool results through this Worker event handler.
+        // Recreate its persisted history without the new observation.
+        if (phase === 'owner legacy read')
+          input.onEvent('tool.completed', { tool: 'read_review', result: draft });
+        if (edited)
+          await expect(
+            input.onTool('edit_comment', { id: '56', body: 'Corrected wording' }),
+          ).resolves.toMatchObject({ id: '56' });
+        if (legacy)
+          store.db
+            .prepare("DELETE FROM events WHERE task_id=? AND type='review.draft_findings_observed'")
+            .run(task.id);
+      } else if (phase !== 'empty')
         await expect(
           input.onTool('add_comment', {
             key: 'third',
@@ -1313,8 +1366,9 @@ it.each(
             ...location,
           }),
         ).resolves.toMatchObject({ id: provider === 'arcadia' ? 'pr:6' : '56' });
-      nativeState.hideAddedDraft = phase === 'missing' || phase === 'before snapshot';
-      if (phase.endsWith(' deletion'))
+      nativeState.hideAddedDraft =
+        phase === 'missing' || phase === 'before snapshot' || (owner && phase !== 'owner removal');
+      if (phase.endsWith(' deletion') || phase === 'owner removal')
         await expect(
           input.onTool('remove_comment', { id: '56', reason: 'Obsolete', outcome: 'withdrawn' }),
         ).resolves.toEqual({ removed: '56' });
@@ -1331,7 +1385,8 @@ it.each(
             )
             .run(operation.id);
       }
-      if (phase !== 'before snapshot' && phase !== 'inside publish') f.markPublished();
+      if (!['before snapshot', 'inside publish', 'owner early publish'].includes(phase))
+        f.markPublished();
       return {
         status: 'completed' as const,
         summary: 'Reviewed',
@@ -1353,9 +1408,11 @@ it.each(
       await authoring.tick();
       await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
       expect(run).toHaveBeenCalledOnce();
-      if (phase === 'before snapshot') {
-        expect(store.getTask(task.id).state).toBe('needs_input');
+      if (phase === 'before snapshot' || phase === 'owner early publish') {
+        await authoring.tick();
+        await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
         expect(nativeState.sends).toBe(0);
+        expect(store.getTask(task.id).state).toBe('needs_input');
         return;
       }
       if (phase === 'inside publish') {
@@ -1393,25 +1450,32 @@ it.each(
         await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
       };
       await verify();
-      const wasMissing = phase === 'missing' || phase === 'uncertain deletion';
+      const wasMissing =
+        phase === 'missing' ||
+        phase === 'uncertain deletion' ||
+        (owner && phase !== 'owner removal');
       if (wasMissing) {
         expect(check).not.toHaveBeenCalled();
         expect(reopened.getTask(task.id).state).toBe('needs_input');
         nativeState.hideAddedDraft = false;
-        nativeState.addedDraft =
-          'Initial wording\n\n' +
-          tag(task.review!.marker + ':comment:third') +
-          '\n\nUpdated after publication';
+        nativeState.addedDraft = owner
+          ? nativeState.addedDraft + '\n\nUpdated after publication'
+          : 'Initial wording\n\n' +
+            tag(task.review!.marker + ':comment:third') +
+            '\n\nUpdated after publication';
         verifyAll = false;
         await verify();
         expect(check.mock.calls[0][0].prompt).toContain('Updated after publication');
+        if (edited) expect(check.mock.calls[0][0].prompt).toContain('Corrected wording');
         expect(reopened.getTask(task.id).state).toBe('needs_input');
         verifyAll = true;
         await verify();
       }
       expect(check).toHaveBeenCalledTimes(wasMissing ? 2 : 1);
       expect(Object.values(check.mock.lastCall![0].job.reviewFindingIds ?? {}).flat()).toEqual(
-        ['empty', 'after deletion', 'legacy deletion'].includes(phase) ? [] : [publishedId],
+        ['empty', 'after deletion', 'legacy deletion', 'owner removal'].includes(phase)
+          ? []
+          : [publishedId],
       );
       expect(reopened.getTask(task.id).state).toBe('complete');
     } finally {
@@ -1427,7 +1491,16 @@ it.each(
 it.each(
   ['completed', 'incomplete', 'needs_input'].flatMap((status) =>
     [false, true].flatMap((advanced) =>
-      ['visible', 'missing', 'empty'].map((finding) => ({ status, advanced, finding })),
+      [
+        'visible',
+        'missing',
+        'empty',
+        'owner read',
+        'owner edit',
+        'owner removal',
+        'published between',
+        ...(status === 'incomplete' && !advanced ? ['published before', 'published after'] : []),
+      ].map((finding) => ({ status, advanced, finding })),
     ),
   ),
 )(
@@ -1436,7 +1509,21 @@ it.each(
     const f = await publicationFixture('github');
     const { task, store, nativeState } = f;
     const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
-      if (finding !== 'empty')
+      if (finding.startsWith('owner ')) {
+        nativeState.addedDraft = 'Owner finding';
+        await expect(input.onTool('read_review', {})).resolves.toMatchObject({
+          status: 'draft',
+          comments: [{ id: '56' }],
+        });
+        if (finding === 'owner edit')
+          await expect(
+            input.onTool('edit_comment', { id: '56', body: 'Corrected wording' }),
+          ).resolves.toMatchObject({ id: '56' });
+        if (finding === 'owner removal')
+          await expect(
+            input.onTool('remove_comment', { id: '56', reason: 'Obsolete', outcome: 'withdrawn' }),
+          ).resolves.toEqual({ removed: '56' });
+      } else if (finding !== 'empty')
         await expect(
           input.onTool('add_comment', {
             key: 'third',
@@ -1446,7 +1533,9 @@ it.each(
             side: 'RIGHT',
           }),
         ).resolves.toMatchObject({ id: '56' });
-      nativeState.hideAddedDraft = finding === 'missing';
+      nativeState.hideAddedDraft = ['missing', 'owner read', 'owner edit'].includes(finding);
+      if (finding === 'published between') nativeState.publishOnDiscard = 2;
+      if (finding === 'published before') f.markPublished();
       const base = advanced ? 'e'.repeat(40) : task.pr!.base;
       store.setSetting('demo-pr:1', {
         ...task.pr,
@@ -1463,6 +1552,9 @@ it.each(
       };
     });
     const worker = f.worker(run);
+    let reopened: Store | undefined;
+    let author: Worker | undefined;
+    let dir: string | undefined;
     try {
       nativeState.allowDraftDiscard = true;
       nativeState.emptyReview = true;
@@ -1507,10 +1599,14 @@ it.each(
         ),
       );
       expect(run).toHaveBeenCalledOnce();
-      const discard = finding === 'empty' && (advanced || status !== 'completed');
+      const discard =
+        ['empty', 'owner removal'].includes(finding) && (advanced || status !== 'completed');
       expect(nativeState.deletes).toBe(discard ? 1 : 0);
       if (discard) expect(store.getTask(task.id).state).toBe('fixing');
-      if (finding === 'missing') {
+      if (
+        ['missing', 'owner read', 'owner edit', 'published before'].includes(finding) ||
+        (finding === 'published between' && (advanced || status !== 'completed'))
+      ) {
         expect(store.getTask(task.id)).toMatchObject({ state: 'needs_input', review: task.review });
         expect(store.activeJobs(task.id)).toHaveLength(0);
       }
@@ -1519,9 +1615,47 @@ it.each(
           state: 'awaiting_publication',
           snapshot: { comments: [{ id: '56' }] },
         });
+      if (finding.startsWith('published ') && (advanced || status !== 'completed')) {
+        expect(nativeState.published).toBe(finding !== 'published after');
+        dir = mkdtempSync(join(tmpdir(), 'daddyloop-conflict-publication-'));
+        const path = join(dir, 'state.sqlite');
+        await backup(store.db, path);
+        reopened = new Store(path);
+        const recovered = new Engine(reopened, () => f.provider);
+        const allowed = finding === 'published after';
+        if (allowed) {
+          expect(reopened.getTask(task.id).state).toBe('awaiting_publication');
+          f.markPublished();
+          expect((await recovered.publish(task.id)).state).toBe('fixing');
+        }
+        nativeState.addedDraft = 'Revised wording';
+        vi.spyOn(f.workspaces, 'prepareConflict').mockResolvedValue(undefined);
+        const repair = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+          expect(input.job.kind).toBe('fix');
+          expect(input.prompt).toContain('Revised wording');
+          await expect(input.onTool('read_review', {})).resolves.toMatchObject({
+            status: 'published',
+            comments: [{ id: '56', body: 'Revised wording' }],
+          });
+          return {
+            status: 'needs_input' as const,
+            summary: 'Repair started with the published comments',
+            question: 'Continue?',
+            checkedHead: task.revision!.head,
+          };
+        });
+        author = f.worker(repair, recovered);
+        await author.tick();
+        await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+        expect(repair).toHaveBeenCalledTimes(allowed ? 1 : 0);
+        if (allowed) expect(reopened.getTask(task.id).reason).toBe('Continue?');
+      }
     } finally {
+      await author?.stop();
       await worker.stop();
+      reopened?.close();
       store.close();
+      if (dir) rmSync(dir, { recursive: true, force: true });
     }
   },
 );

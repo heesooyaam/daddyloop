@@ -1338,14 +1338,21 @@ describe('opt-in GitHub merging', () => {
     },
   );
 
-  it('archives a stale service draft before deletion and opens a fresh draft only on the confirmed saved head', async () => {
+  it.each(['draft', 'publication'])('reconciles the old %s after push', async (earlier) => {
     const f = await setup();
     try {
       const t = f.store.getTask(f.task.id),
-        old = t.review!,
         head = 'e'.repeat(40);
+      const old = {
+        ...(await f.provider.createReview(
+          prRef(t),
+          t.revision!,
+          `daddyloop:${t.id}:${t.generation}:${t.round + 1}`,
+        )),
+        authorId: '123',
+      };
       await f.daddy.settings(f.group.id, { autoMerge: true });
-      old.authorId = '123';
+      t.review = old;
       t.state = 'needs_input';
       t.pendingFix = { revision: t.revision! };
       t.pendingAuthorHead = head;
@@ -1357,9 +1364,11 @@ describe('opt-in GitHub merging', () => {
         snapshot = await f.provider.getReview(prRef(t), old);
       const draft = {
         ...snapshot,
-        status: 'draft',
+        status: 'draft' as const,
+        authorId: old.authorId,
         body: `Review in progress.\n\n<!-- ${old.marker} -->`,
       };
+      t.snapshot = draft;
       const discard = vi.fn(async () => {
         expect(f.store.setting('review.archive:' + t.id + ':' + old.id)).toEqual(draft);
         f.store.setSetting(key, { ...draft, status: 'missing' });
@@ -1370,9 +1379,20 @@ describe('opt-in GitHub merging', () => {
       await f.engine.review(t.id, true);
       expect(discard).not.toHaveBeenCalled();
       f.store.saveTask(t);
-      f.store.setSetting(key, draft);
+      const finding = { id: '56', body: 'Earlier finding', url: t.ref.url };
+      if (earlier === 'publication') {
+        f.store.saveTask({ ...t, snapshot: { ...draft, comments: [finding] } });
+        f.store.setSetting(key, { ...draft, status: 'published' });
+        const held = await f.engine.review(t.id, true);
+        expect(held).toMatchObject({ state: 'needs_input', review: old, reason: t.reason });
+        expect(f.store.activeJobs(t.id)).toHaveLength(0);
+      }
+      f.store.setSetting(
+        key,
+        earlier === 'publication' ? { ...draft, status: 'published', comments: [finding] } : draft,
+      );
       await f.engine.review(t.id, true);
-      expect(discard).toHaveBeenCalledTimes(1);
+      expect(discard).toHaveBeenCalledTimes(earlier === 'draft' ? 1 : 0);
       const current = f.store.getTask(t.id);
       expect(current).toMatchObject({
         state: 'reviewing',
@@ -1381,6 +1401,12 @@ describe('opt-in GitHub merging', () => {
       });
       expect(current.review!.id).not.toBe(old.id);
       expect(f.store.activeJobs(t.id)).toHaveLength(1);
+      if (earlier === 'publication') {
+        const [job] = f.store.activeJobs(t.id);
+        const feedback = await f.engine.refreshFindingEvidence(current, job);
+        expect(feedback).toContainEqual(expect.objectContaining({ comments: [finding] }));
+        expect(job.reviewFindingIds).toMatchObject({ [old.id]: ['56'] });
+      }
     } finally {
       await f.close();
     }
