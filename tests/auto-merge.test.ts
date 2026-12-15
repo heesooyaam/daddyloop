@@ -689,6 +689,53 @@ describe('opt-in GitHub merging', () => {
     },
   );
 
+  it.each(['queued replacement', 'model started', 'lost replacement', 'other failure'])(
+    'restores a session after a queued review changed base: %s',
+    async (scenario) => {
+      const f = await setup(daddyFixture(true));
+      try {
+        await f.engine.review(f.task.id, true);
+        const old = f.store.getTask(f.task.id);
+        const first = f.store.activeJobs(old.id)[0];
+        const handle = old.review!;
+        f.store.setSetting('demo-review:' + handle.id, {
+          ...(await f.provider.getReview(prRef(old), handle)),
+          body: `Review in progress.\n\n<!-- ${handle.marker} -->`,
+        });
+        if (scenario === 'model started') f.store.event(old.id, 'runtime.execution', {}, first.id);
+        f.setRemote({ base: 'd'.repeat(40), start: 'd'.repeat(40) });
+        await f.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.jobs(old.id).find((job) => job.id === first.id)?.status).toBe('cancelled'),
+        );
+        const [replacement] = f.store.activeJobs(old.id);
+        expect(replacement).toMatchObject({
+          kind: 'review',
+          generation: old.generation + 1,
+          nativeReviewMarker: handle.marker,
+        });
+        if (scenario === 'lost replacement') f.store.cancelJobs(old.id);
+        if (scenario === 'other failure') {
+          const other = await f.daddy.createTask(f.group.id, {
+            requirements: 'Check the queue',
+            requestId: 'other',
+          });
+          const [job] = f.store.activeJobs(other.id);
+          f.store.saveJob({ ...job, status: 'failed', finishedAt: new Date().toISOString() });
+        }
+        f.daddy.start();
+        const recovery = f.store.daddyJobs(f.group.id).filter((job) => job.trigger === 'recovery');
+        expect(recovery).toHaveLength(scenario === 'queued replacement' ? 0 : 1);
+        if (scenario !== 'lost replacement') {
+          expect(f.store.activeJobs(old.id)).toEqual([replacement]);
+          expect(f.store.getTask(old.id).round).toBe(old.round);
+        }
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
   it.each([
     { conflict: false, legacy: false },
     { conflict: true, legacy: false },

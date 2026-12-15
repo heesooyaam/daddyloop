@@ -967,6 +967,46 @@ export class Daddy {
       task.state === 'needs_input' ? task.id : undefined,
     );
   };
+  // A base update can replace a queued review before any agent runs. Its
+  // cancellation alone is not interrupted work for the coordinator to recover.
+  private reviewRequeuedBeforeStart(job: Job, group: ReviewGroup, tasks: Task[]) {
+    if (
+      job.status !== 'cancelled' ||
+      job.kind !== 'review' ||
+      job.groupGeneration !== group.generation ||
+      !job.nativeReviewMarker ||
+      job.deferredResult ||
+      job.threadId ||
+      job.turnId ||
+      job.error
+    )
+      return false;
+    const task = tasks.find((candidate) => candidate.id === job.taskId);
+    if (
+      task?.state !== 'reviewing' ||
+      task.generation <= job.generation ||
+      task.review?.marker !== job.nativeReviewMarker
+    )
+      return false;
+    return (
+      this.store
+        .activeJobs(task.id)
+        .some(
+          (next) =>
+            next.status === 'queued' &&
+            next.kind === 'review' &&
+            next.groupId === group.id &&
+            next.groupGeneration === group.generation &&
+            next.generation === task.generation &&
+            next.nativeReviewMarker === job.nativeReviewMarker,
+        ) &&
+      !this.store.db
+        .prepare(
+          "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type IN ('runtime.execution','session.attached') LIMIT 1",
+        )
+        .get(task.id, job.id)
+    );
+  }
   start() {
     this.store.changes.on('event', this.onEvent);
     for (const group of this.sessions()) {
@@ -999,7 +1039,8 @@ export class Daddy {
       }
     for (const group of this.sessions().filter((group) => group.daddyState === 'active')) {
       this.store.transaction(() => restoreSessionWork(this.store, group, true));
-      for (const task of this.store.tasks(group.id)) this.queueDispute(group, task);
+      const tasks = this.store.tasks(group.id);
+      for (const task of tasks) this.queueDispute(group, task);
       const last =
         this.store
           .daddyJobs(group.id)
@@ -1011,10 +1052,11 @@ export class Daddy {
           .some(
             (job) =>
               job.groupId === group.id &&
+              !this.reviewRequeuedBeforeStart(job, group, tasks) &&
               ['failed', 'cancelled'].includes(job.status) &&
               (job.finishedAt ?? '') > last,
           ) ||
-        this.store.tasks().some((task) => task.groupId === group.id && task.state === 'submitting')
+        tasks.some((task) => task.state === 'submitting')
       )
         this.enqueue(
           group,

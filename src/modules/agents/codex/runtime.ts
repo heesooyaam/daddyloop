@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { CodexConnection, type RpcMessage } from './protocol.js';
 import {
   resultSchema,
+  runEnvironment,
   executionInstructions,
   taskSession,
   type AgentRuntime,
@@ -294,7 +295,8 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       tool.name === reviewDecisionTool.name || tool.name === publishedReviewTool.name;
     try {
       if (input.signal.aborted) throw new AppError('run_cancelled', 'Run is already cancelled');
-      await rpc.start(input.cwd, host, input.processScope?.env);
+      const env = runEnvironment(input.processScope, deadline);
+      await rpc.start(input.cwd, host, env);
       // Dynamic schemas are persisted in Codex rollouts. Configure the read-only
       // MCP tool on both start and resume so older threads can discover it.
       if (tools.some(isHistoryTool)) history = await startReviewHistory(input);
@@ -306,7 +308,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         'features.multi_agent': false,
         mcp_servers: history?.config ?? {},
         'shell_environment_policy.inherit': host ? 'all' : 'core',
-        ...(input.processScope ? { 'shell_environment_policy.set': input.processScope.env } : {}),
+        ...(env && { 'shell_environment_policy.set': env }),
       };
       const common = {
         cwd: input.cwd,

@@ -2,6 +2,7 @@ import { findingVersion } from './review-decisions.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   cancelledReviewPlan,
+  ciFixReason,
   feedbackFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
@@ -630,7 +631,7 @@ export class Engine {
       this.store.transaction(() => {
         task.ciRepairRevision = revisionOf(pr);
         task.resumeState = 'fixing';
-        this.state(task, 'fixing', 'Worker assigned to fix failing CI');
+        this.state(task, 'fixing', ciFixReason);
         this.store.enqueue(
           task,
           'author',
@@ -1161,6 +1162,26 @@ export class Engine {
       this.store.saveJob(job);
     }
   }
+  private hasFullReviewForCorrection(task: Task) {
+    const feedback = task.feedback;
+    if (feedback?.status !== 'published' || !feedback.comments.length) return false;
+    // A partial publication also delivers feedback, but establishes no prior coverage.
+    const last = this.store.db
+      .prepare(
+        `SELECT type, data FROM events WHERE task_id=?
+         AND type IN ('review.published','review.findings_published') ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id);
+    if (last?.type !== 'review.published') return false;
+    const { snapshot } = JSON.parse(String(last.data)) as { snapshot?: ReviewSnapshot };
+    return (
+      snapshot?.status === 'published' &&
+      snapshot.url === feedback.url &&
+      snapshot.url.split('#')[0] === task.ref.url.split('#')[0] &&
+      sameRevision(snapshot.revision, feedback.revision) &&
+      feedbackFingerprint(snapshot) === feedbackFingerprint(feedback)
+    );
+  }
   private restartNativeReview(
     task: Task,
     pr: PullRequest,
@@ -1169,10 +1190,41 @@ export class Engine {
     retry: Pick<Job, 'freshContextRetry' | 'timeoutRetry'> = task.reviewAfterChecks ?? {},
   ) {
     const handle = task.review!;
+    const hasWork = this.draftHasWork(handle, draft);
     const recheck =
-      !sameRevision(handle.revision, pr) && this.draftHasWork(handle, draft)
+      !sameRevision(handle.revision, pr) && hasWork
         ? { commentIds: draft.comments.map((comment) => comment.id) }
         : task.draftRecheck;
+    const emptyDraftMoved =
+      !hasWork &&
+      !recheck &&
+      !task.partialReview &&
+      handle.revision.head === pr.head &&
+      handle.revision.base !== pr.base &&
+      sameOpenTarget(task.pr, pr);
+    const correction =
+      emptyDraftMoved &&
+      task.kind === 'code' &&
+      task.feedback?.revision.head !== pr.head &&
+      this.hasFullReviewForCorrection(task);
+    const waiting = emptyDraftMoved
+      ? this.store
+          .activeJobs(task.id)
+          .find(
+            (job) =>
+              job.kind === 'review' &&
+              job.generation === task.generation &&
+              job.nativeReviewMarker === handle.marker &&
+              !job.deferredResult &&
+              !job.threadId &&
+              !job.turnId &&
+              !this.store.db
+                .prepare(
+                  "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type IN ('runtime.execution','session.attached') LIMIT 1",
+                )
+                .get(task.id, job.id),
+          )
+      : undefined;
     // The old run cannot release feedback or authorize a merge after the generation changes.
     this.invalidate(task, pr);
     task.reviewerThreadId = undefined;
@@ -1182,9 +1234,24 @@ export class Engine {
     task.resumeState = 'reviewing';
     this.queueNativeReview(task, pr, reason, {
       ...retry,
-      input:
-        'Independently review the full current revision. Read the existing native draft and recorded decisions before editing. Verify all earlier published findings.',
+      input: correction
+        ? nativeReviewInstruction(task) +
+          ' Read the native draft and decisions. Compare the updated base with the previously reviewed base. Independently recheck affected integrations and all open findings. If ancestry, target or prior coverage is uncertain, review the entire change.'
+        : 'Independently review the full current revision. Read the existing native draft and recorded decisions before editing. Verify all earlier published findings.',
     });
+    // Keep only the original queue position. The new job owns its input, revision and checks.
+    if (waiting && task.state === 'reviewing') {
+      const replacement = this.store
+        .activeJobs(task.id)
+        .find(
+          (job) => job.generation === task.generation && job.nativeReviewMarker === handle.marker,
+        );
+      if (replacement && !replacement.firstAttemptId)
+        this.store.saveJob({
+          ...replacement,
+          firstAttemptId: waiting.firstAttemptId ?? waiting.id,
+        });
+    }
   }
   private draftHasWork(handle: ReviewHandle, draft: ReviewSnapshot) {
     return (

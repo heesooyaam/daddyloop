@@ -733,6 +733,104 @@ it.each([10, 3772, 4096])(
   },
 );
 
+it.each([false, true])(
+  'keeps a waiting draft ahead of newer work across two base updates (started: %s)',
+  async (started) => {
+    const f = await fixture();
+    const { id, ref } = f.task;
+    try {
+      f.store.saveTask({ ...f.task, ref: { ...ref, provider: 'github' } });
+      f.store.setSetting('demo-pr:1', { ...(await f.provider.getPR(ref)), draft: false });
+      await f.engine.review(id);
+      const task = f.store.getTask(id);
+      const initial = f.store.claim()!;
+      const review = task.review!;
+      f.store.setSetting('demo-review:' + review.id, {
+        ...(await f.provider.getReview(ref, review)),
+        body: `Review in progress.\n\n<!-- ${review.marker} -->`,
+      });
+      if (started) f.store.event(id, 'runtime.execution', {}, initial.id);
+      const newer = await f.engine.create({
+        ref: { ...ref, number: 2, url: 'https://demo.local/pull/2' },
+        repoPath: '/tmp',
+        requirements: 'Review another change',
+      });
+      await f.engine.review(newer.id);
+      for (const base of ['c'.repeat(40), 'd'.repeat(40)]) {
+        f.store.setSetting('demo-pr:1', { ...task.pr, base, start: base });
+        await f.engine.reconcile(id);
+      }
+      const [replacement] = f.store.activeJobs(id);
+      expect(replacement.id).not.toBe(initial.id);
+      expect(replacement.generation).toBe(task.generation + 2);
+      expect(f.store.claim()?.taskId).toBe(started ? newer.id : id);
+    } finally {
+      f.store.close();
+    }
+  },
+);
+
+it.each(['correction', 'waiting for CI', 'partial', 'first review', 'draft work'])(
+  'checks the current revision when a base change moves the draft: %s',
+  async (scenario) => {
+    const f = await fixture();
+    const { id, ref } = f.task;
+    try {
+      f.store.saveTask({ ...f.task, ref: { ...ref, provider: 'github' } });
+      f.store.setSetting('demo-pr:1', { ...(await f.provider.getPR(ref)), draft: false });
+      await f.engine.review(id);
+      if (scenario !== 'first review') {
+        const job = f.store.claim()!;
+        await f.engine.broker.call(job, 'add_comment', { key: 'setting', body: 'Check reset' });
+        await f.engine.completeJob(job, f.result());
+        f.store.saveJob({ ...job, status: 'completed' });
+        await f.engine.publish(id);
+        if (scenario === 'partial')
+          f.store.event(id, 'review.findings_published', { reviewId: 'partial' });
+        await f.provider.advance(ref);
+        await f.run();
+        await f.engine.review(id);
+      }
+      const task = f.store.getTask(id);
+      const handle = { ...task.review!, authorId: 'reviewer' };
+      f.store.saveTask({ ...task, review: handle });
+      f.store.setSetting('demo-review:' + handle.id, {
+        ...(await f.provider.getReview(ref, handle)),
+        authorId: handle.authorId,
+        body: `Review in progress.\n\n<!-- ${handle.marker} -->`,
+      });
+      if (scenario === 'draft work') {
+        Object.assign(f.provider, { targetAdvanced: async () => true });
+        await f.engine.broker.call(f.store.claim()!, 'set_summary', { body: 'In progress' });
+      }
+      const pr = { ...task.pr!, base: 'c'.repeat(40), start: 'c'.repeat(40) };
+      const pending = scenario === 'waiting for CI';
+      f.store.setSetting('demo-pr:1', { ...pr, checks: pending ? 'pending' : 'passing' });
+      await f.engine.reconcile(id);
+      if (pending) {
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+        f.store.setSetting('demo-pr:1', { ...pr, checks: 'passing' });
+        await f.engine.review(id);
+      }
+      const [next] = f.store.activeJobs(id);
+      const current = f.store.getTask(id);
+      expect(current).toMatchObject({
+        state: 'reviewing',
+        round: task.round,
+        review: { id: handle.id, revision: { base: pr.base, head: pr.head } },
+        reviewFinished: false,
+      });
+      expect(next.generation).toBe(current.generation);
+      const focused = scenario === 'correction' || pending;
+      expect(next.input.includes('Check the correction on the pinned revision')).toBe(focused);
+      if (focused) expect(buildContext(f.store, current, next)).toContain('updated base');
+      else expect(next.input).toContain('full current revision');
+    } finally {
+      f.store.close();
+    }
+  },
+);
+
 it('keeps linked task context and published findings on a correction without repeating unrelated sessions tasks', async () => {
   const f = daddyFixture();
   try {
