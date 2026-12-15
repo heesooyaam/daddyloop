@@ -867,7 +867,7 @@ describe('opt-in GitHub merging', () => {
     ),
   )('recovers quota on a native %s draft (%s)', async (host, change) => {
     let provider: GitLabProvider | ArcadiaProvider;
-    const f = daddyFixture(true, undefined, () => provider);
+    const f = daddyFixture(true, 1, undefined, () => provider);
     let reopened: ReturnType<typeof daddyFixture> | undefined;
     try {
       const head = 'a'.repeat(40),
@@ -1128,7 +1128,7 @@ describe('opt-in GitHub merging', () => {
           else for (const note of arcNotes) note.author.name = 'other';
         }
         await f.close(true);
-        const reader = (reopened = daddyFixture(true, f.dir, () => provider));
+        const reader = (reopened = daddyFixture(true, 1, f.dir, () => provider));
         reader.engine.codexQuota = new CodexQuota(reader.store, allowance);
         vi.spyOn(reader.checkouts, 'prepare').mockResolvedValue(f.dir);
         reader.agentRuntime.run.mockImplementationOnce(async ({ job, task: current }) => {
@@ -1231,6 +1231,7 @@ describe('opt-in GitHub merging', () => {
         ['PR', 'before claim', 'new SHA', 'edited'],
         ['PR', 'during delivery', 'new SHA', 'edited'],
         ['review', 'during delivery', 'same SHA', 'unchanged'],
+        ['review', 'during delivery', 'same SHA', 'edited'],
         ['PR', 'after receipt', 'new SHA', 'unchanged'],
         ['PR', 'after receipt', 'same SHA', 'unchanged'],
         ['review', 'graceful stop', 'same SHA', 'unchanged'],
@@ -1478,6 +1479,10 @@ describe('opt-in GitHub merging', () => {
                 expect(f.store.getTask(id).state).toBe('awaiting_review_checks'),
               );
               expect(started).toBe(0);
+              expect(f.store.getTask(id).reviewAfterChecks).toMatchObject({
+                quotaReview: { id: handle.id },
+                firstAttemptId: f.store.jobs(id).find((job) => job.status === 'failed')!.id,
+              });
               if (scenario === 'CI pending changed')
                 await f.provider.updateSummary(prRef(reviewing), handle, 'External');
               f.setRemote({ checks: 'passing' });
@@ -1709,7 +1714,7 @@ describe('opt-in GitHub merging', () => {
 
         await f.close(true);
         closed = true;
-        reopened = daddyFixture(true, f.dir);
+        reopened = daddyFixture(true, 1, f.dir);
         const attach = (fixture: ReturnType<typeof daddyFixture>) => {
           fixture.engine.codexQuota = new CodexQuota(fixture.store, { read });
           const provider = new DemoProvider(fixture.store);
@@ -1763,7 +1768,7 @@ describe('opt-in GitHub merging', () => {
             await provider.updateSummary(prRef(stopped), handle, 'Edited after queueing');
           } else {
             await recovered.close(true);
-            recovered = reopened = daddyFixture(true, f.dir);
+            recovered = reopened = daddyFixture(true, 1, f.dir);
             ({ provider, commit } = attach(recovered));
             allowed = false;
             await recovered.worker.tick();
@@ -1946,7 +1951,7 @@ describe('opt-in GitHub merging', () => {
             }
             await recovered.close(true);
             if (!graceful) renameSync(dbCopy, join(f.dir, 'state.sqlite'));
-            recovered = reopened = daddyFixture(true, f.dir);
+            recovered = reopened = daddyFixture(true, 1, f.dir);
             ({ provider, commit } = attach(recovered));
             commit.mockResolvedValue(head);
             if (edited)
@@ -1983,7 +1988,7 @@ describe('opt-in GitHub merging', () => {
           if (twice && (scenario.endsWith(' task') || scenario.endsWith(' both')))
             await individualPause(recovered);
           await recovered.close(true);
-          recovered = reopened = daddyFixture(true, f.dir);
+          recovered = reopened = daddyFixture(true, 1, f.dir);
           ({ provider, commit } = attach(recovered));
           commit.mockImplementation(async () => {
             if (twice) vi.spyOn(provider, 'getPR').mockRejectedValueOnce(unavailable());
@@ -2010,7 +2015,7 @@ describe('opt-in GitHub merging', () => {
               await recovered.daddy.resume(f.group.id);
             }
             await recovered.close(true);
-            recovered = reopened = daddyFixture(true, f.dir);
+            recovered = reopened = daddyFixture(true, 1, f.dir);
             ({ provider, commit } = attach(recovered));
             commit.mockResolvedValue(savedHead);
             vi.setSystemTime(Date.now() + 61_000);
@@ -2907,7 +2912,9 @@ describe('opt-in GitHub merging', () => {
           f.store.saveJob({ ...job, status: 'completed' });
         }
         const expected = order.at(-1)!;
-        expect(taskRequestKey(f.store, current())).toBe(expected.id);
+        const requestKey = taskRequestKey(f.store, current());
+        expect(requestKey).toBeDefined();
+        expect(current().inputRequest?.runId).toBe(expected.id);
         f.store.saveTask({ ...current(), inputRequest: undefined });
         f.store.db
           .prepare("UPDATE events SET run_id=NULL WHERE task_id=? AND type='task.state'")
@@ -2926,8 +2933,8 @@ describe('opt-in GitHub merging', () => {
         try {
           new Engine(reopened, () => f.provider).recoverInterruptedJobs();
           const restored = reopened.getTask(f.task.id);
-          expect(taskRequestKey(reopened, restored)).toBe(expected.id);
-          expect(restored.inputRequest?.role).toBe(expected.role);
+          expect(taskRequestKey(reopened, restored)).toBe(requestKey);
+          expect(restored.inputRequest).toMatchObject({ runId: expected.id, role: expected.role });
         } finally {
           reopened.close();
         }
@@ -3001,13 +3008,16 @@ describe('opt-in GitHub merging', () => {
             data: expect.objectContaining({ result: expect.objectContaining({ checkedHead }) }),
           }),
         );
-        expect(taskRequestKey(f.store, current())).toBe(retry.id);
+        const requestKey = taskRequestKey(f.store, current());
+        expect(requestKey).toBeDefined();
+        expect(current().inputRequest?.runId).toBe(retry.id);
         f.store.saveTask({ ...current(), inputRequest: undefined });
         const reopened = new Store(join(f.dir, 'state.sqlite'));
         try {
           new Engine(reopened, () => f.provider).recoverInterruptedJobs();
           const restored = reopened.getTask(f.task.id);
-          expect(taskRequestKey(reopened, restored)).toBe(wrongHead ? undefined : retry.id);
+          expect(taskRequestKey(reopened, restored)).toBe(wrongHead ? undefined : requestKey);
+          expect(restored.inputRequest?.runId).toBe(wrongHead ? undefined : retry.id);
           expect(restored.inputRequest?.role).toBe(wrongHead ? undefined : role);
         } finally {
           reopened.close();
@@ -3109,7 +3119,8 @@ describe('opt-in GitHub merging', () => {
             expect(reopened.activeJobs(task.id)).toHaveLength(0);
             return;
           }
-          expect(taskRequestKey(reopened, restored)).toBe(job.id);
+          expect(taskRequestKey(reopened, restored)).toBeDefined();
+          expect(restored.inputRequest?.runId).toBe(job.id);
           expect(engine.coordinationBlocker(restored)?.question).toBe(redactEvent(question));
           await engine.retryInterruptedStep(task.id);
           expect(reopened.getTask(task.id).state).toBe('awaiting_publication');

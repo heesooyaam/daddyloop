@@ -54,7 +54,7 @@ it.each(['resume', 'pause'] as const)(
       if (scenario === 'pause') await f.daddy.pause(group.id);
       await f.close(true);
       closed = true;
-      reopened = daddyFixture(true, f.dir);
+      reopened = daddyFixture(true, 1, f.dir);
       const recovered = reopened;
       recovered.engine.codexQuota = new CodexQuota(recovered.store, { read: ordinary });
       recovered.runtime.runSession.mockImplementationOnce(async (input) => {
@@ -149,7 +149,7 @@ it.each([
           .prepare("UPDATE operations SET status='pending', result=NULL WHERE task_id=?")
           .run(group.id);
       await f.close(true);
-      current = daddyFixture(true, f.dir);
+      current = daddyFixture(true, 1, f.dir);
       await finish(first);
       allowed = true;
       current.engine.codexQuota = quota(current);
@@ -234,7 +234,7 @@ it.each([
           .prepare("UPDATE operations SET status='pending', result=NULL WHERE task_id=?")
           .run(group.id);
       await f.close(true);
-      current = daddyFixture(true, f.dir);
+      current = daddyFixture(true, 1, f.dir);
       current.engine.codexQuota = new CodexQuota(current.store, ordinary);
       const resumed = vi.fn();
       current.runtime.runSession.mockImplementation(async (input) => {
@@ -377,23 +377,55 @@ it.each([
       }
       const pauseKey = 'test:session-pause';
       const resumeKey = 'test:session-resume';
-      const pausedBoard = paused ? await f.daddy.pause(group.id, pauseKey) : undefined;
+      const beforePause = f.store.getGroup(group.id);
+      const failedReceipt = () => {
+        throw new Error('Receipt write failed');
+      };
+      if (paused) {
+        await expect(
+          f.daddy.pause(group.id, beforePause.generation, failedReceipt, pauseKey),
+        ).rejects.toThrow('Receipt write failed');
+        expect(f.store.getGroup(group.id)).toEqual(beforePause);
+        expect(f.store.effectResult(pauseKey)).toBeUndefined();
+      }
+      const pauseReceipt = vi.fn(() => active.store.setSetting('test:pause-receipt', true));
+      const pausedBoard = paused
+        ? await f.daddy.pause(group.id, beforePause.generation, pauseReceipt, pauseKey)
+        : undefined;
       let resumedBoard: typeof pausedBoard;
+      const replayPause = () =>
+        active.daddy.pause(group.id, beforePause.generation, pauseReceipt, pauseKey);
+      const resumeReceipt = vi.fn(() => active.store.setSetting('test:resume-receipt', true));
+      const replayResume = () =>
+        active.daddy.resume(group.id, pausedBoard?.group.generation, resumeReceipt, resumeKey);
       await f.close(true);
-      active = daddyFixture(true, f.dir);
+      active = daddyFixture(true, 1, f.dir);
       active.engine.codexQuota = new CodexQuota(active.store, { read: usage });
       if (paused) {
-        expect(pausedBoard).toBeDefined();
-        expect(await active.daddy.pause(group.id, pauseKey)).toEqual(pausedBoard);
+        expect(pausedBoard?.group.daddyState).toBe('paused');
+        expect(active.store.setting('test:pause-receipt')).toBe(true);
+        expect(await replayPause()).toEqual(pausedBoard);
+        expect(pauseReceipt).toHaveBeenCalledOnce();
         active.daddy.tick();
         expect(active.runtime.runSession).not.toHaveBeenCalled();
-        resumedBoard = await active.daddy.resume(group.id, resumeKey);
-        expect(resumedBoard).toBeDefined();
+        const beforeResume = active.store.getGroup(group.id);
+        await expect(
+          active.daddy.resume(group.id, beforePause.generation, failedReceipt),
+        ).rejects.toMatchObject({ code: 'stale_session' });
+        await expect(
+          active.daddy.resume(group.id, beforeResume.generation, failedReceipt, resumeKey),
+        ).rejects.toThrow('Receipt write failed');
+        expect(active.store.getGroup(group.id)).toEqual(beforeResume);
+        expect(active.store.effectResult(resumeKey)).toBeUndefined();
+        resumedBoard = await replayResume();
+        expect(resumedBoard?.group.daddyState).toBe('needs_input');
+        expect(active.store.setting('test:resume-receipt')).toBe(true);
         expect(active.store.getGroup(group.id).daddyState).toBe('needs_input');
         expect(active.store.getGroup(group.id).quotaResumeRunId).toBe(released?.id);
         active.daddy.tick();
         expect(active.runtime.runSession).not.toHaveBeenCalled();
-        expect(await active.daddy.resume(group.id, resumeKey)).toEqual(resumedBoard);
+        expect(await replayResume()).toEqual(resumedBoard);
+        expect(resumeReceipt).toHaveBeenCalledOnce();
         vi.useFakeTimers({ toFake: ['Date'] });
         vi.setSystemTime(Date.now() + 61_000);
       }
@@ -446,8 +478,8 @@ it.each([
       }
       expect(seen).toHaveLength(dispute ? 3 : 2);
       if (paused) {
-        expect(await active.daddy.pause(group.id, pauseKey)).toEqual(pausedBoard);
-        expect(await active.daddy.resume(group.id, resumeKey)).toEqual(resumedBoard);
+        expect(await replayPause()).toEqual(pausedBoard);
+        expect(await replayResume()).toEqual(resumedBoard);
         expect(active.store.getGroup(group.id).daddyState).toBe('active');
       }
       if (outcome === 'question')

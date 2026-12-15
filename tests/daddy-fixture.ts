@@ -17,6 +17,7 @@ import type { AgentResult, Workspace, Task } from '../src/core/types.js';
 import { healthy, catalogue, profiles } from './planning-fixture.js';
 export function daddyFixture(
   persist = false,
+  maxAgents = 1,
   dir = mkdtempSync(join(tmpdir(), 'daddyloop-test-')),
   provider?: () => ReviewProvider,
 ) {
@@ -66,7 +67,15 @@ export function daddyFixture(
       return { status: 'completed', summary: 'Ready.', checkedHead: '' };
     }),
   };
-  const worker = new Worker(engine, checkouts, agentRuntime, agentRuntime, healthy, 30000, 1);
+  const worker = new Worker(
+    engine,
+    checkouts,
+    agentRuntime,
+    agentRuntime,
+    healthy,
+    30000,
+    maxAgents,
+  );
   const context = {
     prepare: vi.fn(async () => ({ cwd: dir, context: {} as Task })),
     release: vi.fn(async () => {}),
