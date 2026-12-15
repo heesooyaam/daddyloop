@@ -1690,6 +1690,31 @@ export class Engine {
     });
   }
 
+  async refreshWaitingConflict(job: Job, pr: PullRequest) {
+    const admission = { admittingRepairId: job.id };
+    const eligible = (task: Task) => {
+      if (
+        task.generation !== job.generation ||
+        !task.fixingMergeConflict ||
+        task.state !== 'fixing'
+      )
+        return;
+      const action = this.prAction(task, pr, admission);
+      if (action.kind === 'repair' && action.preparation === 'preserve-checkpoint') return action;
+    };
+    const task = this.store.getTask(job.taskId);
+    if (task.ref.provider !== 'github' || !task.revision || !eligible(task)) return false;
+    const ref = prRef(task);
+    if (!(await this.provider(ref).targetAdvanced?.(ref, task.revision.base, pr.base)))
+      return false;
+    return this.lock(job.taskId, async () => {
+      const current = this.store.getTask(job.taskId);
+      const action = eligible(current);
+      if (!action || !sameRevision(current.revision, task.revision)) return false;
+      return this.applyRepair(current, pr, action, { finishingRun: true });
+    });
+  }
+
   // Called under the task lock, after the router has selected the required preparation.
   async applyRepair(
     task: Task,
