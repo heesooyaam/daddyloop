@@ -34,7 +34,7 @@ import {
 
 export class Worker {
   private active = new Map<string, AbortController>();
-  private readonly readingInitialPR = new Set<string>();
+  private readonly readingBeforeStart = new Set<string>();
   private runningJobs = new Map<string, Job>();
   private finalizing = new Set<string>();
   private pendingRuns = new Set<Promise<void>>();
@@ -542,6 +542,16 @@ export class Worker {
     this.active.set(job.taskId, abort);
     this.runningJobs.set(job.taskId, job);
     const store = this.engine.store;
+    const cancelled = () => this.stopped || abort.signal.aborted;
+    const parkInitialRead = (state: Task['state']) => {
+      const current = store.getTask(job.taskId);
+      const stillOwned =
+        !abort.signal.aborted &&
+        current.generation === job.generation &&
+        current.state === state &&
+        store.activeJobs(job.taskId).some((j) => j.id === job.id && j.status === 'running');
+      job.status = stillOwned ? 'queued' : 'cancelled';
+    };
     try {
       let task = store.getTask(job.taskId);
       const isolatedReview =
@@ -583,20 +593,23 @@ export class Worker {
       }
       let startingPR;
       if (!isTicket(task) && !(job.kind === 'review' && task.reviewAdmission)) {
-        this.readingInitialPR.add(task.id);
+        this.readingBeforeStart.add(task.id);
         try {
-          startingPR = await this.engine.provider(prRef(task)).getPR(prRef(task));
+          const observed = await this.engine.provider(prRef(task)).getPR(prRef(task));
+          startingPR = observed;
+          if (job.kind === 'verify_merge')
+            await this.engine.lock(task.id, () =>
+              this.engine.conflictingObservedMerge(store.getTask(task.id), observed, true),
+            );
+        } catch (error) {
+          if (!cancelled()) throw error;
+          parkInitialRead(task.state);
+          return;
         } finally {
-          this.readingInitialPR.delete(task.id);
+          this.readingBeforeStart.delete(task.id);
         }
-        if (this.stopped || abort.signal.aborted) {
-          const current = store.getTask(job.taskId);
-          const stillOwned =
-            !abort.signal.aborted &&
-            current.generation === job.generation &&
-            current.state !== 'paused' &&
-            store.activeJobs(job.taskId).some((j) => j.id === job.id && j.status === 'running');
-          job.status = stillOwned ? 'queued' : 'cancelled';
+        if (cancelled()) {
+          parkInitialRead(task.state);
           return;
         }
       }
@@ -979,13 +992,6 @@ export class Worker {
         task.sourcePublishedFeedback = current.sourcePublishedFeedback;
         task.earlierPublishedFeedback = current.earlierPublishedFeedback;
       };
-      if (refreshReviewSources && !task.reviewAdmission) {
-        if (!(await this.engine.refreshOpenReviewSources(job))) {
-          job.status = 'cancelled';
-          return;
-        }
-        loadReviewSources();
-      }
       if (abort.signal.aborted) {
         job.status = 'cancelled';
         return;
@@ -1035,6 +1041,8 @@ export class Worker {
           }
         }
       }
+      const admission = job.kind === 'review' && task.reviewAdmission;
+      if (admission) this.readingBeforeStart.add(task.id);
       if (task.pr && (job.kind === 'review' || job.kind === 'verify_merge')) {
         const provider = this.engine.provider(prRef(task));
         for (const snapshot of sourcePublications(task, job)) {
@@ -1057,14 +1065,31 @@ export class Worker {
             );
         }
       }
-      // The historical reads may take time. Check the current draft and PR
-      // after that wait, while the admission guard is still in place.
-      if (job.kind === 'review' && task.reviewAdmission) {
-        if (!(await this.engine.checkInitialGitHubDraft(job))) {
+      // Check the current draft after reconciling its sources, on first admission and on retry.
+      if (refreshReviewSources && !task.reviewAdmission) {
+        if (!(await this.engine.refreshOpenReviewSources(job))) {
+          job.status = 'cancelled';
+          return;
+        }
+        loadReviewSources();
+      }
+      if (admission) {
+        const ready = await this.engine.checkInitialGitHubDraft(job, cancelled);
+        // Let a pause already waiting for the admission lock take effect before handoff.
+        const current = await this.engine.lock(task.id, async () => store.getTask(task.id));
+        if (cancelled() || current.generation !== job.generation) {
+          parkInitialRead('reviewing');
+          return;
+        }
+        if (!ready) {
           job.status = 'cancelled';
           return;
         }
         if (refreshReviewSources) loadReviewSources();
+      }
+      if (abort.signal.aborted) {
+        job.status = 'cancelled';
+        return;
       }
       if (task.pr && ['fix', 'review', 'verify_merge'].includes(job.kind))
         this.engine.excludeChangedHistoricalFeedback(task, task.pr);
@@ -1076,6 +1101,13 @@ export class Worker {
           : [];
       const reviewTools = publications.length ? [...tools, sourceReviewTool] : tools;
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
+      if (admission) {
+        const current = store.getTask(task.id);
+        delete current.reviewAdmission;
+        delete task.reviewAdmission;
+        store.saveTask(current);
+        this.readingBeforeStart.delete(task.id);
+      }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -1246,6 +1278,10 @@ export class Worker {
       }
       job.status = abort.signal.aborted ? 'cancelled' : 'completed';
     } catch (error) {
+      if (this.readingBeforeStart.has(job.taskId) && cancelled()) {
+        parkInitialRead('reviewing');
+        return;
+      }
       const capacity =
         error instanceof AppError && error.code === 'workspace_capacity' && !abort.signal.aborted;
       const quota = error instanceof GitHubRetryError && !abort.signal.aborted;
@@ -1290,6 +1326,7 @@ export class Worker {
         store.saveJob(job);
         journal();
       }
+      this.readingBeforeStart.delete(job.taskId);
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);
@@ -1301,7 +1338,7 @@ export class Worker {
     // Let a read-only admission finish and park its original job. A later
     // phase may already have written files, started an agent or sent a result.
     for (const [id, abort] of this.active) {
-      if (this.readingInitialPR.has(id)) continue;
+      if (this.readingBeforeStart.has(id)) continue;
       await this.engine.interruptTask(
         id,
         'The service stopped during this run. Inspect the saved work and resume or retry.',

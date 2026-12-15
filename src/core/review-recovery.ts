@@ -72,6 +72,8 @@ export async function readHistoricalPublication(
 ) {
   const key = historicalPublicationChangeKey(task, pr, handle, original);
   if (store.setting(key) === true) return;
+  // Record the need for a full read even if the CI repair is skipped on retry.
+  store.setSetting(key, 'incomplete');
   if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
 
   const originalComments = new Map(original.comments.map((comment) => [comment.id, comment]));
@@ -114,9 +116,6 @@ export async function readHistoricalPublication(
   if (store.setting(key) === true) return;
   const seen = new Set(snapshot.comments.map((comment) => comment.id));
   const incomplete = original.comments.some(({ id }) => !seen.has(id));
-  // Keep the omission from the matching publication even if the final
-  // account check fails. Only an authenticated full read can clear it.
-  if (incomplete) store.setSetting(key, 'incomplete');
   if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
   if (incomplete || store.setting(key) === true) return;
   if (store.setting(key) === 'incomplete') store.setSetting(key, false);

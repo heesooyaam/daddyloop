@@ -1205,152 +1205,178 @@ export class Engine {
     );
   }
 
-  async checkInitialGitHubDraft(job: Job) {
-    return this.lock(job.taskId, async () => {
-      const task = this.store.getTask(job.taskId);
-      if (
-        !task.review ||
-        task.reviewAdmission !== task.review.id ||
-        task.generation !== job.generation ||
-        task.state !== 'reviewing'
-      )
-        return false;
-      const ref = prRef(task);
-      const provider = this.provider(ref);
-      const owner = await provider.reviewAccount?.();
-      if (owner !== task.review.authorId)
-        throw new AppError('draft_changed', draftInspectionRequired);
-      const snapshot = await this.broker.readReviewObservation(
-        task,
-        task.review,
-        task.snapshot,
-        provider,
-      );
-      assertReviewNotDismissed(snapshot);
-      if (!this.initialDraftMatches(task, snapshot, owner)) {
-        task.snapshot = snapshot;
-        this.store.saveTask(task);
-      }
-      const observed = await provider.getPR(ref);
-      const pr = (await this.retireIncludedFix(task, observed)) ?? observed;
-      const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-      if (
-        this.store.getTask(task.id).generation !== job.generation ||
-        (group &&
-          (group.generation !== job.groupGeneration ||
-            group.deletedAt ||
-            group.deletion ||
-            group.daddyState === 'paused' ||
-            group.daddyState === 'archived'))
-      )
-        return false;
-      if (snapshot.status === 'missing' && !snapshot.authorId)
-        throw new AppError(
-          'draft_lookup_pending',
-          'Waiting for the original GitHub review to become visible.',
-        );
-      const open =
-        sameOpenTarget(task.pr, pr) &&
-        task.pr?.targetCloneUrl === pr.targetCloneUrl &&
-        !pr.draft &&
-        !confirmedAutoMergeConflict(pr, autoMergeEnabled(this.store, task));
-      if (open && this.initialDraftMatches(task, snapshot, owner)) {
-        if (needsReviewChecks(task, pr)) {
-          this.parkReviewForCI(task, job, pr);
-          return false;
-        }
-        if (sameRevision(task.revision, pr)) {
-          const previous = await this.readPreviousPublication(task, pr);
-          const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
-          const sourcesRefreshed = !!previous || earlier.snapshots.length > 0;
-          const latestDraft = sourcesRefreshed
-            ? await this.broker.readReviewObservation(task, task.review, snapshot, provider)
-            : snapshot;
-          const latestPR = sourcesRefreshed ? await this.recheckReviewPR(task, earlier.pr) : pr;
-          if ((await provider.reviewAccount?.()) !== owner)
-            throw new AppError('draft_changed', draftInspectionRequired);
-          if (
-            !this.currentReviewStart(task) ||
-            (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
-          )
-            return false;
-          if (sourcesRefreshed) {
-            assertReviewNotDismissed(latestDraft);
-            if (latestDraft.status === 'missing' && !latestDraft.authorId)
-              throw new AppError(
-                'draft_lookup_pending',
-                'Waiting for the original GitHub review to become visible.',
-              );
-            if (!this.initialDraftMatches(task, latestDraft, owner)) {
-              task.snapshot = latestDraft;
-              task.resumeState = 'reviewing';
-              this.state(task, 'needs_input', draftInspectionRequired);
-              return false;
-            }
-            if (confirmedAutoMergeConflict(latestPR, autoMergeEnabled(this.store, task)))
-              throw new AppError('draft_changed', draftInspectionRequired);
-            if (needsReviewChecks(task, latestPR)) {
-              this.parkReviewForCI(task, job, latestPR);
-              return false;
-            }
-            task.pr = latestPR;
-          }
-          this.excludeChangedHistoricalFeedback(task, latestPR);
-          if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
-          task.earlierPublishedFeedback = earlier.snapshots.length ? earlier.snapshots : undefined;
-          delete task.reviewAdmission;
-          this.store.saveTask(task);
-          return true;
-        }
+  async checkInitialGitHubDraft(job: Job, cancelled: () => boolean) {
+    try {
+      const prepared = await this.lock(job.taskId, async () => {
+        const task = this.store.getTask(job.taskId);
         if (
-          task.revision?.head === pr.head &&
-          task.revision.base !== pr.base &&
-          (await provider.targetAdvanced?.(ref, task.revision.base, pr.base))
-        ) {
-          const latest = await provider.getPR(ref);
-          const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-          if (
-            this.store.getTask(task.id).generation !== job.generation ||
-            currentGroup?.generation !== group?.generation ||
-            currentGroup?.deletedAt ||
-            currentGroup?.deletion ||
-            currentGroup?.daddyState === 'paused' ||
-            currentGroup?.daddyState === 'archived'
-          )
-            return false;
-          if (
-            !sameRevision(pr, latest) ||
-            !sameOpenTarget(pr, latest) ||
-            latest.draft ||
-            confirmedAutoMergeConflict(latest, autoMergeEnabled(this.store, task)) ||
-            pr.targetCloneUrl !== latest.targetCloneUrl
-          )
-            throw new AppError(
-              'draft_revision_changed',
-              'The PR moved again before reviewer admission.',
-            );
-          if (needsReviewChecks(task, latest)) {
-            this.parkReviewForCI(task, job, latest);
+          cancelled() ||
+          !task.review ||
+          task.reviewAdmission !== task.review.id ||
+          task.generation !== job.generation ||
+          task.state !== 'reviewing'
+        )
+          return false;
+        const ref = prRef(task);
+        const provider = this.provider(ref);
+        const owner = await provider.reviewAccount?.();
+        if (owner !== task.review.authorId)
+          throw new AppError('draft_changed', draftInspectionRequired);
+        const snapshot = await this.broker.readReviewObservation(
+          task,
+          task.review,
+          task.snapshot,
+          provider,
+        );
+        assertReviewNotDismissed(snapshot);
+        if (!this.initialDraftMatches(task, snapshot, owner)) {
+          task.snapshot = snapshot;
+          this.store.saveTask(task);
+        }
+        return { ref, provider, owner, snapshot, handle: task.review };
+      });
+      if (!prepared || cancelled()) return false;
+      const { ref, provider, owner, snapshot, handle } = prepared;
+      const observed = await provider.getPR(ref);
+      return await this.lock(job.taskId, async () => {
+        const task = this.store.getTask(job.taskId);
+        // A merge observed during the read still matters if this claim was cancelled.
+        if (observed.state === 'merged' && isDeepStrictEqual(task.ref, ref))
+          await this.conflictingObservedMerge(task, observed, true);
+        if (
+          cancelled() ||
+          task.review?.id !== handle.id ||
+          task.review.marker !== handle.marker ||
+          task.reviewAdmission !== handle.id ||
+          task.generation !== job.generation ||
+          task.state !== 'reviewing'
+        )
+          return false;
+        const pr = (await this.retireIncludedFix(task, observed)) ?? observed;
+        const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+        if (
+          cancelled() ||
+          this.store.getTask(task.id).generation !== job.generation ||
+          (group &&
+            (group.generation !== job.groupGeneration ||
+              group.deletedAt ||
+              group.deletion ||
+              group.daddyState === 'paused' ||
+              group.daddyState === 'archived'))
+        )
+          return false;
+        if (snapshot.status === 'missing' && !snapshot.authorId)
+          throw new AppError(
+            'draft_lookup_pending',
+            'Waiting for the original GitHub review to become visible.',
+          );
+        const open =
+          sameOpenTarget(task.pr, pr) &&
+          task.pr?.targetCloneUrl === pr.targetCloneUrl &&
+          !pr.draft &&
+          !confirmedAutoMergeConflict(pr, autoMergeEnabled(this.store, task));
+        if (open && this.initialDraftMatches(task, snapshot, owner)) {
+          if (needsReviewChecks(task, pr)) {
+            this.parkReviewForCI(task, job, pr);
             return false;
           }
-          this.store.transaction(() => {
-            this.restartNativeReview(
-              task,
-              latest,
-              snapshot,
-              'The target branch advanced. Reviewing the updated change.',
-            );
-            task.reviewAdmission = task.review!.id;
+          if (sameRevision(task.revision, pr)) {
+            const previous = await this.readPreviousPublication(task, pr);
+            const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
+            const sourcesRefreshed = !!previous || earlier.snapshots.length > 0;
+            const latestDraft = sourcesRefreshed
+              ? await this.broker.readReviewObservation(task, task.review, snapshot, provider)
+              : snapshot;
+            const latestPR = sourcesRefreshed ? await this.recheckReviewPR(task, earlier.pr) : pr;
+            if ((await provider.reviewAccount?.()) !== owner)
+              throw new AppError('draft_changed', draftInspectionRequired);
+            if (
+              cancelled() ||
+              !this.currentReviewStart(task) ||
+              (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
+            )
+              return false;
+            if (sourcesRefreshed) {
+              assertReviewNotDismissed(latestDraft);
+              if (latestDraft.status === 'missing' && !latestDraft.authorId)
+                throw new AppError(
+                  'draft_lookup_pending',
+                  'Waiting for the original GitHub review to become visible.',
+                );
+              if (!this.initialDraftMatches(task, latestDraft, owner)) {
+                task.snapshot = latestDraft;
+                task.resumeState = 'reviewing';
+                this.state(task, 'needs_input', draftInspectionRequired);
+                return false;
+              }
+              if (confirmedAutoMergeConflict(latestPR, autoMergeEnabled(this.store, task)))
+                throw new AppError('draft_changed', draftInspectionRequired);
+              if (needsReviewChecks(task, latestPR)) {
+                this.parkReviewForCI(task, job, latestPR);
+                return false;
+              }
+              task.pr = latestPR;
+            }
+            this.excludeChangedHistoricalFeedback(task, latestPR);
+            if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
+            task.earlierPublishedFeedback = earlier.snapshots.length
+              ? earlier.snapshots
+              : undefined;
             this.store.saveTask(task);
-          });
-          return false;
+            return true;
+          }
+          if (
+            task.revision?.head === pr.head &&
+            task.revision.base !== pr.base &&
+            (await provider.targetAdvanced?.(ref, task.revision.base, pr.base))
+          ) {
+            const latest = await provider.getPR(ref);
+            await this.retainObservedMerge(task, pr, latest);
+            const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+            if (
+              cancelled() ||
+              this.store.getTask(task.id).generation !== job.generation ||
+              currentGroup?.generation !== group?.generation ||
+              currentGroup?.deletedAt ||
+              currentGroup?.deletion ||
+              currentGroup?.daddyState === 'paused' ||
+              currentGroup?.daddyState === 'archived'
+            )
+              return false;
+            if (
+              !sameRevision(pr, latest) ||
+              !sameOpenTarget(pr, latest) ||
+              latest.draft ||
+              confirmedAutoMergeConflict(latest, autoMergeEnabled(this.store, task)) ||
+              pr.targetCloneUrl !== latest.targetCloneUrl
+            )
+              throw new AppError(
+                'draft_revision_changed',
+                'The PR moved again before reviewer admission.',
+              );
+            if (needsReviewChecks(task, latest)) {
+              this.parkReviewForCI(task, job, latest);
+              return false;
+            }
+            this.store.transaction(() => {
+              this.restartNativeReview(
+                task,
+                latest,
+                snapshot,
+                'The target branch advanced. Reviewing the updated change.',
+              );
+              task.reviewAdmission = task.review!.id;
+              this.store.saveTask(task);
+            });
+            return false;
+          }
         }
-      }
-      task.snapshot = snapshot;
-      task.resumeState = 'reviewing';
-      this.state(task, 'needs_input', draftInspectionRequired);
-      return false;
-    }).catch((error: unknown) => {
+        task.snapshot = snapshot;
+        task.resumeState = 'reviewing';
+        this.state(task, 'needs_input', draftInspectionRequired);
+        return false;
+      });
+    } catch (error) {
       if (isDraftStartRetry(error) && !(error instanceof GitHubRetryError))
         throw new GitHubRetryError(
           'github_read_unavailable',
@@ -1360,7 +1386,7 @@ export class Engine {
           503,
         );
       throw error;
-    });
+    }
   }
 
   private currentReviewStart(task: Task, allowPaused = false) {
@@ -3145,22 +3171,26 @@ export class Engine {
         pr.draft
       )
         throw new AppError('draft_changed', draftInspectionRequired);
-      if (tracked) {
-        const draft = await this.broker.readCurrentReview(task, handle, task.snapshot);
+      const confirmDraft = async (target: ReviewHandle) => {
+        const draft = await this.broker.readCurrentReview(task, target, task.snapshot);
         const changed = !isDeepStrictEqual(task.snapshot, JSON.parse(JSON.stringify(draft)));
         if (
           draft.status !== 'draft' ||
-          (changed && this.draftHasWork(handle, draft) && !this.recordedDraft(task, draft))
+          (changed && this.draftHasWork(target, draft) && !this.recordedDraft(task, draft))
         ) {
           task.snapshot = draft;
           this.state(task, 'needs_input', draftInspectionRequired);
           return false;
         }
+        task.snapshot = draft;
+        return true;
+      };
+      if (tracked) {
+        if (!(await confirmDraft(handle))) return false;
         if (needsReviewChecks(task, pr)) {
           this.parkReviewForCI(task, job, pr);
           return false;
         }
-        task.snapshot = draft;
       }
       const previous = await this.readPreviousPublication(task, pr);
       const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
@@ -3168,6 +3198,8 @@ export class Engine {
         !this.currentReviewStart(task) ||
         (task.groupId && this.store.getGroup(task.groupId).generation !== job.groupGeneration)
       )
+        return false;
+      if (tracked && (previous || earlier.snapshots.length) && !(await confirmDraft(handle)))
         return false;
       const latest = tracked ? await this.recheckReviewPR(task, earlier.pr) : earlier.pr;
       if (needsReviewChecks(task, latest)) {
@@ -4352,7 +4384,7 @@ export class Engine {
       if (
         pr.state !== 'merged' ||
         !sameReviewTarget(task.pr, pr) ||
-        !sameRevision(task.revision, pr) ||
+        task.revision?.head !== pr.head ||
         task.pr?.mergeCommit !== pr.mergeCommit
       )
         throw new AppError('merge_unconfirmed', 'The merged revision changed while paused');
