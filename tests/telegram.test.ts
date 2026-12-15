@@ -140,7 +140,14 @@ it('serves formatted navigation and preference buttons only to the paired privat
       mode: 'all',
       mentionOwner: false,
     });
-    await bot.handle(click(10, 'notifications:mentions-on'));
+    await bot.handle(update(11, '/notifications off'));
+    expect(f.store.setting('notifications.telegram')).toEqual({
+      enabled: false,
+      mode: 'attention',
+      mentionOwner: false,
+    });
+    await bot.handle(update(12, '/notifications all'));
+    await bot.handle(click(13, 'notifications:mentions-on'));
     expect(f.store.setting('notifications.telegram')).toEqual({
       enabled: true,
       mode: 'all',
