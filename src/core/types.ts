@@ -421,6 +421,18 @@ export interface Decision {
   head: string;
   at: string;
 }
+interface TurnIdentity {
+  threadId: string;
+  turnId: string;
+}
+export interface TurnUsage extends TurnIdentity {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  coverage: 'partial' | 'complete';
+}
+export type RunTurnUsage = TurnUsage | (TurnIdentity & { coverage: 'unknown' });
 export interface Job {
   instructions?: import('./instructions.js').AgentInstructions;
   id: string;
@@ -450,6 +462,8 @@ export interface Job {
   createdAt: string;
   actionId?: string;
   firstAttemptId?: string;
+  /** A resumed task can have a new job ID and a merge already in progress. */
+  initialConflictBase?: string;
   notBefore?: string;
 }
 export function requestsHumanInput(result: AgentResult) {

@@ -47,6 +47,7 @@ export function staleConflictPreparation(task: Task) {
 }
 
 export interface PrEvidence {
+  admittingRepairId?: string;
   // Supplied after reading the native review. Cached task.snapshot is not fresh publication evidence.
   nativeReview?: ReviewSnapshot;
   resumeRepair?: boolean;
@@ -139,6 +140,30 @@ export function nextPrAction(
     (task.state === 'fixing' || (task.state === 'needs_input' && task.resumeState === 'fixing'))
   ) {
     if (!sameHead) return { kind: 'inspect-repair' };
+    const [first] = jobs;
+    if (
+      conflict &&
+      task.state === 'fixing' &&
+      !task.review &&
+      !task.inputRequest &&
+      pinned.base !== pr.base &&
+      task.pr?.targetCloneUrl === pr.targetCloneUrl &&
+      !task.pendingFix &&
+      (!task.pendingAuthorHead || task.pendingAuthorHead === pr.head) &&
+      jobs.length === 1 &&
+      first.id === facts.admittingRepairId &&
+      first.generation === task.generation &&
+      first.role === 'author' &&
+      first.kind === 'fix' &&
+      first.status === 'running' &&
+      first.initialConflictBase === pinned.base &&
+      first.startedAt &&
+      first.firstStartedAt === first.startedAt &&
+      !first.firstAttemptId &&
+      !first.deferredResult &&
+      !first.timeoutRetry
+    )
+      return { kind: 'repair', preparation: 'preserve-checkpoint' };
     if (
       recovered &&
       enabled &&

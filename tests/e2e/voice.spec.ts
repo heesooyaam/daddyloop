@@ -1,6 +1,11 @@
 import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
+async function waitForVoiceSession(page: Page, title: string) {
+  await expect(page.getByRole('dialog', { name: 'New daddy session', exact: true })).toBeHidden();
+  await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+}
+
 test.use({
   permissions: ['microphone'],
   launchOptions: {
@@ -15,9 +20,7 @@ test.use({
 async function startChat(page: Page, title: string) {
   const dialog = page.getByRole('dialog', { name: 'New daddy session', exact: true });
   await dialog.getByRole('button', { name: 'Start session', exact: true }).click();
-  // The new heading can render before creation finishes and the dialog restores focus.
-  await expect(dialog).toBeHidden();
-  await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+  await waitForVoiceSession(page, title);
 }
 
 test('records a microphone phrase and leaves the transcript in the editable chat draft', async ({
@@ -198,8 +201,42 @@ for (const exit of [
     if (delayPermission) await page.getByRole('button', { name: 'Sessions', exact: true }).click();
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     const title = `Voice before limits through ${exit}`;
+    const newSession = page.getByRole('dialog', { name: 'New daddy session', exact: true });
     await page.getByLabel('Session name (optional)').fill(title);
-    await startChat(page, title);
+    let releaseSessionList: (() => void) | undefined;
+    if (delayPermission) {
+      // The new heading can render before the session-list refresh finishes
+      // and the dialog and mobile sidebar release the composer.
+      let created = false;
+      const sessionList = new Promise<void>((resolve) => {
+        releaseSessionList = resolve;
+      });
+      await page.route('**/api/daddy/sessions', async (route) => {
+        if (route.request().method() === 'POST') {
+          const response = await route.fetch();
+          created = true;
+          return route.fulfill({ response });
+        }
+        if (created) await sessionList;
+        await route.continue();
+      });
+    }
+    try {
+      await newSession.getByRole('button', { name: 'Start session', exact: true }).click();
+      if (releaseSessionList) {
+        await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+        await expect(newSession).toBeVisible();
+        releaseSessionList();
+      }
+      await waitForVoiceSession(page, title);
+      if (delayPermission)
+        await expect(page.getByRole('button', { name: 'Sessions', exact: true })).toHaveAttribute(
+          'aria-expanded',
+          'false',
+        );
+    } finally {
+      releaseSessionList?.();
+    }
     const sessionId = new URL(page.url()).hash.slice('#session/'.length);
     const message = page.getByLabel('Message daddy');
     const back = page.getByRole('link', { name: 'Back to workspace', exact: true });

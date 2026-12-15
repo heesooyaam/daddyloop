@@ -1560,6 +1560,7 @@ it.each([
     ['before', 'after'].map((boundary) => `${order} / restart ${boundary} plan commit`),
   ),
   'new conflict during the architect runs / restart with deferred plan',
+  'new conflict during the architect runs / restart after queued fix base advances',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const [order, interruption] = variant.split(' / ');
   variant = order;
@@ -2161,6 +2162,9 @@ it.each([
     }
     let mergeBase = advanced;
     if (reprepare) {
+      // The persisted job predates automatic refresh of a waiting conflict (#236).
+      const [legacyJob] = f.store.activeJobs(task.id);
+      f.store.saveJob({ ...legacyJob, initialConflictBase: undefined });
       writeFileSync(join(source, 'feature'), 'new upstream before the worker starts\n');
       await command('commit', '-am', 'advance the target again');
       mergeBase = await command('rev-parse', 'HEAD');
@@ -2213,7 +2217,10 @@ it.each([
       }
       let originalRepairId: string | undefined;
       if (carriedCheckpoint) {
-        originalRepairId = f.store.activeJobs(task.id)[0]?.id;
+        // Keep the checkpoint and exercise a queued job written before #236.
+        const [legacyJob] = f.store.activeJobs(task.id);
+        f.store.saveJob({ ...legacyJob, initialConflictBase: undefined });
+        originalRepairId = legacyJob.id;
         let queuedRepairId = originalRepairId;
         const pauseWithQueuedFix = async () => {
           await f.daddy.pause(group.id);
@@ -3164,6 +3171,11 @@ it.each([
     const exposeConflict = () =>
       update({ base: lastBase, start: lastBase, mergeable: false, mergeConflict: true });
     if (newConflict && variant.includes(' before ')) exposeConflict();
+    const advanceQueuedFix = interruption === 'restart after queued fix base advances';
+    if (advanceQueuedFix)
+      await f.daddy.settings(group.id, {
+        instructions: { daddy: {}, worker: { prompt: 'Instructions for this queued fix' } },
+      });
     const restarted = new Store(join(f.dir, 'state.sqlite'));
     try {
       const engine = new Engine(restarted, () => localProvider(restarted));
@@ -3229,7 +3241,7 @@ it.each([
         expect(
           restarted.jobs(task.id).find(({ id }) => id === planner.id)?.deferredResult,
         ).toBeUndefined();
-      } else if (interruption) {
+      } else if (interruption?.endsWith('plan commit')) {
         // Stop in the engine before the worker's separate finalization can write the job.
         const job = f.store.claim()!;
         expect(job.id).toBe(planner.id);
@@ -3315,6 +3327,36 @@ it.each([
       ).toHaveLength(1);
     } finally {
       restarted.close();
+    }
+    if (advanceQueuedFix) {
+      const [queued] = f.store.activeJobs(task.id);
+      await f.daddy.settings(group.id, {
+        instructions: { daddy: {}, worker: { prompt: 'Instructions for later jobs' } },
+      });
+      writeFileSync(join(source, 'feature'), 'target advanced again before the worker started\n');
+      await command('commit', '-am', 'advance before the queued fix starts');
+      lastBase = await command('rev-parse', 'HEAD');
+      exposeConflict();
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        new Engine(reopened, () => localProvider(reopened)).recoverInterruptedJobs();
+      } finally {
+        reopened.close();
+      }
+      const calls = f.agentRuntime.run.mock.calls.length;
+      await runWorkerTurn();
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
+      expect(current()).toMatchObject({
+        state: 'fixing',
+        revision: { head: b, base: lastBase },
+        reviewRecovery: {
+          runId: t.reviewRecovery!.runId,
+          plan: 'Revised plan for the same worker',
+        },
+      });
+      expect(f.store.activeJobs(task.id)).toMatchObject([
+        { kind: 'fix', input: queued.input, instructions: queued.instructions },
+      ]);
     }
     if (blockConflict) {
       if (blockDuringRead) {
@@ -5689,6 +5731,10 @@ it.each([
       if (checkPlanHistory) {
         const worker = f.agentRuntime.run.mock.calls[call][0];
         expect(worker.cwd).toBe(t.authorWorktree);
+        if (advanceQueuedFix) {
+          expect(taskSession(worker).instructions).toContain('Instructions for this queued fix');
+          expect(taskSession(worker).instructions).not.toContain('Instructions for later jobs');
+        }
         const publishedRevision = worker.task.conflictFeedback!.snapshot.revision;
         expect(publishedRevision).toEqual(t.reviewRecovery!.revision);
         expect(publishedRevision.base === lastBase).toBe(

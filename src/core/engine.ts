@@ -1877,6 +1877,31 @@ export class Engine {
     });
   }
 
+  async refreshWaitingConflict(job: Job, pr: PullRequest) {
+    const admission = { admittingRepairId: job.id };
+    const eligible = (task: Task) => {
+      if (
+        task.generation !== job.generation ||
+        !task.fixingMergeConflict ||
+        task.state !== 'fixing'
+      )
+        return;
+      const action = this.prAction(task, pr, admission);
+      if (action.kind === 'repair' && action.preparation === 'preserve-checkpoint') return action;
+    };
+    const task = this.store.getTask(job.taskId);
+    if (task.ref.provider !== 'github' || !task.revision || !eligible(task)) return false;
+    const ref = prRef(task);
+    if (!(await this.provider(ref).targetAdvanced?.(ref, task.revision.base, pr.base)))
+      return false;
+    return this.lock(job.taskId, async () => {
+      const current = this.store.getTask(job.taskId);
+      const action = eligible(current);
+      if (!action || !sameRevision(current.revision, task.revision)) return false;
+      return this.applyRepair(current, pr, action, { finishingRun: true, replace: job });
+    });
+  }
+
   // Called under the task lock, after the router has selected the required preparation.
   async applyRepair(
     task: Task,
@@ -1953,7 +1978,16 @@ export class Engine {
         if (feedback?.status === 'published' && feedback.revision.head === pr.head)
           task.feedback = feedback;
       }
-      this.queueConflictRepair(task, options.replace?.input, options.replace);
+      // Resuming can allocate a new job after the merge already began.
+      const initialConflictBase =
+        action.preparation !== 'resume' &&
+        (action.preparation !== 'preserve-checkpoint' || options.finishingRun)
+          ? pr.base
+          : undefined;
+      this.queueConflictRepair(task, options.replace?.input, {
+        replace: options.replace,
+        initialConflictBase,
+      });
       if (action.preparation === 'checkpoint')
         this.store.event(task.id, 'author.conflict_checkpoint', {
           head: checkpoint,
@@ -1966,12 +2000,14 @@ export class Engine {
   private queueConflictRepair(
     task: Task,
     instruction = 'Resolve the merge conflicts in the prepared working copy. Preserve the intended behavior of both branches and verify the result.',
-    replace?: Job,
+    { replace, initialConflictBase }: { replace?: Job; initialConflictBase?: string } = {},
   ) {
     task.fixingMergeConflict = true;
     this.state(task, 'fixing', 'Worker assigned to resolve the GitHub merge conflict');
     const queued = this.store.enqueue(task, 'author', 'fix', instruction);
-    if (replace) this.store.saveJob({ ...queued, instructions: replace.instructions });
+    if (replace) queued.instructions = replace.instructions;
+    if (initialConflictBase) queued.initialConflictBase = initialConflictBase;
+    if (replace || initialConflictBase) this.store.saveJob(queued);
   }
 
   private async handOffIncompleteFix(
@@ -3588,7 +3624,7 @@ export class Engine {
       // needs the confirmed merge target to prepare the conflict.
       if (!sameRevision(task.revision, pr)) this.invalidate(task, pr, false);
       task.conflictFeedback = feedback;
-      this.queueConflictRepair(task, instruction);
+      this.queueConflictRepair(task, instruction, { initialConflictBase: pr.base });
       return;
     }
     this.state(task, 'fixing', 'The worker is applying the revised architecture plan.');
