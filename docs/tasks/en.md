@@ -30,14 +30,14 @@ On the first review, the reviewer checks all promised outcomes and affected entr
 
 When a solved failure teaches something its test alone cannot explain, the reviewer can write a short cause and regression check in the final summary and annotate that paragraph with a daddyloop marker naming the criterion, source file and test file. The service validates the reviewer's confirmed write and the pinned checkout. A lesson becomes available after publication of the matching clean review, the required checks and completion of the source task.
 
-For example, the public review displays the paragraph, and the marker on the next line identifies its code and test.
+Write the lesson on one line, ideally about 200 characters. Put links and run details in separate paragraphs. The marker on the next line identifies the code and test.
 
 ```markdown
 After a pause, a late architect reply can target an older run. Match the run, revision and published review before handing a plan to the worker.
 <!-- daddyloop:lesson {"key":"architect-plan-at-reviewed-revision","component":"src/core/engine.ts","test":"tests/review-recovery.test.ts"} -->
 ```
 
-For new tasks in the same workspace, repository and source scope, the service searches SQLite by paths, criteria and symptoms. The architect, worker and reviewer receive up to three matches with the revision, test path and published review link. The entries use at most 2400 bytes of the space remaining after the task and its decision history. The agent verifies applicability on its current revision.
+For new tasks in the same workspace, repository and source scope, the service searches SQLite by paths, criteria and symptoms. The architect, worker and reviewer receive up to three matches. Their combined JSON, including paths, revisions and review links, uses at most 2400 UTF-8 bytes of the space remaining after the task and its decision history. If a single entry exceeds 2400 bytes, the service skips it and keeps any previous lesson. The published review stays intact. The agent verifies applicability on its current revision.
 
 ## When a fix keeps missing the same criterion
 

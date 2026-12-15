@@ -15,6 +15,9 @@ interface Lesson {
   text: string;
 }
 const marker = '<!-- daddyloop:lesson ';
+const lessonBudget = 2400;
+// Include the brackets for a single-entry list, even when checking before storage.
+const lessonBytes = (json: string) => Buffer.byteLength(json) + 2;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 function repository(task: Task) {
   // A shared workspace permits reuse across its sessions. Standalone sources stay within their own boundary.
@@ -56,7 +59,7 @@ function lessonFrom(body: string): Lesson | undefined {
   );
   if (block < 1 || blocks[block - 1].type !== 'paragraph') return;
   const text = lines[i - 1].trim();
-  if (!text || text.length > 400 || text.includes('<!--') || redact(text) !== text) return;
+  if (!text || text.length > lessonBudget || text.includes('<!--') || redact(text) !== text) return;
   let meta;
   try {
     meta = JSON.parse(lines[i].slice(marker.length, -4));
@@ -212,11 +215,13 @@ export function savePublishedLesson(store: Store, task: Task) {
   } catch {
     return;
   }
+  const data = JSON.stringify({ ...lesson, head: proof.revision.head, review: reviewUrl.href });
+  // An entry that could never be sent must not replace a usable lesson with the same key.
+  if (lessonBytes(data) > lessonBudget) return;
   const terms: Record<string, number> = Object.create(null);
   for (const t of tokens(lesson.text)) terms[t] = 1;
   for (const t of tokens([lesson.key, lesson.component, lesson.test].join(' ')))
     terms[t] = t.startsWith('path:') ? 12 : 4;
-  const data = { ...lesson, head: proof.revision.head, review: reviewUrl.href };
   const saved = store.db
     .prepare(
       `INSERT INTO review_lessons(repository,id,task_id,review_id,head,confirmed_at,data,terms) VALUES(?,?,?,?,?,?,?,?)
@@ -230,7 +235,7 @@ export function savePublishedLesson(store: Store, task: Task) {
       proof.reviewId,
       proof.revision.head,
       proof.at,
-      JSON.stringify(data),
+      data,
       JSON.stringify(terms),
     );
   if (saved.changes)
@@ -241,7 +246,7 @@ export function savePublishedLesson(store: Store, task: Task) {
     });
 }
 
-export function matchingReviewLessons(store: Store, task: Task, job: Job, budget = 2400) {
+export function matchingReviewLessons(store: Store, task: Task, job: Job, budget = lessonBudget) {
   if (
     task.kind !== 'code' ||
     task.reportOnly ||
@@ -275,8 +280,8 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   let bytes = 0;
   for (const row of rows) {
     const value = String(row.data);
-    const size = Buffer.byteLength(value) + 2;
-    if (bytes + size > Math.min(2400, budget)) continue;
+    const size = lessonBytes(value);
+    if (bytes + size > Math.min(lessonBudget, budget)) continue;
     matches.push(JSON.parse(value) as Lesson & { head: string; review: string });
     bytes += size;
   }
@@ -366,7 +371,7 @@ export function appendReviewLessons(
     if (matches) prompt += intro + JSON.stringify(matches);
   }
   const capture =
-    '\n\nFor a clean review with a non-obvious verified fix, put one short public paragraph about symptom, cause and check in set_summary. Follow on the next line with <!-- daddyloop:lesson {"key":"criterion","component":"path/to/source","test":"path/to/test"} -->. Use tracked files. Skip routine cases.';
+    '\n\nFor a clean review with a non-obvious verified fix, put the symptom, cause and check on one public line in set_summary. Aim for 200 characters. Keep links and run details in separate paragraphs. Follow the lesson line immediately with a new line containing <!-- daddyloop:lesson {"key":"criterion","component":"path/to/source","test":"path/to/test"} -->. Use tracked files. Skip routine cases.';
   if (
     task.ref.kind !== 'ticket' &&
     job.kind === 'review' &&
