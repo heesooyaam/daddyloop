@@ -19,6 +19,8 @@ import { TelegramApi } from '../src/integrations/telegram.js';
 import { translate } from '../src/i18n/index.js';
 import { githubBackoff } from '../src/providers/github-quota.js';
 import { DemoProvider } from '../src/providers/demo.js';
+import { GitHubProvider } from '../src/providers/github.js';
+import type { ReviewProvider } from '../src/providers/provider.js';
 import { Engine } from '../src/core/engine.js';
 import { Store } from '../src/core/store.js';
 import { redactEvent } from '../src/core/security.js';
@@ -3033,18 +3035,80 @@ it.each(
   }
 });
 
-it.each(['before workspace', 'after workspace', 'reconcile', 'already observed'] as const)(
+it.each([
+  'before workspace',
+  'after workspace',
+  'reconcile',
+  'already observed',
+  'review 404',
+  'comments 404',
+  'both 404',
+  'review 404 after confirmation',
+] as const)(
   'retains a publication when the approved review comparison moves (%s)',
   async (entry) => {
     const f = await setup(daddyFixture(true));
     let reopened: Store | undefined;
     let worker: Worker | undefined;
+    let restoreCreateReview: (() => void) | undefined;
     const app = Fastify();
     registerDaddy(app, f.daddy);
     try {
       const id = f.task.id;
       const head = 'f'.repeat(40);
       const base = 'd'.repeat(40);
+      const confirmedBefore404 = entry === 'review 404 after confirmation';
+      const reviewMissing = entry === 'review 404' || entry === 'both 404' || confirmedBefore404;
+      const commentsMissing = entry === 'comments 404' || entry === 'both 404';
+      const usingGitHub = reviewMissing || commentsMissing;
+      let interrupted = false;
+      let published = false;
+      let ownerAddedFinding = false;
+      const findingLocation = { path: 'a.ts', line: 4, side: 'RIGHT' } as const;
+      const nativeFinding = {
+        id: 56,
+        body: 'Owner wording',
+        html_url: `${f.task.ref.url}#discussion_r56`,
+        ...findingLocation,
+      };
+      if (usingGitHub) {
+        let draftMarker = '';
+        const demo: ReviewProvider = DemoProvider.prototype;
+        const createReview = demo.createReview;
+        const spy = vi.spyOn(demo, 'createReview').mockImplementation(async function (
+          this: DemoProvider,
+          ref,
+          revision,
+          marker,
+        ) {
+          if (revision.head !== head || revision.base === base)
+            return createReview.call(this, ref, revision, marker);
+          draftMarker = marker;
+          return { id: '10', authorId: '7', revision, marker };
+        });
+        restoreCreateReview = () => spy.mockRestore();
+        const getReview = f.provider.getReview.bind(f.provider);
+        const github = new GitHubProvider('github.com', 'fixture', async (url) => {
+          const path = new URL(String(url)).pathname;
+          expect(path).toMatch(/^\/repos\/test\/repo\/pulls\/12\/reviews\/10(?:\/comments)?$/);
+          const comments = path.endsWith('/comments');
+          if (interrupted && (comments ? commentsMissing : reviewMissing))
+            return Response.json({ message: 'Not Found' }, { status: 404 });
+          if (comments) return Response.json(ownerAddedFinding ? [nativeFinding] : []);
+          return Response.json({
+            id: 10,
+            commit_id: head,
+            state: published ? 'COMMENTED' : 'PENDING',
+            user: { id: 7 },
+            body: `Review in progress.\n\n<!-- ${draftMarker} -->`,
+            html_url: `${f.task.ref.url}#pullrequestreview-10`,
+          });
+        });
+        vi.spyOn(f.provider, 'getReview').mockImplementation(
+          (...args: Parameters<GitHubProvider['getReview']>) =>
+            args[1].id === '10' ? github.getReview(...args) : getReview(args[0], args[1]),
+        );
+      }
       const run = vi.spyOn(f.agentRuntime, 'run');
       await f.engine.review(id, true);
       const prior = f.store.claim()!;
@@ -3097,16 +3161,26 @@ it.each(['before workspace', 'after workspace', 'reconcile', 'already observed']
       expect(queued.state).toBe('reviewing');
       const handle = queued.review!;
       const ref = prRef(queued);
-      const finding = await f.provider.createComment(ref, handle, 'Owner wording', 'owner', {
-        path: 'a.ts',
-        line: 4,
-        side: 'RIGHT',
-      });
-      const manualPublish = vi.spyOn(f.provider, 'publish');
-      await f.provider.publish(ref, handle);
-      if (entry === 'already observed')
-        await f.engine.broker.observeReview(queued, handle, f.provider);
       const advance = () => f.setRemote({ base, start: base });
+      const finding = usingGitHub
+        ? { id: String(nativeFinding.id) }
+        : await f.provider.createComment(ref, handle, 'Owner wording', 'owner', findingLocation);
+      const publish = vi.spyOn(f.provider, 'publish');
+      if (usingGitHub) {
+        ownerAddedFinding = true;
+        advance();
+        await f.engine.reconcile(id);
+        expect(f.store.getTask(id)).toMatchObject({
+          state: 'needs_input',
+          review: { id: '10' },
+          snapshot: { status: 'draft', comments: [{ id: finding.id }] },
+        });
+      }
+      if (usingGitHub) published = true;
+      else await f.provider.publish(ref, handle);
+      if (entry === 'already observed' || confirmedBefore404)
+        await f.engine.broker.observeReview(queued, handle, f.provider);
+      interrupted = usingGitHub;
       const prepare = vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
       if (entry === 'after workspace') {
         prepare.mockImplementationOnce(async () => {
@@ -3114,7 +3188,7 @@ it.each(['before workspace', 'after workspace', 'reconcile', 'already observed']
           return f.dir;
         });
       } else advance();
-      if (entry === 'reconcile') await f.engine.reconcile(id);
+      if (entry === 'reconcile' || usingGitHub) await f.engine.reconcile(id);
       else {
         worker = new Worker(
           f.engine,
@@ -3133,10 +3207,33 @@ it.each(['before workspace', 'after workspace', 'reconcile', 'already observed']
       reopened = new Store(join(f.dir, 'state.sqlite'));
       const engine = new Engine(reopened, () => f.provider);
       engine.recoverInterruptedJobs();
+      if (reviewMissing && !confirmedBefore404) {
+        expect.soft(reopened.getTask(id)).toMatchObject({
+          state: 'needs_input',
+          review: { id: handle.id },
+          snapshot: { status: 'draft', comments: [{ id: finding.id }] },
+        });
+        if (reopened.getTask(id).state === 'needs_input') {
+          await engine.action(id, 'resume');
+          expect(reopened.getTask(id).state).toBe('needs_input');
+          await engine.review(id, true);
+        }
+        expect(reopened.activeJobs(id)).toHaveLength(0);
+      }
+      interrupted = false;
+      const update = async (body: string) => {
+        if (usingGitHub) nativeFinding.body = body;
+        else await f.provider.updateComment(ref, handle, finding.id, body);
+      };
+      await update('Updated wording');
+      if (reopened.getTask(id).state === 'needs_input') {
+        if (entry === 'both 404') await engine.reconcile(id);
+        else await engine.action(id, 'resume');
+      }
       const paused = reopened.getTask(id);
       expect(paused).toMatchObject({ state: 'paused', revision: { head, base } });
-      expect(engine.broker.recordedFindings(paused, handle).known).toEqual([finding.id]);
-      await f.provider.updateComment(ref, handle, finding.id, 'Updated wording');
+      if (!usingGitHub)
+        expect(engine.broker.recordedFindings(paused, handle).known).toEqual([finding.id]);
       await resume();
       await engine.review(id);
       expect(reopened.getTask(id).review?.id).not.toBe(handle.id);
@@ -3144,8 +3241,7 @@ it.each(['before workspace', 'after workspace', 'reconcile', 'already observed']
       let expectedWording = 'Updated wording';
       const verify = async (verifiedCommentIds: string[], editDuringReview = false) => {
         run.mockImplementationOnce(async () => {
-          if (editDuringReview)
-            await f.provider.updateComment(ref, handle, finding.id, 'Edited during verification');
+          if (editDuringReview) await update('Edited during verification');
           return {
             status: 'completed',
             summary: 'Checked',
@@ -3178,9 +3274,10 @@ it.each(['before workspace', 'after workspace', 'reconcile', 'already observed']
       await verify([firstFinding.id, finding.id]);
       expect(reopened.getTask(id).state).toBe('complete');
       expect(push).toHaveBeenCalledExactlyOnceWith(expect.anything(), head);
-      expect(manualPublish).toHaveBeenCalledTimes(1);
+      expect(publish).toHaveBeenCalledTimes(usingGitHub ? 0 : 1);
     } finally {
       await worker?.stop();
+      restoreCreateReview?.();
       reopened?.close();
       await app.close();
       await f.close();

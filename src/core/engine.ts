@@ -304,14 +304,22 @@ export class Engine {
     check?: () => void,
   ) {
     // Keep observations linked to their native review before invalidating the round.
-    const snapshot = task.review && (await this.broker.observeReview(task, task.review, provider));
+    const handle = task.review;
+    const snapshot = handle && (await this.broker.observeReview(task, handle, provider));
     check?.();
+    // GitHub can hide review metadata while a known draft is being published.
+    const unknownPublication =
+      handle &&
+      snapshot?.status === 'missing' &&
+      task.ref.provider === 'github' &&
+      this.broker.hasRecordedDraftFindings(task, handle) &&
+      !this.broker.recordedFindings(task, handle).publicationConfirmed;
     const needsInspection = snapshot && !['missing', 'published'].includes(snapshot.status);
     this.store.transaction(() => {
       if (task.reviewLimitResume) task.round = task.reviewLimitResume.previousRound;
-      if (needsInspection) {
+      if (needsInspection || unknownPublication) {
         this.store.cancelJobs(task.id);
-        task.snapshot = snapshot;
+        if (needsInspection) task.snapshot = snapshot;
         this.state(task, 'needs_input', draftInspectionRequired);
         return;
       }
