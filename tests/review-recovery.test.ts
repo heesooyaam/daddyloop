@@ -1567,6 +1567,17 @@ it.each([
   ].map((order) => `${order} / restart after queued fix base advances`),
   'conflict at third publication / restart with deferred plan and queued fix base advance',
   'conflict with base advancing at publication / restart after queued fix base advances with edited review',
+  ...[
+    'read 503',
+    'ancestry 503',
+    'worker stop',
+    'session pause',
+    'unknown mergeability',
+    'task pause',
+    'started task pause',
+  ].map((event) => `conflict at third publication / queued fix base advances after ${event}`),
+  'conflict with base advancing at publication / queued fix base advances after session pause',
+  'conflict with base advancing at publication / queued fix base advances after read 503 with edited review',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const [order, interruption] = variant.split(' / ');
   variant = order;
@@ -2034,8 +2045,7 @@ it.each([
       variant === 'new head with failed CI after feedback recheck' || legacyRecheck;
     const advancesAfterRecheck = variant === 'accepted conflict recheck after target advance';
     const recheckSessionPause = variant.endsWith('recheck restored from session pause');
-    const editBeforeQueuedRefresh =
-      interruption === 'restart after queued fix base advances with edited review';
+    const editBeforeQueuedRefresh = interruption?.endsWith('with edited review');
     const editedFeedback =
       variant === 'accepted conflict plan with edited feedback' ||
       editBeforeQueuedRefresh ||
@@ -3180,7 +3190,12 @@ it.each([
     const exposeConflict = () =>
       update({ base: lastBase, start: lastBase, mergeable: false, mergeConflict: true });
     if (newConflict && variant.includes(' before ')) exposeConflict();
+    const queueEvent = interruption
+      ?.replace(/ with edited review$/, '')
+      .match(/^queued fix base advances after (.+)$/)?.[1];
+    const taskPause = queueEvent === 'task pause' || queueEvent === 'started task pause';
     const advanceQueuedFix =
+      !!queueEvent ||
       interruption === 'restart after queued fix base advances' ||
       interruption === 'restart with deferred plan and queued fix base advance' ||
       editBeforeQueuedRefresh;
@@ -3357,6 +3372,13 @@ it.each([
       expect(queued.instructions).toMatchObject({
         prompt: 'Instructions for this queued fix',
       });
+      if (queueEvent === 'started task pause') {
+        const job = f.store.claim()!;
+        expect(await f.engine.admitConflictWork(job, pr)).toBe(true);
+        await f.checkouts.prepareConflict(current());
+      }
+      if (taskPause) await f.engine.action(task.id, 'pause');
+      if (queueEvent === 'session pause') await f.daddy.pause(group.id);
       await f.daddy.settings(group.id, {
         instructions: { daddy: {}, worker: { prompt: 'Instructions for later jobs' } },
       });
@@ -3364,15 +3386,103 @@ it.each([
       await command('commit', '-am', 'advance before the queued fix starts');
       lastBase = await command('rev-parse', 'HEAD');
       exposeConflict();
+      const calls = f.agentRuntime.run.mock.calls.length;
+      const unavailable = new GitHubRetryError(
+        'github_read_unavailable',
+        'Temporary provider failure',
+        Date.now(),
+        false,
+        503,
+      );
+      if (queueEvent === 'read 503') {
+        vi.spyOn(DemoProvider.prototype, 'getPR').mockRejectedValueOnce(unavailable);
+        await runWorkerTurn();
+      }
       if (editBeforeQueuedRefresh) await editAcceptedPublication();
+      if (queueEvent === 'ancestry 503') {
+        const compare = vi.fn().mockRejectedValueOnce(unavailable);
+        vi.mocked(f.engine.provider).mockImplementation(() =>
+          Object.assign(localProvider(f.store), { targetAdvanced: compare }),
+        );
+        try {
+          await runWorkerTurn();
+          expect(compare).toHaveBeenCalledTimes(1);
+        } finally {
+          vi.mocked(f.engine.provider).mockImplementation(() => localProvider(f.store));
+        }
+      }
+      if (queueEvent === 'unknown mergeability') {
+        update({ mergeable: null, mergeConflict: false });
+        await runWorkerTurn();
+        exposeConflict();
+      }
+      if (queueEvent === 'worker stop') {
+        const stoppingWorker = new Worker(
+          f.engine,
+          f.checkouts,
+          f.agentRuntime,
+          f.agentRuntime,
+          healthy,
+          Infinity,
+        );
+        const read = DemoProvider.prototype.getPR;
+        let stopped!: Promise<void>;
+        vi.spyOn(DemoProvider.prototype, 'getPR').mockImplementationOnce(async function (
+          this: DemoProvider,
+          ...args
+        ) {
+          stopped = stoppingWorker.stop();
+          return read.apply(this, args);
+        });
+        await stoppingWorker.tick();
+        await stopped;
+      }
+      if (queueEvent && !taskPause && queueEvent !== 'session pause') {
+        const [parked] = f.store.activeJobs(task.id);
+        expect(parked).toMatchObject({ id: queued.id, status: 'queued' });
+        if (queueEvent === 'unknown mergeability')
+          f.store.saveJob({ ...parked, notBefore: new Date(0).toISOString() });
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
+      }
       const reopened = new Store(join(f.dir, 'state.sqlite'));
       try {
-        new Engine(reopened, () => localProvider(reopened)).recoverInterruptedJobs();
+        const resumed = new Engine(reopened, () => localProvider(reopened));
+        resumed.recoverInterruptedJobs();
+        if (queueEvent === 'started task pause') {
+          await expect(resumed.action(task.id, 'resume')).rejects.toMatchObject({
+            code: 'stale_revision',
+          });
+          expect(current().state).toBe('paused');
+          expect(f.store.activeJobs(task.id)).toHaveLength(0);
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
+          return;
+        }
+        if (taskPause)
+          await resumed.action(task.id, 'resume', undefined, {
+            head: b,
+            generation: current().generation,
+            revision: current().revision,
+          });
+        if (queueEvent === 'session pause') await f.daddy.resume(group.id);
+        if (!taskPause) {
+          const worker = new Worker(
+            resumed,
+            f.checkouts,
+            f.agentRuntime,
+            f.agentRuntime,
+            healthy,
+            Infinity,
+          );
+          try {
+            await worker.tick();
+            await worker.waitForGroup(group.id);
+          } finally {
+            await worker.stop();
+          }
+        }
       } finally {
         reopened.close();
       }
-      const calls = f.agentRuntime.run.mock.calls.length;
-      await runWorkerTurn();
       expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
       expect(current()).toMatchObject({
         state: 'fixing',
@@ -3387,13 +3497,27 @@ it.each([
         {
           kind: 'fix',
           input: queued.input,
-          instructions: queued.instructions,
+          instructions: taskPause ? { prompt: 'Instructions for later jobs' } : queued.instructions,
           initialConflictBase: lastBase,
         },
       ]);
       expect(f.store.jobs(task.id).find(({ id }) => id === queued.id)).toMatchObject({
         status: 'cancelled',
       });
+      const [next] = f.store.activeJobs(task.id);
+      const afterHandoff = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        new Engine(afterHandoff, () => localProvider(afterHandoff)).recoverInterruptedJobs();
+        expect(afterHandoff.activeJobs(task.id).map(({ id }) => id)).toEqual([next.id]);
+        expect(
+          afterHandoff
+            .events(task.id)
+            .filter((event) => event.type === 'review.architect_requested')
+            .map(({ runId }) => runId),
+        ).toEqual([t.reviewRecovery!.runId]);
+      } finally {
+        afterHandoff.close();
+      }
     }
     if (blockConflict) {
       if (blockDuringRead) {
@@ -5763,8 +5887,12 @@ it.each([
         const worker = f.agentRuntime.run.mock.calls[call][0];
         expect(worker.cwd).toBe(t.authorWorktree);
         if (advanceQueuedFix) {
-          expect(taskSession(worker).instructions).toContain('Instructions for this queued fix');
-          expect(taskSession(worker).instructions).not.toContain('Instructions for later jobs');
+          expect(taskSession(worker).instructions).toContain(
+            taskPause ? 'Instructions for later jobs' : 'Instructions for this queued fix',
+          );
+          expect(taskSession(worker).instructions).not.toContain(
+            taskPause ? 'Instructions for this queued fix' : 'Instructions for later jobs',
+          );
         }
         const publishedRevision = worker.task.conflictFeedback!.snapshot.revision;
         expect(publishedRevision).toEqual(t.reviewRecovery!.revision);

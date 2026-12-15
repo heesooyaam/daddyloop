@@ -692,13 +692,13 @@ export class Worker {
             return;
           }
         }
-        if (
-          job.kind === 'fix' &&
-          task.fixingMergeConflict &&
-          (await this.engine.refreshWaitingConflict(job, startingPR))
-        ) {
-          job.status = 'cancelled';
-          return;
+        if (job.kind === 'fix' && task.fixingMergeConflict) {
+          const refresh = await this.engine.refreshWaitingConflict(job, startingPR);
+          if (refresh) {
+            job.status = refresh === 'wait' ? 'queued' : 'cancelled';
+            if (refresh === 'wait') job.notBefore = new Date(Date.now() + 5000).toISOString();
+            return;
+          }
         }
         if (job.kind === 'fix' && job.timeoutRetry && task.fixingMergeConflict)
           throw new AppError(

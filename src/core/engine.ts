@@ -1877,6 +1877,51 @@ export class Engine {
     });
   }
 
+  private acceptedConflictPublication(task: Task, pr: PullRequest) {
+    const { review, conflictFeedback, reviewRecovery } = task;
+    if (
+      reviewRecovery?.plan &&
+      conflictFeedback?.reviewId === reviewRecovery.reviewId &&
+      (!review ||
+        (review.id === reviewRecovery.reviewId &&
+          sameRevision(review.revision, reviewRecovery.revision))) &&
+      reviewRecovery.branch === pr.branch &&
+      reviewRecovery.targetBranch === pr.targetBranch &&
+      reviewRecovery.revision.head === pr.head &&
+      conflictFeedback.snapshot.status === 'published' &&
+      sameRevision(conflictFeedback.snapshot.revision, reviewRecovery.revision) &&
+      feedbackFingerprint(conflictFeedback.snapshot) === reviewRecovery.fingerprint
+    )
+      return conflictFeedback;
+  }
+
+  private isUnstartedConflict(task: Task, job: Job) {
+    if (
+      !task.revision ||
+      job.role !== 'author' ||
+      job.kind !== 'fix' ||
+      job.initialConflictBase !== task.revision.base ||
+      job.deferredResult ||
+      job.timeoutRetry ||
+      task.pendingFix ||
+      (task.pendingAuthorHead && task.pendingAuthorHead !== task.revision.head)
+    )
+      return false;
+    // Claiming a job can precede several read-only attempts. The original queue
+    // entry survives a session pause, and preparation is recorded before Git runs.
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM events queued
+         WHERE queued.task_id=? AND queued.type='job.queued' AND queued.run_id=?
+         AND NOT EXISTS (
+           SELECT 1 FROM events started
+           WHERE started.task_id=queued.task_id AND started.id>queued.id
+           AND started.type='author.conflict_preparing'
+         ) LIMIT 1`,
+      )
+      .get(task.id, job.firstAttemptId ?? job.id);
+  }
+
   async refreshWaitingConflict(job: Job, pr: PullRequest) {
     const eligible = (task: Task) => {
       if (
@@ -1885,39 +1930,31 @@ export class Engine {
         task.state !== 'fixing'
       )
         return;
-      const { review, conflictFeedback, reviewRecovery } = task;
-      // The review handle can still point to the publication that the plan accepted.
-      // The replacement job will recheck that publication before starting the worker.
-      const publication =
-        review &&
-        reviewRecovery?.plan &&
-        review.id === reviewRecovery.reviewId &&
-        conflictFeedback?.reviewId === review.id &&
-        reviewRecovery.branch === pr.branch &&
-        reviewRecovery.targetBranch === pr.targetBranch &&
-        reviewRecovery.revision.head === pr.head &&
-        sameRevision(review.revision, reviewRecovery.revision) &&
-        conflictFeedback.snapshot.status === 'published' &&
-        sameRevision(conflictFeedback.snapshot.revision, reviewRecovery.revision) &&
-        feedbackFingerprint(conflictFeedback.snapshot) === reviewRecovery.fingerprint
-          ? conflictFeedback
-          : undefined;
+      const publication = this.acceptedConflictPublication(task, pr);
       const action = this.prAction(task, pr, {
         admittingRepairId: job.id,
+        unstartedConflict: this.isUnstartedConflict(task, job),
         retainedReviewIsAcceptedPublication: !!publication,
       });
-      if (action.kind === 'repair' && action.preparation === 'preserve-checkpoint')
-        return { action, publication };
+      return { action, publication };
     };
     const task = this.store.getTask(job.taskId);
-    if (task.ref.provider !== 'github' || !task.revision || !eligible(task)) return false;
+    if (task.ref.provider !== 'github' || !task.revision) return false;
+    const initial = eligible(task)?.action;
+    if (initial?.kind === 'wait-mergeability') return 'wait';
+    if (initial?.kind !== 'repair' || initial.preparation !== 'preserve-checkpoint') return false;
     const ref = prRef(task);
     if (!(await this.provider(ref).targetAdvanced?.(ref, task.revision.base, pr.base)))
       return false;
     return this.lock(job.taskId, async () => {
       const current = this.store.getTask(job.taskId);
       const admission = eligible(current);
-      if (!admission || !sameRevision(current.revision, task.revision)) return false;
+      if (
+        admission?.action.kind !== 'repair' ||
+        admission.action.preparation !== 'preserve-checkpoint' ||
+        !sameRevision(current.revision, task.revision)
+      )
+        return false;
       return this.applyRepair(current, pr, admission.action, {
         finishingRun: true,
         replace: job,
@@ -1937,6 +1974,7 @@ export class Engine {
       finishingRun?: boolean;
       replace?: Job;
       publication?: NonNullable<Task['conflictFeedback']>;
+      resumeUnstarted?: Job;
     } = {},
   ) {
     if (
@@ -1945,6 +1983,11 @@ export class Engine {
       !options.replace &&
       !(await this.targetAdvancedForFix(task, pr))
     ) {
+      if (options.resumeUnstarted)
+        throw new AppError(
+          'stale_revision',
+          'The PR changed during conflict resolution. Inspect the preserved worker copy.',
+        );
       if (!(await this.refreshConflictFeedback(task, pr, targetDivergenceRecheckReason)))
         this.recheckChangedFeedback(task, pr, undefined, targetDivergenceRecheckReason);
       return true;
@@ -2006,11 +2049,12 @@ export class Engine {
       }
       // Resuming can allocate a new job after the merge already began.
       const initialConflictBase =
-        action.preparation !== 'resume' &&
-        (action.preparation !== 'preserve-checkpoint' || options.finishingRun)
+        options.resumeUnstarted ||
+        (action.preparation !== 'resume' &&
+          (action.preparation !== 'preserve-checkpoint' || options.finishingRun))
           ? pr.base
           : undefined;
-      this.queueConflictRepair(task, options.replace?.input, {
+      this.queueConflictRepair(task, (options.replace ?? options.resumeUnstarted)?.input, {
         replace: options.replace,
         initialConflictBase,
       });
@@ -4852,7 +4896,24 @@ export class Engine {
         }
         if (task.resumeState === 'fixing' && task.fixingMergeConflict) {
           const pr = await this.provider(prRef(task)).getPR(prRef(task));
-          const action = this.prAction(task, pr, { resumeRepair: true });
+          const publication = this.acceptedConflictPublication(task, pr);
+          const paused =
+            task.state === 'paused' && publication
+              ? this.store
+                  .jobs(task.id)
+                  .findLast(
+                    (job) =>
+                      job.kind === 'fix' &&
+                      job.status === 'cancelled' &&
+                      job.generation === task.generation - 1,
+                  )
+              : undefined;
+          const resumeUnstarted =
+            paused && this.isUnstartedConflict(task, paused) ? paused : undefined;
+          const action = this.prAction(task, pr, {
+            resumeRepair: true,
+            unstartedConflict: !!resumeUnstarted,
+          });
           if (action.kind !== 'repair')
             throw new AppError(
               action.kind === 'wait' ? 'automerge_disabled' : 'stale_revision',
@@ -4860,7 +4921,10 @@ export class Engine {
                 ? action.reason
                 : 'The PR changed during conflict resolution. Inspect the preserved worker copy.',
             );
-          await this.applyRepair(task, pr, action);
+          await this.applyRepair(task, pr, action, {
+            publication: resumeUnstarted ? publication : undefined,
+            resumeUnstarted,
+          });
           return task;
         }
         if (

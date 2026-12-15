@@ -48,6 +48,7 @@ export function staleConflictPreparation(task: Task) {
 
 export interface PrEvidence {
   admittingRepairId?: string;
+  unstartedConflict?: boolean;
   retainedReviewIsAcceptedPublication?: boolean;
   // Supplied after reading the native review. Cached task.snapshot is not fresh publication evidence.
   nativeReview?: ReviewSnapshot;
@@ -116,15 +117,26 @@ export function nextPrAction(
     if (task.fixingMergeConflict && task.state === 'fixing') return { kind: 'inspect-repair' };
     return { kind: 'target-changed' };
   }
+  const pinned = task.revision;
+  const sameHead = pinned?.head === pr.head;
+  const unstartedAdvance =
+    facts.unstartedConflict &&
+    enabled &&
+    pr.draft === false &&
+    sameHead &&
+    pinned.base !== pr.base &&
+    task.pr?.targetCloneUrl === pr.targetCloneUrl &&
+    !task.inputRequest &&
+    !needsFeedbackRecheck(task, pr);
   if (resumeRepair && task.fixingMergeConflict && task.resumeState === 'fixing' && !jobs.length) {
     if (!enabled) return wait('Enable auto-merge before resuming conflict resolution.');
+    if (unstartedAdvance && pr.mergeable != null && pr.mergeConflict === true)
+      return { kind: 'repair', preparation: 'preserve-checkpoint' };
     return sameRevision(task.revision, pr) && pr.draft === false
       ? { kind: 'repair', preparation: 'resume' }
       : { kind: 'inspect-repair' };
   }
   if (task.state === 'paused') return wait('Paused');
-  const pinned = task.revision;
-  const sameHead = pinned?.head === pr.head;
   const unchanged = sameRevision(pinned, pr);
   if (
     (task.pendingFix && (task.pendingAuthorHead !== pr.head || !unchanged)) ||
@@ -143,28 +155,20 @@ export function nextPrAction(
     if (!sameHead) return { kind: 'inspect-repair' };
     const [first] = jobs;
     if (
-      conflict &&
+      unstartedAdvance &&
+      (pr.mergeConflict === true || pr.mergeable == null) &&
       task.state === 'fixing' &&
       (!task.review || facts.retainedReviewIsAcceptedPublication) &&
-      !task.inputRequest &&
-      pinned.base !== pr.base &&
-      task.pr?.targetCloneUrl === pr.targetCloneUrl &&
-      !task.pendingFix &&
-      (!task.pendingAuthorHead || task.pendingAuthorHead === pr.head) &&
       jobs.length === 1 &&
       first.id === facts.admittingRepairId &&
       first.generation === task.generation &&
       first.role === 'author' &&
       first.kind === 'fix' &&
-      first.status === 'running' &&
-      first.initialConflictBase === pinned.base &&
-      first.startedAt &&
-      first.firstStartedAt === first.startedAt &&
-      !first.firstAttemptId &&
-      !first.deferredResult &&
-      !first.timeoutRetry
+      first.status === 'running'
     )
-      return { kind: 'repair', preparation: 'preserve-checkpoint' };
+      return pr.mergeable == null
+        ? { kind: 'wait-mergeability' }
+        : { kind: 'repair', preparation: 'preserve-checkpoint' };
     if (
       recovered &&
       enabled &&
