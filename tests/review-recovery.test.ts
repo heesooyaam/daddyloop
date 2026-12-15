@@ -314,6 +314,89 @@ it('ignores a repeated read, unrelated criteria and a revision without both conf
   }
 });
 
+it.each([
+  'between',
+  'latest',
+  'only one fix',
+  'unconfirmed',
+  'other branch',
+  'external head',
+  'unknown assignment',
+])('follows confirmed CI repairs without counting them as review fixes (%s)', async (sequence) => {
+  const { f, task, remote, claimed, finish, current, review, fix } = await scenario();
+  const ci = async (sha: string) => {
+    const pr = await remote.getPR(prRef(current()));
+    f.store.setSetting('demo-pr:147', { ...pr, checks: 'failing' });
+    await f.engine.review(task.id);
+    const job = claimed();
+    expect(current().ciRepairRevision?.head).toBe(pr.head);
+    await f.engine.completeJob(
+      job,
+      { status: 'completed', checkedHead: pr.head, summary: 'Repair the failing checks' },
+      async () => sha,
+    );
+    finish(job);
+    await f.engine.submitSavedFix(task.id, async (_, head) => {
+      f.store.setSetting('demo-pr:147', { ...pr, head, checks: 'passing' });
+    });
+    expect(current().revision?.head).toBe(sha);
+    return job.id;
+  };
+  try {
+    await review('one', 'First failure');
+    await fix('First correction');
+    const first = current().revision!.head;
+    if (sequence !== 'latest') {
+      const job = await ci('1'.repeat(40));
+      if (sequence === 'unknown assignment')
+        f.store.db.prepare("DELETE FROM events WHERE run_id=? AND type='job.queued'").run(job);
+      if (sequence === 'unconfirmed')
+        f.store.db
+          .prepare("DELETE FROM events WHERE task_id=? AND type='author.submitted'")
+          .run(task.id);
+      if (sequence === 'other branch')
+        f.store.db
+          .prepare(
+            "UPDATE events SET data=json_set(data,'$.branch','another') WHERE run_id=? AND type='author.fixes_saved'",
+          )
+          .run(job);
+      if (sequence === 'external head') {
+        const revision = current().revision!;
+        f.store.event(task.id, 'revision.changed', {
+          revision: { ...revision, head: 'f'.repeat(40) },
+        });
+        f.store.event(task.id, 'revision.changed', { revision });
+      }
+      await ci('2'.repeat(40));
+    }
+    if (sequence !== 'only one fix') {
+      await review('one', 'Second failure');
+      await fix('Second correction');
+    }
+    const second = current().revision!.head;
+    if (sequence === 'latest') await ci('3'.repeat(40));
+    await review('one', 'Still failing');
+    const expected = sequence === 'between' || sequence === 'latest';
+    expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: expected ? 'plan' : 'fix' }]);
+    if (expected) {
+      const state = current();
+      expect(state.reviewRecovery?.attempts.map((a) => a.after)).toEqual([first, second]);
+      expect(repeatedReviewFindings(f.store, state, state.snapshot!)).toBeUndefined();
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
+        expect(reopened.activeJobs(task.id)).toMatchObject([
+          { kind: 'plan', id: state.reviewRecovery!.runId },
+        ]);
+      } finally {
+        reopened.close();
+      }
+    }
+  } finally {
+    await f.close();
+  }
+});
+
 it('lets daddy settle only an architect ownership question and routes its answer back to the task architect', async () => {
   const { f, group, task, claimed, finish, current, reachArchitect } = await scenario();
   try {
@@ -581,6 +664,11 @@ it('hands off one plan per publication when two sets of recurring criteria alter
     await fix('Second change');
     await review(['delivery', 'ordering'], 'Third revision');
     await accept(['delivery']);
+    const [worker] = f.store.activeJobs(task.id);
+    const handoff = buildContext(f.store, current(), worker);
+    expect(handoff).toContain('Implement the plan for delivery');
+    expect(handoff).toContain('"ordering":2');
+    expect(handoff).not.toContain('"delivery":3');
     await fix('Apply first architecture plan');
     await review(['delivery', 'ordering'], 'Fourth revision');
     const [queued] = f.store.activeJobs(task.id);
@@ -588,6 +676,7 @@ it('hands off one plan per publication when two sets of recurring criteria alter
     // Ordering triggered this plan. Delivery also failed, despite the preceding plan.
     expect(prompt).toContain('Implement the plan for delivery');
     expect(prompt).toContain('alsoRecurring');
+    expect(prompt).not.toContain('Recurring criteria in the last');
     await accept(['ordering']);
     await f.daddy.pause(current().groupId!);
     await f.daddy.resume(current().groupId!);
