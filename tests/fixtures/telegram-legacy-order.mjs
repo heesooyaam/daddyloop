@@ -897,6 +897,7 @@ async function replay(
       store,
       {
         async call(method, body) {
+          inspect?.beforeCall?.(method, body);
           if (
             method === 'sendMessage' &&
             (body.chat_id === -10042 ||
@@ -908,7 +909,7 @@ async function replay(
                   ? 'title card'
                   : sentLabel(body)),
             );
-          const id = 102 + actions.length;
+          const id = inspect?.nextMessageId?.() ?? 102 + actions.length;
           inspect?.onCall?.(method, body, id);
           return { message_id: id };
         },
@@ -955,19 +956,31 @@ async function replay(
     );
   }
   const replayHistory = async () => {
-    if (!inspect?.skipHistory) workspace?.replay();
+    if (inspect?.startup) {
+      delivery.start();
+      workspace?.start();
+    } else if (!inspect?.skipHistory) workspace?.replay();
     await workspace?.pending;
   };
   try {
-    if (inspect?.afterDeadline) clock += 10_001;
+    if (inspect?.startup) {
+      clock += 10_001;
+      await replayHistory();
+      await delivery.flush();
+      if (inspect.advanceAfterStart) {
+        assert.deepEqual(actions, []);
+        clock += inspect.advanceAfterStart;
+        await delivery.flush();
+      }
+    } else if (inspect?.afterDeadline) clock += 10_001;
     else {
       await replayHistory();
       await delivery.flush();
       assert.deepEqual(actions, []);
       clock += 10_000;
     }
-    await delivery.flush();
-    if (inspect?.afterDeadline) {
+    if (!inspect?.startup) await delivery.flush();
+    if (!inspect?.startup && inspect?.afterDeadline) {
       await replayHistory();
       await delivery.flush();
     }
@@ -1151,6 +1164,113 @@ try {
   // The same old writer and the same consumer are used on both revisions.
   const selected = process.env.DADDYLOOP_LEGACY_ORDER_CASE;
   const matches = (id, name) => !selected || selected === id || selected === id + ' ' + name;
+  if (matches('4922667302', 'settled-turn-history')) {
+    const failures = [];
+    let checked = 0;
+    for (const privateChat of [false, true])
+      for (const aStatus of ['queued', 'superseded'])
+        for (const bStatus of ['queued', 'superseded'])
+          for (const restart of ['normal', 'after migration', 'after first send', 'after 429']) {
+            const name = ['settled-turn-history', privateChat, aStatus, bStatus, restart].join('-');
+            const path = join(directory, name);
+            const finals = [];
+            const state = await run(path, false, 0, 'recorded history', {
+              privateChat,
+              drain: true,
+              async history({ store, notify, tick, drain }) {
+                for (const [label, status] of [
+                  ['B', aStatus],
+                  ['C', bStatus],
+                ]) {
+                  const runId = 'settled-' + label;
+                  const message = store.daddyMessage(
+                    group,
+                    'agent',
+                    'Reply ' + label,
+                    runId,
+                    undefined,
+                    { phase: 'progress' },
+                  );
+                  await notify(store.events(group).at(-1));
+                  tick(1);
+                  const final = store.finishDaddyReply(group, 'Confirmed ' + label, runId);
+                  finals.push(final.id);
+                  await notify(store.events(group).at(-1));
+                  // Recreate the two durable notification states observed in
+                  // the installation, with confirmed final deliveries.
+                  store.db
+                    .prepare('UPDATE notifications SET status=? WHERE id LIKE ?')
+                    .run(status, '%:' + message.id + ':progress');
+                }
+                tick(10_001);
+                await drain();
+                if (restart === 'after 429')
+                  store.setSetting('telegram.deliveryLimit:offline_fixture:local', clock + 20_000);
+              },
+            });
+            const receipts = finals.map((id) => {
+              const row = state.settings.find(({ value }) =>
+                value?.options?.notificationId?.endsWith(id + ':final'),
+              );
+              assert.equal(row.value.status, 'sent', name);
+              return row.value.messages;
+            });
+            const actual = [];
+            const record = (method, body, id) => {
+              if (method === 'sendMessage' && /(Reply|Confirmed) [BC]$/.test(body.text))
+                actual.push({ body, id });
+            };
+            const verify = (store) => {
+              finals.forEach((id, index) => {
+                const row = store.db
+                  .prepare(
+                    "SELECT value FROM settings WHERE key GLOB 'telegram.delivery:*' AND json_extract(value,'$.options.key')=?",
+                  )
+                  .get('dialog:' + id);
+                assert.deepEqual(JSON.parse(row.value).messages, receipts[index], name);
+              });
+            };
+            let interrupted = false;
+            let nextMessageId = 103;
+            const attempt = async (afterFirst = false) =>
+              replay(path, undefined, true, false, {
+                startup: true,
+                replay: true,
+                nextMessageId: () => nextMessageId++,
+                reopen: restart === 'after migration',
+                advanceAfterStart: !afterFirst && restart === 'after 429' ? 10_000 : undefined,
+                beforeCall(method, body) {
+                  if (
+                    !afterFirst &&
+                    restart === 'after first send' &&
+                    actual.length === 1 &&
+                    method === 'sendMessage' &&
+                    /Reply [BC]$/.test(body.text)
+                  ) {
+                    interrupted = true;
+                    throw new Error('Interrupted after the first confirmed reply');
+                  }
+                },
+                onCall: record,
+                afterDrain: verify,
+              });
+            await attempt();
+            if (restart === 'after first send') assert.ok(interrupted, name);
+            await attempt(true);
+            await attempt(true);
+            checked++;
+            const received = actual
+              .sort((a, b) => a.id - b.id)
+              .map(({ body }) => {
+                assert.equal(body.chat_id, privateChat ? 7 : -10042, name);
+                if (!privateChat) assert.equal(body.message_thread_id, 17, name);
+                return body.text.split('\n').at(-1);
+              });
+            if (received.join(', ') !== 'Reply B, Reply C') failures.push({ name, received });
+          }
+    console.log(`settled-turn-history: ${failures.length} failed / ${checked}`);
+    assert.deepEqual(failures, []);
+  }
   if (matches('4896523931', 'setting-receipt-boundaries')) {
     const failures = [];
     const ties = new Map();

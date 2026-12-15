@@ -1098,7 +1098,14 @@ export class TelegramDelivery {
       if (index === latestIndex) continue;
       const { message, content, chunks, history } = candidate;
       const parts = retained.get(message.id);
-      const superseded = history.find(({ status }) => status === 'superseded');
+      // When the old turn has settled on its final reply, a queued progress
+      // notice with no delivery row would otherwise wait for history replay.
+      // Restore it alongside superseded progress before the sender starts.
+      const needsRecovery = history.some(
+        ({ status }) =>
+          status === 'superseded' ||
+          (status === 'queued' && value.status === 'sent' && message.phase === 'progress'),
+      );
       const prior = candidates[index - 1];
       // The old equality check returned the previous delivery status without
       // saving a new receipt or superseding an identical independent reply.
@@ -1109,7 +1116,7 @@ export class TelegramDelivery {
       if (
         !parts &&
         !identicalToPrevious &&
-        (!superseded || history.some(({ status }) => status === 'sent'))
+        (!needsRecovery || history.some(({ status }) => status === 'sent'))
       )
         continue;
       const key = dialogKey(message.id);
