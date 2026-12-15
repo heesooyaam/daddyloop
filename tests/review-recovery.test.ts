@@ -13,6 +13,9 @@ import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
 import { prRef, type AgentResult, type Job } from '../src/core/types.js';
 import { repeatedReviewFindings } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
+import { Worker } from '../src/runtime/worker.js';
+import { healthy } from './planning-fixture.js';
+import { GitHubQuotaError } from '../src/providers/github-quota.js';
 
 async function scenario() {
   const f = daddyFixture(true);
@@ -488,6 +491,12 @@ it.each([
   'expired during review read',
   'expired during ancestry read',
   'failed receipt',
+  'moved before confirmation',
+  'moved after confirmation read',
+  'moved after enqueue and reopen',
+  'moved during feedback read',
+  'moved base after enqueue',
+  'moved while admission read was unavailable',
 ])(
   'resumes a cancelled architect at the review limit only with current approval and intact evidence (%s)',
   async (change) => {
@@ -534,13 +543,25 @@ it.each([
           head: pr.head,
           revision: change === 'stale revision' ? original.revision : held.revision,
           generation: held.generation,
-          groupId: group.id,
         },
       };
       let expired = change === 'expired at entry';
+      const moved =
+        change === 'moved base after enqueue'
+          ? { ...held.pr!, base: 'd'.repeat(40), start: 'd'.repeat(40) }
+          : { ...held.pr!, head: 'e'.repeat(40), checks: 'passing' };
+      const advance = () => f.store.setSetting('demo-pr:147', moved);
+      const readPR = remote.getPR.bind(remote);
       const getPR = vi.spyOn(remote, 'getPR');
       const readReview = remote.getReview.bind(remote);
       const getReview = vi.spyOn(remote, 'getReview');
+      if (change === 'moved before confirmation') advance();
+      if (change === 'moved after confirmation read')
+        getPR.mockImplementationOnce(async (ref) => {
+          const snapshot = await readPR(ref);
+          advance();
+          return snapshot;
+        });
       if (change === 'expired during review read') {
         getReview.mockImplementationOnce(async (ref, handle) => {
           const snapshot = await readReview(ref, handle);
@@ -562,6 +583,88 @@ it.each([
         f.store.setSetting(receipt, true);
         if (change === 'failed receipt') throw new Error('Receipt write failed');
       });
+      if (change.startsWith('moved')) {
+        const app = Fastify();
+        registerDaddy(app, f.daddy);
+        try {
+          const response = await app.inject({
+            method: 'POST',
+            url: `/api/daddy/sessions/${group.id}/tasks/${task.id}/review-limit/resume`,
+            payload: expected,
+          });
+          expect(response.statusCode).toBe(change === 'moved before confirmation' ? 409 : 200);
+        } finally {
+          await app.close();
+        }
+        if (change === 'moved after enqueue and reopen' || change === 'moved base after enqueue')
+          advance();
+        if (change === 'moved during feedback read')
+          getReview.mockImplementationOnce(async (ref, handle) => {
+            const snapshot = await readReview(ref, handle);
+            advance();
+            return snapshot;
+          });
+        if (change === 'moved while admission read was unavailable')
+          getReview.mockImplementationOnce(async (ref, handle) => {
+            const snapshot = await readReview(ref, handle);
+            getPR.mockRejectedValueOnce(new GitHubQuotaError(Date.now() + 60_000));
+            return snapshot;
+          });
+        const reopened =
+          change === 'moved after enqueue and reopen'
+            ? new Store(join(f.dir, 'state.sqlite'))
+            : undefined;
+        const provider = reopened
+          ? Object.assign(new DemoProvider(reopened), { targetAdvanced })
+          : remote;
+        const createReview = vi.spyOn(provider, 'createReview');
+        const worker = reopened
+          ? new Worker(
+              new Engine(reopened, () => provider),
+              f.checkouts,
+              f.agentRuntime,
+              f.agentRuntime,
+              healthy,
+              30000,
+              1,
+            )
+          : f.worker;
+        try {
+          if (change === 'moved while admission read was unavailable') {
+            await worker.tick();
+            await worker.waitForGroup(group.id);
+            expect(f.agentRuntime.run).not.toHaveBeenCalled();
+            expect(createReview).not.toHaveBeenCalled();
+            const [retry] = f.store.activeJobs(task.id);
+            expect(retry).toMatchObject({ kind: 'plan', status: 'queued' });
+            expect(current().reviewLimitResume?.revision).toEqual(held.revision);
+            advance();
+            f.store.saveJob({ ...retry, notBefore: new Date(0).toISOString() });
+          }
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await worker.tick();
+            await worker.waitForGroup(group.id);
+          }
+          expect.soft(createReview.mock.calls.map(([, revision]) => revision.head)).toEqual([]);
+          expect
+            .soft(f.agentRuntime.run.mock.calls.map(([input]) => input.task.revision?.head))
+            .toEqual([]);
+          expect(current()).toMatchObject({
+            state: 'paused',
+            round: original.round,
+            revision: { head: moved.head, base: moved.base },
+            feedback: original.feedback,
+          });
+          expect(current().reviewLimitResume).toBeUndefined();
+          expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        } finally {
+          if (reopened) {
+            await worker.stop();
+            reopened.close();
+          }
+        }
+        return;
+      }
       const resume = f.daddy.resumeAfterReviewLimit(group.id, task.id, expected, check, onCommit);
       if (
         change.startsWith('expired') ||
@@ -600,13 +703,16 @@ it.each([
         round: original.round,
         review: original.review,
         revision: original.revision,
+        reviewLimitResume: { revision: held.revision, previousRound: held.round },
         reviewRecovery: { runId: replacement.id, criteria: original.reviewRecovery!.criteria },
       });
       await f.worker.tick();
       await f.worker.waitForGroup(group.id);
       expect(f.agentRuntime.run).toHaveBeenCalledOnce();
       expect(f.agentRuntime.run.mock.calls[0][0].job.id).toBe(replacement.id);
+      expect(f.agentRuntime.run.mock.calls[0][0].task.revision).toEqual(original.revision);
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+      expect(current().reviewLimitResume).toBeUndefined();
     } finally {
       await f.close();
     }

@@ -2537,6 +2537,7 @@ export class Engine {
   // still needs its own review and CI against the current target.
   async canContinueReviewPlan(task: Task, pr: PullRequest) {
     if (!sameOpenTarget(task.pr, pr)) return false;
+    if (task.reviewLimitResume && !sameRevision(pr, task.reviewLimitResume.revision)) return false;
     if (sameRevision(task.revision, pr)) return true;
     const recovery = task.reviewRecovery;
     if (
@@ -2582,6 +2583,15 @@ export class Engine {
       if (job.kind === 'plan' && !(await this.canContinueReviewPlan(task, pr))) {
         await this.reconcileLocked(task.id);
         return false;
+      }
+      if (job.kind === 'plan' && task.reviewLimitResume) {
+        const ref = prRef(task),
+          provider = this.provider(ref);
+        const live = await provider.getPR(ref);
+        if (!this.matchesReviewLimitRevision(task, live, task.reviewLimitResume.revision)) {
+          await this.holdMovedReviewLimit(task, live, provider);
+          return false;
+        }
       }
       if (job.kind === 'plan' && !sameRevision(task.revision, snapshot.revision)) {
         this.invalidate(task, pr, false);
@@ -2654,6 +2664,7 @@ export class Engine {
     this.store.saveJob(job);
   }
   private assignArchitectPlan(task: Task, recovery: ReviewRecovery, text: string) {
+    delete task.reviewLimitResume;
     recovery.plan = redact(text);
     delete recovery.coordination;
     task.noProgress = 0;
@@ -3711,6 +3722,8 @@ export class Engine {
               recheck();
               if (applicable) {
                 this.store.transaction(() => {
+                  // The architect reads the published comparison. Admission still uses the owner's revision.
+                  restored.reviewLimitResume = { revision, previousRound: task.round };
                   this.store.event(id, 'review.architect_resumed', {
                     cancelledRun: restored.reviewRecovery.runId,
                     reviewId: restored.review.id,
