@@ -1,6 +1,7 @@
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   cancelledReviewPlan,
+  ciFixReason,
   feedbackFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
@@ -588,7 +589,7 @@ export class Engine {
       this.store.transaction(() => {
         task.ciRepairRevision = revisionOf(pr);
         task.resumeState = 'fixing';
-        this.state(task, 'fixing', 'Worker assigned to fix failing CI');
+        this.state(task, 'fixing', ciFixReason);
         this.store.enqueue(
           task,
           'author',

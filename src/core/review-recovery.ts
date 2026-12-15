@@ -921,7 +921,54 @@ function releasedFeedback(
     return snapshot;
 }
 
-/** Walk two real commit edges backwards. Re-reading the same head or receiving an external push proves no failed fix. */
+export const ciFixReason = 'Worker assigned to fix failing CI';
+
+// Require the scheduler's actual CI assignment and the provider observation
+// after its push. Missing feedback by itself says nothing about the job.
+function confirmedCIRepair(
+  store: Store,
+  taskId: string,
+  attempt: ReviewFixAttempt,
+  saved: number,
+  before: number,
+) {
+  const assignment = store.db
+    .prepare(
+      `SELECT s.data, json_extract(j.data,'$.generation') AS generation
+       FROM jobs j JOIN events q ON q.run_id=j.id AND q.task_id=j.task_id
+       JOIN events s ON s.id=(SELECT max(id) FROM events WHERE task_id=j.task_id AND id<q.id)
+       WHERE j.task_id=? AND j.id=? AND j.status='completed' AND json_extract(j.data,'$.role')='author'
+         AND q.type='job.queued' AND q.id<? AND s.type='task.state'`,
+    )
+    .get(taskId, attempt.runId, saved);
+  if (!assignment) return false;
+  const state = JSON.parse(String(assignment.data));
+  if (
+    state.state !== 'fixing' ||
+    state.reason !== ciFixReason ||
+    state.head !== attempt.before.head ||
+    state.generation !== assignment.generation
+  )
+    return false;
+  const changes = store.db.prepare(
+    `SELECT type,data FROM events WHERE task_id=? AND id>? AND id<?
+     AND type IN ('author.submitted','revision.changed','ticket.pr_connected','author.fixes_saved')
+     ORDER BY id`,
+  );
+  let pushed = false;
+  let confirmed = false;
+  for (const row of changes.iterate(taskId, saved, before)) {
+    const data = JSON.parse(String(row.data));
+    if (row.type === 'author.submitted' && data.head === attempt.after && data.pushed === true)
+      pushed = true;
+    else if (row.type === 'revision.changed' && pushed && data.revision?.head === attempt.after)
+      confirmed = true;
+    else return false;
+  }
+  return confirmed;
+}
+
+/** Walk back to two real corrections, crossing only confirmed intermediate CI repairs. */
 export function repeatedReviewFindings(
   store: Store,
   task: Task,
@@ -988,11 +1035,18 @@ export function repeatedReviewFindings(
       after: receipt.head,
       reviewId: receipt.reviewId,
     };
-    const prior = releasedFeedback(store, task.id, attempt);
-    if (!prior) return;
-    const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
-    keys = keys.filter((k) => earlier.has(k));
-    attempts.push(attempt);
+    const prior = releasedFeedback(store, task.id, attempt, Number(row.id));
+    if (prior) {
+      const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
+      keys = keys.filter((k) => earlier.has(k));
+      attempts.push(attempt);
+    } else if (
+      receipt.reviewId ||
+      receipt.branch !== task.pr.branch ||
+      receipt.targetBranch !== task.pr.targetBranch ||
+      !confirmedCIRepair(store, task.id, attempt, Number(row.id), cursor)
+    )
+      return;
     seen.add(attempt.before.head);
     next = attempt.before;
     cursor = Number(row.id);
