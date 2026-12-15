@@ -637,29 +637,83 @@ export class TelegramDelivery {
     // Bound a response by the surrounding responses in poll order. Gaps
     // can contain receipts for inputs that produced no card.
     const outputsByTime = new Map<number, number>();
-    for (const { value } of pending) {
-      if (value.options.operation !== 'reaction' && (value.options.key || isIndependent(value)))
-        continue;
+    const requests = new Set<string>();
+    const stored = [...pending].sort((a, b) => a.rowPosition - b.rowPosition);
+    const responses = stored.filter(({ value }) => {
+      const { options } = value;
+      if (options.requestedMenu && options.key) {
+        const request = digest([value.destination, options.key.replace(/:\d+$/, '')]);
+        if (requests.has(request)) return false;
+        requests.add(request);
+      } else if (options.operation !== 'reaction' && (options.key || isIndependent(value))) {
+        return false;
+      }
       outputsByTime.set(value.createdAt, (outputsByTime.get(value.createdAt) ?? 0) + 1);
-    }
-    const responses = pending
-      .filter(({ value }) => !value.options.key && !isIndependent(value))
-      .sort((a, b) => a.rowPosition - b.rowPosition);
-    const latestReceipts = new Map<string, (typeof receipts)[number]>();
+      return options.operation !== 'reaction';
+    });
+    const responseReceipts = new Map<string, (typeof receipts)[number]>();
+    let responsesAtTick = 0;
+    const precedingAtTick = responses.map(({ value }, index) => {
+      responsesAtTick =
+        responses[index - 1]?.value.createdAt === value.createdAt ? responsesAtTick + 1 : 0;
+      return responsesAtTick;
+    });
     let beforeReceipt = Infinity;
-    for (const { key, value } of [...responses].reverse()) {
+    for (let index = responses.length - 1; index >= 0; index--) {
+      const { key, value } = responses[index];
       const at = new Date(value.createdAt).toISOString();
-      const receipt = receipts.findLast(
-        ({ id, at: received }) => id < beforeReceipt && received <= at,
+      const previous = responses[index - 1]?.value.createdAt;
+      const next = responses[index + 1]?.value.createdAt;
+      const previousAt = previous === undefined ? '' : new Date(previous).toISOString();
+      const nextAt = next === undefined ? undefined : new Date(next).toISOString();
+      const taskCard = (value.content as TelegramCard).buttons
+        ?.flat()
+        .some(({ callback_data }) => callback_data?.startsWith('dad:tm:'));
+      const acknowledgedAfterResponse =
+        value.options.requestedMenu ||
+        taskCard ||
+        (['en', 'ru'] as const).some(
+          (locale) =>
+            value.content.text ===
+            translator(locale)(
+              'Use /worker NUMBER MODEL [EFFORT] [--force]. See /workers and /models.',
+            ),
+        );
+      const sameTime = receipts.filter(
+        ({ id, at: received }) => id < beforeReceipt && received === at,
       );
+      const later = acknowledgedAfterResponse
+        ? receipts.find(
+            ({ id, at: received }) =>
+              id < beforeReceipt && received > at && (nextAt === undefined || received <= nextAt),
+          )
+        : undefined;
+      // A late or missing receipt must leave room for earlier responses at
+      // this tick. Task cards can also be the result of a pre-acknowledged
+      // setting button, so keep that interval open before the card.
+      const reserved = acknowledgedAfterResponse ? precedingAtTick[index] : 0;
+      const earlier =
+        !acknowledgedAfterResponse || taskCard
+          ? receipts.findLast(
+              ({ id, at: received }) =>
+                id < beforeReceipt && received < at && (previousAt > at || received > previousAt),
+            )
+          : undefined;
+      const updateId =
+        value.options.requestedMenu && value.options.key?.match(/:update:(\d+):\d+$/)?.[1];
+      // Only an explicit update key carries an update ID. Telegram message
+      // and callback IDs identify menu parts, but cannot identify a receipt.
+      const receipt = updateId
+        ? receipts.find(({ id }) => id === Number(updateId) && id < beforeReceipt)
+        : ((sameTime.length > reserved ? sameTime.at(-1) : undefined) ?? earlier ?? later);
       if (!receipt) continue;
-      latestReceipts.set(key, receipt);
+      responseReceipts.set(key, receipt);
       beforeReceipt = receipt.id;
     }
     const responseStarts = new Map<string, string>();
     let previousReceipt = -Infinity;
     for (const { key, value } of responses) {
-      const received = latestReceipts.get(key);
+      const received = responseReceipts.get(key);
       if (!received) continue;
       const at = new Date(value.createdAt).toISOString();
       // A setting can start before a cluster of same-time outputs, but
@@ -673,8 +727,9 @@ export class TelegramDelivery {
       responseStarts.set(key, earlier ? earlier.at : received.at);
       previousReceipt = received.id;
     }
+    const usedCommands = new Set<number>();
     const commandPositions = new Map(
-      pending.flatMap(({ key, value }) => {
+      stored.flatMap(({ key, value }) => {
         const scope =
           value.options.groupId ??
           (value.destination.threadId === undefined
@@ -684,14 +739,18 @@ export class TelegramDelivery {
         const choices = this.legacyConfirmationEvents(value, commandEvents, subjectOf);
         if (choices.length === 1) {
           const event = commandEvents.find(({ id }) => id === choices[0].earliest);
-          if (event) return [[key, event] as const];
+          if (event && !usedCommands.has(event.id)) {
+            usedCommands.add(event.id);
+            return [[key, event] as const];
+          }
         }
         const observed = this.legacyObservation(value, scope ?? groups[0]?.id ?? '', subjectOf);
         if (!observed) return [];
         const at = new Date(value.createdAt).toISOString();
         const start = responseStarts.get(key);
         const matches = commandEvents.filter((event) => {
-          if (event.subject !== observed.subject || event.at > at) return false;
+          if (usedCommands.has(event.id) || event.subject !== observed.subject || event.at > at)
+            return false;
           // The released poller records an update before handling a setting
           // change. A later update can instead be a view of that setting.
           if (event.at !== at && (!start || event.at < start)) return false;
@@ -712,28 +771,34 @@ export class TelegramDelivery {
         });
         const immediate = matches.filter((event) => event.at === at);
         const possible = immediate.length ? immediate : matches;
-        return possible.length === 1 ? [[key, possible[0]] as const] : [];
+        if (possible.length !== 1) return [];
+        usedCommands.add(possible[0].id);
+        return [[key, possible[0]] as const];
       }),
     );
-    // The released sender wakes every queued row on this route when
-    // enqueuing a new delivery. Use the wake only when it identifies a
-    // single enqueue. A rewritten turn keeps its old rowid and createdAt.
+    // The old single queue and the newer menu lane both wake queued rows
+    // in the enqueuer's own lane. A rewritten turn keeps its old rowid.
     const enqueue = pending
       .filter(({ value }) => !isIndependent(value))
-      .map(({ key, value }) => ({
+      .map(({ key, value, rowPosition }) => ({
         key,
+        rowPosition,
         route: JSON.stringify([
           value.ownerId,
           value.destination.chatId,
           value.destination.threadId,
+          laneFor(value.options),
         ]),
         at: Date.parse(String(firstDeliveries.get(key)?.queuedAt ?? '')) || value.createdAt,
       }));
     const byKey = new Map(enqueue.map((entry) => [entry.key, entry]));
-    const atRoute = new Map<string, number>();
-    for (const { route, at } of enqueue) {
+    const atRoute = new Map<string, (typeof enqueue)[number][]>();
+    for (const entry of enqueue) {
+      const { route, at } = entry;
       const wake = JSON.stringify([route, at]);
-      atRoute.set(wake, (atRoute.get(wake) ?? 0) + 1);
+      const entries = atRoute.get(wake) ?? [];
+      entries.push(entry);
+      atRoute.set(wake, entries);
     }
     const positions = pending.map(({ value, rowPosition }) => ({
       position: value.queuePosition ?? rowPosition,
@@ -756,6 +821,19 @@ export class TelegramDelivery {
         let upper = sorted.length;
         let noticeLower = 0;
         let noticeUpper = sorted.length;
+        let wakeLower = 0;
+        let wakeUpper = sorted.length;
+        const enqueueReply = byKey.get(delivery.key)!;
+        const wake = delivery.value.nextAttemptAt;
+        const waking = atRoute.get(JSON.stringify([enqueueReply.route, wake])) ?? [];
+        const lastWake =
+          waking.length === 1
+            ? waking[0].key
+            : waking.length > 1 && waking.every(({ key }) => !replacements.has(key))
+              ? waking.reduce((last, entry) =>
+                  entry.rowPosition > last.rowPosition ? entry : last,
+                ).key
+              : undefined;
         for (const [index, other] of sorted.entries()) {
           const neighbor = firstDeliveries.get(other.key);
           if (
@@ -770,24 +848,22 @@ export class TelegramDelivery {
             if (neighbor.notice > reply.notice && neighbor.event > reply.event)
               noticeUpper = Math.min(noticeUpper, index);
           }
-          const enqueueReply = byKey.get(delivery.key)!;
           const enqueueOther = byKey.get(other.key)!;
-          const wake = delivery.value.nextAttemptAt;
           if (
             delivery.value.status === 'queued' &&
             other.value.status === 'queued' &&
             !delivery.value.attempts &&
             !other.value.attempts &&
             wake === other.value.nextAttemptAt &&
-            enqueueReply.at !== enqueueOther.at &&
-            atRoute.get(JSON.stringify([enqueueReply.route, wake])) === 1
+            enqueueReply.route === enqueueOther.route &&
+            enqueueReply.at !== enqueueOther.at
           ) {
-            if (wake === enqueueReply.at) {
-              lower = index + 1;
+            if (lastWake === delivery.key) {
+              wakeLower = index + 1;
               continue;
             }
-            if (wake === enqueueOther.at) {
-              upper = Math.min(upper, index);
+            if (lastWake === other.key) {
+              wakeUpper = Math.min(wakeUpper, index);
               continue;
             }
           }
@@ -823,6 +899,7 @@ export class TelegramDelivery {
           }
         }
         if (lower <= upper) target = Math.max(lower, Math.min(upper, target));
+        if (wakeLower <= wakeUpper) target = Math.max(wakeLower, Math.min(wakeUpper, target));
         if (noticeLower <= noticeUpper)
           target = Math.max(noticeLower, Math.min(noticeUpper, target));
       }

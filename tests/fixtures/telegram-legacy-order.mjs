@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const release = '4a9d338a1d6f9a533e54063cdd10e5c195374f21';
+const menuWriter = '6462dafb21a884abf1cb8ba2a4327dd59a4fed47';
 const root = new URL('../../', import.meta.url);
 const git = (...args) => execFileSync('git', args, { cwd: fileURLToPath(root), encoding: 'utf8' });
 const suffix = '?telegram-released=';
@@ -23,6 +24,7 @@ const preFinalized = 'b49a43260276b48e31e1798b3253cd3b98232f30';
 const revisions = [
   ...new Set([
     release,
+    menuWriter,
     clockWriter,
     preFinalized,
     ...recoveryWriters,
@@ -177,7 +179,15 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
     ? 'instructions'
     : scenario.replace(/^(?:two|mixed) (rename|worker)$/, '$1');
   clock = at;
-  const store = new Store(path);
+  const writer =
+    options.writer === menuWriter
+      ? await import(pinned('src/integrations/telegram.ts', menuWriter))
+      : { Telegram, TelegramApi };
+  const writerStore =
+    options.writer === menuWriter
+      ? (await import(pinned('src/core/store.ts', menuWriter))).Store
+      : Store;
+  const store = new writerStore(path);
   const sent = [];
   try {
     const topic = { chatId: -10042, threadId: 17, ownerId: 7, groupId: group, title: 'Session' };
@@ -210,36 +220,39 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         );
     let nextMessageId = 100;
     let delayCallbackAck = 0;
-    const api = new TelegramApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, init) => {
-      const method = new URL(url).pathname.split('/').at(-1);
-      const body = JSON.parse(init.body);
-      if (method === 'answerCallbackQuery') {
-        clock += delayCallbackAck;
-        delayCallbackAck = 0;
-      }
-      if (['answerCallbackQuery', 'editForumTopic'].includes(method))
-        return Response.json({ ok: true, result: true });
-      assert.ok(['sendMessage', 'editMessageText'].includes(method));
-      sent.push({ chat: body.chat_id, text: body.text });
-      const limited =
-        (body.text === 'Other chat triggers 429' &&
-          (!options.drain || sent.filter(({ text }) => text === body.text).length === 1)) ||
-        (attempted && sent.length === 2) ||
-        (scenario === 'third' && body.text.endsWith('Reply C')) ||
-        (scenario.endsWith('delayed') && sent.length === 1);
-      if (limited)
+    const api = new writer.TelegramApi(
+      '123456:abcdefghijklmnopqrstuvwxyz123456',
+      async (url, init) => {
+        const method = new URL(url).pathname.split('/').at(-1);
+        const body = JSON.parse(init.body);
+        if (method === 'answerCallbackQuery') {
+          clock += delayCallbackAck;
+          delayCallbackAck = 0;
+        }
+        if (['answerCallbackQuery', 'editForumTopic'].includes(method))
+          return Response.json({ ok: true, result: true });
+        assert.ok(['sendMessage', 'editMessageText'].includes(method));
+        sent.push({ chat: body.chat_id, text: body.text });
+        const limited =
+          (body.text === 'Other chat triggers 429' &&
+            (!options.drain || sent.filter(({ text }) => text === body.text).length === 1)) ||
+          (attempted && sent.length === 2) ||
+          (scenario === 'third' && body.text.endsWith('Reply C')) ||
+          (scenario.endsWith('delayed') && sent.length === 1);
+        if (limited)
+          return Response.json({
+            ok: false,
+            error_code: 429,
+            description: 'Flood wait',
+            parameters: { retry_after: 10 },
+          });
         return Response.json({
-          ok: false,
-          error_code: 429,
-          description: 'Flood wait',
-          parameters: { retry_after: 10 },
+          ok: true,
+          result: { message_id: options.drain ? ++nextMessageId : 101 },
         });
-      return Response.json({
-        ok: true,
-        result: { message_id: options.drain ? ++nextMessageId : 101 },
-      });
-    });
-    const bot = new Telegram({ store }, api, 'offline_fixture');
+      },
+    );
+    const bot = new writer.Telegram({ store }, api, 'offline_fixture');
     // The task path writes through the released Engine without starting workers
     // or asking a repository provider to describe a working copy.
     const needsEngine =
@@ -249,8 +262,16 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
       !!renamedView ||
       ['task', 'worker'].includes(kind) ||
       kind in sessionActions;
+    const WriterEngine =
+      options.writer === menuWriter
+        ? (await import(pinned('src/core/engine.ts', menuWriter))).Engine
+        : Engine;
+    const WriterDaddy =
+      options.writer === menuWriter
+        ? (await import(pinned('src/core/daddy.ts', menuWriter))).Daddy
+        : Daddy;
     const engine = needsEngine
-      ? new Engine(store, () => {
+      ? new WriterEngine(store, () => {
           throw new Error('Offline fixture');
         })
       : { store };
@@ -287,7 +308,7 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
           url: 'https://github.com/fixture/offline',
         },
       });
-    const daddy = Object.assign(Object.create(Daddy.prototype), {
+    const daddy = Object.assign(Object.create(WriterDaddy.prototype), {
       engine,
       group: (id = group) => store.getGroup(id),
       createTask,
@@ -374,7 +395,12 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
     };
     let nextUpdate = 17;
     let lastRepositoryButton;
-    const menu = async (privateChat = false, action = kind, thread = topic.threadId) => {
+    const menu = async (
+      privateChat = false,
+      action = kind,
+      thread = topic.threadId,
+      receiptTiming,
+    ) => {
       if (action === 'limitsUnavailable') bot.configure({ daddy });
       if (action === 'arcadiaPicker')
         daddy.workspaces.get = (id) => ({
@@ -496,6 +522,17 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
         store.db.exec(`CREATE TEMP TRIGGER interrupt_receipt BEFORE INSERT ON bot_receipts
           WHEN NEW.id=${update_id}
           BEGIN SELECT RAISE(ABORT, 'Interrupted writing Telegram receipt'); END`);
+      const prepare = store.db.prepare;
+      if (receiptTiming === 'late' || receiptTiming === 'interrupted') {
+        store.db.prepare = function (sql) {
+          if (/INSERT.*INTO bot_receipts/i.test(sql)) {
+            if (receiptTiming === 'interrupted')
+              throw new Error('Interrupted writing Telegram receipt');
+            clock++;
+          }
+          return prepare.call(this, sql);
+        };
+      }
       const handling = bot.handle(
         data
           ? {
@@ -512,12 +549,13 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             },
       );
       try {
-        if (action === 'continue-unacknowledged') {
+        if (action === 'continue-unacknowledged' || receiptTiming === 'interrupted') {
           await assert.rejects(handling, /Interrupted writing Telegram receipt/);
           return;
         }
         await handling;
       } finally {
+        if (receiptTiming) store.db.prepare = prepare;
         if (action === 'continue-late') api.delivery.enqueueReaction = reaction;
         if (action === 'continue-unacknowledged') store.db.exec('DROP TRIGGER interrupt_receipt');
       }
@@ -587,7 +625,8 @@ async function run(path, menuFirst, gap = 0, scenario = 'status', options = {}) 
             };
           },
           reply,
-          menu: (action, inPrivate = privateChat) => menu(inPrivate, action),
+          menu: (action, inPrivate = privateChat, receiptTiming) =>
+            menu(inPrivate, action, topic.threadId, receiptTiming),
           notify,
           promote: async (defer = false, needsReply = true) => {
             const message = store.finishDaddyReply(group, 'Reply C', 'next', needsReply);
@@ -1112,6 +1151,187 @@ try {
   // The same old writer and the same consumer are used on both revisions.
   const selected = process.env.DADDYLOOP_LEGACY_ORDER_CASE;
   const matches = (id, name) => !selected || selected === id || selected === id + ' ' + name;
+  if (matches('4896523931', 'setting-receipt-boundaries')) {
+    const failures = [];
+    const ties = new Map();
+    let checked = 0;
+    const cases = [
+      ...['taskDetails', 'workerHelp'].flatMap((view) =>
+        ['immediate', 'late', 'interrupted'].flatMap((receipt) =>
+          [false, true].map((otherRoute) => ({ view, receipt, otherRoute })),
+        ),
+      ),
+      { view: 'taskDetails', receipt: 'late', second: 'workerHelp' },
+      { view: 'taskDetails', receipt: 'late', normalClock: true },
+      ...['late', 'interrupted'].map((receipt) => ({ view: 'taskDetails', receipt, gap: 0 })),
+      { view: 'photo' },
+      { view: 'continue-late' },
+      { view: 'continue-unacknowledged' },
+      { repeated: true, gap: 0 },
+      { repeated: true, gap: 0, indistinguishable: true },
+      { repeated: true, gap: 1 },
+      { repeated: true, gap: 1, help: true },
+      ...['help', 'queueList', 'taskDetails'].flatMap((view) =>
+        [0, 1].flatMap((gap) =>
+          [false, true].map((otherRoute) => ({ writer: menuWriter, view, gap, otherRoute })),
+        ),
+      ),
+    ];
+    for (const privateChat of [false, true])
+      for (const bFirst of [true, false])
+        for (const [index, entry] of cases.entries()) {
+          if (privateChat && entry.otherRoute) continue;
+          const path = join(
+            directory,
+            'setting-receipt-boundaries-' + [privateChat, bFirst, index].join('-'),
+          );
+          const read = () =>
+            replay(path, 'A', true, false, {
+              reopen: true,
+              onCall(method, body, id) {
+                if (method === 'sendMessage' && body.text.endsWith('Reply B')) assert.ok(id > 101);
+              },
+            });
+          const recorded = await run(path, false, 0, 'recorded history', {
+            privateChat,
+            splitRoute: true,
+            writer: entry.writer,
+            prepare: (_daddy, _store, createTask) =>
+              createTask(group, {
+                requirements: 'Existing task',
+                requestId: 'earlier-task',
+                startImplementation: false,
+              }),
+            async history({
+              daddy,
+              reply,
+              menu,
+              tick,
+              beforeNextSend,
+              delayCallback,
+              store,
+              notify,
+            }) {
+              daddy.resources = () => ({ ok: true });
+              const b = async () => {
+                store.finishDaddyReply(group, 'Reply B', 'turn');
+                await notify(store.events(group).at(-1));
+              };
+              await reply('C', 'Reply C', 'final', null);
+              if (entry.repeated) {
+                tick(5);
+                await menu('session merge');
+                const rollback = entry.indistinguishable ? 0 : 1;
+                if (bFirst) {
+                  tick(-rollback);
+                  await b();
+                  tick(rollback);
+                }
+                tick(entry.gap);
+                await menu('settings');
+                if (entry.help) await menu('help');
+                if (!bFirst) {
+                  tick(-rollback - entry.gap);
+                  await b();
+                }
+                return;
+              }
+              if (bFirst) {
+                tick(entry.normalClock ? 1 : 3);
+                await b();
+                tick(entry.normalClock ? 1 : -3);
+              }
+              delayCallback(1);
+              beforeNextSend(() => tick(1));
+              await menu('session merge');
+              if (!entry.writer) await menu('help');
+              if (!bFirst && !entry.writer) {
+                tick(1);
+                await b();
+                tick(-1);
+              }
+              tick(entry.gap ?? (/^(taskDetails|workerHelp)$/.test(entry.view) ? 2 : 0));
+              await menu(entry.view, entry.otherRoute ? !privateChat : privateChat, entry.receipt);
+              if (!bFirst && entry.writer) {
+                tick(2);
+                await b();
+              }
+              if (entry.second) {
+                tick(2);
+                await menu(entry.second, privateChat, 'late');
+              }
+            },
+          });
+          const deliveries = await read();
+          if (entry.indistinguishable) {
+            const messageId = recorded.messages.find(
+              ({ data }) => JSON.parse(data).text === 'Reply B',
+            ).id;
+            const history = JSON.stringify({ recorded, deliveries }).replaceAll(
+              messageId,
+              '<random reply UUID>',
+            );
+            if (bFirst) ties.set(privateChat, history);
+            else assert.equal(history, ties.get(privateChat));
+            continue;
+          }
+          const route = (priv) =>
+            deliveries
+              .filter((label) => label.startsWith('private ') === priv)
+              .map((label) => label.replace(/^private /, ''));
+          const view =
+            entry.view === 'taskDetails'
+              ? 'task merge:old'
+              : ['workerHelp', 'help', 'queueList'].includes(entry.view)
+                ? '/status'
+                : null;
+          let expected;
+          if (entry.repeated)
+            expected = [
+              'C',
+              'session merge',
+              ...(bFirst ? ['B'] : []),
+              'session merge',
+              ...(entry.help ? ['/status'] : []),
+              ...(!bFirst ? ['B'] : []),
+            ];
+          else if (entry.writer)
+            expected = [
+              'C',
+              ...(bFirst ? ['B'] : []),
+              'session merge',
+              ...(entry.otherRoute ? [] : [view]),
+              ...(!bFirst ? ['B'] : []),
+            ];
+          else
+            expected = [
+              'C',
+              ...(bFirst ? ['B'] : []),
+              'session merge',
+              '/status',
+              ...(!bFirst ? ['B'] : []),
+              ...(view && !entry.otherRoute ? [view] : []),
+              ...(entry.second ? ['/status'] : []),
+            ];
+          checked++;
+          try {
+            assert.deepEqual(
+              [route(privateChat), route(!privateChat)],
+              [expected, entry.otherRoute && view ? [view] : []],
+            );
+          } catch (error) {
+            failures.push({
+              privateChat,
+              bFirst,
+              entry,
+              actual: error.actual,
+              expected: error.expected,
+            });
+          }
+        }
+    console.log(`setting-receipt-boundaries: ${failures.length} failed / ${checked}`);
+    assert.deepEqual(failures, []);
+  }
   for (const privateChat of [false, true]) {
     const pathFor = (name) => join(directory, name + '-' + privateChat + '.sqlite');
     const check = async (id, name, setup, expected, prepare) => {
