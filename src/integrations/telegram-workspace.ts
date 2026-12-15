@@ -2385,18 +2385,19 @@ export class TelegramWorkspace {
         if (!first) throw new Error(this.t('This selection expired. Start a new session again.'));
         continue;
       }
-      const competingWizard = competitors.some(
-        ({ key, destination, deadline, goal }) =>
-          (goal === undefined || goal === group.requirements) &&
-          deadline >= created &&
-          deadline <= created + 600000 &&
-          !this.api.delivery?.hasCreationResetAfter(key, destination, created, group.id),
-      );
-      if (competingWizard && !pending)
-        throw new Error(this.t('This selection expired. Start a new session again.'));
       // Main can persist the first turn before clearing the accepted button.
       // An unconsumed sibling can have the same route, goal and repository.
       if (!first) {
+        const competingWizard = competitors.some(
+          ({ key, destination, deadline, goal }) =>
+            (goal === undefined || goal === group.requirements) &&
+            deadline >= created &&
+            deadline <= created + 600000 &&
+            !this.api.delivery?.hasCreationResetAfter(key, destination, created, group.id) &&
+            !this.api.delivery?.legacyCreationCompleted(key, destination, group.id),
+        );
+        if (competingWizard && !pending)
+          throw new Error(this.t('This selection expired. Start a new session again.'));
         if (
           (creationExpiresAt <= now() || choice.expiresAt <= now()) &&
           !(

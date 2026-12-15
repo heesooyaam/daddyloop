@@ -402,6 +402,7 @@ export class TelegramDelivery {
     destination: TelegramDestination,
     created = Number.MAX_SAFE_INTEGER,
     existingGroupId?: string,
+    beforeDelivery?: number,
   ) {
     // Older wizards cleared their input without a receipt when the user exited
     // to the session list. Its delivered menu can rule out a later group.
@@ -410,6 +411,7 @@ export class TelegramDelivery {
         `SELECT 1 FROM settings AS delivery
       WHERE delivery.key GLOB 'telegram.delivery:*'
         AND delivery.rowid > (SELECT rowid FROM settings WHERE key=?)
+        AND delivery.rowid < coalesce(?, 9223372036854775807)
         AND json_extract(delivery.value,'$.createdAt')<=?
         AND coalesce(json_extract(delivery.value,'$.options.workspacePicker'),'')<>'view'
         AND json_extract(delivery.value,'$.bot')=?
@@ -465,6 +467,7 @@ export class TelegramDelivery {
       )
       .get(
         key,
+        beforeDelivery ?? null,
         created,
         this.bot,
         this.store.setting<{ userId: number }>('telegram.pairing')?.userId ?? 0,
@@ -604,6 +607,112 @@ export class TelegramDelivery {
       );
   }
 
+  legacyCreationCompleted(key: string, destination: TelegramDestination, competingFor: string) {
+    // Match the whole wizard to an existing result. This can rule out a rival
+    // wizard, but cannot establish which of its confirmation buttons was used.
+    const owner = this.store.setting<{ userId: number }>('telegram.pairing')?.userId;
+    if (owner === undefined) return false;
+    const offer = this.store.db
+      .prepare(
+        `SELECT delivery.key, delivery.rowid, json_extract(delivery.value,'$.createdAt') AS createdAt
+        FROM settings AS delivery
+        WHERE delivery.key GLOB 'telegram.delivery:*'
+          AND json_extract(delivery.value,'$.bot')=?
+          AND json_extract(delivery.value,'$.ownerId')=?
+          AND json_extract(delivery.value,'$.destination.chatId')=?
+          AND coalesce(json_extract(delivery.value,'$.destination.threadId'),0)=?
+          AND (delivery.key=? OR EXISTS (
+            SELECT 1 FROM json_each(delivery.value,'$.content.buttons') row, json_each(row.value) button
+            WHERE json_extract(button.value,'$.callback_data') GLOB 'dad:repo:*'
+              AND 'telegram.repo:' || substr(json_extract(button.value,'$.callback_data'),10,
+                instr(substr(json_extract(button.value,'$.callback_data'),10),':')-1)=?
+          ))
+        ORDER BY delivery.rowid LIMIT 1`,
+      )
+      .get(this.bot, owner, destination.chatId, destination.threadId ?? 0, key, key);
+    if (!offer) return false;
+    const results = this.store.db
+      .prepare(
+        `SELECT rowid, value FROM settings
+        WHERE key GLOB 'telegram.delivery:*' AND rowid>?
+          AND json_extract(value,'$.bot')=?
+          AND json_extract(value,'$.ownerId')=?
+          AND json_extract(value,'$.destination.chatId')=?
+          AND coalesce(json_extract(value,'$.destination.threadId'),0)=?
+          AND json_extract(value,'$.createdAt') BETWEEN ? AND ?
+          AND (json_extract(value,'$.options.key') GLOB 'telegram:daddy-intro:*'
+            OR EXISTS (SELECT 1 FROM json_each(settings.value,'$.content.buttons') row, json_each(row.value) button
+              WHERE json_extract(button.value,'$.url') GLOB 'https://t.me/c/*'))`,
+      )
+      .all(
+        Number(offer.rowid),
+        this.bot,
+        owner,
+        destination.chatId,
+        destination.threadId ?? 0,
+        Number(offer.createdAt),
+        Number(offer.createdAt) + 600000,
+      );
+    return results.some((row) => {
+      const result = JSON.parse(String(row.value)) as Delivery;
+      const intro = `telegram:daddy-intro:${destination.chatId}:`;
+      let id: string | undefined;
+      if (result.options.key?.startsWith(intro)) {
+        id = result.options.key.slice(intro.length);
+      } else if ('buttons' in result.content) {
+        const link = result.content.buttons
+          ?.flat()
+          .find(
+            ({ text, url }) =>
+              url && locales.some((locale) => text === translator(locale)('Open session topic')),
+          )?.url;
+        const topic = link?.match(/^https:\/\/t\.me\/c\/(\d+)\/(\d+)$/);
+        if (!topic || '-100' + topic[1] !== String(destination.chatId)) return false;
+        id = this.store.db
+          .prepare(
+            `SELECT group_id FROM telegram_topics WHERE json_extract(data,'$.chatId')=?
+            AND json_extract(data,'$.threadId')=? AND json_extract(data,'$.ownerId')=?`,
+          )
+          .get(destination.chatId, Number(topic[2]), owner)?.group_id as string | undefined;
+      }
+      if (!id || id === competingFor) return false;
+      const group = this.store.db.prepare(`SELECT data FROM review_groups WHERE id=?`).get(id);
+      if (!group) return false;
+      const { createdAt, requirements } = JSON.parse(String(group.data)) as {
+        createdAt: string;
+        requirements: string;
+      };
+      const created = Date.parse(createdAt);
+      if (created < Number(offer.createdAt) || created > result.createdAt) return false;
+      if (
+        !result.options.key?.startsWith(intro) &&
+        !locales.some((locale) =>
+          result.content.text.startsWith(
+            translator(locale)('New session created: {title}', { title: '' }),
+          ),
+        )
+      )
+        return false;
+      if (
+        this.hasCreationResetAfter(
+          String(offer.key),
+          destination,
+          result.createdAt,
+          id,
+          Number(row.rowid),
+        )
+      )
+        return false;
+      const first = this.store.messages(id).find(({ sender }) => sender === 'user');
+      return (
+        first?.text === requirements &&
+        first?.origin?.channel === 'telegram' &&
+        first.origin.chatId === destination.chatId &&
+        first.origin.threadId === destination.threadId
+      );
+    });
+  }
+
   hasLegacyCompetingCreation(
     destination: TelegramDestination,
     workspace: { id: string; path: string; scope: string },
@@ -694,6 +803,7 @@ export class TelegramDelivery {
         const offeredWorkspaceId = workspaceId ?? siblingWorkspaceId;
         if (typeof offeredWorkspaceId === 'string' && offeredWorkspaceId !== workspace.id)
           return false;
+        if (this.legacyCreationCompleted(String(key), competing, groupId)) return false;
         if (
           this.store.setting(
             sessionCreationResultKey(botIdentity, owner, competing, String(choiceId)),
