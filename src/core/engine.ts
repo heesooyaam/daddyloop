@@ -1115,6 +1115,26 @@ export class Engine {
       this.store.saveJob(job);
     }
   }
+  private hasFullReviewForCorrection(task: Task) {
+    const feedback = task.feedback;
+    if (feedback?.status !== 'published' || !feedback.comments.length) return false;
+    // A partial publication also delivers feedback, but establishes no prior coverage.
+    const last = this.store.db
+      .prepare(
+        `SELECT type, data FROM events WHERE task_id=?
+         AND type IN ('review.published','review.findings_published') ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id);
+    if (last?.type !== 'review.published') return false;
+    const { snapshot } = JSON.parse(String(last.data)) as { snapshot?: ReviewSnapshot };
+    return (
+      snapshot?.status === 'published' &&
+      snapshot.url === feedback.url &&
+      snapshot.url.split('#')[0] === task.ref.url.split('#')[0] &&
+      sameRevision(snapshot.revision, feedback.revision) &&
+      feedbackFingerprint(snapshot) === feedbackFingerprint(feedback)
+    );
+  }
   private restartNativeReview(
     task: Task,
     pr: PullRequest,
@@ -1123,10 +1143,21 @@ export class Engine {
     retry: Pick<Job, 'freshContextRetry' | 'timeoutRetry'> = task.reviewAfterChecks ?? {},
   ) {
     const handle = task.review!;
+    const hasWork = this.draftHasWork(handle, draft);
     const recheck =
-      !sameRevision(handle.revision, pr) && this.draftHasWork(handle, draft)
+      !sameRevision(handle.revision, pr) && hasWork
         ? { commentIds: draft.comments.map((comment) => comment.id) }
         : task.draftRecheck;
+    const correction =
+      task.kind === 'code' &&
+      !hasWork &&
+      !recheck &&
+      !task.partialReview &&
+      task.feedback?.revision.head !== pr.head &&
+      handle.revision.head === pr.head &&
+      handle.revision.base !== pr.base &&
+      sameOpenTarget(task.pr, pr) &&
+      this.hasFullReviewForCorrection(task);
     // The old run cannot release feedback or authorize a merge after the generation changes.
     this.invalidate(task, pr);
     task.reviewerThreadId = undefined;
@@ -1136,8 +1167,10 @@ export class Engine {
     task.resumeState = 'reviewing';
     this.queueNativeReview(task, pr, reason, {
       ...retry,
-      input:
-        'Independently review the full current revision. Read the existing native draft and recorded decisions before editing. Verify all earlier published findings.',
+      input: correction
+        ? nativeReviewInstruction(task) +
+          ' Read the native draft and decisions. Compare the updated base with the previously reviewed base. Independently recheck affected integrations and all open findings. If ancestry, target or prior coverage is uncertain, review the entire change.'
+        : 'Independently review the full current revision. Read the existing native draft and recorded decisions before editing. Verify all earlier published findings.',
     });
   }
   private draftHasWork(handle: ReviewHandle, draft: ReviewSnapshot) {
