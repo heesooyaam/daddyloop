@@ -278,11 +278,13 @@ it('preserves failed examples across a plan handoff and shows the previous strat
     const other = current();
     other.reviewRecovery!.criteria = ['other'];
     expect(buildContext(f.store, other, next)).not.toContain(summary);
-    f.store.db
-      .prepare(
-        "UPDATE events SET data=json_set(data,'$.fingerprint','edited') WHERE task_id=? AND type='review.architect_planned'",
-      )
-      .run(task.id);
+    const changeReceipt = f.store.db.prepare(
+      "UPDATE events SET data=json_set(data,'$.reviewId',?,'$.fingerprint',?) WHERE task_id=? AND run_id=? AND type='review.architect_planned'",
+    );
+    const { reviewId, fingerprint } = earlier.reviewRecovery!;
+    changeReceipt.run('a different publication', fingerprint, task.id, planner.id);
+    expect(buildContext(f.store, current(), next)).not.toContain(summary);
+    changeReceipt.run(reviewId, 'edited', task.id, planner.id);
     expect(buildContext(f.store, current(), next)).not.toContain(summary);
   } finally {
     await f.close();
@@ -5315,33 +5317,108 @@ it.each([
       }
       return;
     }
+    const checkPlanHistory =
+      newConflict || movedAtPublication || variant === 'conflict at third publication';
+    const examples = (prompt: string) =>
+      JSON.parse(prompt.slice(prompt.indexOf('\n{'), prompt.indexOf('\n\nCurrent instruction')))
+        .repeatedReviewCriteria?.fixes;
+    let third: string | undefined;
     if (finalConflict || newConflict) {
       expect(current().conflictFeedback?.snapshot.comments[0]?.body).toContain('third failure');
-      const final = await fix('third fix', false, 'third failure');
-      expect(await git(['show', '-s', '--format=%P', final], remotePath)).toBe(b + ' ' + lastBase);
+      const call = f.agentRuntime.run.mock.calls.length;
+      third = await fix('third fix', false, 'third failure');
+      expect(await git(['show', '-s', '--format=%P', third], remotePath)).toBe(b + ' ' + lastBase);
+      if (checkPlanHistory) {
+        const worker = f.agentRuntime.run.mock.calls[call][0];
+        expect(worker.cwd).toBe(t.authorWorktree);
+        const publishedRevision = worker.task.conflictFeedback!.snapshot.revision;
+        expect(publishedRevision).toEqual(t.reviewRecovery!.revision);
+        expect(publishedRevision.base === lastBase).toBe(
+          variant === 'conflict at third publication',
+        );
+        expect.soft(examples(worker.prompt)).toMatchObject([
+          {
+            from: base,
+            to: a,
+            findings: [{ body: expect.stringContaining('first failure') }],
+            workerReport: 'first fix',
+          },
+          {
+            from: merge,
+            to: b,
+            findings: [{ body: expect.stringContaining('second failure') }],
+            workerReport: 'second fix',
+          },
+        ]);
+        const changed = structuredClone(worker.task);
+        changed.conflictFeedback!.reviewId = 'a different publication';
+        expect(examples(buildContext(f.store, changed, worker.job))).toBeUndefined();
+        changed.conflictFeedback!.reviewId = worker.task.conflictFeedback!.reviewId;
+        changed.conflictFeedback!.snapshot.body = 'An edited publication';
+        expect(examples(buildContext(f.store, changed, worker.job))).toBeUndefined();
+      }
     } else {
       await fix('third fix');
     }
-    if (newConflict) {
+    if (checkPlanHistory) {
       expect(current().authorWorktree).toBe(t.authorWorktree);
       const calls = f.agentRuntime.run.mock.calls.length;
       await f.engine.review(task.id);
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
         expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
-        expect(input.task.revision?.head).toBe(pr.head);
+        expect(input.task.revision?.head).toBe(third);
         expect(input.cwd).not.toBe(t.authorWorktree);
-        await f.engine.broker.call(input.job, 'set_summary', { body: 'Clean review' });
+        await f.engine.broker.call(input.job, 'set_summary', { body: 'Fourth full review' });
+        await f.engine.broker.call(input.job, 'add_comment', {
+          key: 'criterion',
+          body: 'fourth failure',
+          path: 'feature',
+          line: 1,
+        });
         return {
           status: 'completed',
           checkedHead: pr.head,
           summary: 'Full review',
-          verifiedCommentIds: input.task.feedback?.comments.map(({ id }) => id),
         };
       });
       await runWorkerTurn();
       expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
       await f.engine.publish(task.id);
-    } else await review();
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', role: 'author' }]);
+      const fourth = await fix('fourth fix');
+      await review('fifth failure');
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'plan' }]);
+      const planCall = f.agentRuntime.run.mock.calls.length;
+      f.agentRuntime.run.mockResolvedValueOnce({
+        status: 'completed',
+        checkedHead: fourth,
+        summary: 'A new strategy for the same worker',
+      });
+      await runWorkerTurn();
+      const planner = f.agentRuntime.run.mock.calls[planCall][0];
+      expect(planner.job.kind).toBe('plan');
+      const confirmedExamples = [
+        {
+          from: b,
+          to: third,
+          findings: [{ body: expect.stringContaining('third failure') }],
+          previousStrategy: { criteria: ['criterion'], text: 'Revised plan for the same worker' },
+        },
+        {
+          from: third,
+          to: fourth,
+          findings: [{ body: expect.stringContaining('fourth failure') }],
+        },
+      ];
+      expect.soft(examples(planner.prompt)).toMatchObject(confirmedExamples);
+      const fixCall = f.agentRuntime.run.mock.calls.length;
+      await fix('fifth fix');
+      const worker = f.agentRuntime.run.mock.calls[fixCall][0];
+      expect(worker.cwd).toBe(t.authorWorktree);
+      expect(worker.prompt).toContain('A new strategy for the same worker');
+      expect.soft(examples(worker.prompt)).toMatchObject(confirmedExamples);
+    }
+    await review();
     expect(current().state).toBe('awaiting_merge');
   } finally {
     restoreReviewRead?.();

@@ -3000,7 +3000,7 @@ function earlierStrategy(
     .get(attempt.runId, task.id, attempt.reviewId, feedbackFingerprint(review));
   if (typeof row?.run_id !== 'string') return;
   const receipt = JSON.parse(String(row.data)) as Pick<ReviewRecovery, 'revision' | 'criteria'>;
-  if (!sameRevision(receipt.revision, attempt.before) || !Array.isArray(receipt.criteria)) return;
+  if (!sameRevision(receipt.revision, review.revision) || !Array.isArray(receipt.criteria)) return;
   const repeated = criteria.filter((key) => receipt.criteria.includes(key));
   if (!repeated.length) return;
   const plan = store.messageById(task.id, row.run_id);
@@ -3008,7 +3008,12 @@ function earlierStrategy(
     return { criteria: repeated.slice(0, 8), text: plan.text.slice(0, 1200) };
 }
 
-export function recoveryEvidence(store: Store, task: Task, recovery: ReviewRecovery) {
+export function recoveryEvidence(
+  store: Store,
+  task: Task,
+  recovery: ReviewRecovery,
+  feedback = task.feedback,
+) {
   const attempts = recovery.attempts.map((attempt) => ({
     attempt,
     review: releasedFeedback(store, task.id, attempt),
@@ -3018,7 +3023,7 @@ export function recoveryEvidence(store: Store, task: Task, recovery: ReviewRecov
   const keys = (snapshot?: ReviewSnapshot) =>
     new Set(snapshot?.comments.map((comment) => findingKey(task.id, comment)));
   const previous = attempts.map(({ review }) => keys(review));
-  const current = keys(task.feedback);
+  const current = keys(feedback);
   const alsoRecurring =
     previous.length === 2 && recovery.criteria.every((key) => current.has(key))
       ? [...current].filter(
@@ -3051,9 +3056,9 @@ export function recoveryEvidence(store: Store, task: Task, recovery: ReviewRecov
     }),
     current: {
       revision: recovery.revision,
-      review: task.feedback?.url,
-      summary: task.feedback?.body.slice(0, 1000),
-      findings: findings(task.feedback),
+      review: feedback?.url,
+      summary: feedback?.body.slice(0, 1000),
+      findings: findings(feedback),
     },
   };
 }
