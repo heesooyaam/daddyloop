@@ -24,6 +24,7 @@ it('routes Claude tools, structured output, model/effort and native resume throu
   const onTool = vi.fn(async () => ({ comments: [] })),
     onSession = vi.fn();
   const onAssistantMessage = vi.fn();
+  const started = Date.now();
   let closed = false;
   const connect: ClaudeQuery = vi.fn(({ options }) => {
     expect(options?.resume).toBe('native-session');
@@ -41,6 +42,9 @@ it('routes Claude tools, structured output, model/effort and native resume throu
     expect(options?.allowDangerouslySkipPermissions).toBe(true);
     expect(options?.env?.DADDYLOOP_RUN_SCOPE).toBe('fixture-owned-run');
     expect(options?.env?.DADDYLOOP_RUN_CACHE).toBe(join(cwd, 'cache'));
+    const deadline = Number(options?.env?.DADDYLOOP_RUN_DEADLINE_MS);
+    expect(deadline).toBeGreaterThanOrEqual(started + 5000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 5000);
     const iterable = (async function* () {
       const server = options!.mcpServers!.daddyloop as any;
       const client = new Client({ name: 'fixture', version: '1' });
@@ -87,7 +91,7 @@ it('routes Claude tools, structured output, model/effort and native resume throu
     }) as any;
   });
   try {
-    const runtime = new ClaudeRuntime({ connect });
+    const runtime = new ClaudeRuntime({ connect, timeoutMs: 5000 });
     expect(
       profileSchema.parse({ engine: 'claude', model: 'sonnet[1m]', effort: 'max' }).model,
     ).toBe('sonnet[1m]');

@@ -16,6 +16,7 @@ import { buildContext, publishedFixFeedback } from './context.js';
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
 import { join, sep } from 'node:path';
+import { reviewCheckNames } from './review-ci.js';
 import {
   reconcileWorkerPools,
   saveWorkerSlots,
@@ -25,6 +26,7 @@ import {
 
 export class Worker {
   private active = new Map<string, AbortController>();
+  private readonly readingInitialPR = new Set<string>();
   private runningJobs = new Map<string, Job>();
   private finalizing = new Set<string>();
   private pendingRuns = new Set<Promise<void>>();
@@ -595,9 +597,25 @@ export class Worker {
         job.status = 'completed';
         return;
       }
-      const startingPR = isTicket(task)
-        ? undefined
-        : await this.engine.provider(prRef(task)).getPR(prRef(task));
+      let startingPR;
+      if (!isTicket(task)) {
+        this.readingInitialPR.add(task.id);
+        try {
+          startingPR = await this.engine.provider(prRef(task)).getPR(prRef(task));
+        } finally {
+          this.readingInitialPR.delete(task.id);
+        }
+        if (this.stopped || abort.signal.aborted) {
+          const current = store.getTask(job.taskId);
+          const stillOwned =
+            !abort.signal.aborted &&
+            current.generation === job.generation &&
+            current.state !== 'paused' &&
+            store.activeJobs(job.taskId).some((j) => j.id === job.id && j.status === 'running');
+          job.status = stillOwned ? 'queued' : 'cancelled';
+          return;
+        }
+      }
       if (
         startingPR &&
         job.quotaStoppedAt &&
@@ -630,7 +648,7 @@ export class Worker {
       if (
         revisingPlan &&
         startingPR &&
-        (!sameOpenTarget(task.pr, startingPR) || !sameRevision(startingPR, task.revision))
+        !(await this.engine.canContinueReviewPlan(task, startingPR))
       ) {
         await this.engine.reconcile(task.id);
         job.status = 'cancelled';
@@ -646,6 +664,7 @@ export class Worker {
       }
       if (
         startingPR &&
+        !revisingPlan &&
         !sameRevision(startingPR, task.revision) &&
         !(
           job.kind === 'fix' &&
@@ -796,6 +815,20 @@ export class Worker {
         if (!agentCwd.startsWith(realpathSync(cwd) + sep))
           throw new Error('The starting directory escaped its managed workspace');
       }
+      // Use the check snapshot from this claim. A restored job may still carry an earlier attempt.
+      if (job.kind === 'review' && startingPR && sameRevision(startingPR, task.revision))
+        task = { ...task, pr: startingPR };
+      const reviewSteps =
+        startingPR && reviewCheckNames(task, job)
+          ? await this.engine
+              .provider(prRef(task))
+              .reviewSteps?.(prRef(task), startingPR, cwd, abort.signal)
+          : undefined;
+      if (
+        job.kind === 'review' &&
+        (abort.signal.aborted || store.getTask(job.taskId).generation !== job.generation)
+      )
+        throw new AppError('run_cancelled', 'Task changed while checking review evidence');
       const readOnlyWork =
         job.kind === 'plan' || (task.reportOnly && isTicket(task) && job.kind === 'implement');
       const tools = readOnlyWork
@@ -829,6 +862,7 @@ export class Worker {
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
+        reviewSteps,
         cwd: agentCwd,
         ...(readOnlyWork && { execution: 'sandbox' as const }),
         readPaths: demo
@@ -1031,18 +1065,17 @@ export class Worker {
   async stop() {
     this.stopped = true;
     clearInterval(this.timer);
-    const interruptible = [...this.active].filter(([id]) => {
+    for (const [id, abort] of this.active) {
       const job = this.runningJobs.get(id);
-      // Let delivery of a saved fix response finish or put itself back in the queue.
-      return job?.kind !== 'fix' || !job.deferredResult;
-    });
-    for (const [id] of interruptible)
+      // An admission read parks its original job. A saved fix response can finish delivery.
+      if (this.readingInitialPR.has(id) || (job?.kind === 'fix' && job.deferredResult)) continue;
       await this.engine.interruptTask(
         id,
         'The service stopped during this run. Inspect the saved work and resume or retry.',
         'service.interrupted',
       );
-    for (const [, abort] of interruptible) abort.abort();
+      abort.abort();
+    }
     await this.tickDone;
     await Promise.allSettled([...this.pendingRuns]);
   }

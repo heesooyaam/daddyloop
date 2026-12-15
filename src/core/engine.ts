@@ -6,6 +6,8 @@ import {
 } from './agent-quota.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
+  cancelledReviewPlan,
+  ciFixReason,
   feedbackFingerprint,
   publishedFeedbackForFingerprint,
   repeatedReviewFindings,
@@ -602,7 +604,7 @@ export class Engine {
       this.store.transaction(() => {
         task.ciRepairRevision = revisionOf(pr);
         task.resumeState = 'fixing';
-        this.state(task, 'fixing', 'Worker assigned to fix failing CI');
+        this.state(task, 'fixing', ciFixReason);
         this.store.enqueue(
           task,
           'author',
@@ -1143,6 +1145,26 @@ export class Engine {
         firstAttemptId: turn.firstAttemptId,
       });
   }
+  private hasFullReviewForCorrection(task: Task) {
+    const feedback = task.feedback;
+    if (feedback?.status !== 'published' || !feedback.comments.length) return false;
+    // A partial publication also delivers feedback, but establishes no prior coverage.
+    const last = this.store.db
+      .prepare(
+        `SELECT type, data FROM events WHERE task_id=?
+         AND type IN ('review.published','review.findings_published') ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id);
+    if (last?.type !== 'review.published') return false;
+    const { snapshot } = JSON.parse(String(last.data)) as { snapshot?: ReviewSnapshot };
+    return (
+      snapshot?.status === 'published' &&
+      snapshot.url === feedback.url &&
+      snapshot.url.split('#')[0] === task.ref.url.split('#')[0] &&
+      sameRevision(snapshot.revision, feedback.revision) &&
+      feedbackFingerprint(snapshot) === feedbackFingerprint(feedback)
+    );
+  }
   private restartNativeReview(
     task: Task,
     pr: PullRequest,
@@ -1151,10 +1173,41 @@ export class Engine {
     retry: Pick<Job, 'freshContextRetry' | 'timeoutRetry'> = task.reviewAfterChecks ?? {},
   ) {
     const handle = task.review!;
+    const hasWork = this.draftHasWork(handle, draft);
     const recheck =
-      !sameRevision(handle.revision, pr) && this.draftHasWork(handle, draft)
+      !sameRevision(handle.revision, pr) && hasWork
         ? { commentIds: draft.comments.map((comment) => comment.id) }
         : task.draftRecheck;
+    const emptyDraftMoved =
+      !hasWork &&
+      !recheck &&
+      !task.partialReview &&
+      handle.revision.head === pr.head &&
+      handle.revision.base !== pr.base &&
+      sameOpenTarget(task.pr, pr);
+    const correction =
+      emptyDraftMoved &&
+      task.kind === 'code' &&
+      task.feedback?.revision.head !== pr.head &&
+      this.hasFullReviewForCorrection(task);
+    const waiting = emptyDraftMoved
+      ? this.store
+          .activeJobs(task.id)
+          .find(
+            (job) =>
+              job.kind === 'review' &&
+              job.generation === task.generation &&
+              job.nativeReviewMarker === handle.marker &&
+              !job.deferredResult &&
+              !job.threadId &&
+              !job.turnId &&
+              !this.store.db
+                .prepare(
+                  "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type IN ('runtime.execution','session.attached') LIMIT 1",
+                )
+                .get(task.id, job.id),
+          )
+      : undefined;
     // The old run cannot release feedback or authorize a merge after the generation changes.
     this.invalidate(task, pr);
     task.reviewerThreadId = undefined;
@@ -1164,9 +1217,24 @@ export class Engine {
     task.resumeState = 'reviewing';
     this.queueNativeReview(task, pr, reason, {
       ...retry,
-      input:
-        'Independently review the full current revision. Read the existing native draft and recorded decisions before editing. Verify all earlier published findings.',
+      input: correction
+        ? nativeReviewInstruction(task) +
+          ' Read the native draft and decisions. Compare the updated base with the previously reviewed base. Independently recheck affected integrations and all open findings. If ancestry, target or prior coverage is uncertain, review the entire change.'
+        : 'Independently review the full current revision. Read the existing native draft and recorded decisions before editing. Verify all earlier published findings.',
     });
+    // Keep only the original queue position. The new job owns its input, revision and checks.
+    if (waiting && task.state === 'reviewing') {
+      const replacement = this.store
+        .activeJobs(task.id)
+        .find(
+          (job) => job.generation === task.generation && job.nativeReviewMarker === handle.marker,
+        );
+      if (replacement && !replacement.firstAttemptId)
+        this.store.saveJob({
+          ...replacement,
+          firstAttemptId: waiting.firstAttemptId ?? waiting.id,
+        });
+    }
   }
   private draftHasWork(handle: ReviewHandle, draft: ReviewSnapshot) {
     return (
@@ -2665,6 +2733,25 @@ export class Engine {
     });
     return true;
   }
+  // Keep the plan bound to the published comparison. The corrected head
+  // still needs its own review and CI against the current target.
+  async canContinueReviewPlan(task: Task, pr: PullRequest) {
+    if (!sameOpenTarget(task.pr, pr)) return false;
+    if (sameRevision(task.revision, pr)) return true;
+    const recovery = task.reviewRecovery;
+    if (
+      !recovery ||
+      recovery.reviewId !== task.review?.id ||
+      !sameRevision(recovery.revision, task.revision) ||
+      recovery.branch !== pr.branch ||
+      recovery.targetBranch !== pr.targetBranch ||
+      task.fixingMergeConflict ||
+      task.ciRepairRevision
+    )
+      return false;
+    return this.fixCanContinueOnAdvancedBase(task, pr);
+  }
+
   /** Also handles an ordinary fix that was already queued by an older installation. */
   async admitReviewWork(job: Job, snapshot: ReviewSnapshot, pr: PullRequest) {
     return this.lock(job.taskId, async () => {
@@ -2692,10 +2779,7 @@ export class Engine {
         sameRevision(recovery.revision, task.revision)
       )
         return false;
-      if (
-        job.kind === 'plan' &&
-        (!sameOpenTarget(task.pr, pr) || !sameRevision(task.revision, pr))
-      ) {
+      if (job.kind === 'plan' && !(await this.canContinueReviewPlan(task, pr))) {
         await this.reconcileLocked(task.id);
         return false;
       }
@@ -2797,13 +2881,13 @@ export class Engine {
       !sameRevision(task.revision, recovery.revision)
     )
       return;
-    if (!sameOpenTarget(task.pr, pr) || !sameRevision(recovery.revision, pr)) {
+    if (!(await this.canContinueReviewPlan(task, pr))) {
       await this.reconcileLocked(task.id);
       return;
     }
     const native = await this.provider(prRef(task)).getReview(prRef(task), task.review);
     const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
-    if (!sameOpenTarget(task.pr, confirmed) || !sameRevision(recovery.revision, confirmed)) {
+    if (!(await this.canContinueReviewPlan(task, confirmed))) {
       await this.reconcileLocked(task.id);
       return;
     }
@@ -3835,6 +3919,37 @@ export class Engine {
             'review_limit_held',
             'Resume requires an active session and a task whose review budget was increased.',
           );
+        const restored = !this.store.busy(id) && cancelledReviewPlan(this.store, task);
+        if (restored) {
+          const ref = prRef(restored);
+          const provider = this.provider(ref);
+          const generation = this.store.getGroup(task.groupId).generation;
+          const native = await provider.getReview(ref, restored.review);
+          const applicable =
+            native.status === 'published' &&
+            sameRevision(native.revision, restored.revision) &&
+            feedbackFingerprint(native) === restored.reviewRecovery.fingerprint &&
+            (await this.fixCanContinueOnAdvancedBase(restored, await provider.getPR(ref)));
+          assertTaskVersion(this.store.getTask(id), expected);
+          const group = this.store.getGroup(task.groupId);
+          if (
+            group.daddyState !== 'active' ||
+            group.generation !== generation ||
+            group.deletion ||
+            group.deletedAt
+          )
+            throw new AppError('stale_task', 'The session changed while resuming the review.');
+          if (applicable) {
+            this.store.transaction(() => {
+              this.store.event(id, 'review.architect_resumed', {
+                cancelledRun: restored.reviewRecovery.runId,
+                reviewId: restored.review.id,
+              });
+              this.enqueueArchitect(restored, restored.reviewRecovery);
+            });
+            return restored;
+          }
+        }
         action = 'resume';
       }
       if (action === 'verify-merge') {

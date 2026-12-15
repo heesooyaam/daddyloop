@@ -299,6 +299,7 @@ it.each([
   ['before', 'exception'],
   ['before', 'settings'],
   ['before', 'session pause'],
+  ['before', 'session pause with dispute'],
   ['after', 'question'],
 ] as const)(
   'delivers a new session request received %s Codex quota becomes available (%s)',
@@ -353,16 +354,50 @@ it.each([
           forceDaddy: true,
         });
       }
-      if (outcome === 'session pause') await f.daddy.pause(group.id);
+      const paused = outcome.startsWith('session pause');
+      const dispute =
+        outcome === 'session pause with dispute'
+          ? await f.daddy.createTask(group.id, {
+              requestId: 'original-dispute',
+              requirements: 'Resolve a different review',
+            })
+          : undefined;
+      if (dispute) {
+        f.store.saveTask({
+          ...dispute,
+          state: 'needs_input',
+          reason: 'Disputed review',
+          inputRequest: {
+            role: 'author',
+            runId: 'original-dispute',
+            generation: dispute.generation,
+            reviewDispute: 'daddy',
+          },
+        });
+      }
+      const pauseKey = 'test:session-pause';
+      const resumeKey = 'test:session-resume';
+      const pausedBoard = paused ? await f.daddy.pause(group.id, pauseKey) : undefined;
+      let resumedBoard: typeof pausedBoard;
       await f.close(true);
       active = daddyFixture(true, f.dir);
       active.engine.codexQuota = new CodexQuota(active.store, { read: usage });
-      allowed = true;
-      if (outcome === 'session pause') {
+      if (paused) {
+        expect(pausedBoard).toBeDefined();
+        expect(await active.daddy.pause(group.id, pauseKey)).toEqual(pausedBoard);
         active.daddy.tick();
         expect(active.runtime.runSession).not.toHaveBeenCalled();
-        await active.daddy.resume(group.id);
+        resumedBoard = await active.daddy.resume(group.id, resumeKey);
+        expect(resumedBoard).toBeDefined();
+        expect(active.store.getGroup(group.id).daddyState).toBe('needs_input');
+        expect(active.store.getGroup(group.id).quotaResumeRunId).toBe(released?.id);
+        active.daddy.tick();
+        expect(active.runtime.runSession).not.toHaveBeenCalled();
+        expect(await active.daddy.resume(group.id, resumeKey)).toEqual(resumedBoard);
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + 61_000);
       }
+      allowed = true;
       const seen: unknown[] = [];
       active.runtime.runSession.mockImplementation(async ({ prompt }) => {
         const { currentInstruction, workspace, replyTo } = JSON.parse(
@@ -400,7 +435,21 @@ it.each([
         });
       });
       await pass();
-      expect(seen).toHaveLength(2);
+      if (dispute) {
+        await vi.waitFor(async () => {
+          await pass();
+          expect(seen[2]).toMatchObject({
+            currentInstruction: expect.stringContaining(dispute.id),
+          });
+        });
+        expect(active.store.daddyJobs(group.id).filter((job) => job.disputeRunId)).toHaveLength(1);
+      }
+      expect(seen).toHaveLength(dispute ? 3 : 2);
+      if (paused) {
+        expect(await active.daddy.pause(group.id, pauseKey)).toEqual(pausedBoard);
+        expect(await active.daddy.resume(group.id, resumeKey)).toEqual(resumedBoard);
+        expect(active.store.getGroup(group.id).daddyState).toBe('active');
+      }
       if (outcome === 'question')
         expect(active.store.messages(group.id)).toContainEqual(
           expect.objectContaining({
@@ -412,7 +461,11 @@ it.each([
         1,
       );
     } finally {
-      await active.close();
+      try {
+        await active.close();
+      } finally {
+        vi.useRealTimers();
+      }
     }
   },
 );

@@ -6,6 +6,7 @@ import { dirname, resolve, relative, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import {
   resultSchema,
+  runEnvironment,
   executionInstructions,
   taskSession,
   type AgentInput,
@@ -118,7 +119,9 @@ export class ClaudeRuntime implements AgentRuntime, SessionRuntime {
     const controller = new AbortController();
     const abort = () => controller.abort();
     input.signal.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, this.options.timeoutMs ?? 20 * 60 * 1000);
+    const timeout = this.options.timeoutMs ?? 20 * 60 * 1000;
+    const deadline = Date.now() + timeout;
+    const timer = setTimeout(abort, timeout);
     let session: ReturnType<ClaudeQuery> | undefined;
     let server: ReturnType<typeof createSdkMcpServer> | undefined;
     try {
@@ -243,7 +246,8 @@ export class ClaudeRuntime implements AgentRuntime, SessionRuntime {
         maxBudgetUsd: this.options.maxBudgetUSD,
         stderr: (text) => input.onEvent('runtime.diagnostic', redact(text).slice(0, 8000)),
       };
-      if (input.processScope) Object.assign(options.env!, input.processScope.env);
+      if (input.processScope)
+        Object.assign(options.env!, runEnvironment(input.processScope, deadline));
       if (!options.env?.ANTHROPIC_API_KEY)
         throw new AppError(
           'credentials_missing',

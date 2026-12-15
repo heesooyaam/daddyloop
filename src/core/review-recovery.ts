@@ -944,7 +944,54 @@ function releasedFeedback(
     return snapshot;
 }
 
-/** Walk two real commit edges backwards. Re-reading the same head or receiving an external push proves no failed fix. */
+export const ciFixReason = 'Worker assigned to fix failing CI';
+
+// Require the scheduler's actual CI assignment and the provider observation
+// after its push. Missing feedback by itself says nothing about the job.
+function confirmedCIRepair(
+  store: Store,
+  taskId: string,
+  attempt: ReviewFixAttempt,
+  saved: number,
+  before: number,
+) {
+  const assignment = store.db
+    .prepare(
+      `SELECT s.data, json_extract(j.data,'$.generation') AS generation
+       FROM jobs j JOIN events q ON q.run_id=j.id AND q.task_id=j.task_id
+       JOIN events s ON s.id=(SELECT max(id) FROM events WHERE task_id=j.task_id AND id<q.id)
+       WHERE j.task_id=? AND j.id=? AND j.status='completed' AND json_extract(j.data,'$.role')='author'
+         AND q.type='job.queued' AND q.id<? AND s.type='task.state'`,
+    )
+    .get(taskId, attempt.runId, saved);
+  if (!assignment) return false;
+  const state = JSON.parse(String(assignment.data));
+  if (
+    state.state !== 'fixing' ||
+    state.reason !== ciFixReason ||
+    state.head !== attempt.before.head ||
+    state.generation !== assignment.generation
+  )
+    return false;
+  const changes = store.db.prepare(
+    `SELECT type,data FROM events WHERE task_id=? AND id>? AND id<?
+     AND type IN ('author.submitted','revision.changed','ticket.pr_connected','author.fixes_saved')
+     ORDER BY id`,
+  );
+  let pushed = false;
+  let confirmed = false;
+  for (const row of changes.iterate(taskId, saved, before)) {
+    const data = JSON.parse(String(row.data));
+    if (row.type === 'author.submitted' && data.head === attempt.after && data.pushed === true)
+      pushed = true;
+    else if (row.type === 'revision.changed' && pushed && data.revision?.head === attempt.after)
+      confirmed = true;
+    else return false;
+  }
+  return confirmed;
+}
+
+/** Walk back to two real corrections, crossing only confirmed intermediate CI repairs. */
 export function repeatedReviewFindings(
   store: Store,
   task: Task,
@@ -1011,11 +1058,18 @@ export function repeatedReviewFindings(
       after: receipt.head,
       reviewId: receipt.reviewId,
     };
-    const prior = releasedFeedback(store, task.id, attempt);
-    if (!prior) return;
-    const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
-    keys = keys.filter((k) => earlier.has(k));
-    attempts.push(attempt);
+    const prior = releasedFeedback(store, task.id, attempt, Number(row.id));
+    if (prior) {
+      const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
+      keys = keys.filter((k) => earlier.has(k));
+      attempts.push(attempt);
+    } else if (
+      receipt.reviewId ||
+      receipt.branch !== task.pr.branch ||
+      receipt.targetBranch !== task.pr.targetBranch ||
+      !confirmedCIRepair(store, task.id, attempt, Number(row.id), cursor)
+    )
+      return;
     seen.add(attempt.before.head);
     next = attempt.before;
     cursor = Number(row.id);
@@ -1038,6 +1092,87 @@ export function repeatedReviewFindings(
     fingerprint: feedbackFingerprint(snapshot),
     criteria: keys.sort(),
     attempts: attempts.reverse(),
+  };
+}
+
+/** A former worker cancelled a pending plan on a base-only change before calling the model. */
+export function cancelledReviewPlan(store: Store, task: Task) {
+  const feedback = task.feedback;
+  if (
+    task.ref.provider !== 'github' ||
+    task.ref.kind === 'ticket' ||
+    task.review ||
+    task.reviewRecovery ||
+    task.draftStart ||
+    task.pendingFix ||
+    task.fixingMergeConflict ||
+    task.ciRepairRevision ||
+    !task.pr ||
+    feedback?.status !== 'published' ||
+    !task.revision ||
+    task.revision.head !== feedback.revision.head ||
+    task.revision.base === feedback.revision.base
+  )
+    return;
+  const marker = `daddyloop:${task.id}:${task.generation - 1}:${task.round}`;
+  const row = store.db
+    .prepare(
+      `
+    SELECT o.result, j.id, q.data FROM operations o
+    JOIN jobs j ON j.task_id=o.task_id
+    JOIN events q ON q.task_id=j.task_id AND q.run_id=j.id AND q.type='review.architect_requested'
+    WHERE o.id=? AND o.task_id=? AND o.status='done'
+      AND j.rowid=(SELECT max(rowid) FROM jobs WHERE task_id=o.task_id)
+      AND j.status='cancelled' AND json_extract(j.data,'$.kind')='plan'
+      AND json_extract(j.data,'$.generation')=?
+      AND EXISTS (SELECT 1 FROM events p WHERE p.task_id=o.task_id AND p.id<q.id
+        AND p.type='review.published' AND json_extract(p.data,'$.reviewId')=json_extract(q.data,'$.reviewId')
+        AND json_extract(p.data,'$.snapshot.revision.head')=?)
+      AND EXISTS (SELECT 1 FROM events r WHERE r.task_id=o.task_id AND r.id>q.id
+        AND r.type='revision.changed' AND json_extract(r.data,'$.generation')=?
+        AND json_extract(r.data,'$.revision.head')=?)
+      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id=o.task_id AND e.run_id=j.id
+        AND e.type IN ('runtime.execution','session.attached','review.architect_planned'))
+  `,
+    )
+    .get(
+      marker,
+      task.id,
+      task.generation - 1,
+      feedback.revision.head,
+      task.generation,
+      task.revision.head,
+    );
+  if (typeof row?.result !== 'string' || typeof row.id !== 'string') return;
+  const review = JSON.parse(row.result) as ReviewHandle | null;
+  const requested = JSON.parse(String(row.data)) as ReviewRecovery;
+  if (
+    review?.marker !== marker ||
+    review.id !== requested.reviewId ||
+    !sameRevision(review.revision, requested.revision) ||
+    !sameRevision(review.revision, feedback.revision) ||
+    requested.fingerprint !== feedbackFingerprint(feedback)
+  )
+    return;
+  const restored = {
+    ...task,
+    revision: review.revision,
+    review,
+    snapshot: feedback,
+    reviewFinished: true,
+  };
+  const evidence = repeatedReviewFindings(store, restored, feedback);
+  if (
+    !evidence ||
+    JSON.stringify(evidence.attempts) !== JSON.stringify(requested.attempts) ||
+    !Array.isArray(requested.criteria) ||
+    !requested.criteria.length ||
+    !requested.criteria.every((key) => evidence.criteria.includes(key))
+  )
+    return;
+  return {
+    ...restored,
+    reviewRecovery: { ...evidence, criteria: requested.criteria, runId: row.id },
   };
 }
 
