@@ -1226,6 +1226,9 @@ it.each([
   'auto-merge disabled before preparing accepted conflict',
   'auto-merge disabled during preparing accepted conflict',
   'target moves before the conflict plan starts',
+  ...['before', 'during'].flatMap((when) =>
+    ['', ' after restart'].map((restart) => `new conflict ${when} the architect runs${restart}`),
+  ),
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const f = daddyFixture(true);
   let restoreReviewRead: (() => void) | undefined;
@@ -1381,6 +1384,7 @@ it.each([
           expect(input.prompt.includes('"publishedFeedback"')).toBe(!!feedback);
           if (feedback) expect(input.prompt).toContain(feedback);
           if (value === 'third fix') {
+            expect(input.prompt).toContain('"revisedFixPlan"');
             expect(input.prompt).toContain('Revised plan for the same worker');
             expect(
               f.store.events(task.id).filter((e) => e.type === 'review.architect_requested'),
@@ -1700,6 +1704,7 @@ it.each([
     const blockDuringRead = variant.endsWith('while reading final review');
     const blockConflict = variant.endsWith('preparing accepted conflict') || blockDuringRead;
     const targetMovesDuringPlanning = variant === 'target moves before the conflict plan starts';
+    const newConflict = variant.startsWith('new conflict ');
     const finalConflict =
       variant === 'conflict at third publication' ||
       movedAtPublication ||
@@ -2776,6 +2781,7 @@ it.each([
       !provenMixed &&
       !finalConflict &&
       (!savedLegacy || undocumented || unrelatedTimeout) &&
+      !newConflict &&
       !['confirmed merge', 'legacy merge'].includes(variant)
     ) {
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
@@ -2817,10 +2823,18 @@ it.each([
       },
       { body: expect.stringContaining('second failure'), report: 'second fix' },
     ]);
+    if (newConflict) {
+      writeFileSync(join(source, 'feature'), 'target conflicts with the second fix\n');
+      await command('commit', '-am', 'advance while replanning');
+      lastBase = await command('rev-parse', 'HEAD');
+    }
+    const exposeConflict = () =>
+      update({ base: lastBase, start: lastBase, mergeable: false, mergeConflict: true });
+    if (newConflict && variant.includes(' before ')) exposeConflict();
     const restarted = new Store(join(f.dir, 'state.sqlite'));
     try {
       const engine = new Engine(restarted, () => new DemoProvider(restarted));
-      engine.recoverInterruptedJobs();
+      if (!newConflict || variant.endsWith('after restart')) engine.recoverInterruptedJobs();
       const [planner] = restarted.activeJobs(task.id);
       expect(planner.kind).toBe('plan');
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
@@ -2828,6 +2842,7 @@ it.each([
         expect(taskSession(input).readOnly).toBe(true);
         expect(input.prompt).toContain('third failure');
         expect(input.prompt).toContain(b);
+        if (newConflict && variant.includes(' during ')) exposeConflict();
         if (sessionPauseAfterTimeout) {
           expect(input.prompt).toContain(a);
           expect(input.prompt).toContain(merge);
@@ -2839,28 +2854,30 @@ it.each([
       expect(restarted.jobs(task.id).find((job) => job.id === planner.id)).toMatchObject({
         status: 'completed',
       });
-      restarted.cancelJobs(task.id);
-      const replay = restarted.getTask(task.id);
-      if (preHandoff) {
-        expect(replay.fixingMergeConflict).toBe(true);
-        // Replay the publication from before its handoff, keeping the durable request.
-        restarted.saveTask(preHandoff);
-        await engine.reconcile(task.id);
-      } else {
-        delete replay.reviewRecovery;
-        restarted.saveTask(replay);
-        restarted.enqueue(replay, 'author', 'fix', 'Resume the same publication');
-        expect(await engine.admitReviewWork(restarted.claim()!, replay.snapshot!, replay.pr!)).toBe(
-          false,
-        );
+      if (!newConflict) {
+        restarted.cancelJobs(task.id);
+        const replay = restarted.getTask(task.id);
+        if (preHandoff) {
+          expect(replay.fixingMergeConflict).toBe(true);
+          // Replay the publication from before its handoff, keeping the durable request.
+          restarted.saveTask(preHandoff);
+          await engine.reconcile(task.id);
+        } else {
+          delete replay.reviewRecovery;
+          restarted.saveTask(replay);
+          restarted.enqueue(replay, 'author', 'fix', 'Resume the same publication');
+          expect(
+            await engine.admitReviewWork(restarted.claim()!, replay.snapshot!, replay.pr!),
+          ).toBe(false);
+        }
       }
       expect(restarted.getTask(task.id).reviewRecovery?.plan).toBe(
         'Revised plan for the same worker',
       );
+      expect(restarted.activeJobs(task.id)).toMatchObject([{ kind: 'fix', role: 'author' }]);
       expect(
         restarted.events(task.id).filter((e) => e.type === 'review.architect_requested'),
       ).toHaveLength(1);
-      expect(restarted.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
     } finally {
       restarted.close();
     }
@@ -5209,14 +5226,33 @@ it.each([
       }
       return;
     }
-    if (finalConflict) {
+    if (finalConflict || newConflict) {
       expect(current().conflictFeedback?.snapshot.comments[0]?.body).toContain('third failure');
       const final = await fix('third fix', false, 'third failure');
       expect(await git(['show', '-s', '--format=%P', final], remotePath)).toBe(b + ' ' + lastBase);
     } else {
       await fix('third fix');
     }
-    await review();
+    if (newConflict) {
+      expect(current().authorWorktree).toBe(t.authorWorktree);
+      const calls = f.agentRuntime.run.mock.calls.length;
+      await f.engine.review(task.id);
+      f.agentRuntime.run.mockImplementationOnce(async (input) => {
+        expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+        expect(input.task.revision?.head).toBe(pr.head);
+        expect(input.cwd).not.toBe(t.authorWorktree);
+        await f.engine.broker.call(input.job, 'set_summary', { body: 'Clean review' });
+        return {
+          status: 'completed',
+          checkedHead: pr.head,
+          summary: 'Full review',
+          verifiedCommentIds: input.task.feedback?.comments.map(({ id }) => id),
+        };
+      });
+      await runWorkerTurn();
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+      await f.engine.publish(task.id);
+    } else await review();
     expect(current().state).toBe('awaiting_merge');
   } finally {
     restoreReviewRead?.();

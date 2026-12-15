@@ -2847,7 +2847,6 @@ export class Engine {
       recovery.branch !== pr.branch ||
       recovery.targetBranch !== pr.targetBranch ||
       task.conflictFeedback?.reviewId === recovery.reviewId ||
-      task.pr?.mergeConflict === true ||
       task.fixingMergeConflict ||
       task.ciRepairRevision
     )
@@ -3367,7 +3366,16 @@ export class Engine {
       task.feedback?.status === 'published' &&
       sameRevision(task.feedback.revision, recovery.revision)
     ) {
-      task.conflictFeedback = { reviewId: recovery.reviewId, snapshot: task.feedback };
+      const pr = task.pr;
+      const feedback = {
+        reviewId: recovery.reviewId,
+        snapshot: task.feedback,
+        marker: task.review?.marker,
+      };
+      // The completed plan refers to the published comparison. Its worker
+      // needs the confirmed merge target to prepare the conflict.
+      if (!sameRevision(task.revision, pr)) this.invalidate(task, pr, false);
+      task.conflictFeedback = feedback;
       this.queueConflictRepair(task, instruction);
       return;
     }
