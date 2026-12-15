@@ -9819,17 +9819,41 @@ it.each([
         else f.due();
       } else expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'verify_merge' }]);
       const after = reviewer(f);
-      after.run.mockResolvedValue({
-        status: 'completed',
-        summary: 'Verified merge',
-        checkedHead: f.remote.head,
-        verifiedCommentIds: bound ? ['456'] : [],
+      after.run.mockImplementationOnce(async ({ job, tools, onTool, onSession, onTurnUsage }) => {
+        expect(job.kind).toBe('verify_merge');
+        expect(tools?.some(({ name }) => name === 'read_source_review')).toBe(bound);
+        if (bound) {
+          expect(
+            await onTool('read_source_review', { publication: 1, commentId: '456' }),
+          ).toMatchObject({ markdown: expect.stringContaining('**Original Markdown**') });
+        }
+        const usage = {
+          threadId: 'verification-thread',
+          turnId: 'verification-turn',
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 1,
+          totalTokens: 11,
+        };
+        onSession(usage.threadId, usage.turnId, { ...usage, coverage: 'partial' });
+        onTurnUsage?.({ ...usage, outputTokens: 2, totalTokens: 12, coverage: 'complete' });
+        return {
+          status: 'completed',
+          summary: 'Verified merge',
+          checkedHead: f.remote.head,
+          verifiedCommentIds: bound ? ['456'] : [],
+        };
       });
       try {
         await after.worker.tick();
         await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('complete'));
         expect(after.run).toHaveBeenCalledTimes(1);
-        expect(after.run.mock.calls[0][0].job.kind).toBe('verify_merge');
+        const runId = after.run.mock.calls[0][0].job.id;
+        expect(
+          f.store.db
+            .prepare('SELECT turn_id, total_tokens, coverage FROM run_turn_usage WHERE run_id = ?')
+            .get(runId),
+        ).toEqual({ turn_id: 'verification-turn', total_tokens: 12, coverage: 'complete' });
         expect(after.run.mock.calls[0][0].task.review?.id).toBe(bound ? '123' : undefined);
         expect(f.writeAttempts).toEqual(['POST']);
       } finally {

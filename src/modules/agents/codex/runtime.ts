@@ -4,6 +4,7 @@ import { reviewDecisionTool } from '../../../core/review-decisions.js';
 import { codexExecutable } from './executable.js';
 import { z } from 'zod';
 import { CodexConnection, type RpcMessage } from './protocol.js';
+import { hasUnmeasuredOrigin } from './rollout-usage.js';
 import {
   resultSchema,
   runEnvironment,
@@ -15,14 +16,46 @@ import {
   type SessionRuntime,
 } from '../../../runtime/agent.js';
 import { dynamicTools } from '../../../core/broker.js';
-import { AppError, type AgentResult } from '../../../core/types.js';
+import { AppError, type AgentResult, type RunTurnUsage } from '../../../core/types.js';
 import { redact } from '../../../core/security.js';
 import { type Executable } from '../../../runtime/executable.js';
+import type { Store } from '../../../core/store.js';
+import {
+  advanceUsageBaseline,
+  boundarySaw,
+  countsKey,
+  countsRegressed,
+  parseUsage,
+  restoreUsageBoundary,
+  selectUsageBoundary,
+  serializeUsageBoundary,
+  tightenUsageLimit,
+  sameCounts,
+  trackUsage,
+  workBoundaryLimit,
+  type UsageBoundary,
+  type UsageSnapshot,
+} from './turn-usage.js';
+
+interface UsageCheckpoint {
+  turnId: string;
+  baseline: UsageBoundary;
+}
+interface ResumeTurnPage {
+  data: { id: string; status: string }[];
+  nextCursor?: string | null;
+}
+interface ResumedThread {
+  thread?: { id: string; path?: string | null; forkedFromId?: string | null };
+  initialTurnsPage?: ResumeTurnPage | null;
+}
+
+const checkpointKey = (threadId: string) => 'codex.reviewUsage:' + threadId;
 
 // compact/start acknowledges scheduling. Only the compaction turn can confirm completion.
 async function compactThread(rpc: CodexConnection, threadId: string, interrupted: Promise<void>) {
   let onMessage!: (message: RpcMessage) => void;
-  const finished = new Promise<void>((resolve, reject) => {
+  const finished = new Promise<string>((resolve, reject) => {
     let started: string | undefined;
     let compactTurn: string | undefined;
     onMessage = ({ method, params }) => {
@@ -44,15 +77,16 @@ async function compactThread(rpc: CodexConnection, threadId: string, interrupted
         turn.status === 'completed' &&
         (turn.id === compactTurn || turn.items?.some((item) => item.type === 'contextCompaction'))
       )
-        resolve();
+        resolve(turn.id);
     };
     rpc.on('message', onMessage);
   });
   try {
-    await Promise.race([
+    const result = await Promise.race([
       Promise.all([rpc.request('thread/compact/start', { threadId }), finished]),
       interrupted,
     ]);
+    return result?.[1];
   } catch (error) {
     if (error instanceof AppError && error.code === 'codex_rpc')
       throw new AppError(
@@ -72,6 +106,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       args?: string[];
       model?: string;
       timeoutMs?: number;
+      usageStore?: Pick<Store, 'setting' | 'setSetting'>;
     } = {},
   ) {}
   async run(input: AgentInput): Promise<AgentResult> {
@@ -79,9 +114,9 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     const executable = codexExecutable(this.options.executable);
     const deadline = Date.now() + (this.options.timeoutMs ?? 20 * 60 * 1000);
     let threadId = session.threadId;
-    const onSession = (id: string, turn?: string) => {
-      threadId = id;
-      session.onSession(id, turn);
+    const onSession: SessionInput['onSession'] = (...args) => {
+      threadId = args[0];
+      session.onSession(...args);
     };
     try {
       // Codex saves dynamic tool schemas on thread/start. The author will need
@@ -140,8 +175,160 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     const host = input.execution !== 'sandbox';
     let threadId = input.threadId;
     let turnId: string | undefined;
+    const recoveringContext = compacting;
+    const usageStore = this.options.usageStore;
+    const checkpoint =
+      threadId && !compacting
+        ? usageStore?.setting<UsageCheckpoint | null>(checkpointKey(threadId))
+        : undefined;
+    let confirmedBoundary: UsageBoundary | undefined;
+    let baselineTurnId: string | undefined;
+    let resumePage: ResumeTurnPage | null | undefined;
+    let unmeasuredOrigin = false;
+    let startingTurn = false;
+    const precedingUsage = new Map<string, UsageSnapshot[]>();
+    const earlyUsage: { turnId: string; snapshot: UsageSnapshot }[] = [];
+    const workUsage: UsageSnapshot[] = [];
+    const boundarySamples: { snapshot: UsageSnapshot; crossedReset: boolean }[] = [];
+    let boundaryLimit: UsageSnapshot['total'] | undefined;
+    let candidates: UsageSnapshot[] = [];
+    let usage: ReturnType<typeof trackUsage> | undefined;
+    const startsAtZero = () =>
+      !input.threadId || (unmeasuredOrigin && !confirmedBoundary && !candidates.length);
+    const precedingSamples = () =>
+      confirmedBoundary ? [confirmedBoundary.latest, ...candidates] : candidates;
+    const foldBoundary = (samples: UsageSnapshot[], limit?: UsageSnapshot['total']) => {
+      const baseline = samples.reduce(
+        advanceUsageBaseline,
+        confirmedBoundary && restoreUsageBoundary(confirmedBoundary),
+      );
+      return baseline && selectUsageBoundary(baseline, confirmedBoundary, samples, limit);
+    };
+    const startUsage = (id: string, activeThread: string) => {
+      // The preceding turn may already have reported this reset. Its totals
+      // still need a limit from a work sample.
+      const selected = foldBoundary(candidates);
+      const preceding = selected?.baseline;
+      const reset = preceding?.reset;
+      const savedReset = confirmedBoundary?.reset;
+      const useSaved =
+        confirmedBoundary && (!reset || (savedReset && sameCounts(reset, savedReset)));
+      return trackUsage(
+        activeThread,
+        id,
+        preceding && serializeUsageBoundary(preceding),
+        startsAtZero(),
+        !!useSaved && !selected?.uncertain,
+      );
+    };
+    const reconcileUsage = (id: string, activeThread: string, limit?: UsageSnapshot['total']) => {
+      if (limit) {
+        let selected = foldBoundary(candidates, limit);
+        if (selected && countsRegressed(limit, selected.baseline.latest.total))
+          selected = foldBoundary(
+            candidates.filter((candidate) => !countsRegressed(limit, candidate.total)),
+            limit,
+          );
+        const baseline = selected?.baseline;
+        const uncertainStart =
+          baseline &&
+          (countsRegressed(limit, baseline.latest.total) ||
+            selected?.uncertain ||
+            (confirmedBoundary &&
+              !countsRegressed(limit, confirmedBoundary.latest.total) &&
+              countsRegressed(baseline.latest.total, confirmedBoundary.latest.total)));
+        usage = trackUsage(
+          activeThread,
+          id,
+          baseline && serializeUsageBoundary(baseline),
+          startsAtZero(),
+          !uncertainStart,
+        );
+      } else {
+        usage = startUsage(id, activeThread);
+      }
+      let updated;
+      for (const sample of workUsage) updated = usage.observe(sample) ?? updated;
+      return updated ?? { threadId: activeThread, turnId: id, coverage: 'unknown' as const };
+    };
+    const sampleLimit = (
+      snapshot: UsageSnapshot,
+      crossedReset: boolean,
+      preceding: UsageSnapshot[],
+    ) => {
+      if (
+        boundarySaw(confirmedBoundary, snapshot.total) ||
+        preceding.some((prior) => sameCounts(prior.total, snapshot.total))
+      ) {
+        if (crossedReset) return;
+        const selected = foldBoundary(candidates);
+        if (selected?.before?.has(countsKey(snapshot.total))) return;
+        const latest = selected?.baseline.latest.total;
+        if (
+          latest &&
+          !sameCounts(latest, snapshot.total) &&
+          !countsRegressed(latest, snapshot.total)
+        )
+          return;
+      }
+      const limit = workBoundaryLimit(snapshot, preceding);
+      if (
+        crossedReset &&
+        confirmedBoundary &&
+        (countsRegressed(limit, confirmedBoundary.latest.total) ||
+          !countsRegressed(confirmedBoundary.latest.total, snapshot.total))
+      )
+        return;
+      return limit;
+    };
+    const observeUsage = (id: string, snapshot: UsageSnapshot): RunTurnUsage | undefined => {
+      if (!usage || !turnId || !threadId) return;
+      if (id === turnId) {
+        workUsage.push(snapshot);
+        const crossedReset = usage.crossedReset();
+        const updated = usage.observe(snapshot);
+        if (snapshot.contextFull || (crossedReset && !usage.isBeforeReset(snapshot)))
+          return updated;
+        boundarySamples.push({ snapshot, crossedReset });
+        const measuredLimit = sampleLimit(snapshot, crossedReset, precedingSamples());
+        if (!measuredLimit) return updated;
+        const limit = tightenUsageLimit(boundaryLimit, measuredLimit);
+        if (!boundaryLimit || countsRegressed(limit, boundaryLimit)) {
+          boundaryLimit = limit;
+          return reconcileUsage(turnId, threadId, limit);
+        }
+        return updated;
+      }
+      if (id !== baselineTurnId) return;
+      candidates.push(snapshot);
+      if (!workUsage.length) {
+        usage = startUsage(turnId, threadId);
+        return;
+      }
+      let updated;
+      // A late predecessor reset can make the apparent work reset a replay.
+      // Reclassify the work observations before choosing a limit in that case.
+      if (usage.crossedReset() && snapshot.contextFull) {
+        updated = reconcileUsage(turnId, threadId);
+        if (!usage.crossedReset()) {
+          boundarySamples.length = 0;
+          for (const work of workUsage) {
+            if (!work.contextFull) boundarySamples.push({ snapshot: work, crossedReset: false });
+          }
+        }
+      }
+      const preceding = precedingSamples();
+      boundaryLimit = boundarySamples.reduce<UsageSnapshot['total'] | undefined>((limit, entry) => {
+        const measured = sampleLimit(entry.snapshot, entry.crossedReset, preceding);
+        return measured ? tightenUsageLimit(limit, measured) : limit;
+      }, undefined);
+      if (boundaryLimit || snapshot.contextFull || boundarySamples.length)
+        return reconcileUsage(turnId, threadId, boundaryLimit);
+      return updated;
+    };
     let final = '',
       completed = false;
+    let turnEnded = false;
     let toolChain = Promise.resolve();
     const earlyCompletions = new Map<string, Record<string, unknown>>();
     let resolveDone!: () => void, rejectDone!: (e: Error) => void;
@@ -165,6 +352,10 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
       Math.max(1, deadline - Date.now()),
     );
     const acceptCompletion = (turn: Record<string, unknown>) => {
+      if (turnEnded) return;
+      turnEnded = true;
+      const finalUsage = usage?.finish(turn.status === 'completed');
+      if (finalUsage) input.onTurnUsage?.(finalUsage);
       if (turn.status !== 'completed') {
         if (
           (turn.error as { codexErrorInfo?: unknown } | null)?.codexErrorInfo ===
@@ -186,6 +377,12 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         );
         return;
       }
+      const boundary = usage?.boundary();
+      if (boundary && threadId && turnId && !input.signal.aborted)
+        usageStore?.setSetting(checkpointKey(threadId), {
+          turnId,
+          baseline: boundary,
+        } satisfies UsageCheckpoint);
       completed = true;
       resolveDone();
     };
@@ -196,6 +393,35 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     rpc.on('message', (message: RpcMessage) => {
       const params = message.params ?? {};
       if (params.threadId && threadId && params.threadId !== threadId) return;
+      if (message.method === 'thread/tokenUsage/updated') {
+        if (
+          !input.onTurnUsage ||
+          input.signal.aborted ||
+          message.id !== undefined ||
+          !threadId ||
+          params.threadId !== threadId ||
+          typeof params.turnId !== 'string' ||
+          !params.turnId
+        )
+          return;
+        const snapshot = parseUsage(params.tokenUsage);
+        if (!snapshot) return;
+        if (compacting || (!startingTurn && input.threadId)) {
+          const samples = precedingUsage.get(params.turnId) ?? [];
+          samples.push(snapshot);
+          precedingUsage.set(params.turnId, samples);
+        } else if (turnId && !turnEnded) {
+          try {
+            const observation = observeUsage(params.turnId, snapshot);
+            if (observation) input.onTurnUsage(observation);
+          } catch (error) {
+            rejectDone(error instanceof Error ? error : new Error(String(error)));
+          }
+        } else if (startingTurn && !turnId && !earlyCompletions.has(params.turnId)) {
+          earlyUsage.push({ turnId: params.turnId, snapshot });
+        }
+        return;
+      }
       if (compacting) {
         if (message.id !== undefined && message.method)
           rpc.send({
@@ -284,10 +510,15 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           delta: params.delta,
           itemId: params.itemId,
         });
-      } else if (message.method === 'turn/completed') {
+      } else if (message.method === 'turn/completed' && params.threadId === threadId) {
         const turn = params.turn as Record<string, unknown>;
-        if (turnId === turn.id) acceptCompletion(turn);
-        else earlyCompletions.set(String(turn.id), turn);
+        if (turnId === turn.id) {
+          try {
+            acceptCompletion(turn);
+          } catch (error) {
+            rejectDone(error instanceof Error ? error : new Error(String(error)));
+          }
+        } else if (!turnId) earlyCompletions.set(String(turn.id), turn);
       } else if (message.method === 'error') input.onEvent('runtime.error', params);
     });
     let history: Awaited<ReturnType<typeof startReviewHistory>> | undefined;
@@ -326,13 +557,43 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         developerInstructions: executionInstructions(input),
       };
       if (threadId) {
-        await rpc.request('thread/resume', {
+        const resumed = await rpc.request<ResumedThread>('thread/resume', {
           ...common,
           threadId,
           excludeTurns: true,
+          ...(input.onTurnUsage &&
+            !compacting && {
+              initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' },
+            }),
         });
+        resumePage = resumed.initialTurnsPage;
+        const previous = resumePage?.data?.[0];
+        const nextCursor = resumePage?.nextCursor;
+        if (
+          input.onTurnUsage &&
+          !compacting &&
+          previous &&
+          ['interrupted', 'failed', 'completed'].includes(previous.status) &&
+          (nextCursor === null || (typeof nextCursor === 'string' && nextCursor.length > 0)) &&
+          !checkpoint &&
+          resumed.thread?.id === threadId &&
+          !resumed.thread.forkedFromId
+        ) {
+          unmeasuredOrigin = await hasUnmeasuredOrigin(
+            resumed.thread.path,
+            threadId,
+            previous.id,
+            nextCursor !== null,
+          );
+        }
         if (compacting) {
-          await compactThread(rpc, threadId, done);
+          if (usageStore?.setting(checkpointKey(threadId)))
+            usageStore.setSetting(checkpointKey(threadId), null);
+          precedingUsage.clear();
+          const compactTurn = await compactThread(rpc, threadId, done);
+          // A compaction sample belongs to the maintenance turn. It can only
+          // serve as the starting total for the next review turn.
+          baselineTurnId = compactTurn;
           compacting = false;
           input.onEvent('review.compacted', {});
         }
@@ -359,6 +620,22 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         threadId = response.thread.id;
       }
       input.onSession(threadId!);
+      if (input.threadId && !recoveringContext) {
+        // The last turn in the resumed history owns the boundary. An old
+        // checkpoint can survive an intervening turn from an older adapter.
+        const previous = resumePage?.data?.[0];
+        if (previous && previous.status !== 'inProgress') baselineTurnId = previous.id;
+        else if (!resumePage && precedingUsage.size === 1)
+          baselineTurnId = precedingUsage.keys().next().value;
+      }
+      if (checkpoint && baselineTurnId === checkpoint.turnId)
+        confirmedBoundary = checkpoint.baseline;
+      if (baselineTurnId) candidates = precedingUsage.get(baselineTurnId) ?? [];
+      startingTurn = true;
+      // A turn may mutate the stream even if its start response is lost. Reuse
+      // the preceding boundary only in this execution until a new one is confirmed.
+      if (threadId && usageStore?.setting(checkpointKey(threadId)))
+        usageStore.setSetting(checkpointKey(threadId), null);
       const response = await rpc.request<{ turn: { id: string } }>('turn/start', {
         threadId,
         ...(profile?.model ? { model: profile.model } : {}),
@@ -382,8 +659,26 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
               },
       });
       turnId = response.turn.id;
-      input.onSession(threadId!, turnId);
-      if (earlyCompletions.has(turnId)) acceptCompletion(earlyCompletions.get(turnId)!);
+      const earlyCompletion = earlyCompletions.get(turnId);
+      if (input.onTurnUsage && !input.signal.aborted) {
+        usage = startUsage(turnId, threadId!);
+        let initialUsage;
+        for (const observation of earlyUsage)
+          initialUsage = observeUsage(observation.turnId, observation.snapshot) ?? initialUsage;
+        if (earlyCompletion)
+          initialUsage = usage.finish(earlyCompletion.status === 'completed') ?? initialUsage;
+        input.onSession(
+          threadId!,
+          turnId,
+          initialUsage ?? {
+            threadId: threadId!,
+            turnId,
+            coverage: 'unknown',
+          },
+        );
+      } else input.onSession(threadId!, turnId);
+      earlyUsage.length = 0;
+      if (earlyCompletion) acceptCompletion(earlyCompletion);
       await done.finally(() => toolChain);
       let parsed: z.infer<typeof resultSchema>;
       try {
