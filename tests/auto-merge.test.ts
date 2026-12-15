@@ -1416,11 +1416,15 @@ describe('opt-in GitHub merging', () => {
     'stale admission',
     'restart on same base',
     'restart with advanced base',
+    'shutdown during admission before base advance',
     'confirmed included fix',
   ] as const)(
     'continues a published fix after %s while keeping its original head',
     async (cause) => {
       const f = await setup();
+      let admissionWorker: Worker | undefined;
+      const makeWorker = () =>
+        new Worker(f.engine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy, Infinity);
       try {
         const confirmedHead = '9'.repeat(40);
         if (cause === 'confirmed included fix') {
@@ -1465,36 +1469,64 @@ describe('opt-in GitHub merging', () => {
             (before === confirmedHead && after === pinned.head),
         );
         Object.assign(f.provider, { targetAdvanced: advanced });
-        if (cause !== 'restart on same base') f.setRemote({ base: target, start: target });
-        await f.engine.reconcile(f.task.id);
-        expect(f.store.activeJobs(f.task.id).map((j) => j.id)).toEqual([original.id]);
-        const job = f.store.claim()!;
-        const error = new AppError(
-          'stale_revision',
-          'The PR changed before the queued job started. Reconcile and review the new revision.',
-        );
-        if (cause === 'stale admission' || cause === 'confirmed included fix') {
-          f.engine.failJob(job, error);
-          f.store.saveJob({
-            ...job,
-            status: 'failed',
-            errorCode: error.code,
-            error: String(error),
+        if (cause === 'shutdown during admission before base advance') {
+          admissionWorker = makeWorker();
+          const pr = await f.provider.getPR(prRef(f.task));
+          let release!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
           });
-        } else {
+          f.getPR.mockImplementationOnce(() => gate.then(() => pr));
+          try {
+            await admissionWorker.tick();
+            expect(f.store.activeJobs(f.task.id)).toMatchObject([
+              { id: original.id, status: 'running' },
+            ]);
+            const stopping = admissionWorker.stop();
+            f.setRemote({ base: target, start: target });
+            release();
+            await stopping;
+          } finally {
+            release();
+          }
+          expect(f.agentRuntime.run).not.toHaveBeenCalled();
+          expect(f.store.activeJobs(f.task.id)).toMatchObject([
+            { id: original.id, status: 'queued' },
+          ]);
           f.engine.recoverInterruptedJobs();
+          admissionWorker = makeWorker();
+        } else {
+          if (cause !== 'restart on same base') f.setRemote({ base: target, start: target });
+          await f.engine.reconcile(f.task.id);
+          expect(f.store.activeJobs(f.task.id).map((j) => j.id)).toEqual([original.id]);
+          const job = f.store.claim()!;
+          const error = new AppError(
+            'stale_revision',
+            'The PR changed before the queued job started. Reconcile and review the new revision.',
+          );
+          if (cause === 'stale admission' || cause === 'confirmed included fix') {
+            f.engine.failJob(job, error);
+            f.store.saveJob({
+              ...job,
+              status: 'failed',
+              errorCode: error.code,
+              error: String(error),
+            });
+          } else {
+            f.engine.recoverInterruptedJobs();
+          }
+          f.setRemote({ head: 'e'.repeat(40) });
+          const checkpoint = vi.fn();
+          if (cause === 'confirmed included fix')
+            f.store.saveTask({ ...f.store.getTask(f.task.id), pendingAuthorHead: confirmedHead });
+          await f.engine.recoverInterruptedFix(f.task.id, checkpoint);
+          expect(f.store.getTask(f.task.id).state).toBe('needs_input');
+          f.setRemote({ head: pinned.head });
+          await f.engine.recoverInterruptedFix(f.task.id, checkpoint);
+          expect(f.store.getTask(f.task.id)).toMatchObject({ state: 'fixing', revision: pinned });
+          expect(f.store.activeJobs(f.task.id)).toHaveLength(1);
+          expect(checkpoint).not.toHaveBeenCalled();
         }
-        f.setRemote({ head: 'e'.repeat(40) });
-        const checkpoint = vi.fn();
-        if (cause === 'confirmed included fix')
-          f.store.saveTask({ ...f.store.getTask(f.task.id), pendingAuthorHead: confirmedHead });
-        await f.engine.recoverInterruptedFix(f.task.id, checkpoint);
-        expect(f.store.getTask(f.task.id).state).toBe('needs_input');
-        f.setRemote({ head: pinned.head });
-        await f.engine.recoverInterruptedFix(f.task.id, checkpoint);
-        expect(f.store.getTask(f.task.id)).toMatchObject({ state: 'fixing', revision: pinned });
-        expect(f.store.activeJobs(f.task.id)).toHaveLength(1);
-        expect(checkpoint).not.toHaveBeenCalled();
         vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
         vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
         const saved = 'f'.repeat(40);
@@ -1503,7 +1535,7 @@ describe('opt-in GitHub merging', () => {
           expect(input.task.feedback?.comments[0]?.body).toContain('Fix the layout');
           return { status: 'completed', summary: 'Layout fixed', checkedHead: pinned.head };
         });
-        await f.worker.tick();
+        await (admissionWorker ?? f.worker).tick();
         await vi.waitFor(() =>
           expect(f.store.getTask(f.task.id)).toMatchObject({
             state: 'awaiting_push',
@@ -1511,7 +1543,12 @@ describe('opt-in GitHub merging', () => {
           }),
         );
         expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+        if (cause === 'shutdown during admission before base advance') {
+          expect(advanced).toHaveBeenCalledWith(prRef(f.task), pinned.base, target);
+          expect(f.agentRuntime.run.mock.calls[0][0].job.id).toBe(original.id);
+        }
       } finally {
+        await admissionWorker?.stop();
         await f.close();
       }
     },
