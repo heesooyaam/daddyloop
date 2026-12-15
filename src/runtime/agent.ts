@@ -76,6 +76,12 @@ export interface AgentRuntime {
 export interface SessionRuntime {
   runSession(input: SessionInput): Promise<AgentResult>;
 }
+/** Keep the changing timestamp out of the reusable instruction prefix. */
+export function runEnvironment(scope: RunProcessScope | undefined, deadline: number) {
+  if (!scope) return;
+  return { ...scope.env, DADDYLOOP_RUN_DEADLINE_MS: String(deadline) };
+}
+
 export function executionInstructions(input: SessionInput) {
   const policy =
     input.execution === 'sandbox'
@@ -90,7 +96,7 @@ export function executionInstructions(input: SessionInput) {
     'Current daddyloop role and execution policy for this turn. These instructions replace earlier daddyloop role and execution instructions wherever they differ.\n' +
     policy +
     (input.processScope
-      ? '\nCommands and background descendants belong to this run. The host stops them when the run finishes or is cancelled, including detached processes. Wait for required builds and tests before returning a result; save incomplete work before ending a turn. Preserve the DADDYLOOP_RUN_SCOPE environment marker in child processes. Reuse existing host caches in place; do not duplicate entire caches under disk pressure. Use $DADDYLOOP_RUN_CACHE only for reproducible temporary caches and downloads: the service may remove it after the run under resource pressure. Keep source changes, unique results, logs needed for review and deliverables in the managed working copy or persistent task artifacts.'
+      ? '\nRun focused checks first. Before a long command, compare $DADDYLOOP_RUN_DEADLINE_MS (Unix milliseconds) with the current time. Leave time to report the result. If required checks cannot finish, preserve progress and report incomplete with the remaining checks. The host stops child processes, including detached ones, when the run ends. Preserve DADDYLOOP_RUN_SCOPE in child processes. Reuse existing host caches. Keep only reproducible caches and downloads in $DADDYLOOP_RUN_CACHE. Save source changes, unique results, review logs and deliverables in the managed working copy or persistent task artifacts.'
       : '')
   );
 }

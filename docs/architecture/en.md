@@ -111,6 +111,8 @@ flowchart LR
 
 Closing the CLI alone is insufficient: a background build can detach and keep its working copy busy. The host records ownership before launch. Both adapters pass that marker to commands, so the host can find descendants even after their original parent exits. On completion, failure or cancellation it sends SIGTERM, waits briefly, then uses SIGKILL if necessary. It checks the user, host boot and process start time before signalling. Surviving processes are recorded as still stopping; their files remain intact.
 
+Codex and Claude commands receive DADDYLOOP_RUN_DEADLINE_MS, the current run’s deadline in Unix milliseconds. For example, before starting a long test suite the agent can compare this value with the current time and reserve time to report. Compaction within a run keeps the same deadline. A required check that has not finished leaves the work incomplete.
+
 Recovery retries verified leftovers before asking a model for a cleanup plan. It can remove disposable run caches after their processes stop; active runs and redirected or mounted cache paths are protected. Startup recovers abandoned run ownership before scheduling new work. See [RunProcesses](../../src/runtime/run-processes.ts), [adapter contract](../module-development/en.md) and [lifecycle tests](../../tests/run-processes.test.ts).
 
 ## 3. How an agent calls tools
