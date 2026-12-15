@@ -299,19 +299,45 @@ export class Engine {
     provider: ReviewProvider,
     check?: () => void,
   ) {
-    const snapshot = task.review && (await provider.getReview(prRef(task), task.review));
+    const handle = task.review;
+    let snapshot: ReviewSnapshot | undefined;
+    if (handle) {
+      try {
+        snapshot = this.broker.hasReviewObservation(task, handle)
+          ? await this.broker.readReviewObservation(task, handle, task.snapshot, provider)
+          : await provider.getReview(prRef(task), handle);
+      } catch (error) {
+        if (!isDraftStartRetry(error)) throw error;
+      }
+    }
     check?.();
-    const needsInspection = snapshot && !['missing', 'published'].includes(snapshot.status);
     this.store.transaction(() => {
       if (task.reviewLimitResume) task.round = task.reviewLimitResume.previousRound;
-      if (needsInspection) {
+      const publication =
+        handle &&
+        snapshot?.status === 'published' &&
+        snapshot.authorId === handle.authorId &&
+        sameRevision(snapshot.revision, handle.revision)
+          ? snapshot
+          : undefined;
+      const sameTarget = sameReviewTarget(task.pr, pr);
+      const confirmedMissing =
+        snapshot?.status === 'missing' && !snapshot.dismissed && !provider.reviewAccount;
+      if (handle && !confirmedMissing && (!publication || !sameTarget)) {
         this.store.cancelJobs(task.id);
-        task.snapshot = snapshot;
-        this.state(task, 'needs_input', draftInspectionRequired);
+        // Keep the attachment and the last confirmed snapshot through a missing read.
+        if (snapshot && snapshot.status !== 'missing') task.snapshot = snapshot;
+        if (task.reviewLimitResume) this.state(task, 'needs_input', draftInspectionRequired);
+        else this.store.saveTask(task);
         return;
       }
       delete task.reviewLimitResume;
       this.invalidate(task, pr);
+      if (handle && publication) {
+        if (handle.revision.head === pr.head)
+          this.archivePublishedReview(task, handle, publication);
+        else this.store.setSetting('review.archive:' + task.id + ':' + handle.id, publication);
+      }
       task.resumeState = 'queued';
       this.state(task, 'paused', reviewLimitReason);
     });
@@ -1436,39 +1462,40 @@ export class Engine {
             const previous = await this.readPreviousPublication(task, pr);
             const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
             const sourcesRefreshed = !!previous || earlier.snapshots.length > 0;
-            const latestDraft = sourcesRefreshed
-              ? await this.broker.readReviewObservation(task, task.review, snapshot, provider)
-              : snapshot;
             const latestPR = sourcesRefreshed ? await this.recheckReviewPR(task, earlier.pr) : pr;
             if ((await provider.reviewAccount?.()) !== owner)
               throw new AppError('draft_changed', draftInspectionRequired);
+            const latestDraft = await this.broker.readReviewObservation(
+              task,
+              task.review,
+              snapshot,
+              provider,
+            );
             if (
               cancelled() ||
               !this.currentReviewStart(task) ||
               (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
             )
               return false;
-            if (sourcesRefreshed) {
-              assertReviewNotDismissed(latestDraft);
-              if (latestDraft.status === 'missing' && !latestDraft.authorId)
-                throw new AppError(
-                  'draft_lookup_pending',
-                  'Waiting for the original GitHub review to become visible.',
-                );
-              if (!this.initialDraftMatches(task, latestDraft, owner)) {
-                task.snapshot = latestDraft;
-                task.resumeState = 'reviewing';
-                this.state(task, 'needs_input', draftInspectionRequired);
-                return false;
-              }
-              if (confirmedAutoMergeConflict(latestPR, autoMergeEnabled(this.store, task)))
-                throw new AppError('draft_changed', draftInspectionRequired);
-              if (needsReviewChecks(task, latestPR)) {
-                this.parkReviewForCI(task, job, latestPR);
-                return false;
-              }
-              task.pr = latestPR;
+            assertReviewNotDismissed(latestDraft);
+            if (latestDraft.status === 'missing' && !latestDraft.authorId)
+              throw new AppError(
+                'draft_lookup_pending',
+                'Waiting for the original GitHub review to become visible.',
+              );
+            if (!this.initialDraftMatches(task, latestDraft, owner)) {
+              task.snapshot = latestDraft;
+              task.resumeState = 'reviewing';
+              this.state(task, 'needs_input', draftInspectionRequired);
+              return false;
             }
+            if (confirmedAutoMergeConflict(latestPR, autoMergeEnabled(this.store, task)))
+              throw new AppError('draft_changed', draftInspectionRequired);
+            if (needsReviewChecks(task, latestPR)) {
+              this.parkReviewForCI(task, job, latestPR);
+              return false;
+            }
+            task.pr = latestPR;
             this.excludeChangedHistoricalFeedback(task, latestPR);
             if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
             task.earlierPublishedFeedback = earlier.snapshots.length
@@ -3354,9 +3381,8 @@ export class Engine {
         (task.groupId && this.store.getGroup(task.groupId).generation !== job.groupGeneration)
       )
         return false;
-      if (tracked && (previous || earlier.snapshots.length) && !(await confirmDraft(handle)))
-        return false;
       const latest = tracked ? await this.recheckReviewPR(task, earlier.pr) : earlier.pr;
+      if (tracked && !(await confirmDraft(handle))) return false;
       if (needsReviewChecks(task, latest)) {
         this.parkReviewForCI(task, job, latest);
         return false;

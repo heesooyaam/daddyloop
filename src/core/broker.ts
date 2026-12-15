@@ -1209,7 +1209,9 @@ export class Broker {
     if (readOnly) {
       if (job.role === 'author' && snapshot.status !== 'published')
         throw new AppError('draft_private', 'Draft feedback has not been published', 403);
-      if (original && job.role === 'reviewer') this.store.setSetting(seenKey, snapshot);
+      // A read exposes owner edits but does not authorize replacing the admitted summary.
+      if (original && job.role === 'reviewer' && seen)
+        this.store.setSetting(seenKey, { ...snapshot, body: seen.body });
       return snapshot;
     }
     if (tool === 'record_decision') {
@@ -1451,7 +1453,8 @@ export class Broker {
         .get(task.id, key);
     if (original && receipt && snapshot.body !== next)
       throw new AppError('draft_changed', 'The summary changed after the recorded edit.');
-    if (!replay) requireSeen(seen?.body, snapshot.body);
+    if (original && !replay && seen?.body !== snapshot.body)
+      throw new AppError('draft_changed', 'The draft summary changed during this review run.');
     await this.outbox.perform(
       task.id,
       key,

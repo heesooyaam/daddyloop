@@ -619,10 +619,12 @@ export class Worker {
         try {
           const observed = await this.engine.provider(prRef(task)).getPR(prRef(task));
           startingPR = observed;
-          if (job.kind === 'verify_merge')
-            await this.engine.lock(task.id, () =>
-              this.engine.conflictingObservedMerge(store.getTask(task.id), observed, true),
-            );
+          if (observed.state === 'merged' && (job.kind === 'review' || job.kind === 'verify_merge'))
+            await this.engine.lock(task.id, async () => {
+              const current = store.getTask(task.id);
+              if (isDeepStrictEqual(task.ref, current.ref))
+                await this.engine.conflictingObservedMerge(current, observed, true);
+            });
         } catch (error) {
           if (!cancelled()) throw error;
           parkInitialRead(task.state);
@@ -636,7 +638,8 @@ export class Worker {
         }
       }
       if (
-        job.kind === 'verify_merge' &&
+        (job.kind === 'verify_merge' ||
+          (job.kind === 'review' && startingPR?.state === 'merged')) &&
         startingPR &&
         (await this.engine.lock(task.id, () =>
           this.engine.conflictingObservedMerge(store.getTask(task.id), startingPR),
