@@ -814,7 +814,33 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     const repeat = f.store.claim()!;
     expect(corrected.revision?.head).not.toBe(initial.revision?.head);
     expect(repeat.input).toContain('Check the correction on the pinned revision');
-    expect(session(corrected, repeat).prompt).toContain(added.id);
+    const correction = session(corrected, repeat);
+    expect(correction.prompt).toContain(added.id);
+    expect(correction.prompt).toContain('Unit tests · demo fixture');
+    expect(correction.instructions).toContain('run it on the pinned revision');
+    expect(fix.prompt).not.toContain('Unit tests · demo fixture');
+    // The branch can move independently of the stored CI result or review draft.
+    const previous = initial.pr!;
+    const pr = corrected.pr!;
+    const check = pr.checkDetails[0];
+    for (const stale of [
+      { pr: previous },
+      { pr: { ...pr, base: 'another-base' } },
+      { review: initial.review },
+      { checksWaivedAt: corrected.updatedAt },
+      { pr: { ...pr, checks: 'pending' as const } },
+      ...['skipped', 'neutral', 'pending'].map((status) => ({
+        pr: { ...pr, checkDetails: [check, { name: 'other', status }] },
+      })),
+    ]) {
+      expect(session({ ...corrected, ...stale }, repeat).prompt).not.toContain(check.name);
+    }
+    expect(
+      session(corrected, { ...repeat, nativeReviewMarker: first.nativeReviewMarker }).prompt,
+    ).not.toContain(check.name);
+    expect(
+      session(corrected, { ...repeat, generation: repeat.generation + 1 }).prompt,
+    ).not.toContain(check.name);
     const legacy = {
       ...repeat,
       input:

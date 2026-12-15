@@ -111,6 +111,8 @@ flowchart LR
 
 Closing the CLI alone is insufficient: a background build can detach and keep its working copy busy. The host records ownership before launch. Both adapters pass that marker to commands, so the host can find descendants even after their original parent exits. On completion, failure or cancellation it sends SIGTERM, waits briefly, then uses SIGKILL if necessary. It checks the user, host boot and process start time before signalling. Surviving processes are recorded as still stopping; their files remain intact.
 
+Codex and Claude commands receive DADDYLOOP_RUN_DEADLINE_MS, the current run’s deadline in Unix milliseconds. For example, before starting a long test suite the agent can compare this value with the current time and reserve time to report. Compaction within a run keeps the same deadline. A required check that has not finished leaves the work incomplete.
+
 Recovery retries verified leftovers before asking a model for a cleanup plan. It can remove disposable run caches after their processes stop; active runs and redirected or mounted cache paths are protected. Startup recovers abandoned run ownership before scheduling new work. See [RunProcesses](../../src/runtime/run-processes.ts), [adapter contract](../module-development/en.md) and [lifecycle tests](../../tests/run-processes.test.ts).
 
 ## 3. How an agent calls tools
@@ -159,6 +161,8 @@ Code: [AgentRegistry](../../src/modules/agents/registry.ts), [Broker](../../src/
 
 ## 4. How the review loop closes
 
+For example, replay after restart might lose a reply only when the topic changes. Two separate tests can miss that interaction. When a criterion recurs, the [service](../../src/core/review-lessons.ts) shows its key and the number of occurrences across the last three distinct commits with published reviews. The architect picks combinations, the worker tests them together and the reviewer independently probes another case. This hint leaves finding status unchanged. Compatibility findings require a supported path to failure. Preserve deployed data, confirmed writes and promised migrations.
+
 The scheduler publishes a finished native review and pushes a saved worker commit. These steps do not need an extra coordinator turn. If automatic publication or push enters a state that needs a decision, the coordinator receives that transition. Independent review still runs on the resulting revision.
 
 For a correction, the worker checks the behavior behind the published finding across affected entry points. A repeat reviewer can reuse verified coverage from the same target and an ancestor commit. The correction prompt includes related tasks and plans, the published feedback and the requested change. A full review is needed if the earlier baseline cannot be verified.
@@ -170,6 +174,8 @@ When a published criterion still fails after two confirmed worker commits, the t
 A finding covered by the previous plan cannot trigger another architect run on the very next review by itself. When a different finding triggers that run, the architect sees both recurring criteria. The worker receives examples from both earlier corrections with the revised plan. If one correction used a previous plan for that criterion, the architect and worker also see the earlier hypothesis. The service matches the task, revision, review and its contents against the completed run. For migration findings, the reviewer establishes how users could have acquired the data. A test on an intermediate patch can reproduce a bug. A migration requirement for its format needs a supported source such as a deployed version or a backup.
 
 The service records each automatic request to the architect with its revision and published findings. A repeated request recovers the confirmed handoff. If the evidence is missing, the service pauses this task and notifies the owner in Telegram.
+
+If main advances during replanning, the [service](../../src/core/engine.ts) checks GitHub ancestry. The architect can continue diagnosing the original comparison when the branches, PR head and published findings still match. The corrected commit still needs CI and independent review against the current base. When resuming at the round limit, the service can recover a plan cancelled by an earlier release before the model started. It checks the stored request against the published GitHub review before assigning the work again.
 
 To retain a verified lesson the service first attests the reviewer’s summary annotation on the pinned revision. Shared memory takes the paragraph from its matching published review after the task completes. Paths and terms are indexed locally. Retrieval excludes the source task, superseded revisions and other source scopes. See [retention and retrieval](../../src/core/review-lessons.ts) and the [memory boundary tests](../../tests/review-lessons.test.ts).
 
@@ -189,6 +195,10 @@ flowchart TB
 ```
 
 For PRs with required CI, [Engine](../../src/core/engine.ts) checks the pinned revision before allocating a round. [Worker](../../src/runtime/worker.ts) repeats admission when a queued review starts. Waiting for CI occupies no reviewer slot.
+
+When all reported checks succeeded, the [review context](../../src/runtime/review-ci.ts) can include their names for that exact revision. The reviewer can reuse a full CI run after confirming its coverage and environment. The reviewer still reproduces each behavioral finding independently and tests the fix. Skipped checks and waivers provide no such evidence.
+
+For simple GitHub Actions jobs, the [adapter](../../src/providers/github-review-steps.ts) checks the successful push attempt and job ID against the PR head. For example, two jobs named test can belong to different events. The service matches ordered steps to literal npm commands in the workflow at that commit. Conditional commands, custom step names, ambiguous configurations and unavailable details leave verification to the reviewer. The evidence guides local testing and cannot authorize a merge.
 
 **From review to fixes.** The reviewer prepares native comments during a turn. When a GitHub review is incomplete, daddy can publish its confirmed findings on the original PR commit and assign the worker to address them. With auto-merge enabled, a confirmed merge conflict goes to the assigned worker first. The next commit still requires a full independent review. The coordinator can read the actual question using read_task.
 

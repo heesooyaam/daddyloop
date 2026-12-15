@@ -4,6 +4,7 @@ import { Worker } from '../src/runtime/worker.js';
 import { DemoRuntime } from '../src/runtime/demo.js';
 import { Workspaces } from '../src/runtime/workspaces.js';
 import { fixture } from './helpers.js';
+import { taskSession } from '../src/runtime/agent.js';
 
 async function setup() {
   const f = await fixture();
@@ -36,6 +37,49 @@ async function setup() {
   );
   return { ...f, current, ci, worker, run };
 }
+
+it.each(['same head', 'different head', 'cancelled during lookup'])(
+  'only attaches matching CI evidence at reviewer admission (%s)',
+  async (change) => {
+    const f = await setup();
+    const id = f.task.id;
+    try {
+      const read = vi.fn(async () => {
+        if (change === 'cancelled during lookup') await f.engine.action(id, 'pause');
+        return {
+          head: change === 'different head' ? 'f'.repeat(40) : f.current().revision!.head,
+          workflow: '.github/workflows/test.yml',
+          runId: 7,
+          attempt: 2,
+          jobId: 9,
+          runner: 'ubuntu-24.04',
+          commands: ['npm ci', 'npm run check'],
+        };
+      });
+      Object.assign(f.provider, { reviewSteps: read });
+      await f.engine.review(id);
+      expect(read).not.toHaveBeenCalled();
+      const pr = await f.provider.getPR(prRef(f.task));
+      pr.checkDetails = [{ name: 'fresh checks', status: 'success' }];
+      f.store.setSetting('demo-pr:1', pr);
+      await f.worker.tick();
+      await vi.waitFor(() => expect(f.store.busy(id)).toBe(false));
+      expect(read).toHaveBeenCalledOnce();
+      if (change === 'cancelled during lookup') {
+        expect(f.run).not.toHaveBeenCalled();
+        expect(f.current().state).toBe('paused');
+        return;
+      }
+      const input = taskSession(f.run.mock.calls[0][0]);
+      expect(input.prompt).toContain('fresh checks');
+      expect(input.prompt.includes('"jobId":9')).toBe(change === 'same head');
+      expect(input.instructions).toContain('independently locate the permanent repository test');
+    } finally {
+      await f.worker.stop();
+      f.store.close();
+    }
+  },
+);
 
 it('waits without a round, assigns red CI to the worker, and reviews only the new passing commit', async () => {
   const f = await setup();

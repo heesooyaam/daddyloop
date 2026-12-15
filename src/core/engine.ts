@@ -1,6 +1,7 @@
 import { sameTicketRequirements } from './ticket-workflow.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
+  cancelledReviewPlan,
   feedbackFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
@@ -276,8 +277,14 @@ export class Engine {
   private matchesReviewLimitRevision(task: Task, pr: PullRequest, revision: Revision) {
     return sameOpenTarget(task.pr, pr) && sameRevision(revision, pr);
   }
-  private async holdMovedReviewLimit(task: Task, pr: PullRequest, provider: ReviewProvider) {
+  private async holdMovedReviewLimit(
+    task: Task,
+    pr: PullRequest,
+    provider: ReviewProvider,
+    check?: () => void,
+  ) {
     const snapshot = task.review && (await provider.getReview(prRef(task), task.review));
+    check?.();
     const needsInspection = snapshot && !['missing', 'published'].includes(snapshot.status);
     this.store.transaction(() => {
       if (task.reviewLimitResume) task.round = task.reviewLimitResume.previousRound;
@@ -2526,6 +2533,25 @@ export class Engine {
     });
     return true;
   }
+  // Keep the plan bound to the published comparison. The corrected head
+  // still needs its own review and CI against the current target.
+  async canContinueReviewPlan(task: Task, pr: PullRequest) {
+    if (!sameOpenTarget(task.pr, pr)) return false;
+    if (sameRevision(task.revision, pr)) return true;
+    const recovery = task.reviewRecovery;
+    if (
+      !recovery ||
+      recovery.reviewId !== task.review?.id ||
+      !sameRevision(recovery.revision, task.revision) ||
+      recovery.branch !== pr.branch ||
+      recovery.targetBranch !== pr.targetBranch ||
+      task.fixingMergeConflict ||
+      task.ciRepairRevision
+    )
+      return false;
+    return this.fixCanContinueOnAdvancedBase(task, pr);
+  }
+
   /** Also handles an ordinary fix that was already queued by an older installation. */
   async admitReviewWork(job: Job, snapshot: ReviewSnapshot, pr: PullRequest) {
     return this.lock(job.taskId, async () => {
@@ -2553,10 +2579,7 @@ export class Engine {
         sameRevision(recovery.revision, task.revision)
       )
         return false;
-      if (
-        job.kind === 'plan' &&
-        (!sameOpenTarget(task.pr, pr) || !sameRevision(task.revision, pr))
-      ) {
+      if (job.kind === 'plan' && !(await this.canContinueReviewPlan(task, pr))) {
         await this.reconcileLocked(task.id);
         return false;
       }
@@ -2653,13 +2676,13 @@ export class Engine {
       !sameRevision(task.revision, recovery.revision)
     )
       return;
-    if (!sameOpenTarget(task.pr, pr) || !sameRevision(recovery.revision, pr)) {
+    if (!(await this.canContinueReviewPlan(task, pr))) {
       await this.reconcileLocked(task.id);
       return;
     }
     const native = await this.provider(prRef(task)).getReview(prRef(task), task.review);
     const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
-    if (!sameOpenTarget(task.pr, confirmed) || !sameRevision(recovery.revision, confirmed)) {
+    if (!(await this.canContinueReviewPlan(task, confirmed))) {
       await this.reconcileLocked(task.id);
       return;
     }
@@ -3648,16 +3671,56 @@ export class Engine {
         if (this.store.busy(id))
           throw new AppError('task_busy', 'Wait for the active session to finish');
         if (!isTicket(task)) {
-          const provider = this.provider(prRef(task));
-          const pr = await provider.getPR(prRef(task));
-          assertTaskVersion(this.store.getTask(id), expected);
-          check?.();
+          const ref = prRef(task);
+          const provider = this.provider(ref);
+          const groupId = task.groupId;
+          const generation = groupId ? this.store.getGroup(groupId).generation : undefined;
+          const recheck = () => {
+            assertTaskVersion(this.store.getTask(id), expected);
+            check?.();
+            if (!groupId) return;
+            const group = this.store.getGroup(groupId);
+            if (
+              group.daddyState !== 'active' ||
+              group.generation !== generation ||
+              group.deletion ||
+              group.deletedAt
+            )
+              throw new AppError('stale_task', 'The session changed while resuming the review.');
+          };
+          const pr = await provider.getPR(ref);
+          recheck();
           if (!this.matchesReviewLimitRevision(task, pr, revision)) {
-            await this.holdMovedReviewLimit(task, pr, provider);
+            await this.holdMovedReviewLimit(task, pr, provider, recheck);
             throw new AppError(
               'stale_task',
               'The task changed. Refresh it before confirming this action.',
             );
+          }
+          const restored =
+            action === 'resume-review-limit' && cancelledReviewPlan(this.store, task);
+          if (restored) {
+            const native = await provider.getReview(ref, restored.review);
+            recheck();
+            if (
+              native.status === 'published' &&
+              sameRevision(native.revision, restored.revision) &&
+              feedbackFingerprint(native) === restored.reviewRecovery.fingerprint
+            ) {
+              const applicable = await this.fixCanContinueOnAdvancedBase(restored, pr);
+              recheck();
+              if (applicable) {
+                this.store.transaction(() => {
+                  this.store.event(id, 'review.architect_resumed', {
+                    cancelledRun: restored.reviewRecovery.runId,
+                    reviewId: restored.review.id,
+                  });
+                  this.enqueueArchitect(restored, restored.reviewRecovery);
+                  onCommit?.();
+                });
+                return restored;
+              }
+            }
           }
         }
         this.store.transaction(() => {
