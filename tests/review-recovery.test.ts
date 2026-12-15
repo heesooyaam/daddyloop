@@ -547,20 +547,73 @@ it.each([
   'other branch',
   'external head',
   'unknown assignment',
-])('follows confirmed CI repairs without counting them as review fixes (%s)', async (sequence) => {
-  const { f, task, remote, claimed, finish, current, review, fix } = await scenario();
+  'between after quota',
+  'latest after quota',
+  'only one fix after quota',
+  'unconfirmed after quota',
+])('follows confirmed CI repairs without counting them as review fixes (%s)', async (name) => {
+  const { f, task, group, remote, claimed, finish, current, review, fix } = await scenario();
+  const quota = name.endsWith(' after quota');
+  const sequence = name.replace(/ after quota$/, '');
+  let allowed = false;
+  if (quota) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    f.engine.codexQuota = new CodexQuota(f.store, {
+      read: async () => ({
+        engine: 'codex',
+        name: 'Codex',
+        source: 'fixture',
+        available: true,
+        stale: false,
+        ordinaryUsageAllowed: allowed,
+        retrievedAt: new Date().toISOString(),
+        buckets: [],
+        resets: { availableCount: null, canUse: false, credits: [] },
+      }),
+    });
+  }
   const ci = async (sha: string) => {
     const pr = await remote.getPR(prRef(current()));
     f.store.setSetting('demo-pr:147', { ...pr, checks: 'failing' });
     await f.engine.review(task.id);
-    const job = claimed();
     expect(current().ciRepairRevision?.head).toBe(pr.head);
-    await f.engine.completeJob(
-      job,
-      { status: 'completed', checkedHead: pr.head, summary: 'Repair the failing checks' },
-      async () => sha,
-    );
-    finish(job);
+    const result = {
+      status: 'completed' as const,
+      checkedHead: pr.head,
+      summary: 'Repair the failing checks',
+    };
+    let job: Job;
+    if (quota) {
+      const queued = f.store.activeJobs(task.id)[0]!;
+      const calls = f.agentRuntime.run.mock.calls.length;
+      allowed = false;
+      f.agentRuntime.run.mockRejectedValueOnce(
+        new AppError(
+          'incomplete_turn',
+          'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+        ),
+      );
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.store.job(queued.id)?.status).toBe('failed');
+      expect(f.store.getTask(task.id).state).toBe('needs_input');
+      vi.spyOn(f.checkouts, 'commitFix').mockResolvedValueOnce(sha);
+      f.agentRuntime.run.mockResolvedValueOnce(result);
+      allowed = true;
+      vi.setSystemTime(Date.now() + 61_000);
+      await vi.waitFor(async () => {
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        expect(current().state).toBe('awaiting_push');
+      });
+      job = f.store.jobs(task.id).at(-1)!;
+      expect(job).toMatchObject({ kind: 'fix', firstAttemptId: queued.id, status: 'completed' });
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2);
+    } else {
+      job = claimed();
+      await f.engine.completeJob(job, result, async () => sha);
+      finish(job);
+    }
     await f.engine.submitSavedFix(task.id, async (_, head) => {
       f.store.setSetting('demo-pr:147', { ...pr, head, checks: 'passing' });
     });
@@ -602,6 +655,28 @@ it.each([
     if (sequence === 'latest') await ci('3'.repeat(40));
     await review('one', 'Still failing');
     const expected = sequence === 'between' || sequence === 'latest';
+    if (quota) {
+      const observed = vi.fn();
+      f.agentRuntime.run.mockImplementationOnce(async ({ job, task: delivered }) => {
+        observed(
+          job.kind,
+          delivered.reviewRecovery?.attempts.map((attempt) => attempt.after),
+        );
+        return {
+          status: 'needs_input',
+          question: 'Which queue owns the correction?',
+          summary: 'Inspect the original attempts',
+          checkedHead: delivered.revision!.head,
+        };
+      });
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(observed.mock.calls).toEqual([
+        expected ? ['plan', [first, second]] : ['fix', undefined],
+      ]);
+      expect(current().reason).toBe('Which queue owns the correction?');
+      return;
+    }
     expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: expected ? 'plan' : 'fix' }]);
     if (expected) {
       const state = current();
@@ -618,6 +693,7 @@ it.each([
       }
     }
   } finally {
+    vi.useRealTimers();
     await f.close();
   }
 });

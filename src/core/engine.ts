@@ -4657,20 +4657,40 @@ export class Engine {
           ['reviewing', 'fixing'].includes(this.store.getTask(job.taskId).state))
       ) {
         const pending = this.store.getTask(job.taskId);
-        if (
-          job.status === 'running' &&
-          job.kind === 'fix' &&
-          pending.state === 'fixing' &&
-          pending.generation === job.generation &&
-          (job.deferredResult ||
-            (job.preparingCIFix && sameRevision(pending.ciRepairRevision, pending.revision)))
-        ) {
-          // Continue saved result delivery or CI admission without replaying the model.
-          job.status = 'queued';
-          delete job.startedAt;
-          delete job.finishedAt;
-          this.store.saveJob(job);
-          continue;
+        const deliveryStep =
+          job.kind === 'fix' ? 'fixing' : job.kind === 'review' ? 'reviewing' : undefined;
+        if (job.status === 'running' && deliveryStep) {
+          const sameGeneration = pending.generation === job.generation;
+          if (sameGeneration && pending.state === deliveryStep && job.kind === 'fix')
+            job.deferredResult ??= this.savedFixReply(pending, job);
+          if (job.deferredResult && (!sameGeneration || pending.state !== deliveryStep)) {
+            // Delivery left the active step, or a more recent generation took over.
+            job.status = sameGeneration ? 'completed' : 'cancelled';
+            delete job.deferredResult;
+            delete job.deferredResultRunId;
+            delete job.deferredFixFeedback;
+            job.finishedAt = now();
+            this.store.transaction(() => {
+              this.store.saveJob(job);
+              this.store.event(job.taskId, `job.${job.status}`, { kind: job.kind }, job.id);
+            });
+            continue;
+          }
+          if (
+            sameGeneration &&
+            pending.state === deliveryStep &&
+            (job.deferredResult ||
+              (job.kind === 'fix' &&
+                job.preparingCIFix &&
+                sameRevision(pending.ciRepairRevision, pending.revision)))
+          ) {
+            // Continue result delivery or CI admission without replaying the model.
+            job.status = 'queued';
+            delete job.startedAt;
+            delete job.finishedAt;
+            this.store.saveJob(job);
+            continue;
+          }
         }
         if (
           job.status === 'running' &&
@@ -4729,6 +4749,27 @@ export class Engine {
         this.state(task, 'needs_input', job.error);
         this.store.event(task.id, 'job.interrupted', {}, job.id);
       }
+  }
+  private savedFixReply(task: Task, job: Job): AgentResult | undefined {
+    const receipt = this.store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.fixes_saved'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, job.id);
+    if (!receipt || !task.revision || task.pendingAuthorHead !== task.revision.head) return;
+    const saved = JSON.parse(String(receipt.data));
+    const message = this.store.messageById(task.id, job.id);
+    // Older writers committed the response summary and the save receipt together.
+    if (
+      saved.head === task.pendingAuthorHead &&
+      sameRevision(saved.revision, task.revision) &&
+      (saved.resultRunId === undefined || saved.resultRunId === job.id) &&
+      message?.runId === job.id &&
+      message.sender === 'agent' &&
+      message.role === 'author'
+    )
+      return { status: 'completed', checkedHead: task.revision.head, summary: message.text };
   }
   async preserveUnstartedCIFix(job: Job) {
     return this.lock(job.taskId, async () => {

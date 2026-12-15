@@ -588,9 +588,7 @@ export class Worker {
           job.deferredResult,
           job.kind === 'fix' &&
             ((job.deferredResult.status === 'incomplete' && !task.fixingMergeConflict) ||
-              (job.deferredResult.status === 'completed' &&
-                job.quotaStoppedAt &&
-                task.ref.provider !== 'demo'))
+              (job.deferredResult.status === 'completed' && task.ref.provider !== 'demo'))
             ? (t) =>
                 this.workspaces.commitFix(
                   t,
@@ -1060,6 +1058,19 @@ export class Worker {
                   abort.signal,
                 )
             : undefined;
+        if (
+          !isTicket(task) &&
+          (job.kind === 'review' ||
+            (job.kind === 'fix' && saveFix && result.status === 'completed'))
+        ) {
+          // Persist the accepted response before delivery can read or write anything.
+          store.saveJob({
+            ...job,
+            deferredResult: result,
+            deferredResultRunId: job.id,
+            deferredFixFeedback: fixFeedback,
+          });
+        }
         try {
           await this.engine.completeJob(job, result, saveFix, fixFeedback);
         } catch (error) {
@@ -1128,8 +1139,14 @@ export class Worker {
     clearInterval(this.timer);
     for (const [id, abort] of this.active) {
       const job = this.runningJobs.get(id);
-      // An admission read parks its original job. A saved fix response can finish delivery.
-      if (this.readingInitialPR.has(id) || (job?.kind === 'fix' && job.deferredResult)) continue;
+      // An admission read parks its original job. Let accepted responses finish delivery.
+      if (
+        this.readingInitialPR.has(id) ||
+        (job &&
+          (job.kind === 'fix' || job.kind === 'review') &&
+          this.engine.store.job(job.id)?.deferredResult)
+      )
+        continue;
       if (job?.preparingCIFix && (await this.engine.preserveUnstartedCIFix(job))) {
         this.active.get(id)?.abort();
         continue;

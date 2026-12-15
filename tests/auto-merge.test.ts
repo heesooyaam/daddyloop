@@ -1314,6 +1314,10 @@ describe('opt-in GitHub merging', () => {
         ['review', 'during delivery', 'same SHA', 'edited'],
         ['PR', 'after receipt', 'new SHA', 'unchanged'],
         ['PR', 'after receipt', 'same SHA', 'unchanged'],
+        ['PR', 'after receipt first delivery', 'same SHA', 'unchanged'],
+        ['PR', 'after receipt first delivery', 'same SHA', 'edited'],
+        ['PR', 'after receipt first delivery', 'new SHA', 'unchanged'],
+        ['PR', 'after receipt legacy first delivery', 'same SHA', 'unchanged'],
         ['review', 'graceful stop', 'same SHA', 'unchanged'],
       ] as const
     ).map(
@@ -1354,6 +1358,15 @@ describe('opt-in GitHub merging', () => {
       ),
     ),
     'publication matrix completed externally published removed finding',
+    'review delivery queued completed',
+    'review delivery queued question',
+    'review delivery running completed',
+    'review delivery running question',
+    'review delivery running changed',
+    'review delivery first read question',
+    'review delivery after task update question',
+    'review delivery stopped completed',
+    'review delivery stopped question',
     'CI pending unchanged',
     'CI pending changed',
     'CI failing before queue',
@@ -1374,9 +1387,11 @@ describe('opt-in GitHub merging', () => {
           scenario.startsWith('resumed exception') ||
           publicationMatrix;
         const ci = scenario.startsWith('CI ');
+        const reviewDelivery = scenario.startsWith('review delivery ');
         const emptyDraft =
           scenario === 'empty draft' ||
           scenario === 'edited draft during review' ||
+          reviewDelivery ||
           partial ||
           ci ||
           nonGithub;
@@ -1522,6 +1537,23 @@ describe('opt-in GitHub merging', () => {
 
         if (emptyDraft) {
           let started = 0;
+          const question = 'Which queue?';
+          const asks = scenario.endsWith(' question');
+          const firstReviewDelivery = scenario.includes(' first read ');
+          const afterTaskUpdate = scenario.includes(' after task update ');
+          const reviewDeliveryCopy = join(f.dir, 'review-delivery.sqlite');
+          if (afterTaskUpdate) {
+            const complete = f.engine.completeJob.bind(f.engine);
+            vi.spyOn(f.engine, 'completeJob').mockImplementation(async (job, ...args) => {
+              await complete(job, ...args);
+              expect(f.store.job(job.id)?.status).toBe('running');
+              expect(f.store.getTask(id).inputRequest?.runId).toBe(job.id);
+              f.store.db.prepare('VACUUM INTO ?').run(reviewDeliveryCopy);
+            });
+          }
+          const retryRead = () =>
+            new GitHubRetryError('github_read_unavailable', '503', Date.now() + 1_000, false, 503);
+
           f.agentRuntime.run.mockImplementationOnce(async (input) => {
             if (input.job.kind !== 'review') {
               expect(input.prompt).toContain('failing CI');
@@ -1538,7 +1570,7 @@ describe('opt-in GitHub merging', () => {
               await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
               await input.onTool('set_summary', { body: 'Initial' }, 'initial');
             }
-            await input.onTool('set_summary', { body: 'Review complete' }, 'summary');
+            if (!asks) await input.onTool('set_summary', { body: 'Review complete' }, 'summary');
             if (
               scenario === 'resumed partial old summary' ||
               scenario === 'resumed exception old summary'
@@ -1560,7 +1592,23 @@ describe('opt-in GitHub merging', () => {
               };
             if (scenario === 'edited draft during review')
               await f.provider.updateSummary(prRef(reviewing), handle, 'External draft change');
-            return { status: 'completed', checkedHead: reviewing.revision!.head, summary: 'Done' };
+            const result = {
+              status: asks ? ('needs_input' as const) : ('completed' as const),
+              question: asks ? question : undefined,
+              checkedHead: reviewing.revision!.head,
+              summary: 'Done',
+            };
+            if (reviewDelivery) {
+              input.onEvent('runtime.result', result);
+              if (firstReviewDelivery)
+                f.getPR.mockImplementationOnce(async () => {
+                  expect(f.store.job(input.job.id)?.status).toBe('running');
+                  f.store.db.prepare('VACUUM INTO ?').run(reviewDeliveryCopy);
+                  throw retryRead();
+                });
+              else if (!afterTaskUpdate) f.getPR.mockRejectedValueOnce(retryRead());
+            }
+            return result;
           });
           allowed = true;
           vi.setSystemTime(Date.now() + 61_000);
@@ -1603,6 +1651,79 @@ describe('opt-in GitHub merging', () => {
             await vi.waitFor(() => expect(f.store.jobs(id).at(-1)?.kind).toBe('fix'));
             expect(started).toBe(0);
             expect(f.send).not.toHaveBeenCalled();
+            return;
+          }
+          if (reviewDelivery) {
+            await vi.waitFor(() =>
+              expect(f.store.jobs(id).at(-1)).toMatchObject(
+                afterTaskUpdate
+                  ? { status: 'completed' }
+                  : {
+                      status: 'queued',
+                      deferredResult: { status: asks ? 'needs_input' : 'completed' },
+                    },
+              ),
+            );
+            const runId = f.store.jobs(id).at(-1)!.id;
+            if (scenario.includes(' running ')) {
+              vi.setSystemTime(Date.now() + 2_000);
+              f.getPR.mockImplementationOnce(async () => {
+                expect(f.store.job(runId)?.status).toBe('running');
+                f.store.db.prepare('VACUUM INTO ?').run(reviewDeliveryCopy);
+                throw retryRead();
+              });
+              await f.worker.tick();
+              await f.worker.waitForGroup(f.group.id);
+            } else if (scenario.includes(' stopped ')) {
+              vi.setSystemTime(Date.now() + 2_000);
+              let stopping: Promise<void> | undefined;
+              f.getPR.mockImplementationOnce(async () => {
+                expect(f.store.job(runId)?.status).toBe('running');
+                stopping = f.worker.stop();
+                throw retryRead();
+              });
+              await f.worker.tick();
+              await vi.waitFor(() => expect(stopping).toBeDefined());
+              await stopping;
+              f.store.db.prepare('VACUUM INTO ?').run(reviewDeliveryCopy);
+            } else if (!firstReviewDelivery && !afterTaskUpdate) {
+              f.store.db.prepare('VACUUM INTO ?').run(reviewDeliveryCopy);
+            }
+            await f.close(true);
+            closed = true;
+            renameSync(reviewDeliveryCopy, join(f.dir, 'state.sqlite'));
+            const next = (reopened = daddyFixture(true, 1, f.dir));
+            const provider = new DemoProvider(next.store);
+            vi.spyOn(next.engine, 'provider').mockReturnValue(provider);
+            vi.spyOn(next.checkouts, 'prepare').mockResolvedValue(f.dir);
+            if (scenario.endsWith(' changed'))
+              await provider.updateSummary(prRef(reviewing), handle, 'External');
+            next.engine.recoverInterruptedJobs();
+            vi.setSystemTime(Date.now() + 2_000);
+            await next.worker.tick();
+            await next.worker.waitForGroup(f.group.id);
+            expect(next.agentRuntime.run).not.toHaveBeenCalled();
+            expect(next.store.jobs(id).at(-1)?.id).toBe(runId);
+            if (asks) {
+              expect(next.store.getTask(id)).toMatchObject({
+                state: 'needs_input',
+                reason: question,
+                inputRequest: { runId, role: 'reviewer' },
+              });
+              await coordinate(next, async (input) => {
+                await expect(
+                  input.onTool('retry_review', { taskId: id }, 'retry'),
+                ).rejects.toMatchObject({ code: 'review_clarification_required' });
+              });
+              expect(next.store.activeJobs(id)).toHaveLength(0);
+            } else if (scenario.endsWith(' changed')) {
+              expect(next.store.getTask(id).state).toBe('needs_input');
+              expect((await provider.getReview(prRef(reviewing), handle)).status).toBe('draft');
+            } else {
+              expect(next.store.getTask(id).state).toBe('awaiting_publication');
+              await next.engine.publish(id);
+              expect((await provider.getReview(prRef(reviewing), handle)).status).toBe('published');
+            }
             return;
           }
           await vi.waitFor(() => expect(f.store.busy(id)).toBe(false));
@@ -1959,8 +2080,32 @@ describe('opt-in GitHub merging', () => {
         if (scenario === 'legacy directed twice') commit.mockResolvedValue(savedHead);
         const unavailable = () =>
           new GitHubRetryError('github_read_unavailable', '503', Date.now() + 1_000, false, 503);
+        const firstReceipt = scenario.includes('first delivery');
+        const dbCopy = join(f.dir, 'before-restart.sqlite');
+        const receiptHead = scenario.includes('same SHA') ? stopped.revision!.head : savedHead;
         if (interruptedFix)
           commit.mockImplementation(async () => {
+            if (firstReceipt) {
+              vi.spyOn(provider, 'getPR').mockImplementationOnce(async () => {
+                recovered.store.db.prepare('VACUUM INTO ?').run(dbCopy);
+                if (scenario.includes('legacy')) {
+                  const old = new Store(dbCopy);
+                  try {
+                    const job = old.jobs(id).at(-1)!;
+                    old.saveJob({
+                      ...job,
+                      deferredResult: undefined,
+                      deferredResultRunId: undefined,
+                      deferredFixFeedback: undefined,
+                    });
+                  } finally {
+                    old.close();
+                  }
+                }
+                throw unavailable();
+              });
+              return receiptHead;
+            }
             if (scenario.startsWith('503 PR after save'))
               vi.spyOn(provider, 'getPR').mockRejectedValueOnce(unavailable());
             return savedHead;
@@ -1979,7 +2124,7 @@ describe('opt-in GitHub merging', () => {
               if (repeatedDirective) expect(job.input).toMatch(/Address A[\s\S]*Add tests/);
             }
             if (
-              scenario.startsWith('503 PR before save') ||
+              (scenario.startsWith('503 PR before save') && !firstReceipt) ||
               scenario === '503 then edited feedback'
             )
               vi.spyOn(provider, 'getPR').mockRejectedValueOnce(unavailable());
@@ -2002,7 +2147,8 @@ describe('opt-in GitHub merging', () => {
             expect(recovered.store.jobs(id).at(-1)?.deferredResult?.status).toBe('completed'),
           );
           expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(1);
-          const alreadySaved = scenario.startsWith('503 PR after save');
+          await vi.waitFor(() => expect(recovered.store.jobs(id).at(-1)?.status).toBe('queued'));
+          const alreadySaved = firstReceipt || scenario.startsWith('503 PR after save');
           expect(commit).toHaveBeenCalledTimes(alreadySaved ? 1 : 0);
           if (restartDelivery) {
             const boundary = scenario.includes('before claim')
@@ -2012,8 +2158,7 @@ describe('opt-in GitHub merging', () => {
                 : 'running';
             const graceful = scenario.includes('graceful stop');
             const original = recovered.store.jobs(id).at(-1)!;
-            const dbCopy = join(f.dir, 'before-restart.sqlite');
-            const head = scenario.includes('same SHA') ? stopped.revision!.head : savedHead;
+            const head = receiptHead;
             const edited = scenario.endsWith('edited');
             const capture = () => {
               const delivering = recovered.store.job(original.id);
@@ -2028,7 +2173,17 @@ describe('opt-in GitHub merging', () => {
                 ).toMatchObject([{ data: { head } }]);
               recovered.store.db.prepare('VACUUM INTO ?').run(dbCopy);
             };
-            if (graceful) {
+            if (firstReceipt) {
+              const copied = new Store(dbCopy);
+              try {
+                expect(copied.job(original.id)?.status).toBe('running');
+                expect(
+                  copied.events(id).filter((e) => e.type === 'author.fixes_saved'),
+                ).toMatchObject([{ runId: original.id, data: { head } }]);
+              } finally {
+                copied.close();
+              }
+            } else if (graceful) {
               let reading = false;
               let finishRead!: () => void;
               const release = new Promise<void>((resolve) => {
@@ -2094,16 +2249,17 @@ describe('opt-in GitHub merging', () => {
             await vi.waitFor(() => expect(recovered.store.busy(id)).toBe(false));
             expect(recovered.agentRuntime.run).not.toHaveBeenCalled();
             expect(commit).toHaveBeenCalledTimes(edited || boundary === 'saved' ? 0 : 1);
+            const editedBeforeSave = edited && boundary !== 'saved';
             expect(
               recovered.store.events(id).filter((e) => e.type === 'author.fixes_saved'),
-            ).toHaveLength(edited ? 0 : 1);
+            ).toMatchObject(editedBeforeSave ? [] : [{ runId: original.id, data: { head } }]);
             expect(
               recovered.store
                 .jobs(id)
                 .filter((job) => job.kind === 'fix')
                 .at(-1)?.id,
             ).toBe(original.id);
-            if (edited) expect(recovered.store.getTask(id).state).toBe('needs_input');
+            if (editedBeforeSave) expect(recovered.store.getTask(id).state).toBe('needs_input');
             else await checkIndependentReview(head, head !== stopped.revision!.head);
             return;
           }

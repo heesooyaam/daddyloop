@@ -3,6 +3,7 @@ import { tag } from '../providers/provider.js';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import { matchesRecordedReplyText as matchesReplyText } from './security.js';
 import type { Store } from './store.js';
+import { codexQuotaFailure } from './agent-quota.js';
 import {
   requestsHumanInput,
   sameRevision,
@@ -955,15 +956,35 @@ function confirmedCIRepair(
   saved: number,
   before: number,
 ) {
+  const completed = store.job(attempt.runId);
+  if (
+    completed?.taskId !== taskId ||
+    completed.kind !== 'fix' ||
+    completed.role !== 'author' ||
+    completed.status !== 'completed'
+  )
+    return false;
+  const original =
+    completed.quotaStoppedAt && completed.firstAttemptId
+      ? store.job(completed.firstAttemptId)
+      : undefined;
+  // The quota retry has its own save and push, but its assignment belongs to the original run.
+  const assigned =
+    original?.taskId === taskId &&
+    original.kind === 'fix' &&
+    original.role === 'author' &&
+    codexQuotaFailure(original)
+      ? original
+      : completed;
   const assignment = store.db
     .prepare(
       `SELECT s.data, json_extract(j.data,'$.generation') AS generation
        FROM jobs j JOIN events q ON q.run_id=j.id AND q.task_id=j.task_id
        JOIN events s ON s.id=(SELECT max(id) FROM events WHERE task_id=j.task_id AND id<q.id)
-       WHERE j.task_id=? AND j.id=? AND j.status='completed' AND json_extract(j.data,'$.role')='author'
+       WHERE j.task_id=? AND j.id=?
          AND q.type='job.queued' AND q.id<? AND s.type='task.state'`,
     )
-    .get(taskId, attempt.runId, saved);
+    .get(taskId, assigned.id, saved);
   if (!assignment) return false;
   const state = JSON.parse(String(assignment.data));
   if (
