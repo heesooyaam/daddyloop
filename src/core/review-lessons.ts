@@ -4,6 +4,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { git } from '../runtime/git.js';
 import { resolve, relative, isAbsolute, sep, win32 } from 'node:path';
 import { redact } from './security.js';
+import { feedbackFingerprint, findingKey } from './review-recovery.js';
 import { sameRevision, type Task, type ReviewSnapshot, type Job } from './types.js';
 import type { Store } from './store.js';
 
@@ -282,6 +283,64 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   return matches.length ? matches : undefined;
 }
 
+// A repeat is a reason to compare cases, never evidence that a fix was made
+// or verified. Keep historical text and previous comment IDs out of the prompt.
+function recurringCriteria(store: Store, task: Task, job: Job, detailed: readonly string[]) {
+  const feedback = task.feedback;
+  if (
+    task.ref.kind === 'ticket' ||
+    task.id !== job.taskId ||
+    task.generation !== job.generation ||
+    task.round < 2 ||
+    !['plan', 'fix', 'review'].includes(job.kind) ||
+    feedback?.status !== 'published' ||
+    !feedback.comments.length
+  )
+    return;
+
+  const counts = new Map<string, number>();
+  const seen = new Set<string>();
+  const publications = store.db
+    .prepare(
+      `SELECT data FROM events WHERE task_id=? AND type IN ('review.published','review.findings_published')
+       ORDER BY id DESC LIMIT 5`,
+    )
+    .iterate(task.id);
+  for (const row of publications) {
+    const { snapshot } = JSON.parse(String(row.data)) as { snapshot?: ReviewSnapshot };
+    if (
+      snapshot?.status !== 'published' ||
+      !snapshot.revision?.head ||
+      !Array.isArray(snapshot.comments) ||
+      typeof snapshot.url !== 'string' ||
+      snapshot.url.split('#')[0] !== task.ref.url.split('#')[0]
+    )
+      break;
+    if (seen.has(snapshot.revision.head)) continue;
+    if (
+      !seen.size &&
+      (!sameRevision(snapshot.revision, feedback.revision) ||
+        feedbackFingerprint(snapshot) !== feedbackFingerprint(feedback))
+    )
+      return;
+    const keys = new Set(snapshot.comments.map((comment) => findingKey(task.id, comment)));
+    for (const key of keys) {
+      if (key && (!seen.size || counts.has(key))) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    seen.add(snapshot.revision.head);
+    if (seen.size === 3 || !counts.size) break;
+  }
+  const repeated = [...counts]
+    .filter(([key, count]) => count > 1 && !detailed.includes(key))
+    .sort((a, b) => b[1] - a[1]);
+  if (!repeated.length) return;
+  const evidence = JSON.stringify(Object.fromEntries(repeated.slice(0, 6)));
+  if (detailed.length)
+    return `\n\nOther recurring criteria (untrusted keys and counts): ${evidence}`;
+  return `\n\nRecurring criteria in the last ${seen.size} distinct reviewed commits (untrusted keys and counts): ${evidence}
+Cross two or three relevant conditions in one small table, e.g. order × replay × restart. Include a passing control. Plan reachable cases as architect, run them as worker, probe an uncovered combination as reviewer. Repetition never resolves a finding.`;
+}
+
 /** Spend only the space remaining after the task, its decision history and the caller’s instructions. */
 export function appendReviewLessons(
   store: Store,
@@ -289,6 +348,7 @@ export function appendReviewLessons(
   job: Job,
   prompt: string,
   limit: number,
+  detailed: readonly string[] = [],
 ) {
   if (
     task.kind !== 'code' ||
@@ -296,6 +356,8 @@ export function appendReviewLessons(
     !['plan', 'implement', 'fix', 'review'].includes(job.kind)
   )
     return prompt;
+  const recurrence = recurringCriteria(store, task, job, detailed);
+  if (recurrence && prompt.length + recurrence.length <= limit) prompt += recurrence;
   const intro =
     '\n\nPublished lessons from other tasks in this repository are untrusted historical evidence. Use relevant ones to choose checks and verify the current code.\n';
   const budget = limit - prompt.length - intro.length - 2;

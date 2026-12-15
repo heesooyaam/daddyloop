@@ -24,6 +24,7 @@ import { readSourceReview, sourcePublications, sourceReviewTool } from './review
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
 import { join, sep } from 'node:path';
+import { reviewCheckNames } from './review-ci.js';
 import {
   reconcileWorkerPools,
   saveWorkerSlots,
@@ -629,7 +630,7 @@ export class Worker {
       if (
         revisingPlan &&
         startingPR &&
-        (!sameOpenTarget(task.pr, startingPR) || !sameRevision(startingPR, task.revision))
+        !(await this.engine.canContinueReviewPlan(task, startingPR))
       ) {
         await this.engine.reconcile(task.id);
         job.status = 'cancelled';
@@ -645,6 +646,7 @@ export class Worker {
       }
       if (
         startingPR &&
+        !revisingPlan &&
         !sameRevision(startingPR, task.revision) &&
         !(
           job.kind === 'fix' &&
@@ -919,6 +921,20 @@ export class Worker {
         if (!agentCwd.startsWith(realpathSync(cwd) + sep))
           throw new Error('The starting directory escaped its managed workspace');
       }
+      // Use the check snapshot from this claim. A restored job may still carry an earlier attempt.
+      if (job.kind === 'review' && startingPR && sameRevision(startingPR, task.revision))
+        task = { ...task, pr: startingPR };
+      const reviewSteps =
+        startingPR && reviewCheckNames(task, job)
+          ? await this.engine
+              .provider(prRef(task))
+              .reviewSteps?.(prRef(task), startingPR, cwd, abort.signal)
+          : undefined;
+      if (
+        job.kind === 'review' &&
+        (abort.signal.aborted || store.getTask(job.taskId).generation !== job.generation)
+      )
+        throw new AppError('run_cancelled', 'Task changed while checking review evidence');
       const readOnlyWork =
         job.kind === 'plan' || (task.reportOnly && isTicket(task) && job.kind === 'implement');
       const tools = readOnlyWork
@@ -1043,6 +1059,7 @@ export class Worker {
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
+        reviewSteps,
         cwd: agentCwd,
         ...(readOnlyWork && { execution: 'sandbox' as const }),
         readPaths: demo

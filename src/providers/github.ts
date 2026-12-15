@@ -1,4 +1,5 @@
 import { GitHubQuota, GitHubRetryError } from './github-quota.js';
+import { githubReviewSteps } from './github-review-steps.js';
 import type { Store } from '../core/store.js';
 import type {
   PRRef,
@@ -71,6 +72,9 @@ export class GitHubProvider implements ReviewProvider {
       fetcher,
       store ? new GitHubQuota(store, host) : undefined,
     );
+  }
+  reviewSteps(ref: PRRef, pr: PullRequest, root: string, signal: AbortSignal) {
+    return githubReviewSteps(this.http, ref, pr, root, signal);
   }
   async getPR(ref: PRRef): Promise<PullRequest> {
     const pr = await this.http.request<{
