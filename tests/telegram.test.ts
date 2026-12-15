@@ -10,13 +10,16 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Telegram, TelegramApi, type Update } from '../src/integrations/telegram.js';
 import { fixture } from './helpers.js';
-function transport() {
+function transport(messageOffset = 0) {
   const sent: { method: string; body: Record<string, unknown> }[] = [];
   const api = new TelegramApi('123456:abcdefghijklmnopqrstuvwxyz123456', async (url, options) => {
     sent.push({ method: String(url).split('/').at(-1)!, body: JSON.parse(String(options?.body)) });
-    return new Response(JSON.stringify({ ok: true, result: { message_id: sent.length || 1 } }), {
-      status: 200,
-    });
+    return new Response(
+      JSON.stringify({ ok: true, result: { message_id: messageOffset + sent.length } }),
+      {
+        status: 200,
+      },
+    );
   });
   return { api, sent };
 }
@@ -220,7 +223,14 @@ it('serves formatted navigation and preference buttons only to the paired privat
       mode: 'all',
       mentionOwner: false,
     });
-    await bot.handle(click(10, 'notifications:mentions-on'));
+    await bot.handle(update(11, '/notifications off'));
+    expect(f.store.setting('notifications.telegram')).toEqual({
+      enabled: false,
+      mode: 'attention',
+      mentionOwner: false,
+    });
+    await bot.handle(update(12, '/notifications all'));
+    await bot.handle(click(13, 'notifications:mentions-on'));
     expect(f.store.setting('notifications.telegram')).toEqual({
       enabled: true,
       mode: 'all',
@@ -1399,8 +1409,8 @@ it.each(
   'recovers the callback result without selecting again, $cut models=$models expired=$expired',
   async ({ cut, models, expired }) => {
     const f = daddyFixture(true);
-    const open = (simulateExpiry = false) => {
-      const { api, sent } = transport();
+    const open = (simulateExpiry = false, restarted = false) => {
+      const { api, sent } = transport(restarted ? 100 : 0);
       if (simulateExpiry) {
         const call = api.call.bind(api);
         vi.spyOn(api, 'call').mockImplementation(async (method, body, signal) => {
@@ -1454,7 +1464,7 @@ it.each(
       expect(f.store.setting('telegram.currentDaddy')).toBe(b.id);
       if (cut.includes('another')) await bot.handle(update(12, '/session ' + a.id));
       await bot.stop();
-      ({ bot, api, sent } = open(expired));
+      ({ bot, api, sent } = open(expired, true));
       await bot.handle(click);
       await bot.handle({ ...click, update_id: 13 });
       const cards = sent

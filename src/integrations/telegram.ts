@@ -12,6 +12,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { Store } from '../core/store.js';
 import type { Engine } from '../core/engine.js';
 import { AppError, now, type Event } from '../core/types.js';
 import { rememberSecret, redact } from '../core/security.js';
@@ -19,6 +20,7 @@ import {
   notificationAction,
   notificationCommand,
   notificationPreferences,
+  setNotificationPreferences,
 } from './notifications.js';
 import {
   splitTelegramText,
@@ -34,7 +36,12 @@ import type { UpdateMonitor, UpdateNotice } from '../core/updates.js';
 import type { RuntimeUpdaters, RuntimeUpdateOperation } from '../core/runtime-updater.js';
 import type { Daddy } from '../core/daddy.js';
 import { TelegramWorkspace } from './telegram-workspace.js';
-import { TelegramDelivery, deliveryStatus, type DeliveryOptions } from './telegram-delivery.js';
+import {
+  TelegramDelivery,
+  deliveryStatus,
+  type DeliveryOptions,
+  type TelegramDestination,
+} from './telegram-delivery.js';
 import { daddyHome } from './daddy-cards.js';
 import type { Speech } from '../runtime/speech.js';
 import type { ResourceStatus } from '../core/types.js';
@@ -138,8 +145,44 @@ export class TelegramApi {
     messageId: number;
     replied: boolean;
     active: boolean;
-    deliveryManaged?: boolean;
   }>();
+  private incoming = new AsyncLocalStorage<{ id: number; replies: number; store: Store }>();
+  private replyRoute = new AsyncLocalStorage<TelegramDestination & { groupId: string }>();
+  fromUpdate<T>(store: Store, id: number, action: () => Promise<T>) {
+    return this.incoming.run({ store, id, replies: 0 }, action);
+  }
+  private updateEffectPrefix(store: Store, id: number) {
+    return `telegram.updateEffect:${store.setting<number>('telegram.botId') ?? 'local'}:${id}:`;
+  }
+  updateEffectKey(store: Store, name: string) {
+    const update = this.incoming.getStore();
+    return update && this.updateEffectPrefix(store, update.id) + name;
+  }
+  applyUpdateEffect<T>(store: Store, name: string, apply: () => T): T {
+    const key = this.updateEffectKey(store, name);
+    if (!key) return apply();
+    return store.transaction(() => {
+      const prior = store.effectResult<T>(key);
+      return prior ? prior.result : store.recordEffect(key, apply());
+    });
+  }
+  acknowledgeUpdate(store: Store, id: number) {
+    store.transaction(() => {
+      store.db.prepare('INSERT OR IGNORE INTO bot_receipts VALUES(?,?)').run(id, now());
+      store.db
+        .prepare('DELETE FROM settings WHERE key=? OR key GLOB ?')
+        .run(resultKey(id), this.updateEffectPrefix(store, id) + '*');
+    });
+  }
+  forSessionReply<T>(route: TelegramDestination & { groupId: string }, action: () => Promise<T>) {
+    return this.replyRoute.run(route, action);
+  }
+  async answerCallback(id: string) {
+    const acknowledgement = this.call('answerCallbackQuery', { callback_query_id: id });
+    if (this.delivery?.drainingInBackground)
+      void acknowledgement.catch(() => {}); // The transient acknowledgement does not gate the action.
+    else await acknowledgement;
+  }
   delivery?: TelegramDelivery;
   onCleanupError?: (error: unknown) => void;
   constructor(
@@ -231,6 +274,7 @@ export class TelegramApi {
         const outgoing = body as { chat_id?: number; message_thread_id?: number };
         if (
           method === 'sendMessage' &&
+          !signal &&
           navigation?.active &&
           outgoing?.chat_id === navigation.chatId &&
           outgoing.message_thread_id === navigation.threadId
@@ -270,7 +314,6 @@ export class TelegramApi {
       messageId: message.message_id,
       replied: false,
       active: true,
-      deliveryManaged: false,
     };
     let result: T;
     try {
@@ -278,7 +321,7 @@ export class TelegramApi {
     } finally {
       navigation.active = false;
     }
-    if (navigation.replied && !navigation.deliveryManaged) {
+    if (navigation.replied) {
       try {
         await this.call('deleteMessage', {
           chat_id: navigation.chatId,
@@ -380,22 +423,44 @@ export class TelegramApi {
     const chatId = typeof destination === 'number' ? destination : destination.chatId;
     const value = typeof content === 'string' ? new TelegramText().add(content) : content;
     const chunks = splitTelegramText(value);
-    const keyboard = buttons ?? (value as TelegramCard).buttons;
+    const card: TelegramCard = value;
+    const keyboard = buttons ?? card.buttons;
     if (this.delivery) {
       const navigation = this.navigation.getStore();
       const target = typeof destination === 'number' ? { chatId: destination } : destination;
       const cleanup =
+        !delivery?.sessionRoute &&
         navigation?.active &&
         target.chatId === navigation.chatId &&
         target.threadId === navigation.threadId
           ? { chatId: navigation.chatId, messageId: navigation.messageId }
           : undefined;
-      if (cleanup) navigation!.deliveryManaged = true;
-      return this.delivery.send(
-        target,
-        { ...value, ...(keyboard ? { buttons: keyboard } : {}) },
-        { ...menuDelivery(this, target, delivery), deletePrevious: cleanup },
-      );
+      const route = this.replyRoute.getStore();
+      const routeOptions =
+        route && target.chatId === route.chatId && target.threadId === route.threadId
+          ? { groupId: route.groupId, sessionRoute: true }
+          : undefined;
+      const update = this.incoming.getStore();
+      const policy = menuDelivery(this, target, { ...routeOptions, ...delivery });
+      const key = policy?.key ?? (update && `update:${update.id}:${update.replies++}`);
+      const queue = this.delivery;
+      const card = { ...value, ...(keyboard ? { buttons: keyboard } : {}) };
+      const options = { ...policy, key, deletePrevious: cleanup };
+      if (update && !options.notificationId && !options.operation) {
+        const receipt = resultKey(update.id);
+        const result = update.store.setting<TelegramOperationResult>(receipt);
+        if (
+          result &&
+          !result.reply &&
+          result.chatId === target.chatId &&
+          result.threadId === target.threadId
+        )
+          // Keep the response and its delivery key if the outbox write is interrupted.
+          update.store.setSetting(receipt, { ...result, reply: { card, options } });
+      }
+      // The queue owns cleanup for its writes. Only direct Bot API calls use
+      // the callback's synchronous acknowledgement.
+      return this.navigation.exit(() => queue.send(target, card, options));
     }
     let result: unknown;
     for (let i = 0; i < chunks.length; i++) {
@@ -408,8 +473,12 @@ export class TelegramApi {
         text: chunk.text,
         ...(chunk.entities.length ? { entities: chunk.entities } : {}),
         link_preview_options: { is_disabled: true },
-        ...(keyboard && i === chunks.length - 1
-          ? { reply_markup: { inline_keyboard: keyboard } }
+        ...(i === chunks.length - 1 && (card.replyKeyboard || card.removeKeyboard || keyboard)
+          ? {
+              reply_markup:
+                card.replyKeyboard ??
+                (card.removeKeyboard ? { remove_keyboard: true } : { inline_keyboard: keyboard }),
+            }
           : {}),
       });
     }
@@ -560,27 +629,33 @@ export class Telegram {
         source.threadId === result.threadId &&
         (source.chatId === pair.chatId || this.workspace?.room()?.chatId === source.chatId)
       ) {
-        await this.api.send(
-          result,
-          this.locale() === 'ru' ? 'Действие уже выполнено.' : 'This action has already completed.',
-          undefined,
-          { key: pending },
-        );
-        this.clearOperationResult(pending);
+        const route = result.groupId ?? result.reply?.options.groupId;
+        if (!route || source.chatId === pair.chatId || this.workspace?.groupAt(source) === route) {
+          const delivery = this.api.delivery;
+          const reply = result.reply;
+          const key = reply?.options.key;
+          if (reply && delivery && (!key || !delivery.wasDelivered(result, key)))
+            await delivery.send(result, reply.card, reply.options);
+          else
+            await this.api.send(
+              result,
+              this.locale() === 'ru'
+                ? 'Действие уже выполнено.'
+                : 'This action has already completed.',
+              undefined,
+              { key: pending },
+            );
+        }
+        this.api.acknowledgeUpdate(store, update.update_id);
       }
       return;
     }
+    const apply = () =>
+      this.api.fromUpdate(store, update.update_id, () => this.handleUpdate(update));
     const menu = requestedMenu(update, this.username);
-    if (menu)
-      await handleMenuRequest(this.api, menu, this.workspace?.groupAt(menu), () =>
-        this.handleUpdate(update),
-      );
-    else await this.handleUpdate(update);
-    store.db.prepare('INSERT OR IGNORE INTO bot_receipts VALUES(?,?)').run(update.update_id, now());
-    this.clearOperationResult(pending);
-  }
-  private clearOperationResult(key: string) {
-    this.engine.store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+    if (menu) await handleMenuRequest(this.api, menu, this.workspace?.groupAt(menu), apply);
+    else await apply();
+    this.api.acknowledgeUpdate(store, update.update_id);
   }
   private async handleUpdate(update: Update) {
     const store = this.engine.store;
@@ -666,7 +741,7 @@ export class Telegram {
     try {
       if (callback) {
         await this.api.replaceCard(callback, async () => {
-          await this.api.call('answerCallbackQuery', { callback_query_id: callback.id });
+          await this.api.answerCallback(callback.id);
           if (!(await this.navigate(callback.data ?? '', chat.id, update, cleanupUpdate)))
             throw new Error('Unknown action. Open the current menu with /start.');
         });
@@ -681,8 +756,12 @@ export class Telegram {
       }
       const language = text.match(/^\/language(?:\s+(en|ru))?$/i);
       if (language) {
-        if (language[1]) setLocale(store, language[1].toLowerCase() as Locale);
-        await this.api.send(chat.id, languageCard(this.locale()));
+        const locale = language[1]
+          ? this.api.applyUpdateEffect(store, 'locale', () =>
+              setLocale(store, language[1].toLowerCase() as Locale),
+            ).locale
+          : this.locale();
+        await this.api.send(chat.id, languageCard(locale));
         return;
       }
       if (text === '/models') {
@@ -698,7 +777,9 @@ export class Telegram {
         const mode = notifications[1];
         if (mode)
           store.transaction(() => {
-            notificationAction(store, mode);
+            if (mode === 'off')
+              setNotificationPreferences(store, { enabled: false, mode: 'attention' });
+            else notificationAction(store, mode);
             commitTelegramOperation(store, update.update_id, operationDestination(update));
           });
         await this.api.send(
@@ -752,9 +833,21 @@ export class Telegram {
       await this.api.send(chatId, cleanupControlCard(this.locale(), control.status()));
       return;
     }
-    const completed = control.hasTelegramUpdate(cleanupUpdate);
-    const status = completed ? control.status() : await control.update(patch, cleanupUpdate);
     const store = this.engine.store;
+    const key = this.api.updateEffectKey(store, 'cleanup');
+    const prior = store.effectResult<ReturnType<CleanupControls['status']>>(key);
+    const intent = key && key + ':pending';
+    if (!prior && store.effectResult(intent)) {
+      await this.api.send(chatId, cleanupControlCard(this.locale(), control.status(), true));
+      return;
+    }
+    const completed = control.hasTelegramUpdate(cleanupUpdate);
+    if (!prior && !completed) store.recordEffect(intent, true);
+    const status =
+      prior?.result ??
+      (completed
+        ? control.status()
+        : store.recordEffect(key, await control.update(patch, cleanupUpdate)));
     store.transaction(() =>
       commitTelegramOperation(store, update.update_id, operationDestination(update)),
     );
@@ -805,8 +898,13 @@ export class Telegram {
     }
     const language = data.match(/^language:(en|ru|show)$/);
     if (language) {
-      if (language[1] !== 'show') setLocale(this.engine.store, language[1] as Locale);
-      await this.api.send(chatId, languageCard(this.locale()));
+      const locale =
+        language[1] !== 'show'
+          ? this.api.applyUpdateEffect(this.engine.store, 'locale', () =>
+              setLocale(this.engine.store, language[1] as Locale),
+            ).locale
+          : this.locale();
+      await this.api.send(chatId, languageCard(locale));
       return true;
     }
     if (data === 'models:refresh') {
@@ -815,16 +913,27 @@ export class Telegram {
     }
     const updates = data.match(/^updates:(show|check|on|off)$/);
     if (updates) {
-      if (['on', 'off'].includes(updates[1]))
-        this.engine.store.setSetting('updates.notifications', updates[1] === 'on');
-      await this.showUpdates(chatId, updates[1] === 'check');
+      const enabled = ['on', 'off'].includes(updates[1])
+        ? this.api.applyUpdateEffect(this.engine.store, 'update-notifications', () => {
+            const enabled = updates[1] === 'on';
+            this.engine.store.setSetting('updates.notifications', enabled);
+            return enabled;
+          })
+        : undefined;
+      await this.showUpdates(chatId, updates[1] === 'check', enabled);
       return true;
     }
 
     const prefs = data.match(/^notifications:(show|on|off|all|mentions-on|mentions-off)$/);
     if (prefs) {
-      const next = notificationAction(this.engine.store, prefs[1]);
-      await this.api.send(chatId, notificationsCard(next, this.locale()));
+      const store = this.engine.store;
+      const value =
+        prefs[1] === 'show'
+          ? notificationPreferences(store)
+          : this.api.applyUpdateEffect(store, 'notifications', () =>
+              notificationAction(store, prefs[1]),
+            );
+      await this.api.send(chatId, notificationsCard(value, this.locale()));
       return true;
     }
     return false;
@@ -843,14 +952,18 @@ export class Telegram {
       ),
     );
   }
-  private async showUpdates(chatId: number, refresh: boolean) {
+  private async showUpdates(chatId: number, refresh: boolean, enabled?: boolean) {
     if (!this.integrations) throw new Error('Update checks are unavailable');
     const status = refresh
       ? await this.integrations.updates.check(true)
       : this.integrations.updates.status();
     await this.api.send(
       chatId,
-      updatesCard(this.locale(), status, this.integrations.updaters?.status()),
+      updatesCard(
+        this.locale(),
+        { ...status, notifications: enabled ?? status.notifications },
+        this.integrations.updaters?.status(),
+      ),
     );
   }
   private currentUpdates() {

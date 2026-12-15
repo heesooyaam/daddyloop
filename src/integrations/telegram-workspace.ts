@@ -18,6 +18,9 @@ import {
   taskRequestKey,
   reminderOpen,
   nextReminderId,
+  privateAgentReplyAllowed,
+  hasReplyAfterQuestion,
+  latestDialogQuestionId,
   type OwnerQuestion,
 } from './telegram-reminders.js';
 import { commandHelp } from './telegram-commands.js';
@@ -74,6 +77,11 @@ import { isGitAddress, parseGitSource } from '../modules/repositories/git-source
 import { clipTitle } from '../core/session-title.js';
 import { moduleCatalogue } from '../modules/catalogue.js';
 import {
+  dialogKey,
+  groupSelectionHold,
+  groupSelectionKey as selectionKey,
+} from './telegram-delivery.js';
+import {
   deliveryStatus,
   legacyCreationGoalKey,
   sessionCreationResultKey,
@@ -108,6 +116,14 @@ import {
 type Pair = { chatId: number; userId: number; ownerLabel?: string };
 type Room = { chatId: number; title: string; ownerId: number };
 type Topic = { chatId: number; threadId: number; groupId: string; ownerId: number; title?: string };
+type GroupSelection = {
+  updateId?: number;
+  requestId: number;
+  chatId: number;
+  ownerId: number;
+  ownerChatId: number;
+  result?: { room: Room } | { error: string };
+};
 type Destination = { chatId: number; threadId?: number };
 type InstructionTarget = { id: string; generation: number; instructions?: SessionInstructions };
 const guardedCallback = /^dad:(?:pause:|resume:|sm:|tm:|arch-reset:|pool:[a-f0-9-]{36}:)/;
@@ -207,6 +223,7 @@ type TaskChoiceResult = {
 
 export class TelegramWorkspace {
   private pending = Promise.resolve();
+  private menuReplies = Promise.resolve();
   private stopped = false;
   private topics = new Map<string, Promise<Topic>>();
   private voice?: VoiceInbox;
@@ -263,8 +280,10 @@ export class TelegramWorkspace {
       resources,
     );
   }
+  private groupSelection?: { controller: AbortController; running: Promise<void> };
   start() {
     this.voice?.start();
+    void this.resumeGroupSelection();
     this.replay();
     this.remindOwners();
     this.reminderTimer = setInterval(() => this.remindOwners(), 60000);
@@ -272,6 +291,7 @@ export class TelegramWorkspace {
     this.progress.start();
     this.pruneActions();
     this.retryTimer = setInterval(() => {
+      void this.resumeGroupSelection();
       for (const row of this.store.db
         .prepare("SELECT key,value FROM settings WHERE key LIKE 'telegram.eventRetry:%'")
         .all()) {
@@ -429,6 +449,12 @@ export class TelegramWorkspace {
     return `https://t.me/c/${String(topic.chatId).replace(/^-100/, '')}/${topic.threadId}`;
   }
   async ensureTopic(group: ReviewGroup): Promise<Topic | undefined> {
+    const topic = await this.ensureTopicBinding(group);
+    if (topic && this.room()?.chatId === topic.chatId && this.pair()?.userId === topic.ownerId)
+      await this.progress.update(this.store.getGroup(group.id));
+    return topic;
+  }
+  private async ensureTopicBinding(group: ReviewGroup): Promise<Topic | undefined> {
     const room = this.room();
     if (!room) return;
     const key = this.key(room, group.id),
@@ -440,6 +466,8 @@ export class TelegramWorkspace {
           const result = await this.api.delivery.send(existing, new TelegramText().add(title), {
             key: `topic-name:${existing.threadId}`,
             operation: 'renameTopic',
+            groupId: group.id,
+            sessionRoute: true,
             replace: true,
             order: group.updatedAt,
           });
@@ -512,12 +540,16 @@ export class TelegramWorkspace {
   async setup() {
     const pair = this.pair();
     if (!pair) throw new Error('Pair the bot first');
-    const requestId = randomInt(1, 2147483647);
-    this.store.setSetting('telegram.workspaceRequest', {
-      id: requestId,
-      userId: pair.userId,
-      expiresAt: new Date(Date.now() + 10 * 60000).toISOString(),
-    });
+    const begin = () => {
+      const id = randomInt(1, 2147483647);
+      this.store.setSetting('telegram.workspaceRequest', {
+        id,
+        userId: pair.userId,
+        expiresAt: new Date(Date.now() + 10 * 60000).toISOString(),
+      });
+      return id;
+    };
+    const requestId = this.api.applyUpdateEffect?.(this.store, 'group-picker', begin) ?? begin();
     const rights = {
       is_anonymous: false,
       can_manage_chat: true,
@@ -531,17 +563,17 @@ export class TelegramWorkspace {
       can_edit_stories: false,
       can_delete_stories: false,
       can_manage_topics: true,
-      can_pin_messages: true,
+      can_pin_messages: false,
     };
-    await this.api.call('sendMessage', {
-      chat_id: pair.chatId,
-      text:
+    await this.api.send(pair.chatId, {
+      ...new TelegramText().add(
         this.t(
-          'Create a Telegram group, enable Topics, then choose it below. The bot needs permission to manage topics and pin messages.',
+          'Create a Telegram group, enable Topics, then choose it below. The bot needs permission to manage topics. Allow it to pin messages to keep the session status visible.',
         ) +
-        '\n\n@' +
-        this.username,
-      reply_markup: {
+          '\n\n@' +
+          this.username,
+      ),
+      replyKeyboard: {
         keyboard: [
           [
             {
@@ -563,32 +595,91 @@ export class TelegramWorkspace {
       },
     });
   }
-  private async bind(shared: NonNullable<NonNullable<Update['message']>['chat_shared']>) {
-    const pair = this.pair()!,
-      request = this.store.setting<{ id: number; userId: number; expiresAt: string }>(
-        'telegram.workspaceRequest',
-      );
-    if (
-      !request ||
-      request.id !== shared.request_id ||
-      request.userId !== pair.userId ||
-      request.expiresAt <= now()
-    )
-      throw new Error(this.t('Group selection expired. Send /group again.'));
+  private currentSelection(selection: GroupSelection) {
+    const current = this.store.setting<GroupSelection | null>(selectionKey);
+    const pair = this.pair();
+    return (
+      current?.requestId === selection.requestId &&
+      current.chatId === selection.chatId &&
+      current.updateId === selection.updateId &&
+      pair?.userId === selection.ownerId &&
+      pair.chatId === selection.ownerChatId
+    );
+  }
+  private selectionRequest(selection: GroupSelection) {
+    const request = this.store.setting<{ id: number; userId: number; expiresAt: string }>(
+      'telegram.workspaceRequest',
+    );
+    if (request?.id === selection.requestId && request.userId === selection.ownerId) return request;
+  }
+  private async bind(
+    shared: NonNullable<NonNullable<Update['message']>['chat_shared']>,
+    updateId: number,
+  ) {
+    const pair = this.pair()!;
+    const selection: GroupSelection = {
+      updateId,
+      requestId: shared.request_id,
+      chatId: shared.chat_id,
+      ownerId: pair.userId,
+      ownerChatId: pair.chatId,
+    };
+    const accept = () => {
+      const request = this.selectionRequest(selection);
+      if (!request || request.expiresAt <= now())
+        throw new Error(this.t('Group selection expired. Send /group again.'));
+      this.store.setSetting(selectionKey, selection);
+      return true;
+    };
+    this.api.applyUpdateEffect?.(this.store, 'group-selection', accept) ?? accept();
+    if (this.currentSelection(selection)) await this.reserveGroupReplies(selection);
+    const running = this.resumeGroupSelection();
+    if (!this.api.delivery?.drainingInBackground) await running;
+  }
+  private resumeGroupSelection() {
+    if (this.stopped || this.groupSelection) return this.groupSelection?.running;
+    const selection = this.store.setting<GroupSelection | null>(selectionKey);
+    if (!selection) return;
+    const controller = new AbortController();
+    const running = this.finishGroupSelection(selection, controller.signal)
+      .catch((error) => {
+        if (!controller.signal.aborted)
+          this.store.setSetting('telegram.error', redact(String(error)));
+      })
+      .finally(() => {
+        this.groupSelection = undefined;
+      });
+    this.groupSelection = { controller, running };
+    return running;
+  }
+  private async validateGroupSelection(
+    selection: GroupSelection,
+    signal: AbortSignal,
+  ): Promise<Room> {
     const botId = this.store.setting<number>('telegram.botId');
     if (!botId) throw new Error('Bot identity is unavailable');
     const [chat, user, bot] = await Promise.all([
-      this.api.call<{ type: string; is_forum?: boolean; title: string }>('getChat', {
-        chat_id: shared.chat_id,
-      }),
-      this.api.call<{ status: string; can_manage_topics?: boolean }>('getChatMember', {
-        chat_id: shared.chat_id,
-        user_id: pair.userId,
-      }),
-      this.api.call<{ status: string; can_manage_topics?: boolean }>('getChatMember', {
-        chat_id: shared.chat_id,
-        user_id: botId,
-      }),
+      this.api.call<{ type: string; is_forum?: boolean; title: string }>(
+        'getChat',
+        { chat_id: selection.chatId },
+        signal,
+      ),
+      this.api.call<{ status: string; can_manage_topics?: boolean }>(
+        'getChatMember',
+        {
+          chat_id: selection.chatId,
+          user_id: selection.ownerId,
+        },
+        signal,
+      ),
+      this.api.call<{ status: string; can_manage_topics?: boolean }>(
+        'getChatMember',
+        {
+          chat_id: selection.chatId,
+          user_id: botId,
+        },
+        signal,
+      ),
     ]);
     if (
       chat.type !== 'supergroup' ||
@@ -602,23 +693,90 @@ export class TelegramWorkspace {
           'Enable Topics and make the bot an administrator with Manage Topics permission, then select the group again.',
         ),
       );
-    if (
-      this.pair()?.userId !== pair.userId ||
-      this.store.setting<{ id: number }>('telegram.workspaceRequest')?.id !== request.id
-    )
-      throw new Error(this.t('Group selection expired. Send /group again.'));
-    const room: Room = { chatId: shared.chat_id, title: chat.title, ownerId: pair.userId };
-    this.store.transaction(() => {
-      this.store.setSetting('telegram.group', room);
-      this.store.setSetting('telegram.workspaceRequest', null);
-    });
-    await this.api.call('sendMessage', {
-      chat_id: pair.chatId,
-      text: this.t('Workspace connected: {name}', { name: room.title }),
-      reply_markup: { remove_keyboard: true },
-    });
-    await this.api.send(pair.chatId, daddyHome(this.locale(), this.daddy.sessions()));
-    this.replay();
+    return { chatId: selection.chatId, title: chat.title, ownerId: selection.ownerId };
+  }
+  private async reserveGroupReplies(selection: GroupSelection) {
+    const hold = groupSelectionHold(selection);
+    const key = `group-selection:${selection.ownerId}:${hold}`;
+    const delivery = this.api.delivery;
+    if (delivery) {
+      // Record both slots before continuing the poll. On restart, reuse them
+      // before filling them with the permission check's actual result.
+      await Promise.all(
+        [':connected', ':home'].map((suffix) =>
+          delivery.send({ chatId: selection.ownerChatId }, new TelegramText(), {
+            key: key + suffix,
+            groupSelectionHold: hold,
+          }),
+        ),
+      );
+    }
+    return key;
+  }
+  private async finishGroupSelection(selection: GroupSelection, signal: AbortSignal) {
+    if (!this.currentSelection(selection)) {
+      this.store.setSetting(selectionKey, null);
+      return;
+    }
+    const key = await this.reserveGroupReplies(selection);
+    if (!this.currentSelection(selection)) return;
+    let result = selection.result;
+    if (!result) {
+      try {
+        // Acceptance already checked the deadline. A restart or a slow
+        // permission check can outlive it, but a replacement still wins.
+        if (!this.selectionRequest(selection))
+          throw new Error(this.t('Group selection expired. Send /group again.'));
+        const room = await this.validateGroupSelection(selection, signal);
+        if (signal.aborted || !this.currentSelection(selection)) return;
+        if (!this.selectionRequest(selection))
+          throw new Error(this.t('Group selection expired. Send /group again.'));
+        result = { room };
+      } catch (error) {
+        if (signal.aborted || !this.currentSelection(selection)) return;
+        result = { error: redact((error as Error).message) };
+      }
+      const validated = result;
+      this.store.transaction(() => {
+        if ('room' in validated) {
+          this.store.setSetting('telegram.group', validated.room);
+          this.store.setSetting('telegram.workspaceRequest', null);
+        }
+        this.store.setSetting(selectionKey, { ...selection, result: validated });
+      });
+    }
+    if ('room' in result) {
+      if (this.room()?.chatId === result.room.chatId) {
+        await this.api.send(
+          selection.ownerChatId,
+          {
+            ...new TelegramText().add(
+              this.t('Workspace connected: {name}', { name: result.room.title }),
+            ),
+            removeKeyboard: true,
+          },
+          undefined,
+          { key: key + ':connected' },
+        );
+        await this.api.send(
+          selection.ownerChatId,
+          daddyHome(this.locale(), this.daddy.sessions()),
+          undefined,
+          { key: key + ':home' },
+        );
+        this.replay();
+      }
+    } else {
+      await this.api.send(
+        selection.ownerChatId,
+        new TelegramText()
+          .add('⚠️ ' + this.t('Could not complete the action'), 'bold')
+          .add('\n\n' + result.error),
+        undefined,
+        { key: key + ':connected' },
+      );
+    }
+    if (this.currentSelection(selection)) this.store.setSetting(selectionKey, null);
   }
   private authorize(destination: Destination, groupId: string) {
     const pair = this.pair();
@@ -1055,7 +1213,13 @@ export class TelegramWorkspace {
     }
     await this.showTask(groupId, taskId, destination, page);
   }
-  private async showTask(groupId: string, taskId: string, destination: Destination, queuePage = 0) {
+  private async showTask(
+    groupId: string,
+    taskId: string,
+    destination: Destination,
+    queuePage = 0,
+    mergeSnapshot?: ReturnType<Daddy['taskAutoMerge']>,
+  ) {
     const group = this.authorize(destination, groupId);
     const task = this.daddy.task(groupId, taskId);
     const slots = workerSlots(this.store, group);
@@ -1074,9 +1238,10 @@ export class TelegramWorkspace {
     );
     const slot = slots.find((item) => item.taskId === taskId);
     const merge =
-      group.workspace?.provider === 'github' && task.ref.provider === 'github'
+      mergeSnapshot ??
+      (group.workspace?.provider === 'github' && task.ref.provider === 'github'
         ? autoMergeSettings(this.store, group, task)
-        : undefined;
+        : undefined);
     const card = taskCard(this.locale(), activity!, slot, merge, queuePage);
     if (task.state !== 'complete' && !group.deletion) {
       const limit = task.reviewRoundLimit ?? null;
@@ -1311,27 +1476,46 @@ export class TelegramWorkspace {
     );
   }
 
+  private async orderedReply(action: () => Promise<void>) {
+    // Store notifications are published in microtasks. Capture earlier replies
+    // before returning to the poller, without waiting for delivery itself.
+    await Promise.resolve();
+    const earlier = this.pending;
+    const reply = this.menuReplies.then(() => earlier).then(action);
+    this.menuReplies = reply.catch((error) => {
+      this.store.setSetting('telegram.error', redact(String(error)));
+    });
+    await reply;
+  }
+  private effectKey(name: string) {
+    return this.api.updateEffectKey?.(this.store, name);
+  }
   private async taskCommand(
     command: string,
     args: string,
     groupId: string,
     destination: Destination,
     receipt: string,
+    respond: (action: () => Promise<unknown>) => Promise<void>,
     replyTo?: TelegramReply,
     queueKey?: string,
   ) {
     const group = this.authorize(destination, groupId);
     const defaults = group.worker ?? this.daddy.engine.defaultAgents().worker;
     if (command === 'queue' || command === 'workers') {
-      await this.showTasks(groupId, destination, command);
+      await respond(() => this.showTasks(groupId, destination, command));
       return;
     }
     if (command === 'worker') {
       const input = parseWorkerInput(args);
       if (!input) {
-        await this.api.send(
-          destination,
-          this.t('Use /worker NUMBER MODEL [EFFORT] [--force] or /worker NUMBER --engine ENGINE.'),
+        await respond(() =>
+          this.api.send(
+            destination,
+            this.t(
+              'Use /worker NUMBER MODEL [EFFORT] [--force] or /worker NUMBER --engine ENGINE.',
+            ),
+          ),
         );
         return;
       }
@@ -1407,23 +1591,24 @@ export class TelegramWorkspace {
         expectedGeneration,
         check: checkRoute,
         onCommit: this.receipt,
+        effectKey: this.effectKey('worker'),
       });
-      await this.api.send(
-        destination,
-        this.t(
-          result.restarted
-            ? 'Worker {number} will resume the task · {profile}'
-            : 'Worker {number} model saved · {profile}',
-          {
-            number: input.number,
-            profile: profileText({
-              ...result.profile,
-              effort: result.profile.effort ?? this.t('Default'),
-            }),
-          },
+      await respond(() =>
+        this.api.send(
+          destination,
+          this.t(
+            result.restarted
+              ? 'Worker {number} will resume the task · {profile}'
+              : 'Worker {number} model saved · {profile}',
+            {
+              number: input.number,
+              profile: profileText({
+                ...result.profile,
+                effort: result.profile.effort ?? this.t('Default'),
+              }),
+            },
+          ),
         ),
-        undefined,
-        { key: receipt },
       );
       return;
     }
@@ -1437,7 +1622,7 @@ export class TelegramWorkspace {
           409,
         );
       if (!tasks[0]) throw new AppError('not_found', 'Task not found in this session', 404);
-      await this.showTask(groupId, tasks[0].id, destination);
+      await respond(() => this.showTask(groupId, tasks[0].id, destination));
       return;
     }
     const request = parseTaskInput(
@@ -1446,10 +1631,12 @@ export class TelegramWorkspace {
       (group.architectProfile ?? group.daddy).engine,
     );
     if (!request) {
-      await this.api.send(
-        destination,
-        this.t(
-          'Use /task DESCRIPTION to queue work or /task DADDY-ID to check it. Plan checking is on by default. Use /task --no-plan -- DESCRIPTION to skip it. To choose a worker and model, send /task --worker NUMBER --model MODEL --effort EFFORT -- DESCRIPTION.',
+      await respond(() =>
+        this.api.send(
+          destination,
+          this.t(
+            'Use /task DESCRIPTION to queue work or /task DADDY-ID to check it. Plan checking is on by default. Use /task --no-plan -- DESCRIPTION to skip it. To choose a worker and model, send /task --worker NUMBER --model MODEL --effort EFFORT -- DESCRIPTION.',
+          ),
         ),
       );
       return;
@@ -1499,9 +1686,11 @@ export class TelegramWorkspace {
       await this.showQueuedResult(destination, task);
       return;
     }
-    await this.api.send(destination, queuedTaskCard(this.locale(), task), undefined, {
-      key: receipt,
-    });
+    await respond(() =>
+      this.api.send(destination, queuedTaskCard(this.locale(), task), undefined, {
+        key: receipt,
+      }),
+    );
   }
   private sessionBoard(groupId: string, destination: Destination, link?: string) {
     const board = this.daddy.board(groupId);
@@ -1512,6 +1701,8 @@ export class TelegramWorkspace {
       undefined,
       {
         key: id,
+        groupId,
+        sessionRoute: destination.threadId !== undefined,
         replace: true,
         order: board.group.updatedAt,
         notificationId: id,
@@ -3004,9 +3195,9 @@ export class TelegramWorkspace {
 
     const language = data.match(/^language:(en|ru|show)$/);
     if (language) {
-      if (language[1] !== 'show')
-        this.mutate(() => setLocale(this.store, language[1] as 'en' | 'ru'));
-      await this.api.send(destination, languageCard(this.locale()));
+      const locale =
+        language[1] === 'show' ? this.locale() : this.updateLocale(language[1] as 'en' | 'ru');
+      await this.api.send(destination, languageCard(locale));
       return true;
     }
     const notification = data.match(/^notifications:(show|on|off|all|mentions-on|mentions-off)$/);
@@ -3014,7 +3205,9 @@ export class TelegramWorkspace {
       const value =
         notification[1] === 'show'
           ? notificationPreferences(this.store)
-          : this.mutate(() => notificationAction(this.store, notification[1]));
+          : this.savedMutation('notifications', () =>
+              notificationAction(this.store, notification[1]),
+            );
       await this.api.send(destination, notificationsCard(value, this.locale()));
       return true;
     }
@@ -3053,8 +3246,15 @@ export class TelegramWorkspace {
       const task = this.store.getTask(taskMerge[1]!);
       if (!task.groupId) throw new AppError('wrong_session', 'Task not found in this session', 404);
       this.authorize(destination, task.groupId);
-      this.daddy.taskAutoMerge(task.groupId, task.id, taskMerge[2] as 'on' | 'off' | 'inherit');
-      await this.showTask(task.groupId, task.id, destination, Number(taskMerge[3] ?? 0));
+      const merge = this.daddy.taskAutoMerge(
+        task.groupId,
+        task.id,
+        taskMerge[2] as 'on' | 'off' | 'inherit',
+        undefined,
+        this.effectKey('task-automerge'),
+        this.receipt,
+      );
+      await this.showTask(task.groupId, task.id, destination, Number(taskMerge[3] ?? 0), merge);
       return true;
     }
     const confirmation = /^dad:vm:([A-Za-z0-9_-]{16})$/.exec(data);
@@ -3482,16 +3682,23 @@ export class TelegramWorkspace {
       const task = resetArchitect[1] === 't' ? this.store.getTask(resetArchitect[2]) : undefined;
       const group = this.authorize(destination, task?.groupId ?? resetArchitect[2]);
       if (task) {
-        await this.daddy.taskArchitect(group.id, task.id, null, undefined, {
-          task: {
-            groupId: group.id,
-            generation: task.generation,
-            head: task.revision?.head ?? '',
-            revision: task.revision,
+        await this.daddy.taskArchitect(
+          group.id,
+          task.id,
+          null,
+          undefined,
+          {
+            task: {
+              groupId: group.id,
+              generation: task.generation,
+              head: task.revision?.head ?? '',
+              revision: task.revision,
+            },
+            groupGeneration: group.generation,
+            architectProfile: task.architectProfile ?? null,
           },
-          groupGeneration: group.generation,
-          architectProfile: task.architectProfile ?? null,
-        });
+          this.receipt,
+        );
         await this.showTask(group.id, task.id, destination);
       } else {
         await this.settings(group.id, {
@@ -3605,7 +3812,12 @@ export class TelegramWorkspace {
     const context = this.update.getStore();
     if (!context) return;
     context.checkRoute?.();
-    commitTelegramOperation(this.store, context.id, context.destination);
+    const destination = context.destination;
+    commitTelegramOperation(
+      this.store,
+      context.id,
+      destination && { ...destination, groupId: this.groupAt(destination) },
+    );
     if (context.commandKey) this.store.setSetting(context.commandKey + ':done', true);
     if (context.action) this.finishAction(context.action);
     if (context.pendingKey) this.store.setSetting(context.pendingKey, null);
@@ -3617,6 +3829,15 @@ export class TelegramWorkspace {
       this.receipt();
       return result;
     });
+  }
+
+  private savedMutation<T>(name: string, change: () => T): T {
+    const saved = this.store.effectResult<T>(this.effectKey(name));
+    return saved ? saved.result : this.mutate(change);
+  }
+
+  private updateLocale(locale: 'en' | 'ru') {
+    return this.savedMutation('locale', () => setLocale(this.store, locale)).locale;
   }
 
   private settings(
@@ -3657,12 +3878,72 @@ export class TelegramWorkspace {
     const privateChat = chat.type === 'private' && chat.id === pair.chatId;
     if (!privateChat && (chat.type !== 'supergroup' || this.room()?.chatId !== chat.id))
       return false;
+    if (!privateChat && message?.text?.trim() === '/status' && !this.groupAt(destination)) {
+      // Session creation may already be binding the topic.
+      await Promise.resolve();
+      await this.pending;
+    }
+    const originGroup = privateChat ? undefined : this.groupAt(destination);
+    if (!privateChat && !this.update.getStore()?.queueKey && this.api.applyUpdateEffect) {
+      // A topic may be bound by /attach itself. Pin an existing source
+      // session before either its mutation or its outbox write.
+      const key = this.effectKey('topic-route');
+      const saved = this.store.effectResult<string>(key);
+      if (saved && saved.result !== originGroup) return true;
+      if (originGroup) this.api.applyUpdateEffect(this.store, 'topic-route', () => originGroup);
+    }
+    const execute = () =>
+      this.handlePairedUpdate(update, pair, destination, privateChat, originGroup);
+    return originGroup && this.api.forSessionReply
+      ? this.api.forSessionReply({ ...destination, groupId: originGroup }, execute)
+      : execute();
+  }
+  private async handlePairedUpdate(
+    update: Update,
+    pair: Pair,
+    destination: Destination,
+    privateChat: boolean,
+    originGroup?: string,
+  ): Promise<boolean> {
+    const { message, callback_query: callback } = update;
+    const chatId = destination.chatId;
+    const chat = message?.chat ?? callback!.message!.chat;
+    const from = message?.from ?? callback?.from;
     const replyTo = telegramReply(message);
     let replyGroup =
       privateChat && replyTo?.messageId && !message?.text?.trimStart().startsWith('/')
-        ? this.api.delivery?.replySession(chat.id, replyTo.messageId, pair.userId)
+        ? this.api.delivery?.replySession(chatId, replyTo.messageId, pair.userId)
         : undefined;
+    const rawText = message?.text?.trim();
+    const command = rawText?.replace(/^\/(\w+)@\w+(?=\s|$)/, '/$1');
+    const orderedResponse =
+      /^\/(?:task|worker|queue|workers|help)(?:\s|$)/.test(command ?? '') ||
+      /^\/(?:status|sessions|modules|limits|models|presets|language|notifications|workspaces|pool)$/.test(
+        command ?? '',
+      );
+    const respond = (action: () => Promise<unknown>) =>
+      this.orderedReply(async () => {
+        if (this.pair()?.userId !== pair.userId || this.pair()?.chatId !== pair.chatId) return;
+        if (
+          !privateChat &&
+          (this.room()?.chatId !== chatId ||
+            (originGroup !== undefined && this.groupAt(destination) !== originGroup))
+        )
+          return;
+        await action();
+      });
     try {
+      if (callback || (rawText?.startsWith('/') && !orderedResponse)) {
+        // Let the store publish already saved replies before generating a menu.
+        await Promise.resolve();
+        await this.pending;
+        if (
+          this.pair()?.userId !== pair.userId ||
+          this.pair()?.chatId !== pair.chatId ||
+          (!privateChat && this.room()?.chatId !== chatId)
+        )
+          return false;
+      }
       const parent = message?.reply_to_message;
       if (parent?.chat.id === chat.id && !message?.text?.trimStart().startsWith('/')) {
         const question = this.validateQuestionReply(destination, parent.message_id, pair.userId);
@@ -3765,7 +4046,9 @@ export class TelegramWorkspace {
           this.update.getStore()!.selectionCallback = selectionCallback;
         await this.api.replaceCard(callback, async () => {
           try {
-            await this.api.call('answerCallbackQuery', { callback_query_id: callback.id });
+            if (this.api.answerCallback && !repoUse && !completedTaskChoice && !savedCreationStep)
+              await this.api.answerCallback(callback.id);
+            else await this.api.call('answerCallbackQuery', { callback_query_id: callback.id });
           } catch (error) {
             if (
               (error as { telegramStatus?: number }).telegramStatus !== 400 ||
@@ -3806,7 +4089,7 @@ export class TelegramWorkspace {
         return true;
       }
       if (privateChat && message?.chat_shared) {
-        await this.bind(message.chat_shared);
+        await this.bind(message.chat_shared, update.update_id);
         return true;
       }
       if (message?.document) {
@@ -3835,7 +4118,7 @@ export class TelegramWorkspace {
           throw new Error(this.t('Resume daddy before sending another message'));
         const created = this.store.transaction(() => {
           const created = this.voice!.enqueue(
-            `telegram:${chat.id}:${message.message_id ?? update.update_id}`,
+            `telegram:${chatId}:${message.message_id ?? update.update_id}`,
             route,
             {
               fileId: message.voice!.file_id,
@@ -3862,9 +4145,11 @@ export class TelegramWorkspace {
       if (!text) return false;
       const help = /^\/help(?:\s+([\s\S]*))?$/i.exec(text);
       if (help) {
-        await this.api.send(
-          destination,
-          commandHelp(this.locale(), privateChat ? 'private' : 'group', help[1]),
+        await respond(() =>
+          this.api.send(
+            destination,
+            commandHelp(this.locale(), privateChat ? 'private' : 'group', help[1]),
+          ),
         );
         return true;
       }
@@ -4191,26 +4476,33 @@ export class TelegramWorkspace {
       }
 
       if (text === '/modules') {
-        await this.modules(destination);
+        await respond(() => this.modules(destination));
         return true;
       }
-      if (text === '/language') return await this.callback('language:show', destination);
+      if (text === '/language') {
+        await respond(() => this.callback('language:show', destination));
+        return true;
+      }
       const language = text.match(/^\/language\s+(en|ru)$/);
       if (language) {
-        this.mutate(() => setLocale(this.store, language[1] as 'en' | 'ru'));
-        await this.api.send(destination, this.t('Language updated.'));
+        const locale = this.updateLocale(language[1] as 'en' | 'ru');
+        await this.api.send(destination, translator(locale)('Language updated.'));
         return true;
       }
       const notifications = notificationCommand.exec(text);
-      if (notifications)
-        return await this.callback('notifications:' + (notifications[1] ?? 'show'), destination);
+      if (notifications) {
+        if (notifications[1])
+          return this.callback('notifications:' + notifications[1], destination);
+        await respond(() => this.callback('notifications:show', destination));
+        return true;
+      }
       const privateCommand = /^\/(cleanup|updates|group|web)(?:\s|$)/.exec(text);
       if (privateCommand && !privateChat) {
         await this.privateLink(destination, privateCommand[1]);
         return true;
       }
       if (text === '/limits' || (privateChat && text === '/start limits')) {
-        await this.limits(destination);
+        await respond(() => this.limits(destination));
         return true;
       }
       if (privateChat && ['/group', '/start group'].includes(text)) {
@@ -4218,7 +4510,7 @@ export class TelegramWorkspace {
         return true;
       }
       if (['/sessions', '/start', '/start daddy'].includes(text)) {
-        await this.home(destination);
+        await respond(() => this.home(destination));
         return true;
       }
       if (/^\/new(?:\s|$)/.test(text) || text === '/workspaces') {
@@ -4230,7 +4522,8 @@ export class TelegramWorkspace {
           );
           return true;
         }
-        return this.callback('dad:workspaces', destination);
+        await respond(() => this.callback('dad:workspaces', destination));
+        return true;
       }
       const attach = text.match(/^\/attach\s+([a-f0-9-]{8,36})$/);
       if (attach && !privateChat && destination.threadId) {
@@ -4251,7 +4544,10 @@ export class TelegramWorkspace {
         this.store.db
           .prepare("UPDATE operations SET status='done',result=? WHERE id=? AND status='pending'")
           .run(JSON.stringify(topic), `telegram:topic:${this.key(this.room()!, groups[0].id)}`);
-        await this.show(groups[0].id, destination);
+        this.clearDeferred(groups[0].id);
+        await this.progress.update(this.store.getGroup(groups[0].id));
+        this.replayGroup(groups[0]);
+        await this.pending;
         return true;
       }
       const groupId = privateChat
@@ -4343,6 +4639,7 @@ export class TelegramWorkspace {
           groupId,
           destination,
           queueKey ?? `telegram:${task[1]}:${chat.id}:${message?.message_id ?? update.update_id}`,
+          respond,
           replyTo,
           queueKey,
         );
@@ -4361,7 +4658,7 @@ export class TelegramWorkspace {
           );
           return true;
         }
-        const board = this.mutate(() => this.daddy.rename(groupId, rename[1]));
+        const board = this.savedMutation('rename', () => this.daddy.rename(groupId, rename[1]));
         await this.api.send(
           destination,
           this.t('Session renamed: {title}', { title: board.group.title }),
@@ -4403,7 +4700,7 @@ export class TelegramWorkspace {
         return true;
       }
       if (text === '/models' && groupId) {
-        await this.models(groupId, destination);
+        await respond(() => this.models(groupId, destination));
         return true;
       }
       const skillSource = /^\/skill_source ([a-f0-9-]{8,36}) (daddy|worker) ([\s\S]+)$/.exec(text);
@@ -4426,20 +4723,26 @@ export class TelegramWorkspace {
       if (/^\/(instructions|skill)(?:\s|$)/.test(text)) {
         if (!groupId) throw new Error(this.t('Start a daddy session first.'));
         this.authorize(destination, groupId);
-        const baseline = this.daddy.group(groupId).instructions;
-        const instructions = await instructionCommand(text, baseline, (url) =>
-          new InstructionSources().import({ kind: 'github', url }),
+        const saved = this.store.effectResult<ReturnType<Daddy['board']>>(
+          this.effectKey('instructions'),
         );
-        if (instructions)
-          await this.settings(groupId, {
-            instructions,
-            baseline: { instructions: baseline ?? null },
-          });
+        let current = saved?.result.group.instructions;
+        if (!saved) {
+          current = this.daddy.group(groupId).instructions;
+          const instructions = await instructionCommand(text, current, (url) =>
+            new InstructionSources().import({ kind: 'github', url }),
+          );
+          if (instructions)
+            current = (
+              await this.settings(groupId, {
+                instructions,
+                baseline: { instructions: current ?? null },
+              })
+            ).group.instructions;
+        }
         await this.api.send(
           destination,
-          new TelegramText().add(
-            instructionLines(this.daddy.group(groupId).instructions, this.locale()).join('\n'),
-          ),
+          new TelegramText().add(instructionLines(current, this.locale()).join('\n')),
         );
         return true;
       }
@@ -4515,7 +4818,7 @@ export class TelegramWorkspace {
         const library = new InstructionPresets(this.store),
           preset = library.get(findPreset(library.list(), presetName).id);
         const baseline = this.daddy.group(groupId).instructions;
-        await this.settings(groupId, {
+        const board = await this.settings(groupId, {
           instructions: selectPreset(baseline, preset),
           baseline: { instructions: baseline ?? null },
         });
@@ -4523,29 +4826,44 @@ export class TelegramWorkspace {
           destination,
           new TelegramText()
             .add(this.t('Preset enabled for this session'), 'bold')
-            .add(
-              '\n\n' +
-                instructionLines(this.daddy.group(groupId).instructions, this.locale()).join('\n'),
-            ),
+            .add('\n\n' + instructionLines(board.group.instructions, this.locale()).join('\n')),
         );
         return true;
       }
       if (pool && groupId) {
         this.authorize(destination, groupId);
+        const saved = this.store.effectResult<ReturnType<Daddy['board']>>(this.effectKey('pool'));
+        if (pool[1] && saved) {
+          await this.api.send(
+            destination,
+            this.scopedCard(destination, poolCard(this.locale(), saved.result), saved.result.group),
+          );
+          return true;
+        }
         if (pool[1]) await this.settings(groupId, { workerLimit: Number(pool[1]) });
         return await this.callback(`dad:pool:${groupId}`, destination);
       }
       if (text === '/status' && groupId) {
-        await this.showStatus(groupId, destination);
+        await respond(() => this.showStatus(groupId, destination));
         return true;
       }
       if (text === '/pause' && groupId) {
-        await this.daddy.pause(groupId, this.update.getStore()?.expectedGeneration, this.receipt);
+        await this.daddy.pause(
+          groupId,
+          this.update.getStore()?.expectedGeneration,
+          this.receipt,
+          this.effectKey('pause'),
+        );
         await this.show(groupId, destination);
         return true;
       }
       if (text === '/resume' && groupId) {
-        await this.daddy.resume(groupId, this.update.getStore()?.expectedGeneration, this.receipt);
+        await this.daddy.resume(
+          groupId,
+          this.update.getStore()?.expectedGeneration,
+          this.receipt,
+          this.effectKey('resume'),
+        );
         await this.show(groupId, destination);
         return true;
       }
@@ -4591,7 +4909,7 @@ export class TelegramWorkspace {
         this.store.transaction(() => {
           if (
             this.voice!.enqueue(
-              `telegram:${chat.id}:${message?.message_id ?? update.update_id}`,
+              `telegram:${chatId}:${message?.message_id ?? update.update_id}`,
               route,
               { text, replyTo, messageId: message?.message_id },
             )
@@ -4600,7 +4918,7 @@ export class TelegramWorkspace {
         });
         return true;
       }
-      const receipt = `telegram:${chat.id}:${message?.message_id ?? update.update_id}`;
+      const receipt = `telegram:${chatId}:${message?.message_id ?? update.update_id}`;
       if (this.store.setting(`daddy.receipt:${receipt}`)) return true;
       const nextKey = this.repoKey(destination, groupId),
         next = this.store.setting<{ workspace: Workspace; expiresAt: string }>(nextKey);
@@ -4634,12 +4952,15 @@ export class TelegramWorkspace {
                 state: this.t(taskStatus(error.taskConflict.state)),
               })
             : this.t(redact((error as Error).message));
-      await this.api.send(
-        destination,
-        new TelegramText()
-          .add('⚠️ ' + this.t('Could not complete the action'), 'bold')
-          .add('\n\n' + message),
-      );
+      const report = () =>
+        this.api.send(
+          destination,
+          new TelegramText()
+            .add('⚠️ ' + this.t('Could not complete the action'), 'bold')
+            .add('\n\n' + message),
+        );
+      if (orderedResponse) await respond(report);
+      else await report();
       return true;
     }
   }
@@ -4680,7 +5001,7 @@ export class TelegramWorkspace {
         ],
       },
       undefined,
-      { key: id, notificationId: id },
+      { key: id, notificationId: id, groupId: group.parentGroupId, sessionRoute: true },
     );
     this.store.db
       .prepare('UPDATE notifications SET status=? WHERE id=?')
@@ -4726,23 +5047,38 @@ export class TelegramWorkspace {
       this.store.setSetting('telegram.error', null);
     this.store.setSetting(key, null);
   }
+  private ownerLabelLookup?: Promise<string | undefined>;
+  private async readOwnerLabel(pair: Pair) {
+    try {
+      const user = await this.api.call<{ id: number; username?: string; first_name?: string }>(
+        'getChat',
+        { chat_id: pair.chatId },
+      );
+      if (this.stopped) return;
+      const current = this.pair();
+      if (
+        user?.id !== pair.userId ||
+        current?.userId !== pair.userId ||
+        current.chatId !== pair.chatId
+      )
+        return;
+      if (current.ownerLabel) return current.ownerLabel;
+      const label = user.username ? '@' + user.username : user.first_name;
+      if (label) this.store.setSetting('telegram.pairing', { ...current, ownerLabel: label });
+      return label;
+    } catch {
+      // A numeric mention still identifies the owner.
+    }
+  }
   private async ownerMention(pair: Pair) {
     let label = pair.ownerLabel;
     if (!label) {
-      // Older pairings only recorded the bot name. The owner's private chat is authoritative.
-      try {
-        const user = await this.api.call<{ id: number; username?: string; first_name?: string }>(
-          'getChat',
-          { chat_id: pair.chatId },
-        );
-        if (user?.id === pair.userId && this.pair()?.userId === pair.userId) {
-          label = user.username ? '@' + user.username : user.first_name;
-          if (label)
-            this.store.setSetting('telegram.pairing', { ...this.pair(), ownerLabel: label });
-        }
-      } catch {
-        /* The numeric mention also works without a display name. */
-      }
+      const lookup = (this.ownerLabelLookup ??= this.readOwnerLabel(pair).finally(() => {
+        this.ownerLabelLookup = undefined;
+      }));
+      // The owner ID is sufficient to send the mention. Fetch the optional
+      // display label independently so it cannot hold up the input poll.
+      if (!this.api.delivery?.drainingInBackground) label = await lookup;
     }
     return new TelegramText().add(label || this.t('Session owner'), 'text_link', {
       url: `tg://user?id=${pair.userId}`,
@@ -4868,6 +5204,8 @@ export class TelegramWorkspace {
             );
           await this.api.send(topic ?? { chatId: pair.chatId }, text, undefined, {
             key: `resources:${group.id}`,
+            groupId: group.id,
+            sessionRoute: true,
             replace: true,
             order: event.at,
           });
@@ -4938,11 +5276,7 @@ export class TelegramWorkspace {
           return;
         if (!task && (!message || !['user', 'agent'].includes(message.sender))) return;
         const prefs = notificationPreferences(this.store);
-        const answered =
-          message?.needsReply &&
-          this.store
-            .messages(group.id)
-            .some((entry) => entry.sender === 'user' && entry.at > message.at);
+        const answered = message?.needsReply && hasReplyAfterQuestion(this.store, message);
         const ping = prefs.enabled && (!!task || (!!message?.needsReply && !answered));
         if (task && !ping) return;
         const budgetStop = !!task && heldAtReviewLimit(task);
@@ -4952,13 +5286,11 @@ export class TelegramWorkspace {
         if (stoppedTask && (group.daddyState === 'paused' || group.daddyState === 'archived'))
           return;
         const question: OwnerQuestion | undefined =
-          reminder || stoppedTask
-            ? task && request
-              ? { groupId: group.id, taskId: task.id, request }
-              : message
-                ? { groupId: group.id, messageId: message.id }
-                : undefined
-            : undefined;
+          task && request
+            ? { groupId: group.id, taskId: task.id, request }
+            : message?.needsReply
+              ? { groupId: group.id, messageId: message.id }
+              : undefined;
         if (reminder && (!ping || !question || !reminderOpen(this.store, question))) return;
         const topic = await this.ensureTopic(group);
         const destination = topic
@@ -4970,22 +5302,22 @@ export class TelegramWorkspace {
           message.origin.threadId === destination.threadId
         )
           return;
-        if (!topic && !ping && message?.sender === 'agent') {
-          const job = message.runId
-            ? this.store.daddyJobs(group.id).find((job) => job.id === message.runId)
-            : undefined;
-          const prefs = notificationPreferences(this.store);
-          if (job?.trigger !== 'user') {
-            if (!prefs.enabled) return;
-            if (prefs.mode === 'attention' && group.daddyState !== 'needs_input') {
-              const tasks = this.store.tasks().filter((task) => task.groupId === group.id);
-              if (!tasks.length || tasks.some((task) => task.state !== 'complete')) return;
-            }
-          }
-        }
-        const originalId = task
+        if (
+          !topic &&
+          message?.sender === 'agent' &&
+          !privateAgentReplyAllowed(this.store, group, message)
+        )
+          return;
+        const replyId = task
           ? `telegram:question:${pair.userId}:${task.id}:${request}`
           : `telegram:dialog:${destination.chatId}:${destination.threadId ?? 0}:${message!.id}${message!.phase ? ':' + message!.phase : ''}`;
+        // A public final and its later question share a Message.id, but an
+        // acknowledgement of the public text cannot acknowledge the mention.
+        const originalId =
+          !task && ping && message?.sender === 'agent'
+            ? (this.api.delivery?.dialogMentionNotification(destination, message.id, replyId) ??
+              (message.questionStartedEvent === undefined ? replyId : replyId + ':question'))
+            : replyId;
         const id = reminder ? nextReminderId(this.store, originalId, Date.now()) : originalId;
         if (!id) return;
         if (
@@ -5000,13 +5332,14 @@ export class TelegramWorkspace {
           .prepare('INSERT OR IGNORE INTO notifications VALUES(?,?,?)')
           .run(id, 'pending', now());
         const text = new TelegramText();
-        if (ping) {
-          if (!stoppedTask && notificationPreferences(this.store).mentionOwner !== false) {
+        const mention = ping ? new TelegramText() : undefined;
+        if (mention) {
+          if (!stoppedTask && prefs.mentionOwner !== false) {
             const owner = await this.ownerMention(pair);
             if (notificationPreferences(this.store).mentionOwner !== false)
-              text.append(owner).add(' · ');
+              mention.append(owner).add(' · ');
           }
-          text.add(
+          mention.add(
             this.t(
               architectureStop
                 ? 'Repeated architecture planning stopped'
@@ -5018,7 +5351,14 @@ export class TelegramWorkspace {
             ) + '\n\n',
           );
         }
-        if (this.pair()?.userId !== pair.userId || (topic && this.room()?.chatId !== topic.chatId))
+        const currentRoom = this.room();
+        const currentTopic = currentRoom && this.topic(currentRoom, group.id);
+        if (
+          this.pair()?.userId !== pair.userId ||
+          this.pair()?.chatId !== pair.chatId ||
+          topic?.chatId !== currentTopic?.chatId ||
+          topic?.threadId !== currentTopic?.threadId
+        )
           return;
         if (
           task &&
@@ -5026,7 +5366,9 @@ export class TelegramWorkspace {
             !notificationPreferences(this.store).enabled)
         )
           return;
-        if (question && !reminderOpen(this.store, question)) return;
+        if ((task || reminder) && question && !reminderOpen(this.store, question)) return;
+        const dialog = !reminder && message?.sender === 'agent' ? message : undefined;
+        if (!dialog && mention) text.append(mention);
         if (task) {
           const worker =
             task.inputRequest?.role === 'author' && task.inputRequest.reviewDispute !== 'owner';
@@ -5048,8 +5390,6 @@ export class TelegramWorkspace {
           if (message.sender === 'user') text.add(message.text);
           else text.markdown(message.text);
         }
-        // An edit to a progress card does not send a fresh mention notification.
-        const replaceTurn = !ping && message?.sender === 'agent' && !!message.runId;
         const url = task && task.ref.kind !== 'ticket' && safeLink(task.ref.url);
         const card = task
           ? {
@@ -5064,8 +5404,10 @@ export class TelegramWorkspace {
           : text;
         const result = await this.api.send(destination, card, undefined, {
           groupId: group.id,
-          key: replaceTurn ? `turn:${message!.runId}` : id,
-          replace: replaceTurn,
+          key: dialog ? dialogKey(dialog.id) : id,
+          replace: !!dialog,
+          sessionRoute: true,
+          mention: dialog && question && mention ? { question, text: mention } : undefined,
           order: message?.at ?? event.at,
           final: message?.phase !== 'progress',
           notificationId: id,
@@ -5075,10 +5417,12 @@ export class TelegramWorkspace {
               : message?.needsReply
                 ? { groupId: group.id, messageId: message.id }
                 : undefined,
-          reminder: question,
+          reminder: task || reminder ? question : undefined,
         });
         this.store.db
-          .prepare('UPDATE notifications SET status=? WHERE id=?')
+          .prepare(
+            "UPDATE notifications SET status=? WHERE id=? AND status NOT IN ('sent','superseded')",
+          )
           .run(deliveryStatus(result), id);
         this.clearDeferred(group.id);
       })
@@ -5103,13 +5447,8 @@ export class TelegramWorkspace {
         data: { reminder: true },
       };
       for (const task of this.store.tasks(group.id)) this.queueTaskRequest(task, event);
-      const row = this.store.db
-        .prepare(
-          "SELECT id FROM messages WHERE task_id=? AND json_extract(data,'$.sender')='agent' AND json_extract(data,'$.phase')='final' ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(group.id);
-      if (typeof row?.id === 'string' && this.store.messageById(group.id, row.id)?.needsReply)
-        this.onEvent({ ...event, data: { messageId: row.id, reminder: true } });
+      const messageId = latestDialogQuestionId(this.store, group.id);
+      if (messageId) this.onEvent({ ...event, data: { messageId, reminder: true } });
     }
   }
   private replayGroup(group: ReviewGroup, retry = false) {
@@ -5133,14 +5472,7 @@ export class TelegramWorkspace {
         data: { retryAttempt },
       });
     const messages = this.store.messages(group.id);
-    const completedRuns = new Set(
-      messages.filter((message) => message.phase === 'final').map((message) => message.runId),
-    );
-    for (const message of messages.filter(
-      (message) =>
-        ['user', 'agent'].includes(message.sender) &&
-        !(message.phase === 'progress' && completedRuns.has(message.runId)),
-    ))
+    for (const message of messages.filter((message) => ['user', 'agent'].includes(message.sender)))
       this.onEvent({
         id: retry ? -1 : 0,
         taskId: group.id,
@@ -5154,11 +5486,14 @@ export class TelegramWorkspace {
   }
   async stop() {
     this.stopped = true;
+    this.groupSelection?.controller.abort();
+    await this.groupSelection?.running;
     clearInterval(this.retryTimer);
     clearInterval(this.reminderTimer);
     await this.progress.stop();
     await this.voice?.stop();
     await this.pending;
+    await this.menuReplies;
     await Promise.allSettled([...this.topics.values()]);
   }
 }

@@ -26,6 +26,7 @@ import {
 
 export class Worker {
   private active = new Map<string, AbortController>();
+  private readonly readingInitialPR = new Set<string>();
   private runningJobs = new Map<string, Job>();
   private finalizing = new Set<string>();
   private pendingRuns = new Set<Promise<void>>();
@@ -588,14 +589,30 @@ export class Worker {
         return;
       }
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
-      const startingPR = repairingCI
-        ? await this.engine.admitCIFix(job)
-        : isTicket(task)
-          ? undefined
-          : await this.engine.provider(prRef(task)).getPR(prRef(task));
-      if (repairingCI && (!startingPR || abort.signal.aborted)) {
-        if (job.status !== 'queued') job.status = 'cancelled';
-        return;
+      let startingPR;
+      if (repairingCI) {
+        startingPR = await this.engine.admitCIFix(job);
+        if (!startingPR || abort.signal.aborted) {
+          if (job.status !== 'queued') job.status = 'cancelled';
+          return;
+        }
+      } else if (!isTicket(task)) {
+        this.readingInitialPR.add(task.id);
+        try {
+          startingPR = await this.engine.provider(prRef(task)).getPR(prRef(task));
+        } finally {
+          this.readingInitialPR.delete(task.id);
+        }
+        if (this.stopped || abort.signal.aborted) {
+          const current = store.getTask(job.taskId);
+          const stillOwned =
+            !abort.signal.aborted &&
+            current.generation === job.generation &&
+            current.state !== 'paused' &&
+            store.activeJobs(job.taskId).some((j) => j.id === job.id && j.status === 'running');
+          job.status = stillOwned ? 'queued' : 'cancelled';
+          return;
+        }
       }
       if (
         startingPR &&
@@ -1035,7 +1052,10 @@ export class Worker {
   async stop() {
     this.stopped = true;
     clearInterval(this.timer);
-    for (const id of this.active.keys()) {
+    // Let a read-only admission finish and park its original job. A later
+    // phase may already have written files, started an agent or sent a result.
+    for (const [id, abort] of this.active) {
+      if (this.readingInitialPR.has(id)) continue;
       const job = this.runningJobs.get(id);
       if (job?.preparingCIFix && (await this.engine.preserveUnstartedCIFix(job))) {
         this.active.get(id)?.abort();
@@ -1046,8 +1066,8 @@ export class Worker {
         'The service stopped during this run. Inspect the saved work and resume or retry.',
         'service.interrupted',
       );
+      abort.abort();
     }
-    for (const abort of this.active.values()) abort.abort();
     await this.tickDone;
     await Promise.allSettled([...this.pendingRuns]);
   }

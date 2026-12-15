@@ -245,5 +245,6 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
     ...material,
     ...reviewDecisionContext(store, task, job.role, remaining),
   });
-  return appendReviewLessons(store, task, job, prompt, limit) + suffix;
+  const detailed = material.repeatedReviewCriteria?.current.findings.map(({ key }) => key);
+  return appendReviewLessons(store, task, job, prompt, limit, detailed) + suffix;
 }

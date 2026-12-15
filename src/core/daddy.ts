@@ -474,6 +474,7 @@ export class Daddy {
       check,
       expected,
       onCommit,
+      effectKey,
     }: {
       force?: boolean;
       expectedTaskId?: string;
@@ -487,8 +488,13 @@ export class Daddy {
       expected?: { groupGeneration: number; task: ExpectedTask };
       check?: () => void;
       onCommit?: () => void;
+      effectKey?: string;
     } = {},
   ) {
+    const completed = () =>
+      this.store.effectResult<{ restarted: boolean; profile: AgentProfile }>(effectKey)?.result;
+    const prior = completed();
+    if (prior) return prior;
     const readSlot = () => {
       const group = this.group(id);
       this.checkSessionGeneration(group, expectedGeneration);
@@ -527,6 +533,8 @@ export class Daddy {
       );
     };
     const update = (profile: AgentProfile, resolved: AgentProfile, lockedTaskId?: string) => {
+      const prior = completed();
+      if (prior) return prior;
       const { group, slots, slot } = readSlot();
       if (force && slot.taskId !== lockedTaskId) return;
       if (expected && lockedTaskId) {
@@ -535,7 +543,7 @@ export class Daddy {
       }
       if (!sameAgentProfile(resolved, resolve(group, slot))) return;
       check?.();
-      const restarted = this.store.transaction(() => {
+      const result = this.store.transaction(() => {
         slot.profile = profile;
         saveWorkerSlots(this.store, group, slots);
         const restarted = lockedTaskId
@@ -553,10 +561,10 @@ export class Daddy {
           restarted,
         });
         onCommit?.();
-        return restarted;
+        return this.store.recordEffect(effectKey, { restarted, profile });
       });
-      if (restarted && lockedTaskId) this.engine.onCancel(lockedTaskId);
-      return { restarted, profile };
+      if (result.restarted && lockedTaskId) this.engine.onCancel(lockedTaskId);
+      return result;
     };
     for (;;) {
       const { group, slot } = readSlot();
@@ -730,7 +738,11 @@ export class Daddy {
     taskId: string,
     mode: AutoMergeMode,
     expected?: { task: ExpectedTask; groupGeneration: number; mode: AutoMergeMode },
+    effectKey?: string,
+    onCommit?: () => void,
   ) {
+    const prior = this.store.effectResult<ReturnType<typeof setTaskMergeMode>>(effectKey);
+    if (prior) return prior.result;
     const group = this.group(groupId);
     const task = this.task(groupId, taskId);
     if (expected) {
@@ -743,7 +755,7 @@ export class Daddy {
         autoMergeSettings(this.store, group, task).mode,
       );
     }
-    return setTaskMergeMode(this.store, group, task, mode);
+    return setTaskMergeMode(this.store, group, task, mode, effectKey, onCommit);
   }
   async taskReviewLimit(
     groupId: string,
@@ -813,9 +825,17 @@ export class Daddy {
       architectProfile: AgentProfile | null;
     },
     onCommit?: () => void,
+    effectKey?: string,
   ) {
+    const completed = () =>
+      this.store.effectResult<{ taskId: string; architectProfile?: AgentProfile }>(effectKey)
+        ?.result;
+    const prior = completed();
+    if (prior) return prior;
     if (profile) await this.catalogue.validate(profile);
     return this.engine.lock(taskId, async () => {
+      const prior = completed();
+      if (prior) return prior;
       const group = this.group(groupId);
       const task = this.task(groupId, taskId);
       if (group.deletion || group.deletedAt)
@@ -836,14 +856,17 @@ export class Daddy {
         (!isTicket(task) && (task.kind !== 'code' || task.reportOnly))
       )
         throw new AppError('planning_finished', 'Choose a task that can still enter planning', 409);
-      this.store.transaction(() => {
+      return this.store.transaction(() => {
         task.architectProfile = profile ?? undefined;
         this.store.saveTask(task);
         this.store.refreshQueuedPlans(task, group);
         this.store.event(task.id, 'architect.configured', { profile }, actionId);
         onCommit?.();
+        return this.store.recordEffect(effectKey, {
+          taskId,
+          architectProfile: task.architectProfile,
+        });
       });
-      return { taskId, architectProfile: task.architectProfile };
     });
   }
 
@@ -869,13 +892,19 @@ export class Daddy {
       autoMerge?: boolean;
     },
     onCommit?: () => void,
+    effectKey?: string,
   ) {
+    const completed = () => this.store.effectResult<ReturnType<Daddy['board']>>(effectKey)?.result;
+    const prior = completed();
+    if (prior) return prior;
     if (input.architectProfile) await this.catalogue.validate(input.architectProfile);
     for (const profile of Object.values(input.profiles ?? {}))
       await this.catalogue.validate(profile);
     if (input.instructions)
       input.instructions = sessionInstructionsSchema.parse(input.instructions);
-    await this.withSessionTasks(id, (group, tasks) => {
+    return this.withSessionTasks(id, (group, tasks) => {
+      const prior = completed();
+      if (prior) return prior;
       if (group.deletion) throw new AppError('session_deleting', 'This session is being deleted');
       if (input.autoMerge !== undefined && group.workspace?.provider !== 'github')
         throw new AppError('merge_unsupported', 'Auto-merge is available for GitHub sessions', 400);
@@ -981,7 +1010,7 @@ export class Daddy {
         );
       const restartReviews: string[] = [];
       let restartCoordinator = false;
-      this.store.transaction(() => {
+      const board = this.store.transaction(() => {
         if (input.instructions) group.instructions = input.instructions;
         if (changeWorkers) {
           group.worker = nextWorker;
@@ -1058,12 +1087,13 @@ export class Daddy {
           restartReviews,
           restartCoordinator,
         });
+        return this.store.recordEffect(effectKey, this.board(id));
       });
       if (changeDaddy) this.worker.updateAuthorGroupGeneration(id, group.generation);
       if (restartCoordinator) this.running.get(id)?.controller.abort();
       for (const taskId of restartReviews) this.engine.onCancel(taskId);
+      return board;
     });
-    return this.board(id);
   }
   private withSessionTasks<T>(
     id: string,
@@ -1081,18 +1111,20 @@ export class Daddy {
       return lock(0);
     });
   }
-  async pause(id: string, expectedGeneration?: number, onCommit?: () => void) {
-    await this.withSessionTasks(id, (group, tasks) => {
+  async pause(id: string, expectedGeneration?: number, onCommit?: () => void, effectKey?: string) {
+    return this.withSessionTasks(id, (group, tasks) => {
+      const prior = this.store.effectResult<ReturnType<Daddy['board']>>(effectKey);
+      if (prior) return prior.result;
       this.checkSessionGeneration(group, expectedGeneration);
       if (group.deletion) throw new AppError('session_deleting', 'This session is being deleted');
-      const stopped = this.store.transaction(() => {
+      const { stopped, board } = this.store.transaction(() => {
         const stopped = this.pauseLocked(group, tasks);
         onCommit?.();
-        return stopped;
+        return { stopped, board: this.store.recordEffect(effectKey, this.board(id)) };
       });
       this.cancelPaused(id, stopped);
+      return board;
     });
-    return this.board(id);
   }
   private checkSessionGeneration(group: ReviewGroup, expected?: number) {
     if (expected !== undefined && expected !== group.generation)
@@ -1117,33 +1149,36 @@ export class Daddy {
     this.maintenance.get(id)?.controller.abort();
     for (const taskId of stopped) this.engine.onCancel(taskId);
   }
-  async resume(id: string, expectedGeneration?: number, onCommit?: () => void) {
-    await this.withSessionTasks(id, (group) => {
+  async resume(id: string, expectedGeneration?: number, onCommit?: () => void, effectKey?: string) {
+    return this.withSessionTasks(id, (group) => {
+      const prior = this.store.effectResult<ReturnType<Daddy['board']>>(effectKey);
+      if (prior) return prior.result;
       if (expectedGeneration !== undefined && expectedGeneration !== group.generation)
         throw new AppError('stale_session', 'This session changed. Open its settings again.');
       if (group.deletion)
         throw new AppError('session_deleting', 'Retry deletion before changing this session');
       if (this.running.has(id) && group.daddyState !== 'active' && group.daddyState !== 'paused')
         throw new AppError('daddy_stopping', 'Wait for the previous daddy turn to stop');
-      this.store.transaction(() => {
+      return this.store.transaction(() => {
         restoreSessionWork(this.store, group);
         onCommit?.();
-        if (group.daddyState === 'active') return;
-        group.daddyState = 'active';
-        group.autoTurns = 0;
-        if (group.workspacePreparation?.state === 'error')
-          group.workspacePreparation = { state: 'pending' };
-        this.store.saveGroup(group);
-        this.enqueue(
-          group,
-          'recovery',
-          'The user resumed this session. Inspect preserved work and continue the original tasks.',
-        );
-        this.store.event(id, 'daddy.resumed');
+        if (group.daddyState !== 'active') {
+          group.daddyState = 'active';
+          group.autoTurns = 0;
+          if (group.workspacePreparation?.state === 'error')
+            group.workspacePreparation = { state: 'pending' };
+          this.store.saveGroup(group);
+          this.enqueue(
+            group,
+            'recovery',
+            'The user resumed this session. Inspect preserved work and continue the original tasks.',
+          );
+          this.store.event(id, 'daddy.resumed');
+        }
+        for (const task of this.store.tasks(id)) this.queueDispute(group, task);
+        return this.store.recordEffect(effectKey, this.board(id));
       });
-      for (const task of this.store.tasks(id)) this.queueDispute(group, task);
     });
-    return this.board(id);
   }
   async remove(
     id: string,
@@ -1328,6 +1363,46 @@ export class Daddy {
       task.state === 'needs_input' ? task.id : undefined,
     );
   };
+  // A base update can replace a queued review before any agent runs. Its
+  // cancellation alone is not interrupted work for the coordinator to recover.
+  private reviewRequeuedBeforeStart(job: Job, group: ReviewGroup, tasks: Task[]) {
+    if (
+      job.status !== 'cancelled' ||
+      job.kind !== 'review' ||
+      job.groupGeneration !== group.generation ||
+      !job.nativeReviewMarker ||
+      job.deferredResult ||
+      job.threadId ||
+      job.turnId ||
+      job.error
+    )
+      return false;
+    const task = tasks.find((candidate) => candidate.id === job.taskId);
+    if (
+      task?.state !== 'reviewing' ||
+      task.generation <= job.generation ||
+      task.review?.marker !== job.nativeReviewMarker
+    )
+      return false;
+    return (
+      this.store
+        .activeJobs(task.id)
+        .some(
+          (next) =>
+            next.status === 'queued' &&
+            next.kind === 'review' &&
+            next.groupId === group.id &&
+            next.groupGeneration === group.generation &&
+            next.generation === task.generation &&
+            next.nativeReviewMarker === job.nativeReviewMarker,
+        ) &&
+      !this.store.db
+        .prepare(
+          "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type IN ('runtime.execution','session.attached') LIMIT 1",
+        )
+        .get(task.id, job.id)
+    );
+  }
   start() {
     this.store.changes.on('event', this.onEvent);
     for (const group of this.sessions()) {
@@ -1360,7 +1435,8 @@ export class Daddy {
       }
     for (const group of this.sessions().filter((group) => group.daddyState === 'active')) {
       this.store.transaction(() => restoreSessionWork(this.store, group, true));
-      for (const task of this.store.tasks(group.id)) this.queueDispute(group, task);
+      const tasks = this.store.tasks(group.id);
+      for (const task of tasks) this.queueDispute(group, task);
       const last =
         this.store
           .daddyJobs(group.id)
@@ -1372,10 +1448,11 @@ export class Daddy {
           .some(
             (job) =>
               job.groupId === group.id &&
+              !this.reviewRequeuedBeforeStart(job, group, tasks) &&
               ['failed', 'cancelled'].includes(job.status) &&
               (job.finishedAt ?? '') > last,
           ) ||
-        this.store.tasks().some((task) => task.groupId === group.id && task.state === 'submitting')
+        tasks.some((task) => task.state === 'submitting')
       )
         this.enqueue(
           group,

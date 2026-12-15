@@ -1,8 +1,16 @@
 import type { Store } from '../core/store.js';
 import { now } from '../core/types.js';
 import type { Update } from './telegram.js';
+import type { DeliveryOptions } from './telegram-delivery.js';
+import type { TelegramCard } from './telegram-text.js';
 
-export type TelegramOperationResult = { chatId: number; threadId?: number; ownerId: number };
+export type TelegramOperationResult = {
+  chatId: number;
+  threadId?: number;
+  ownerId: number;
+  groupId?: string;
+  reply?: { card: TelegramCard; options: DeliveryOptions };
+};
 
 export function resultKey(id: number) {
   return 'telegram.operationResult:' + id;
