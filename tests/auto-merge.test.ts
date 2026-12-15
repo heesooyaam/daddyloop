@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { reconcileWorkerPools, workerSlots, saveWorkerSlots } from '../src/core/worker-pool.js';
 import { autoMergeSettings, githubActivityStatus, pollAutoMerge } from '../src/core/auto-merge.js';
 import { taskActivity } from '../src/core/task-activity.js';
-import { AppError, prRef, type PullRequest } from '../src/core/types.js';
+import { AppError, prRef, type PullRequest, type Task } from '../src/core/types.js';
 import { queueCard, taskCard } from '../src/integrations/telegram-tasks.js';
 import { TelegramProgress } from '../src/integrations/telegram-progress.js';
 import { TelegramApi } from '../src/integrations/telegram.js';
@@ -450,6 +450,86 @@ describe('opt-in GitHub merging', () => {
       }
     },
   );
+
+  it.each([
+    'advance',
+    'new head',
+    'different target',
+    'unrelated base',
+    'disabled',
+    'paused',
+    'retry',
+  ])('checks a waiting conflict before starting the worker: %s', async (scenario) => {
+    const f = await setup();
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      const group = f.store.getGroup(f.group.id);
+      const { id } = f.task;
+      saveWorkerSlots(f.store, group, [{ number: 1, taskId: id }]);
+      const base = 'c'.repeat(40);
+      f.setRemote({ base, start: base, mergeable: false, mergeConflict: true });
+      await f.engine.reconcile(id);
+      const repair = f.store.getTask(id);
+      const first = f.store.activeJobs(id)[0];
+      expect(repair.fixingMergeConflict).toBe(true);
+      const nextBase = 'd'.repeat(40);
+      const checkpoint = 'f'.repeat(40);
+      f.store.saveTask({ ...repair, conflictCheckpoint: checkpoint });
+      const advanced = vi.fn(async () => {
+        if (scenario === 'paused') await f.engine.action(id, 'pause');
+        return scenario !== 'unrelated base';
+      });
+      Object.assign(f.provider, { targetAdvanced: advanced });
+      f.setRemote({
+        base: nextBase,
+        start: nextBase,
+        ...(scenario === 'new head' && { head: 'e'.repeat(40) }),
+        ...(scenario === 'different target' && { targetBranch: 'release' }),
+      });
+      if (scenario === 'disabled') f.daddy.taskAutoMerge(group.id, id, 'off');
+      if (scenario === 'retry') f.store.saveJob({ ...first, firstAttemptId: 'earlier-run' });
+      const last = f.store.events(id).at(-1)!.id;
+      await f.worker.tick();
+      await vi.waitFor(() =>
+        expect(f.store.jobs(id).find((job) => job.id === first.id)?.status).toMatch(
+          /cancelled|failed/,
+        ),
+      );
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(f.send).not.toHaveBeenCalled();
+      if (scenario !== 'advance') {
+        if (scenario === 'paused') expect(f.store.getTask(id).state).toBe('paused');
+        expect(f.store.getTask(id).revision?.base).not.toBe(nextBase);
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+        return;
+      }
+      expect(advanced).toHaveBeenCalledWith(prRef(repair), base, nextBase);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'fixing',
+        generation: repair.generation + 1,
+        fixingMergeConflict: true,
+        conflictCheckpoint: checkpoint,
+        revision: { head: repair.revision!.head, base: nextBase },
+        round: repair.round,
+      });
+      expect(f.store.activeJobs(id)).toMatchObject([
+        { kind: 'fix', generation: repair.generation + 1, status: 'queued' },
+      ]);
+      expect(workerSlots(f.store, f.store.getGroup(group.id))[0].taskId).toBe(id);
+      expect(
+        f.store
+          .events(id, last)
+          .some(
+            (event) =>
+              event.type === 'job.failed' ||
+              (event.type === 'task.state' &&
+                (event.data as { state: string }).state === 'needs_input'),
+          ),
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
 
   it.each(['completed', 'incomplete'] as const)(
     'waits for GitHub before dispatching fixes from a %s review',
@@ -1588,7 +1668,9 @@ describe('opt-in GitHub merging', () => {
           f.store.saveJob({ ...job, status: 'completed' });
         }
         const expected = order.at(-1)!;
-        expect(taskRequestKey(f.store, current())).toBe(expected.id);
+        const requestKey = taskRequestKey(f.store, current());
+        expect(requestKey).toBeDefined();
+        expect(current().inputRequest?.runId).toBe(expected.id);
         f.store.saveTask({ ...current(), inputRequest: undefined });
         f.store.db
           .prepare("UPDATE events SET run_id=NULL WHERE task_id=? AND type='task.state'")
@@ -1607,8 +1689,8 @@ describe('opt-in GitHub merging', () => {
         try {
           new Engine(reopened, () => f.provider).recoverInterruptedJobs();
           const restored = reopened.getTask(f.task.id);
-          expect(taskRequestKey(reopened, restored)).toBe(expected.id);
-          expect(restored.inputRequest?.role).toBe(expected.role);
+          expect(taskRequestKey(reopened, restored)).toBe(requestKey);
+          expect(restored.inputRequest).toMatchObject({ runId: expected.id, role: expected.role });
         } finally {
           reopened.close();
         }
@@ -1682,13 +1764,16 @@ describe('opt-in GitHub merging', () => {
             data: expect.objectContaining({ result: expect.objectContaining({ checkedHead }) }),
           }),
         );
-        expect(taskRequestKey(f.store, current())).toBe(retry.id);
+        const requestKey = taskRequestKey(f.store, current());
+        expect(requestKey).toBeDefined();
+        expect(current().inputRequest?.runId).toBe(retry.id);
         f.store.saveTask({ ...current(), inputRequest: undefined });
         const reopened = new Store(join(f.dir, 'state.sqlite'));
         try {
           new Engine(reopened, () => f.provider).recoverInterruptedJobs();
           const restored = reopened.getTask(f.task.id);
-          expect(taskRequestKey(reopened, restored)).toBe(wrongHead ? undefined : retry.id);
+          expect(taskRequestKey(reopened, restored)).toBe(wrongHead ? undefined : requestKey);
+          expect(restored.inputRequest?.runId).toBe(wrongHead ? undefined : retry.id);
           expect(restored.inputRequest?.role).toBe(wrongHead ? undefined : role);
         } finally {
           reopened.close();
@@ -1790,7 +1875,8 @@ describe('opt-in GitHub merging', () => {
             expect(reopened.activeJobs(task.id)).toHaveLength(0);
             return;
           }
-          expect(taskRequestKey(reopened, restored)).toBe(job.id);
+          expect(taskRequestKey(reopened, restored)).toBeDefined();
+          expect(restored.inputRequest?.runId).toBe(job.id);
           expect(engine.coordinationBlocker(restored)?.question).toBe(redactEvent(question));
           await engine.retryInterruptedStep(task.id);
           expect(reopened.getTask(task.id).state).toBe('awaiting_publication');
@@ -2686,6 +2772,28 @@ it.each(['open poll', 'merged poll', 'merged reconcile', 'coordinator read'] as 
   },
 );
 
+async function verifyFromTelegram(telegram: TelegramWorkspace, api: TelegramApi, taskId: string) {
+  const click = (id: number, data: string) =>
+    telegram.handle({
+      update_id: id,
+      callback_query: {
+        id: String(id),
+        data,
+        from: { id: 7 },
+        message: { chat: { id: 7, type: 'private' } },
+      },
+    });
+  await click(1, `dad:task:${taskId}`);
+  const card = vi.mocked(api.send).mock.calls.at(-1)?.[1];
+  expect(card).toBeDefined();
+  const verify =
+    typeof card === 'object'
+      ? card.buttons?.flat().find((button) => button?.text === 'Verify merge')?.callback_data
+      : undefined;
+  expect(verify).toMatch(/^dad:vm:/);
+  await click(2, verify!);
+}
+
 it.each(
   [false, true].flatMap((pollFirst) =>
     ['web', 'telegram', 'retry'].flatMap((entry) =>
@@ -2749,36 +2857,26 @@ it.each(
       expect(board.tasks[0].statusLabel).toBe(label);
       expect(board.tasks[0].canVerifyMerge).toBe(true);
       expect(queueCard('en', f.group.id, [item]).text).toContain(label);
-      const action = (action: string, generation: number, reason?: string) =>
+      const action = (action: string, task: Task, reason?: string) =>
         app.inject({
           method: 'POST',
           url: `/api/daddy/sessions/${f.group.id}/task-action`,
           payload: {
             taskId: current.id,
             action,
-            expectedGeneration: generation,
-            expectedHead: current.revision!.head,
+            expectedGeneration: task.generation,
+            expectedHead: task.revision!.head,
+            expectedRevision: task.revision,
             reason,
           },
         });
       expect(
-        (await action('waive-checks', current.generation, 'CI is unavailable')).statusCode,
+        (await action('waive-checks', current, 'CI is unavailable')).statusCode,
       ).toBeGreaterThanOrEqual(400);
       if (entry === 'web') {
-        expect((await action('verify-merge', current.generation)).statusCode).toBe(200);
+        expect((await action('verify-merge', current)).statusCode).toBe(200);
       } else if (entry === 'telegram') {
-        const card = taskCard('en', item);
-        const verify = card.buttons?.flat().find((button) => button?.text === 'Verify merge');
-        expect(verify).toBeDefined();
-        await telegram.handle({
-          update_id: 1,
-          callback_query: {
-            id: 'verify',
-            data: verify!.callback_data,
-            from: { id: 7 },
-            message: { chat: { id: 7, type: 'private' } },
-          },
-        });
+        await verifyFromTelegram(telegram, api, current.id);
       } else await f.engine.review(f.task.id, true);
       const job = f.store.claim()!;
       expect(job.kind).toBe('verify_merge');
@@ -2792,9 +2890,7 @@ it.each(
       const held = f.store.getTask(f.task.id);
       expect(held.state).toBe('awaiting_checks');
       expect(held.verifiedMerge?.mergeCommit).toBe('external');
-      expect((await action('waive-checks', held.generation, 'CI is unavailable')).statusCode).toBe(
-        200,
-      );
+      expect((await action('waive-checks', held, 'CI is unavailable')).statusCode).toBe(200);
       expect(f.store.getTask(f.task.id).state).toBe('complete');
       expect(f.send).not.toHaveBeenCalled();
     } finally {
@@ -2893,23 +2989,12 @@ it.each(
           action: 'verify-merge',
           expectedGeneration: waiting.generation,
           expectedHead: waiting.revision!.head,
+          expectedRevision: waiting.revision,
         },
       });
       expect(result.statusCode).toBe(200);
     } else if (entry === 'telegram') {
-      const button = taskCard('en', item)
-        .buttons?.flat()
-        .find((button) => button?.text === 'Verify merge');
-      expect(button).toBeDefined();
-      await telegram.handle({
-        update_id: 1,
-        callback_query: {
-          id: 'verify',
-          data: button!.callback_data,
-          from: { id: 7 },
-          message: { chat: { id: 7, type: 'private' } },
-        },
-      });
+      await verifyFromTelegram(telegram, api, waiting.id);
     } else await f.engine.review(waiting.id, true);
 
     const verify = async (verifiedCommentIds: string[]) => {

@@ -1,5 +1,10 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+
+async function waitForVoiceSession(page: Page, title: string) {
+  await expect(page.getByRole('dialog', { name: 'New daddy session', exact: true })).toBeHidden();
+  await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+}
 
 test.use({
   permissions: ['microphone'],
@@ -23,7 +28,7 @@ test('records a microphone phrase and leaves the transcript in the editable chat
   await page.getByLabel('What should daddy do?').fill('Test dictation');
   await page.getByLabel('Session name (optional)').fill('Voice session');
   await page.getByRole('button', { name: 'Start session', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Voice session', exact: true })).toBeVisible();
+  await waitForVoiceSession(page, 'Voice session');
   const input = page.getByLabel('Message daddy');
   await input.fill('My draft:');
   let bytes = 0;
@@ -66,7 +71,7 @@ test('keeps dictation scoped to the current session and records a task after vis
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     await page.getByLabel('Session name (optional)').fill(title);
     await page.getByRole('button', { name: 'Start session', exact: true }).click();
-    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    await waitForVoiceSession(page, title);
   }
   const sessions = page.getByRole('navigation', { name: 'Sessions' });
   await sessions.getByRole('button', { name: /Earlier voice chat/ }).click();
@@ -191,37 +196,48 @@ for (const exit of [
     if (delayPermission) await page.getByRole('button', { name: 'Sessions', exact: true }).click();
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     const title = `Voice before limits through ${exit}`;
+    const newSession = page.getByRole('dialog', { name: 'New daddy session', exact: true });
     await page.getByLabel('Session name (optional)').fill(title);
-    let releaseRefresh!: () => void;
-    const refreshHold = new Promise<void>((resolve) => {
-      releaseRefresh = resolve;
-    });
-    let created = false;
-    let refreshing = false;
+    const message = page.getByLabel('Message daddy');
+    let releaseRefresh: (() => void) | undefined;
+    let refreshingWorkspaces = false;
     if (delayPermission) {
+      // The selected session must be usable while the session and workspace lists refresh.
+      let created = false;
+      const refresh = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
       await page.route('**/api/daddy/sessions', async (route) => {
-        if (route.request().method() !== 'POST') return route.continue();
-        const response = await route.fetch();
-        created = response.ok();
-        await route.fulfill({ response });
+        if (route.request().method() === 'POST') {
+          const response = await route.fetch();
+          created = response.ok();
+          return route.fulfill({ response });
+        }
+        if (created) await refresh;
+        await route.continue();
       });
       await page.route('**/api/workspaces', async (route) => {
         if (created) {
-          refreshing = true;
-          await refreshHold;
+          refreshingWorkspaces = true;
+          await refresh;
         }
         await route.continue();
       });
     }
-    const message = page.getByLabel('Message daddy');
     try {
-      await page.getByRole('button', { name: 'Start session', exact: true }).click();
-      await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
-      if (delayPermission) await expect.poll(() => refreshing).toBe(true);
+      await newSession.getByRole('button', { name: 'Start session', exact: true }).click();
+      await waitForVoiceSession(page, title);
+      if (delayPermission) {
+        await expect.poll(() => refreshingWorkspaces).toBe(true);
+        await expect(page.getByRole('button', { name: 'Sessions', exact: true })).toHaveAttribute(
+          'aria-expanded',
+          'false',
+        );
+      }
       await message.fill('Preserved text');
       await expect(message).toHaveValue('Preserved text');
     } finally {
-      releaseRefresh();
+      releaseRefresh?.();
     }
     const sessionId = new URL(page.url()).hash.slice('#session/'.length);
     const back = page.getByRole('link', { name: 'Back to workspace', exact: true });

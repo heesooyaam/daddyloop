@@ -31,7 +31,10 @@ export const daddySchemas = {
     .object({
       source: z.string().url().max(2048).optional(),
       title: z.string().trim().min(1).max(200),
-      requirements: text,
+      requirements: z
+        .string()
+        .max(20000)
+        .refine((value) => !!value.trim()),
       architecturePlan: text.optional(),
       reportOnly: z.boolean().optional(),
       validatePlan: z.boolean().optional(),
@@ -51,7 +54,32 @@ export const daddySchemas = {
   message_worker: z.object({ taskId: id, instruction: text }).strict(),
   set_dependencies: z.object({ taskId: id, dependsOn: z.array(id).max(20) }).strict(),
   pause_task: z.object({ taskId: id, reason: text }).strict(),
-  resume_task: z.object({ taskId: id }).strict(),
+  resume_task: z
+    .object({
+      taskId: id,
+      reviewLimit: z
+        .object({
+          task: z
+            .object({
+              head: z.string(),
+              generation: z.number().int().positive(),
+              revision: z
+                .object({
+                  head: z.string(),
+                  base: z.string(),
+                  start: z.string(),
+                  revisionId: z.string().optional(),
+                })
+                .strict(),
+            })
+            .strict(),
+          groupGeneration: z.number().int().positive(),
+          limit: z.number().int().positive().nullable(),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict(),
   submit_task: z.object({ taskId: id }).strict(),
   retry_review: z.object({ taskId: id, clarification: text.optional() }).strict(),
   set_architect_model: z.object({ taskId: id, profile: profileSchema.nullable() }).strict(),
@@ -85,7 +113,7 @@ const descriptions: Record<keyof typeof daddySchemas, string> = {
   pause_task:
     'Pause a task and preserve its current work. Use when the user changes direction or a dependent task must wait.',
   resume_task:
-    'Resume a paused task in this session, preserving existing work and revision guards.',
+    'Resume a paused task in this session. To resume after a review round limit, confirm the revision with the owner and pass the corresponding read_task task.reviewLimit snapshot.',
   submit_task:
     'Submit or reconcile a completed implementation when its automatic-push policy allows it. An uncertain native PR creation is reconciled, never repeated blindly.',
   retry_review:

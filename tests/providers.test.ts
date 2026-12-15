@@ -19,7 +19,7 @@ import { GitHubProvider } from '../src/providers/github.js';
 import { GitLabProvider } from '../src/providers/gitlab.js';
 import { ProviderHttp, type Fetch } from '../src/providers/http.js';
 import { parsePR, tag, type ReviewProvider } from '../src/providers/provider.js';
-import type { ReviewHandle, ReviewSnapshot } from '../src/core/types.js';
+import type { PullRequest, ReviewHandle, ReviewSnapshot } from '../src/core/types.js';
 const revision = {
   head: 'a'.repeat(40),
   base: 'b'.repeat(40),
@@ -1499,7 +1499,9 @@ it.each(
         'owner edit',
         'owner removal',
         'published between',
-        ...(status === 'incomplete' && !advanced ? ['published before', 'published after'] : []),
+        ...(status === 'incomplete' && !advanced
+          ? ['published before', 'published after', 'published after with queued base advance']
+          : []),
       ].map((finding) => ({ status, advanced, finding })),
     ),
   ),
@@ -1616,17 +1618,24 @@ it.each(
           snapshot: { comments: [{ id: '56' }] },
         });
       if (finding.startsWith('published ') && (advanced || status !== 'completed')) {
-        expect(nativeState.published).toBe(finding !== 'published after');
+        const allowed = finding.startsWith('published after');
+        expect(nativeState.published).toBe(!allowed);
         dir = mkdtempSync(join(tmpdir(), 'daddyloop-conflict-publication-'));
         const path = join(dir, 'state.sqlite');
         await backup(store.db, path);
         reopened = new Store(path);
         const recovered = new Engine(reopened, () => f.provider);
-        const allowed = finding === 'published after';
         if (allowed) {
           expect(reopened.getTask(task.id).state).toBe('awaiting_publication');
           f.markPublished();
           expect((await recovered.publish(task.id)).state).toBe('fixing');
+        }
+        const refreshQueuedRepair = finding === 'published after with queued base advance';
+        if (refreshQueuedRepair) {
+          const base = 'f'.repeat(40);
+          const currentPR = store.setting<PullRequest>('demo-pr:1')!;
+          Object.assign(f.provider, { targetAdvanced: vi.fn(async () => true) });
+          store.setSetting('demo-pr:1', { ...currentPR, base, start: base });
         }
         nativeState.addedDraft = 'Revised wording';
         vi.spyOn(f.workspaces, 'prepareConflict').mockResolvedValue(undefined);
@@ -1645,8 +1654,22 @@ it.each(
           };
         });
         author = f.worker(repair, recovered);
+        const initialRepair = reopened.activeJobs(task.id)[0];
         await author.tick();
-        await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+        await vi.waitFor(() => {
+          if (refreshQueuedRepair)
+            expect(reopened!.jobs(task.id).find((job) => job.id === initialRepair.id)?.status).toBe(
+              'cancelled',
+            );
+          else expect(reopened!.busy(task.id)).toBe(false);
+        });
+        if (refreshQueuedRepair) {
+          expect(repair).not.toHaveBeenCalled();
+          expect(reopened.getTask(task.id).revision?.base).toBe('f'.repeat(40));
+          expect(reopened.activeJobs(task.id)).toMatchObject([{ kind: 'fix', status: 'queued' }]);
+          await author.tick();
+          await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
+        }
         expect(repair).toHaveBeenCalledTimes(allowed ? 1 : 0);
         if (allowed) expect(reopened.getTask(task.id).reason).toBe('Continue?');
       }
@@ -2756,6 +2779,18 @@ it.each(
     let finishRead: (() => void) | undefined;
     try {
       await engine.publish(task.id);
+      const group: ReviewGroup | undefined = phase.startsWith('session resume')
+        ? {
+            id: task.id,
+            title: 'CI session',
+            requirements: '',
+            rootTaskId: task.id,
+            daddy: { engine: 'codex' },
+            generation: 1,
+            createdAt: now(),
+            updatedAt: now(),
+          }
+        : undefined;
       if (ci) {
         const original = store.claim()!;
         await engine.completeJob(original, f.result(), async () => h2);
@@ -2766,25 +2801,18 @@ it.each(
           checks: 'failing',
           ...(provider === 'arcadia' && { revisionId: '8', diffHead: h2 }),
         });
+        if (group) {
+          const grouped = store.getTask(task.id);
+          grouped.groupId = group.id;
+          store.saveGroup(group);
+          store.saveTask(grouped);
+        }
         await engine.reconcile(task.id);
         await engine.review(task.id);
       }
-      if (phase.startsWith('session resume')) {
+      if (group) {
         const current = store.getTask(task.id);
         const first = store.activeJobs(task.id)[0];
-        const group: ReviewGroup = {
-          id: task.id,
-          title: 'CI session',
-          requirements: '',
-          rootTaskId: task.id,
-          daddy: { engine: 'codex' },
-          generation: 1,
-          createdAt: now(),
-          updatedAt: now(),
-        };
-        current.groupId = group.id;
-        store.saveGroup(group);
-        store.saveTask(current);
         const duringRead = phase.endsWith('first read');
         if (duringRead) {
           const original = f.provider.getPR.bind(f.provider);
