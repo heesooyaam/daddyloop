@@ -725,6 +725,43 @@ it.each([10, 3772, 4096])(
   },
 );
 
+it.each([false, true])(
+  'keeps a waiting draft ahead of newer work across two base updates (started: %s)',
+  async (started) => {
+    const f = await fixture();
+    const { id, ref } = f.task;
+    try {
+      f.store.saveTask({ ...f.task, ref: { ...ref, provider: 'github' } });
+      f.store.setSetting('demo-pr:1', { ...(await f.provider.getPR(ref)), draft: false });
+      await f.engine.review(id);
+      const task = f.store.getTask(id);
+      const initial = f.store.claim()!;
+      const review = task.review!;
+      f.store.setSetting('demo-review:' + review.id, {
+        ...(await f.provider.getReview(ref, review)),
+        body: `Review in progress.\n\n<!-- ${review.marker} -->`,
+      });
+      if (started) f.store.event(id, 'runtime.execution', {}, initial.id);
+      const newer = await f.engine.create({
+        ref: { ...ref, number: 2, url: 'https://demo.local/pull/2' },
+        repoPath: '/tmp',
+        requirements: 'Review another change',
+      });
+      await f.engine.review(newer.id);
+      for (const base of ['c'.repeat(40), 'd'.repeat(40)]) {
+        f.store.setSetting('demo-pr:1', { ...task.pr, base, start: base });
+        await f.engine.reconcile(id);
+      }
+      const [replacement] = f.store.activeJobs(id);
+      expect(replacement.id).not.toBe(initial.id);
+      expect(replacement.generation).toBe(task.generation + 2);
+      expect(f.store.claim()?.taskId).toBe(started ? newer.id : id);
+    } finally {
+      f.store.close();
+    }
+  },
+);
+
 it.each(['correction', 'waiting for CI', 'partial', 'first review', 'draft work'])(
   'checks the current revision when a base change moves the draft: %s',
   async (scenario) => {

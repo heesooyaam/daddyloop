@@ -1148,16 +1148,36 @@ export class Engine {
       !sameRevision(handle.revision, pr) && hasWork
         ? { commentIds: draft.comments.map((comment) => comment.id) }
         : task.draftRecheck;
-    const correction =
-      task.kind === 'code' &&
+    const emptyDraftMoved =
       !hasWork &&
       !recheck &&
       !task.partialReview &&
-      task.feedback?.revision.head !== pr.head &&
       handle.revision.head === pr.head &&
       handle.revision.base !== pr.base &&
-      sameOpenTarget(task.pr, pr) &&
+      sameOpenTarget(task.pr, pr);
+    const correction =
+      emptyDraftMoved &&
+      task.kind === 'code' &&
+      task.feedback?.revision.head !== pr.head &&
       this.hasFullReviewForCorrection(task);
+    const waiting = emptyDraftMoved
+      ? this.store
+          .activeJobs(task.id)
+          .find(
+            (job) =>
+              job.kind === 'review' &&
+              job.generation === task.generation &&
+              job.nativeReviewMarker === handle.marker &&
+              !job.deferredResult &&
+              !job.threadId &&
+              !job.turnId &&
+              !this.store.db
+                .prepare(
+                  "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type IN ('runtime.execution','session.attached') LIMIT 1",
+                )
+                .get(task.id, job.id),
+          )
+      : undefined;
     // The old run cannot release feedback or authorize a merge after the generation changes.
     this.invalidate(task, pr);
     task.reviewerThreadId = undefined;
@@ -1172,6 +1192,19 @@ export class Engine {
           ' Read the native draft and decisions. Compare the updated base with the previously reviewed base. Independently recheck affected integrations and all open findings. If ancestry, target or prior coverage is uncertain, review the entire change.'
         : 'Independently review the full current revision. Read the existing native draft and recorded decisions before editing. Verify all earlier published findings.',
     });
+    // Keep only the original queue position. The new job owns its input, revision and checks.
+    if (waiting && task.state === 'reviewing') {
+      const replacement = this.store
+        .activeJobs(task.id)
+        .find(
+          (job) => job.generation === task.generation && job.nativeReviewMarker === handle.marker,
+        );
+      if (replacement && !replacement.firstAttemptId)
+        this.store.saveJob({
+          ...replacement,
+          firstAttemptId: waiting.firstAttemptId ?? waiting.id,
+        });
+    }
   }
   private draftHasWork(handle: ReviewHandle, draft: ReviewSnapshot) {
     return (
