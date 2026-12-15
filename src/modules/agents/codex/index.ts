@@ -12,7 +12,11 @@ export function codexModule(executable: Executable, store: Store): AgentModule {
     id: 'codex',
     cli: codexCli(executable),
     name: 'Codex',
-    runtime: new CodexRuntime({ executable, model: process.env.DADDYLOOP_CODEX_MODEL }),
+    runtime: new CodexRuntime({
+      executable,
+      model: process.env.DADDYLOOP_CODEX_MODEL,
+      usageStore: store,
+    }),
     catalogue: new CodexCatalogue(executable),
     usage: new CodexUsage(store, executable),
   };
