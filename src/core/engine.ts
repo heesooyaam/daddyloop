@@ -3483,7 +3483,7 @@ export class Engine {
       }
       return;
     }
-    this.store.transaction(() => {
+    return this.store.transaction(() => {
       this.store.message(task.id, 'author', 'agent', result.summary, job.id, job.id);
       const text = redact(result.summary.trim());
       if (result.checkedHead !== recovery.revision.head || !text || result.status !== 'completed') {
@@ -3509,6 +3509,9 @@ export class Engine {
           );
         return;
       }
+      // Complete the architect's job before invalidating the old merge revision.
+      // The completion, accepted plan and worker assignment commit together.
+      this.store.saveJob({ ...job, status: 'completed', finishedAt: now() });
       task.pr = confirmed;
       task.feedback = native;
       this.assignArchitectPlan(task, recovery, text);
@@ -3523,6 +3526,8 @@ export class Engine {
         },
         job.id,
       );
+      this.store.event(task.id, 'job.completed', { kind: job.kind }, job.id);
+      return true;
     });
   }
   private assignPublishedFindings(task: Task, snapshot: ReviewSnapshot) {
@@ -4122,8 +4127,7 @@ export class Engine {
       }
       const pr = await this.provider(prRef(task)).getPR(prRef(task));
       if (job.kind === 'plan') {
-        await this.finishReviewRecovery(task, job, result, pr);
-        return;
+        return this.finishReviewRecovery(task, job, result, pr);
       }
       if (job.kind === 'fix' && task.pendingFix) {
         this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);

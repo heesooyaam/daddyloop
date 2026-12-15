@@ -275,6 +275,11 @@ it('preserves failed examples across a plan handoff and shows the previous strat
     expect(retry).toContain(summary);
     expect(retry).toContain('The retry still lost the earlier write');
     expect(retry).toContain('The next delivery lost a concurrent write');
+    // Older writers could commit the acceptance receipt before completing the job.
+    for (const status of ['cancelled', 'failed'] as const) {
+      f.store.saveJob({ ...planner, status });
+      expect(buildContext(f.store, current(), next)).toContain(summary);
+    }
     const other = current();
     other.reviewRecovery!.criteria = ['other'];
     expect(buildContext(f.store, other, next)).not.toContain(summary);
@@ -285,6 +290,12 @@ it('preserves failed examples across a plan handoff and shows the previous strat
     changeReceipt.run('a different publication', fingerprint, task.id, planner.id);
     expect(buildContext(f.store, current(), next)).not.toContain(summary);
     changeReceipt.run(reviewId, 'edited', task.id, planner.id);
+    expect(buildContext(f.store, current(), next)).not.toContain(summary);
+    f.store.db
+      .prepare(
+        "DELETE FROM events WHERE task_id=? AND run_id=? AND type='review.architect_planned'",
+      )
+      .run(task.id, planner.id);
     expect(buildContext(f.store, current(), next)).not.toContain(summary);
   } finally {
     await f.close();
@@ -626,6 +637,16 @@ it('rejects a plan after a native edit and never treats a stale or incomplete re
     expect(current()).toMatchObject({ state: 'needs_input' });
     expect(current().reviewRecovery?.plan).toBeUndefined();
     f.store.saveJob({ ...job, status: 'completed' });
+    await f.engine.action(task.id, 'resume');
+    const incomplete = claimed();
+    await f.engine.completeJob(incomplete, {
+      status: 'incomplete',
+      summary: 'A tentative strategy',
+      checkedHead: t.revision!.head,
+    });
+    expect(current().state).toBe('needs_input');
+    expect(f.store.events(task.id).some((e) => e.type === 'review.architect_planned')).toBe(false);
+    f.store.saveJob({ ...incomplete, status: 'completed' });
     await f.engine.action(task.id, 'resume');
     const retry = claimed();
     const native = await remote.getReview(prRef(t), t.review!);
@@ -1320,7 +1341,17 @@ it.each([
   ...['before', 'during'].flatMap((when) =>
     ['', ' after restart'].map((restart) => `new conflict ${when} the architect runs${restart}`),
   ),
+  ...[
+    'new conflict before the architect runs',
+    'new conflict during the architect runs',
+    'conflict at third publication',
+    'conflict with base advancing at publication',
+  ].flatMap((order) =>
+    ['before', 'after'].map((boundary) => `${order} / restart ${boundary} plan commit`),
+  ),
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
+  const [order, interruption] = variant.split(' / ');
+  variant = order;
   const f = daddyFixture(true);
   let restoreReviewRead: (() => void) | undefined;
   try {
@@ -2928,24 +2959,88 @@ it.each([
       if (!newConflict || variant.endsWith('after restart')) engine.recoverInterruptedJobs();
       const [planner] = restarted.activeJobs(task.id);
       expect(planner.kind).toBe('plan');
-      f.agentRuntime.run.mockImplementationOnce(async (input) => {
-        expect(input.job.kind).toBe('plan');
-        expect(taskSession(input).readOnly).toBe(true);
-        expect(input.prompt).toContain('third failure');
-        expect(input.prompt).toContain(b);
+      const planResult = {
+        status: 'completed',
+        checkedHead: b,
+        summary: 'Revised plan for the same worker',
+      } satisfies AgentResult;
+      const runPlan = async () => {
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          expect(input.job.kind).toBe('plan');
+          expect(taskSession(input).readOnly).toBe(true);
+          expect(input.prompt).toContain('third failure');
+          expect(input.prompt).toContain(b);
+          if (newConflict && variant.includes(' during ')) exposeConflict();
+          if (sessionPauseAfterTimeout) {
+            expect(input.prompt).toContain(a);
+            expect(input.prompt).toContain(merge);
+            expect(input.prompt).toContain('"criterion"');
+          }
+          return planResult;
+        });
+        await runWorkerTurn();
+      };
+      if (interruption) {
+        // Stop in the engine before the worker's separate finalization can write the job.
+        const job = f.store.claim()!;
+        expect(job.id).toBe(planner.id);
+        expect(await f.engine.admitReviewWork(job, current().feedback!, pr)).toBe(true);
         if (newConflict && variant.includes(' during ')) exposeConflict();
-        if (sessionPauseAfterTimeout) {
-          expect(input.prompt).toContain(a);
-          expect(input.prompt).toContain(merge);
-          expect(input.prompt).toContain('"criterion"');
+        const beforeCommit = interruption === 'restart before plan commit';
+        if (beforeCommit) {
+          const stopped = new Error('Stopped before accepting the plan');
+          const transaction = f.store.transaction.bind(f.store);
+          const stop = vi.spyOn(f.store, 'transaction').mockImplementationOnce((body) =>
+            transaction(() => {
+              body();
+              throw stopped;
+            }),
+          );
+          try {
+            await expect(f.engine.completeJob(job, planResult)).rejects.toBe(stopped);
+          } finally {
+            stop.mockRestore();
+          }
+        } else {
+          await f.engine.completeJob(job, planResult);
         }
-        return { status: 'completed', checkedHead: b, summary: 'Revised plan for the same worker' };
-      });
-      await runWorkerTurn();
-      expect(restarted.jobs(task.id).find((job) => job.id === planner.id)).toMatchObject({
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          const events = reopened.events(task.id);
+          expect
+            .soft(reopened.jobs(task.id).find(({ id }) => id === planner.id)?.status)
+            .toBe(beforeCommit ? 'running' : 'completed');
+          expect
+            .soft(events.filter((e) => e.type === 'job.completed' && e.runId === planner.id))
+            .toHaveLength(beforeCommit ? 0 : 1);
+          expect(
+            events.filter((e) => e.type === 'review.architect_planned' && e.runId === planner.id),
+          ).toHaveLength(beforeCommit ? 0 : 1);
+          new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
+          if (beforeCommit) {
+            expect(reopened.activeJobs(task.id)).toMatchObject([{ id: planner.id, kind: 'plan' }]);
+            expect(reopened.getTask(task.id).reviewRecovery?.plan).toBeUndefined();
+          } else expect.soft(reopened.getTask(task.id).state).toBe('fixing');
+        } finally {
+          reopened.close();
+        }
+        if (beforeCommit) await runPlan();
+        // Continue the pre-fix path after recording its unexpected pause to check the later prompt.
+        else if (current().state === 'needs_input') await f.engine.action(task.id, 'resume');
+      } else {
+        await runPlan();
+      }
+      expect.soft(restarted.jobs(task.id).find((job) => job.id === planner.id)).toMatchObject({
         status: 'completed',
       });
-      if (!newConflict) {
+      expect
+        .soft(
+          restarted
+            .events(task.id)
+            .filter((e) => e.type === 'job.completed' && e.runId === planner.id),
+        )
+        .toHaveLength(1);
+      if (!newConflict && !interruption) {
         restarted.cancelJobs(task.id);
         const replay = restarted.getTask(task.id);
         if (preHandoff) {

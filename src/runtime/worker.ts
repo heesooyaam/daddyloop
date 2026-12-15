@@ -535,6 +535,7 @@ export class Worker {
     this.runningJobs.set(job.taskId, job);
     const store = this.engine.store;
     let feedbackAdmissionStarted = false;
+    let completionSaved = false;
     try {
       let task = store.getTask(job.taskId);
       const isolatedReview =
@@ -982,7 +983,8 @@ export class Worker {
                 )
             : undefined;
         try {
-          await this.engine.completeJob(job, result, saveFix, fixFeedback);
+          completionSaved =
+            (await this.engine.completeJob(job, result, saveFix, fixFeedback)) === true;
         } catch (error) {
           if (error instanceof GitHubRetryError) job.deferredResult = result;
           throw error;
@@ -1022,23 +1024,25 @@ export class Worker {
           }
         }
       }
-      job.finishedAt = now();
-      store.transaction(() => {
-        store.saveJob(job);
-        store.event(
-          job.taskId,
-          `job.${job.status}`,
-          {
-            kind: job.kind,
-            error: job.error,
-            reviewClaimId: job.reviewClaimId,
-            ...(job.kind === 'review' && job.status === 'queued' && !feedbackAdmissionStarted
-              ? { beforeFeedbackAdmission: true }
-              : {}),
-          },
-          job.id,
-        );
-      });
+      if (!completionSaved) {
+        job.finishedAt = now();
+        store.transaction(() => {
+          store.saveJob(job);
+          store.event(
+            job.taskId,
+            `job.${job.status}`,
+            {
+              kind: job.kind,
+              error: job.error,
+              reviewClaimId: job.reviewClaimId,
+              ...(job.kind === 'review' && job.status === 'queued' && !feedbackAdmissionStarted
+                ? { beforeFeedbackAdmission: true }
+                : {}),
+            },
+            job.id,
+          );
+        });
+      }
       this.active.delete(job.taskId);
       this.runningJobs.delete(job.taskId);
       this.finalizing.delete(job.id);

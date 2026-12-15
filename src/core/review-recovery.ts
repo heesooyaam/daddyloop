@@ -2985,6 +2985,8 @@ function earlierStrategy(
   criteria: string[],
 ) {
   if (!attempt.reviewId) return;
+  // The acceptance receipt was committed with the plan and worker assignment even
+  // on versions that could leave the architect job cancelled or failed on restart.
   const row = store.db
     .prepare(
       `SELECT p.run_id, p.data FROM events p
@@ -2992,7 +2994,7 @@ function earlierStrategy(
        JOIN events saved ON saved.task_id=p.task_id AND saved.run_id=?
          AND saved.type='author.fixes_saved' AND saved.id>p.id
        WHERE p.task_id=? AND p.type='review.architect_planned'
-         AND j.status='completed' AND json_extract(j.data,'$.kind')='plan'
+         AND json_extract(j.data,'$.kind')='plan'
          AND json_extract(p.data,'$.reviewId')=?
          AND json_extract(p.data,'$.fingerprint')=?
        ORDER BY p.id DESC LIMIT 1`,
