@@ -10,17 +10,6 @@ import {
   type Revision,
 } from '../core/types.js';
 
-export interface ReviewSteps {
-  head: string;
-  workflow: string;
-  runId: number;
-  jobId: number;
-  attempt: number;
-  runner: string;
-  container?: string;
-  commands: string[];
-}
-
 export interface ReviewProvider {
   getPR(ref: PRRef): Promise<PullRequest>;
   reviewSteps?(
@@ -89,6 +78,18 @@ export function parsePR(url: string, provider?: string): PRRef {
       400,
     );
   return allRepositories().parse(parsed, provider);
+}
+
+
+export interface ReviewSteps {
+  head: string;
+  workflow: string;
+  runId: number;
+  jobId: number;
+  attempt: number;
+  runner: string;
+  container?: string;
+  commands: string[];
 }
 
 export function assertDraft(snapshot: ReviewSnapshot) {
