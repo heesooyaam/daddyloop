@@ -4,7 +4,7 @@ import { feedbackFingerprint } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
 import type { SessionInput } from '../src/runtime/agent.js';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git } from '../src/runtime/git.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -1176,6 +1176,22 @@ describe('opt-in GitHub merging', () => {
     '503 PR before save with pause',
     '503 review before save with pause',
     '503 PR after save with pause',
+    ...(
+      [
+        ['PR', 'before claim', 'new SHA', 'unchanged'],
+        ['PR', 'during delivery', 'new SHA', 'unchanged'],
+        ['review', 'during delivery', 'new SHA', 'unchanged'],
+        ['PR', 'before claim', 'new SHA', 'edited'],
+        ['PR', 'during delivery', 'new SHA', 'edited'],
+        ['review', 'during delivery', 'same SHA', 'unchanged'],
+        ['PR', 'after receipt', 'new SHA', 'unchanged'],
+        ['PR', 'after receipt', 'same SHA', 'unchanged'],
+        ['review', 'graceful stop', 'same SHA', 'unchanged'],
+      ] as const
+    ).map(
+      ([read, boundary, head, evidence]) =>
+        `503 ${read} before save restart: ${boundary}, ${head}, ${evidence}`,
+    ),
     ...(['PR', 'review'] as const).flatMap((read) =>
       (['session', 'task', 'both', 'none'] as const).map(
         (pause) => `503 ${read} before save then after save ${pause}` as const,
@@ -1244,6 +1260,7 @@ describe('opt-in GitHub merging', () => {
         }
         const interruptedFix = scenario.startsWith('503 ');
         const twice = scenario.includes('then after save');
+        const restartDelivery = scenario.includes('before save restart:');
         const legacyChat =
           scenario.startsWith('legacy ') && scenario !== 'legacy crash before final save';
         const directed =
@@ -1726,7 +1743,7 @@ describe('opt-in GitHub merging', () => {
           'legacy crash before final save',
         ].includes(scenario);
         const savedHead = 'f'.repeat(40);
-        const checkIndependentReview = async () => {
+        const checkIndependentReview = async (head = savedHead, shouldPush = true) => {
           const before = recovered.agentRuntime.run.mock.calls.length;
           expect(recovered.store.getTask(id).feedback?.comments.map(({ body }) => body)).toEqual([
             expect.stringContaining('Fix the queue'),
@@ -1736,17 +1753,19 @@ describe('opt-in GitHub merging', () => {
             const remote = await provider.getPR(ref);
             recovered.store.setSetting('demo-pr:' + ref.number, { ...remote, head });
           });
-          await recovered.engine.submitSavedFix(id, push);
-          expect(push).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id }), savedHead);
+          if (shouldPush) {
+            await recovered.engine.submitSavedFix(id, push);
+            expect(push).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id }), head);
+          }
           recovered.agentRuntime.run.mockImplementationOnce(async ({ job, task }) => {
             expect(job.kind).toBe('review');
-            expect(task.revision?.head).toBe(savedHead);
+            expect(task.revision?.head).toBe(head);
             expect(task.feedback?.comments.map(({ body }) => body)).toEqual([
               expect.stringContaining('Fix the queue'),
             ]);
             return {
               status: 'completed',
-              checkedHead: savedHead,
+              checkedHead: head,
               summary: 'Finding A still unverified',
             };
           });
@@ -1807,6 +1826,109 @@ describe('opt-in GitHub merging', () => {
           expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(1);
           const alreadySaved = scenario.startsWith('503 PR after save');
           expect(commit).toHaveBeenCalledTimes(alreadySaved ? 1 : 0);
+          if (restartDelivery) {
+            const boundary = scenario.includes('before claim')
+              ? 'queued'
+              : scenario.includes('after receipt')
+                ? 'saved'
+                : 'running';
+            const graceful = scenario.includes('graceful stop');
+            const original = recovered.store.jobs(id).at(-1)!;
+            const dbCopy = join(f.dir, 'before-restart.sqlite');
+            const head = scenario.includes('same SHA') ? stopped.revision!.head : savedHead;
+            const edited = scenario.endsWith('edited');
+            const capture = () => {
+              const delivering = recovered.store.job(original.id);
+              expect(delivering).toMatchObject({
+                status: boundary === 'queued' ? 'queued' : 'running',
+                deferredResult: { status: 'completed' },
+                quotaReview: original.quotaReview,
+              });
+              if (boundary === 'saved')
+                expect(
+                  recovered.store.events(id).filter((e) => e.type === 'author.fixes_saved'),
+                ).toMatchObject([{ data: { head } }]);
+              recovered.store.db.prepare('VACUUM INTO ?').run(dbCopy);
+            };
+            if (graceful) {
+              let reading = false;
+              let finishRead!: () => void;
+              const release = new Promise<void>((resolve) => {
+                finishRead = resolve;
+              });
+              vi.spyOn(provider, 'getReview').mockImplementationOnce(async () => {
+                reading = true;
+                await release;
+                throw unavailable();
+              });
+              vi.setSystemTime(Date.now() + 61_000);
+              await recovered.worker.tick();
+              let stopping: Promise<void>;
+              try {
+                await vi.waitFor(() => expect(reading).toBe(true));
+                stopping = recovered.worker.stop();
+              } finally {
+                finishRead();
+              }
+              await stopping;
+              expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(1);
+              expect(commit).not.toHaveBeenCalled();
+            } else if (boundary === 'queued') capture();
+            else {
+              const hold = async () => {
+                capture();
+                throw unavailable();
+              };
+              if (boundary === 'running')
+                vi.spyOn(provider, 'getReview').mockImplementationOnce(hold);
+              else
+                commit.mockImplementation(async () => {
+                  vi.spyOn(provider, 'getPR').mockImplementationOnce(hold);
+                  return head;
+                });
+              vi.setSystemTime(Date.now() + 61_000);
+              await recovered.worker.tick();
+              await vi.waitFor(() =>
+                expect(recovered.store.job(original.id)).toMatchObject({
+                  status: 'queued',
+                  deferredResult: { status: 'completed' },
+                }),
+              );
+              expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(1);
+              expect(commit).toHaveBeenCalledTimes(boundary === 'saved' ? 1 : 0);
+            }
+            await recovered.close(true);
+            if (!graceful) renameSync(dbCopy, join(f.dir, 'state.sqlite'));
+            recovered = reopened = daddyFixture(true, f.dir);
+            ({ provider, commit } = attach(recovered));
+            commit.mockResolvedValue(head);
+            if (edited)
+              await provider.updateSummary(prRef(stopped), handle, 'Edited during restart');
+
+            // The coordinator may try to resume a legacy interrupted-delivery record.
+            if (recovered.store.getTask(id).state === 'needs_input') {
+              await coordinate(recovered, async (input) => {
+                await input.onTool('resume_task', { taskId: id }, 'resume-after-restart');
+              });
+            }
+            vi.setSystemTime(Date.now() + 61_000);
+            await recovered.worker.tick();
+            await vi.waitFor(() => expect(recovered.store.busy(id)).toBe(false));
+            expect(recovered.agentRuntime.run).not.toHaveBeenCalled();
+            expect(commit).toHaveBeenCalledTimes(edited || boundary === 'saved' ? 0 : 1);
+            expect(
+              recovered.store.events(id).filter((e) => e.type === 'author.fixes_saved'),
+            ).toHaveLength(edited ? 0 : 1);
+            expect(
+              recovered.store
+                .jobs(id)
+                .filter((job) => job.kind === 'fix')
+                .at(-1)?.id,
+            ).toBe(original.id);
+            if (edited) expect(recovered.store.getTask(id).state).toBe('needs_input');
+            else await checkIndependentReview(head, head !== stopped.revision!.head);
+            return;
+          }
           if (scenario.endsWith('with pause') || (twice && scenario.endsWith(' session'))) {
             await recovered.daddy.pause(f.group.id);
             await recovered.daddy.resume(f.group.id);

@@ -8,16 +8,35 @@ import { Engine } from '../src/core/engine.js';
 import { activityStatus } from '../src/core/task-activity.js';
 import { taskCard } from '../src/integrations/telegram-tasks.js';
 import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
-import { prRef, type AgentResult, type Job } from '../src/core/types.js';
+import { AppError, prRef, type AgentResult, type Job } from '../src/core/types.js';
 import { repeatedReviewFindings } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
+import { CodexQuota, quotaWaitReason } from '../src/core/agent-quota.js';
 
-async function scenario() {
-  const f = daddyFixture(true);
+async function scenario(native?: {
+  provider: 'gitlab' | 'arcadia';
+  authorId: string;
+  legacy: boolean;
+}) {
+  let remote: DemoProvider;
+  const f = daddyFixture(true, undefined, () => remote);
+  remote = new DemoProvider(f.store);
+  if (native) {
+    const createReview = remote.createReview.bind(remote);
+    vi.spyOn(remote, 'createReview').mockImplementation(async (...args) => ({
+      ...(await createReview(...args)),
+      authorId: native.authorId,
+    }));
+    const getReview = remote.getReview.bind(remote);
+    vi.spyOn(remote, 'getReview').mockImplementation(async (...args) => {
+      const loaded = await getReview(...args);
+      return native.legacy ? loaded : { ...loaded, authorId: native.authorId };
+    });
+  }
   const group = f.daddy.create({ workspaceId: f.workspace.id });
   const task = await f.engine.create({
     ref: {
-      provider: 'fixture',
+      provider: native?.provider ?? 'fixture',
       host: 'fixture.local',
       repo: 'test/repo',
       number: 147,
@@ -36,7 +55,6 @@ async function scenario() {
   f.store.saveTask(peer);
   const architect = { engine: 'codex', model: 'architect-test' };
   await f.daddy.taskArchitect(group.id, task.id, architect);
-  const remote = new DemoProvider(f.store);
   const prepared = vi.spyOn(f.checkouts, 'prepare').mockImplementation(async (t, role) => {
     if (role === 'reviewer') t.reviewerWorktree = f.dir;
     else t.authorWorktree = f.dir;
@@ -73,7 +91,8 @@ async function scenario() {
     const t = current(),
       job = claimed();
     expect(job.kind).toBe('fix');
-    expect(await f.engine.admitReviewWork(job, t.snapshot!, t.pr!)).toBe(true);
+    const feedback = await remote.getReview(prRef(t), t.review!);
+    expect(await f.engine.admitReviewWork(job, feedback, t.pr!)).toBe(true);
     await f.engine.completeJob(
       job,
       { status: 'completed', checkedHead: t.revision!.head, summary: text },
@@ -171,6 +190,180 @@ it('replans two confirmed corrections with the task architect and returns the pl
   }
 });
 
+const recoveryStages = [
+  { stage: 'plan', quotaFailure: false, legacy: true, change: 'none' },
+  { stage: 'plan', quotaFailure: true, legacy: true, change: 'none' },
+  { stage: 'fix', quotaFailure: false, legacy: true, change: 'none' },
+  { stage: 'fix', quotaFailure: true, legacy: true, change: 'none' },
+  { stage: 'fix', quotaFailure: true, legacy: true, change: 'summary' },
+  { stage: 'fix', quotaFailure: true, legacy: false, change: 'none' },
+  { stage: 'plan', quotaFailure: true, legacy: false, change: 'summary' },
+  { stage: 'plan', quotaFailure: true, legacy: true, change: 'owner' },
+  { stage: 'plan', quotaFailure: false, legacy: true, change: 'during plan' },
+] as const;
+
+it.each(
+  (['gitlab', 'arcadia'] as const).flatMap((provider) =>
+    recoveryStages.map((stage) => ({ provider, ...stage })),
+  ),
+)(
+  'preserves native architecture work across restart ($provider $stage quota=$quotaFailure legacy=$legacy change=$change)',
+  async ({ provider, stage, quotaFailure, legacy, change }) => {
+    const staleBeforeRun = change === 'summary' || change === 'owner';
+    const authorId = provider === 'gitlab' ? '12' : 'tester';
+    const { f, remote, task, peer, claimed, finish, current, reachArchitect } = await scenario({
+      provider,
+      authorId,
+      legacy,
+    });
+    let closed = false;
+    let restarted: ReturnType<typeof daddyFixture> | undefined;
+    try {
+      f.store.saveTask({ ...peer, state: 'paused' });
+      await reachArchitect();
+      const plan = 'Exercise the final queue consumer on the pinned revision.';
+      if (stage === 'fix') {
+        const job = claimed();
+        expect(job.kind).toBe('plan');
+        await f.engine.completeJob(job, {
+          status: 'completed',
+          checkedHead: current().revision!.head,
+          summary: plan,
+        });
+        finish(job);
+        expect(current().reviewRecovery?.plan).toBe(plan);
+      }
+      const [assigned] = f.store.activeJobs(task.id);
+      expect(assigned.kind).toBe(stage);
+      expect(current().feedback?.authorId).toBe(legacy ? undefined : authorId);
+      if (quotaFailure) {
+        f.agentRuntime.run.mockRejectedValueOnce(
+          new AppError(
+            'incomplete_turn',
+            'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+          ),
+        );
+        await f.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.job(assigned.id)).toMatchObject({
+            status: 'failed',
+            errorCode: 'incomplete_turn',
+          }),
+        );
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+        expect(current()).toMatchObject({ state: 'needs_input', reason: quotaWaitReason });
+      }
+      if (change === 'summary') {
+        const t = current();
+        await remote.updateSummary(prRef(t), t.review!, 'Edited on the same revision');
+      }
+      const pinned = current();
+      await f.close(true);
+      closed = true;
+
+      let providerOnRestart: DemoProvider;
+      restarted = daddyFixture(true, f.dir, () => providerOnRestart);
+      providerOnRestart = new DemoProvider(restarted.store);
+      const getReview = providerOnRestart.getReview.bind(providerOnRestart);
+      vi.spyOn(providerOnRestart, 'getReview').mockImplementation(async (...args) => ({
+        ...(await getReview(...args)),
+        authorId: change === 'owner' ? 'different owner' : authorId,
+      }));
+      restarted.engine.codexQuota = new CodexQuota(restarted.store, {
+        read: async () => ({
+          engine: 'codex',
+          name: 'Codex',
+          source: 'fixture',
+          available: true,
+          stale: false,
+          ordinaryUsageAllowed: true,
+          retrievedAt: new Date().toISOString(),
+          buckets: [],
+          resets: { availableCount: null, canUse: false, credits: [] },
+        }),
+      });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 61_000);
+      vi.spyOn(restarted.checkouts, 'prepare').mockResolvedValue(f.dir);
+      const commit = vi.spyOn(restarted.checkouts, 'commitFix').mockResolvedValue('f'.repeat(40));
+      restarted.engine.recoverInterruptedJobs();
+      const observe = vi.fn(async () => ({
+        status: 'completed' as const,
+        checkedHead: pinned.revision!.head,
+        summary: plan,
+      }));
+      const independentReview = vi.fn();
+      restarted.agentRuntime.run.mockImplementation(async (input) => {
+        if (change === 'during plan' && input.job.kind === 'review') {
+          independentReview(input.task.revision?.head);
+          return {
+            status: 'needs_input',
+            checkedHead: pinned.revision!.head,
+            question: 'Does the new summary cover the same queue?',
+            summary: 'The finding still needs verification',
+          };
+        }
+        expect(input.job.kind).toBe(stage);
+        if (stage === 'fix') expect(input.prompt).toContain(plan);
+        if (change === 'during plan')
+          await providerOnRestart.updateSummary(
+            prRef(pinned),
+            pinned.review!,
+            'Edited during planning',
+          );
+        return observe();
+      });
+      const instance = restarted;
+      if (!quotaFailure) await instance.worker.tick();
+      await vi.waitFor(async () => {
+        if (quotaFailure) await instance.worker.tick();
+        if (staleBeforeRun) {
+          expect(instance.store.getTask(task.id).state).toBe('needs_input');
+        } else {
+          expect(
+            instance.store
+              .jobs(task.id)
+              .some(
+                (job) =>
+                  job.kind === stage &&
+                  job.status === 'completed' &&
+                  (job.id === assigned.id || job.firstAttemptId === assigned.id),
+              ),
+          ).toBe(true);
+        }
+      });
+      expect(observe).toHaveBeenCalledTimes(staleBeforeRun ? 0 : 1);
+      expect(commit).toHaveBeenCalledTimes(stage === 'fix' && !staleBeforeRun ? 1 : 0);
+      if (change === 'during plan') {
+        expect(instance.store.getTask(task.id).state).toBe('queued');
+        await instance.worker.tick();
+        await vi.waitFor(() => {
+          expect(independentReview).toHaveBeenCalledExactlyOnceWith(pinned.revision!.head);
+          expect(instance.store.busy(task.id)).toBe(false);
+        });
+        expect(instance.store.getTask(task.id)).toMatchObject({
+          state: 'needs_input',
+          reason: 'Does the new summary cover the same queue?',
+        });
+        expect(
+          instance.store.events(task.id).some((event) => event.type === 'review.architect_planned'),
+        ).toBe(false);
+      } else if (!staleBeforeRun) {
+        const result = instance.store.getTask(task.id);
+        expect(result.reviewRecovery?.runId).toBe(pinned.reviewRecovery?.runId);
+        expect(result.reviewRecovery?.plan).toBe(plan);
+        if (stage === 'plan')
+          expect(instance.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+        else expect(result.state).toBe('awaiting_push');
+      }
+    } finally {
+      vi.useRealTimers();
+      if (restarted) await restarted.close();
+      else if (!closed) await f.close();
+    }
+  },
+);
+
 it('preserves the architecture gate across restart, pause, a stale result and a cross-task ownership decision', async () => {
   const { f, group, task, current, claimed, finish, reachArchitect } = await scenario();
   try {
@@ -228,49 +421,60 @@ it('preserves the architecture gate across restart, pause, a stale result and a 
   }
 });
 
-it('preserves failed examples across a plan handoff and shows the previous strategy only for the matching publication', async () => {
-  const { f, task, claimed, finish, current, reachArchitect, review, fix } = await scenario();
-  try {
-    await reachArchitect();
-    const planner = claimed();
-    const earlier = current();
-    const summary = 'Rely on the last write to src/queue.ts.';
-    await f.engine.completeJob(planner, {
-      status: 'completed',
-      summary,
-      checkedHead: earlier.revision!.head,
-    });
-    finish(planner);
-    const [worker] = f.store.activeJobs(task.id);
-    const firstHandoff = buildContext(f.store, current(), worker);
-    expect(firstHandoff).toContain('First counterexample');
-    expect(firstHandoff).toContain('Changed wording on a different source line');
-    const changed = current();
-    changed.review!.id = 'a different publication';
-    expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');
-    await fix('Tested the latest write');
-    await review('deliver', 'The retry still lost the earlier write');
-    await fix('Tested retries');
-    await review('deliver', 'The next delivery lost a concurrent write');
-    const [next] = f.store.activeJobs(task.id);
-    expect(next.kind).toBe('plan');
-    const retry = buildContext(f.store, current(), next);
-    expect(retry).toContain(summary);
-    expect(retry).toContain('The retry still lost the earlier write');
-    expect(retry).toContain('The next delivery lost a concurrent write');
-    const other = current();
-    other.reviewRecovery!.criteria = ['other'];
-    expect(buildContext(f.store, other, next)).not.toContain(summary);
-    f.store.db
-      .prepare(
-        "UPDATE events SET data=json_set(data,'$.fingerprint','edited') WHERE task_id=? AND type='review.architect_planned'",
-      )
-      .run(task.id);
-    expect(buildContext(f.store, current(), next)).not.toContain(summary);
-  } finally {
-    await f.close();
-  }
-});
+it.each(['current provider', 'GitLab upgrade', 'Arcanum upgrade'] as const)(
+  'preserves failed examples across a plan handoff and shows the previous strategy only for the matching publication (%s)',
+  async (format) => {
+    const native =
+      format === 'current provider'
+        ? undefined
+        : format === 'GitLab upgrade'
+          ? { provider: 'gitlab' as const, authorId: '12', legacy: true }
+          : { provider: 'arcadia' as const, authorId: 'tester', legacy: true };
+    const { f, task, claimed, finish, current, reachArchitect, review, fix } =
+      await scenario(native);
+    try {
+      await reachArchitect();
+      const planner = claimed();
+      const earlier = current();
+      const summary = 'Rely on the last write to src/queue.ts.';
+      await f.engine.completeJob(planner, {
+        status: 'completed',
+        summary,
+        checkedHead: earlier.revision!.head,
+      });
+      finish(planner);
+      const [worker] = f.store.activeJobs(task.id);
+      const firstHandoff = buildContext(f.store, current(), worker);
+      expect(firstHandoff).toContain('First counterexample');
+      expect(firstHandoff).toContain('Changed wording on a different source line');
+      const changed = current();
+      changed.review!.id = 'a different publication';
+      expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');
+      if (native) native.legacy = false;
+      await fix('Tested the latest write');
+      await review('deliver', 'The retry still lost the earlier write');
+      await fix('Tested retries');
+      await review('deliver', 'The next delivery lost a concurrent write');
+      const [next] = f.store.activeJobs(task.id);
+      expect(next.kind).toBe('plan');
+      const retry = buildContext(f.store, current(), next);
+      expect(retry).toContain(summary);
+      expect(retry).toContain('The retry still lost the earlier write');
+      expect(retry).toContain('The next delivery lost a concurrent write');
+      const other = current();
+      other.reviewRecovery!.criteria = ['other'];
+      expect(buildContext(f.store, other, next)).not.toContain(summary);
+      f.store.db
+        .prepare(
+          "UPDATE events SET data=json_set(data,'$.fingerprint','edited') WHERE task_id=? AND type='review.architect_planned'",
+        )
+        .run(task.id);
+      expect(buildContext(f.store, current(), next)).not.toContain(summary);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('ignores a repeated read, unrelated criteria and a revision without both confirmed fix edges', async () => {
   const { f, task, current, review, fix } = await scenario();

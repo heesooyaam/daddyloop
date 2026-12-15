@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { tag } from '../providers/provider.js';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import { matchesRecordedReplyText as matchesReplyText } from './security.js';
 import type { Store } from './store.js';
@@ -33,6 +34,28 @@ export function feedbackFingerprint(snapshot: ReviewSnapshot) {
       ]),
     )
     .digest('hex');
+}
+
+export function publishedFeedbackForFingerprint(
+  task: Task,
+  snapshot: ReviewSnapshot,
+  fingerprint: string,
+): ReviewSnapshot | undefined {
+  if (feedbackFingerprint(snapshot) === fingerprint) return snapshot;
+  const handle = task.review;
+  // The older adapters already scoped published notes to the handle's owner.
+  // Check that binding before comparing the snapshot in their stored format.
+  if (
+    (task.ref.provider === 'gitlab' || task.ref.provider === 'arcadia') &&
+    handle?.authorId &&
+    snapshot.authorId === handle.authorId &&
+    snapshot.status === 'published' &&
+    sameRevision(snapshot.revision, handle.revision) &&
+    snapshot.body.includes(tag(handle.marker))
+  ) {
+    const legacy = { ...snapshot, authorId: undefined };
+    if (feedbackFingerprint(legacy) === fingerprint) return legacy;
+  }
 }
 
 export function savedCorrectionRun(store: Store, task: Task) {
@@ -947,7 +970,7 @@ export function repeatedReviewFindings(
     sameRevision(last.revision, snapshot.revision) &&
     last.branch === task.pr.branch &&
     last.targetBranch === task.pr.targetBranch &&
-    last.fingerprint === feedbackFingerprint(snapshot)
+    publishedFeedbackForFingerprint(task, snapshot, last.fingerprint)
   )
     return;
   let keys = [

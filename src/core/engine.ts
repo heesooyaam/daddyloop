@@ -7,6 +7,7 @@ import {
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
   feedbackFingerprint,
+  publishedFeedbackForFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
 } from './review-recovery.js';
@@ -65,7 +66,7 @@ import {
   type Workspace,
   type WorkerRequest,
 } from './types.js';
-import { tag, type ReviewProvider } from '../providers/provider.js';
+import type { ReviewProvider } from '../providers/provider.js';
 import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
 import { inheritedProfiles } from './agents.js';
 
@@ -1530,28 +1531,23 @@ export class Engine {
                 )
                 .get(task.id, step.id);
             const recorded = own && (JSON.parse(String(own.data)) as ReviewSnapshot);
-            if (
-              recorded &&
-              recorded.authorId === undefined &&
-              (ref.provider === 'gitlab' || ref.provider === 'arcadia') &&
-              handle.authorId &&
-              snapshot.authorId === handle.authorId &&
-              recorded.status === 'published' &&
-              sameRevision(recorded.revision, handle.revision) &&
-              recorded.body.endsWith(tag(handle.marker))
-            ) {
-              // The old adapters filtered notes by the handle's owner but omitted it from the snapshot.
-              recorded.authorId = handle.authorId;
-            }
+            const recovery = task.reviewRecovery;
             const expected =
               step.kind === 'plan'
-                ? task.reviewRecovery?.fingerprint
-                : recorded && feedbackFingerprint(recorded);
+                ? recovery?.reviewId === handle.id &&
+                  sameRevision(recovery.revision, handle.revision) &&
+                  recovery.branch === pr.branch &&
+                  recovery.targetBranch === pr.targetBranch &&
+                  recovery.fingerprint
+                : recorded &&
+                  recorded.status === 'published' &&
+                  sameRevision(recorded.revision, handle.revision) &&
+                  feedbackFingerprint(recorded);
             if (
               !hasReleasedReview(task) ||
               snapshot.status !== 'published' ||
               !expected ||
-              feedbackFingerprint(snapshot) !== expected ||
+              !publishedFeedbackForFingerprint(task, snapshot, expected) ||
               (this.store.pendingReviewWrites(task.id, handle.marker).length &&
                 this.broker.hasUnsettledDraftWrites(task, snapshot))
             ) {
@@ -2712,19 +2708,23 @@ export class Engine {
         );
         return false;
       }
+      let admittedFeedback = snapshot;
       if (
         recovery &&
         task.review?.id === recovery.reviewId &&
-        sameRevision(task.revision, recovery.revision) &&
-        feedbackFingerprint(snapshot) !== recovery.fingerprint
+        sameRevision(task.revision, recovery.revision)
       ) {
-        this.invalidate(task, pr, false);
-        this.state(
-          task,
-          'queued',
-          'Published findings changed. Independent review will check the current evidence.',
-        );
-        return false;
+        const matched = publishedFeedbackForFingerprint(task, snapshot, recovery.fingerprint);
+        if (!matched) {
+          this.invalidate(task, pr, false);
+          this.state(
+            task,
+            'queued',
+            'Published findings changed. Independent review will check the current evidence.',
+          );
+          return false;
+        }
+        admittedFeedback = matched;
       }
       task.feedback = snapshot;
       if (
@@ -2763,7 +2763,8 @@ export class Engine {
         return false;
       this.store.saveTask(task);
       if (job.kind === 'fix')
-        this.store.event(task.id, 'author.feedback_snapshot', snapshot, job.id);
+        // Later findings link the worker's input to the accepted plan by its original fingerprint.
+        this.store.event(task.id, 'author.feedback_snapshot', admittedFeedback, job.id);
       return true;
     });
   }
@@ -2809,7 +2810,7 @@ export class Engine {
     if (
       native.status !== 'published' ||
       !sameRevision(native.revision, recovery.revision) ||
-      feedbackFingerprint(native) !== recovery.fingerprint
+      !publishedFeedbackForFingerprint(task, native, recovery.fingerprint)
     ) {
       if (native.status === 'published') {
         this.invalidate(task, pr, false);
@@ -4291,6 +4292,19 @@ export class Engine {
           ['reviewing', 'fixing'].includes(this.store.getTask(job.taskId).state))
       ) {
         const pending = this.store.getTask(job.taskId);
+        if (
+          job.status === 'running' &&
+          job.kind === 'fix' &&
+          job.deferredResult &&
+          pending.state === 'fixing' &&
+          pending.generation === job.generation
+        ) {
+          // The model already replied. Retry delivery with the same evidence and save receipt.
+          job.status = 'queued';
+          delete job.startedAt;
+          this.store.saveJob(job);
+          continue;
+        }
         if (
           job.status === 'running' &&
           pending.state === 'needs_input' &&

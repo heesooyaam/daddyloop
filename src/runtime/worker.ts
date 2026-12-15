@@ -1031,13 +1031,18 @@ export class Worker {
   async stop() {
     this.stopped = true;
     clearInterval(this.timer);
-    for (const id of this.active.keys())
+    const interruptible = [...this.active].filter(([id]) => {
+      const job = this.runningJobs.get(id);
+      // Let delivery of a saved fix response finish or put itself back in the queue.
+      return job?.kind !== 'fix' || !job.deferredResult;
+    });
+    for (const [id] of interruptible)
       await this.engine.interruptTask(
         id,
         'The service stopped during this run. Inspect the saved work and resume or retry.',
         'service.interrupted',
       );
-    for (const abort of this.active.values()) abort.abort();
+    for (const [, abort] of interruptible) abort.abort();
     await this.tickDone;
     await Promise.allSettled([...this.pendingRuns]);
   }
