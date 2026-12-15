@@ -215,6 +215,34 @@ it.each([
   }
 });
 
+it.each([2400, 2401])(
+  'bounds a published lesson by the complete UTF-8 entry at %i bytes',
+  async (size) => {
+    const { f, source, head, lookup, stage, close } = await lessonFixture();
+    try {
+      const entry = { ...meta, head, review: source.ref.url, text: note };
+      const room = size - Buffer.byteLength(JSON.stringify([entry]));
+      const text = note + 'я'.repeat(Math.floor(room / 2)) + 'x'.repeat(room % 2);
+      const body = annotated(text);
+      await stage(body);
+      await f.engine.publish(source.id);
+      const task = f.store.getTask(source.id);
+      expect(task.state).toBe('complete');
+      expect(task.snapshot?.body).toContain(body);
+      const retained = f.store.db.prepare('SELECT data FROM review_lessons').all();
+      if (size === 2400) {
+        expect(lookup()).toEqual([{ ...entry, text }]);
+        expect(Buffer.byteLength(JSON.stringify(lookup()))).toBe(size);
+      } else {
+        // Skipping only at lookup would allow this write to replace a usable lesson.
+        expect(retained).toHaveLength(0);
+      }
+    } finally {
+      await close();
+    }
+  },
+);
+
 it('ranks exact paths, limits the shared excerpt and gives near-limit task evidence priority', async () => {
   const { f, source, target, job, lookup, stage, close } = await lessonFixture();
   try {
