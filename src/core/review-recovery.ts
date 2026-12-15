@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import type { ReviewProvider } from '../providers/provider.js';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import { matchesRecordedReplyText as matchesReplyText } from './security.js';
 import type { Store } from './store.js';
@@ -56,6 +58,66 @@ export function historicalPublicationChangeKey(
       feedbackFingerprint(snapshot),
     ])
   );
+}
+
+// A missing ID can be an incomplete response. Only explicit changes can
+// invalidate the archived reference across subsequent reads.
+export async function readHistoricalPublication(
+  store: Store,
+  task: Task,
+  pr: PullRequest,
+  provider: ReviewProvider,
+  handle: ReviewHandle,
+  original: ReviewSnapshot,
+) {
+  const key = historicalPublicationChangeKey(task, pr, handle, original);
+  if (store.setting(key) === true) return;
+  if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
+
+  const originalComments = new Map(original.comments.map((comment) => [comment.id, comment]));
+  const matchesIdentity = (snapshot: ReviewSnapshot) =>
+    snapshot.authorId === handle.authorId && sameRevision(snapshot.revision, handle.revision);
+  const observeHeader = (snapshot: ReviewSnapshot) => {
+    if (!matchesIdentity(snapshot)) return false;
+    const published = snapshot.status === 'published';
+    if (snapshot.dismissed || (published && snapshot.body !== original.body))
+      store.setSetting(key, true);
+    return published;
+  };
+  const observeComments = (comments: ReviewComment[]) => {
+    if (
+      comments.some((comment) => {
+        const before = originalComments.get(comment.id);
+        return (
+          !before ||
+          before.body !== comment.body ||
+          !isDeepStrictEqual(before.location, comment.location) ||
+          before.resolved !== comment.resolved
+        );
+      })
+    )
+      store.setSetting(key, true);
+  };
+  let published = false;
+  const snapshot = await provider.getReview(
+    prRef(task),
+    handle,
+    (header) => {
+      published = observeHeader(header);
+    },
+    (comments) => {
+      if (published) observeComments(comments);
+    },
+  );
+  if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
+  if (!observeHeader(snapshot)) return;
+  observeComments(snapshot.comments);
+  if (store.setting(key) === true) return;
+  const seen = new Set(snapshot.comments.map((comment) => comment.id));
+  const incomplete = original.comments.some(({ id }) => !seen.has(id));
+  if (incomplete || store.setting(key) === 'incomplete')
+    store.setSetting(key, incomplete ? 'incomplete' : false);
+  if (!incomplete) return snapshot;
 }
 
 export function savedCorrectionPublication(store: Store, task: Task, feedback: ReviewSnapshot) {

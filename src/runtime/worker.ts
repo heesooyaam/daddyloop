@@ -2,8 +2,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { dynamicTools } from '../core/broker.js';
 import { assertReviewNotDismissed } from '../core/review-evidence.js';
 import {
-  feedbackFingerprint,
   historicalPublicationChangeKey,
+  identifyPublishedFeedback,
+  readHistoricalPublication,
   savedCorrectionPublication,
 } from '../core/review-recovery.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
@@ -972,68 +973,14 @@ export class Worker {
         const ref = prRef(task);
         const provider = this.engine.provider(ref);
         if (handle && (!provider.reviewAccount || handle.authorId)) {
-          const fingerprint = feedbackFingerprint(historicalFeedback);
-          const evidenceKey = historicalPublicationChangeKey(
+          const actual = await readHistoricalPublication(
+            store,
             task,
             startingPR,
+            provider,
             handle,
             historicalFeedback,
-          );
-          const recordChange = () => store.setSetting(evidenceKey, true);
-          const actual = await (async () => {
-            if (store.setting(evidenceKey)) return;
-            if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId)
-              return;
-            const originalComments = new Map(
-              historicalFeedback.comments.map((comment) => [comment.id, comment]),
-            );
-            let publishedByOriginalAccount = false;
-            const snapshot = await provider.getReview(
-              ref,
-              handle,
-              (header) => {
-                if (
-                  header.authorId !== handle.authorId ||
-                  !sameRevision(header.revision, handle.revision)
-                )
-                  return;
-                publishedByOriginalAccount = header.status === 'published';
-                if (
-                  header.dismissed ||
-                  (publishedByOriginalAccount && header.body !== historicalFeedback.body)
-                )
-                  recordChange();
-              },
-              (comments) => {
-                if (
-                  publishedByOriginalAccount &&
-                  comments.some((comment) => {
-                    const before = originalComments.get(comment.id);
-                    return (
-                      !before ||
-                      before.body !== comment.body ||
-                      !isDeepStrictEqual(before.location, comment.location) ||
-                      before.resolved !== comment.resolved
-                    );
-                  })
-                )
-                  recordChange();
-              },
-            );
-            if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId)
-              return;
-            if (
-              snapshot.authorId !== handle.authorId ||
-              !sameRevision(snapshot.revision, handle.revision)
-            )
-              return;
-            if (
-              snapshot.dismissed ||
-              (snapshot.status === 'published' && feedbackFingerprint(snapshot) !== fingerprint)
-            )
-              recordChange();
-            if (snapshot.status === 'published' && !store.setting(evidenceKey)) return snapshot;
-          })().catch(() => undefined);
+          ).catch(() => undefined);
 
           const pr = await provider.getPR(ref);
           if (repairingCI && (await this.engine.skipObsoleteCIFix(job, pr))) {
@@ -1059,6 +1006,28 @@ export class Worker {
             task.feedback = actual;
             followsSavedCorrection = true;
           }
+        }
+      }
+      if (task.pr && (job.kind === 'review' || job.kind === 'verify_merge')) {
+        const provider = this.engine.provider(prRef(task));
+        for (const snapshot of sourcePublications(task, job)) {
+          const handle = identifyPublishedFeedback(store, task, snapshot);
+          if (!handle) continue;
+          const key = historicalPublicationChangeKey(task, task.pr, handle, snapshot);
+          if (store.setting(key) !== 'incomplete') continue;
+          await readHistoricalPublication(store, task, task.pr, provider, handle, snapshot);
+          if (abort.signal.aborted) {
+            job.status = 'cancelled';
+            return;
+          }
+          if (store.setting(key) === 'incomplete')
+            throw new GitHubRetryError(
+              'github_read_unavailable',
+              'Waiting for GitHub to return the known published review comments',
+              Date.now() + 15000,
+              false,
+              503,
+            );
         }
       }
       if (task.pr && ['fix', 'review', 'verify_merge'].includes(job.kind))

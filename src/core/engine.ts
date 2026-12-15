@@ -895,7 +895,14 @@ export class Engine {
   ) {
     const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
     try {
-      return await provider.getPR(prRef(task));
+      const pr = await provider.getPR(prRef(task));
+      if (
+        task.draftStart &&
+        pr.state === 'merged' &&
+        !sameReviewTarget(task.draftStart.target ?? task.pr, pr)
+      )
+        throw new AppError('draft_changed', draftInspectionRequired);
+      return pr;
     } catch (error) {
       if (!isDraftStartRetry(error)) throw error;
       if (!request) {
@@ -961,6 +968,7 @@ export class Engine {
       const request = intent.mergeVerificationRequested ?? (retry ? 'retry' : undefined);
       const observed = await this.readReviewRoutingPR(task, provider, request);
       if (!observed || !current()) return this.store.getTask(task.id);
+      if (await this.conflictingObservedMerge(task, observed, true)) return task;
       await this.retireIncludedFix(task, observed);
       if (!current()) return this.store.getTask(task.id);
       if (
@@ -1619,42 +1627,52 @@ export class Engine {
       );
     };
     let generation = task.generation;
-    let resumed = task.state === 'needs_input' ? next() : undefined;
-    let pause;
+    let cutoff = Number.MAX_SAFE_INTEGER;
     let before;
     try {
-      // A resume carries forward the waiting state, without owning the original
-      // request. Walk only consecutive pause/resume transitions on this revision.
-      for (;;) {
-        pause = next();
-        before = next();
-        if (
-          pause?.state !== 'paused' ||
-          pause.generation !== generation ||
-          pause.runId ||
-          (pause.previousState && pause.previousState !== 'needs_input') ||
-          (pause.head && pause.head !== task.revision.head) ||
-          before?.state !== 'needs_input' ||
-          before.generation !== generation - 1 ||
-          (before.head && before.head !== task.revision.head) ||
-          before.reviewDispute ||
-          typeof before.reason !== 'string' ||
-          (resumed &&
-            (resumed.state !== 'needs_input' ||
-              resumed.generation !== generation ||
-              resumed.runId ||
-              (resumed.head && resumed.head !== task.revision.head) ||
-              (resumed.previousState && resumed.previousState !== 'paused') ||
-              (resumed.reason !== before.reason && resumed.reason !== resumedProviderState)))
-        )
-          return;
-        if (before.runId) break;
-        resumed = before;
-        generation--;
+      let row = next();
+      let expectedState = task.state;
+      let resumedReason: string | undefined;
+      // A resume can carry forward the wait either after a pause or directly
+      // from needs_input. Neither transition answers the originating request.
+      while (row?.state === expectedState && row.generation === generation) {
+        if ((row.head && row.head !== task.revision.head) || row.reviewDispute) return;
+        if (row.state === 'paused') {
+          if (row.runId || (row.previousState && row.previousState !== 'needs_input')) return;
+          generation--;
+          resumedReason = undefined;
+        } else {
+          if (
+            typeof row.reason !== 'string' ||
+            (resumedReason &&
+              resumedReason !== resumedProviderState &&
+              resumedReason !== row.reason)
+          )
+            return;
+          if (row.runId) {
+            before = row;
+            break;
+          }
+          if (row.previousState === 'needs_input' && row.reason === resumedProviderState) {
+            cutoff = row.eventId - 1;
+            row = next();
+            continue;
+          }
+          if (row.previousState && row.previousState !== 'paused') return;
+          resumedReason = row.reason;
+          expectedState = 'paused';
+          cutoff = row.eventId - 1;
+          row = next();
+          continue;
+        }
+        expectedState = 'needs_input';
+        cutoff = row.eventId - 1;
+        row = next();
       }
     } finally {
       rows.return?.();
     }
+    if (!before) return;
     if (
       before.head !== task.revision.head ||
       (task.inputRequest && task.inputRequest.runId !== before.runId)
@@ -1674,7 +1692,6 @@ export class Engine {
       generation: job.generation,
       inputRequest: { runId: job.id, role: job.role, generation: job.generation },
     };
-    const cutoff = pause.eventId - 1;
     const accepted =
       this.recordedInputReply(prior, job, cutoff) ??
       // The target branch could deliver an accepted result after a read retry
@@ -2554,7 +2571,7 @@ export class Engine {
       const handle = identifyPublishedFeedback(this.store, task, snapshot);
       if (
         !handle ||
-        !this.store.setting(historicalPublicationChangeKey(task, pr, handle, snapshot))
+        this.store.setting(historicalPublicationChangeKey(task, pr, handle, snapshot)) !== true
       )
         return true;
       const archive = 'review.archive:' + task.id + ':' + handle.id;
@@ -2907,8 +2924,7 @@ export class Engine {
 
   async conflictingObservedMerge(task: Task, pr: PullRequest, observeOnly = false) {
     const saved = task.pr;
-    if (!saved || (task.state !== 'awaiting_merge' && !this.resumingMergeVerification(task)))
-      return false;
+    if (!saved) return false;
     const key =
       'merge.observation:' +
       JSON.stringify([
@@ -3230,6 +3246,7 @@ export class Engine {
       if (!(await this.publicationRevisionApplies(task, intent.revision, pr)))
         throw new AppError('draft_changed', draftInspectionRequired);
       const latest = await this.provider(prRef(task)).getPR(prRef(task));
+      await this.retainObservedMerge(task, pr, latest);
       if (
         !sameReviewTarget(pr, latest) ||
         !sameRevision(pr, latest) ||

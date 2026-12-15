@@ -8244,6 +8244,80 @@ it.each([
   },
 );
 
+it.each(
+  (['bound', 'unbound', 'refused'] as const).flatMap((origin) =>
+    (['retry', 'verify'] as const).flatMap((entry) =>
+      [0, 1, 2].map((position) => ({ origin, entry, position })),
+    ),
+  ),
+)(
+  'retains the first merge observations before reviewer admission %j',
+  async ({ origin, entry, position }) => {
+    const f = await reviewFixture();
+    try {
+      if (origin === 'bound') await holdEarlyPublication(f);
+      else if (origin === 'refused') {
+        f.options.firstPostStatus = 422;
+        f.options.firstPostAccepted = false;
+        await expect(f.engine.review(f.task.id)).rejects.toMatchObject({ code: 'provider_422' });
+      } else {
+        await f.engine.review(f.task.id);
+        f.options.hidden = false;
+        f.reviews[0].state = 'COMMENTED';
+        f.comments.push({ id: 456, body: '**Original finding**', html_url: f.task.ref.url });
+      }
+      Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40), checks: 'passing' });
+      const base = f.remote.base;
+      const advanced = 'c'.repeat(40);
+      let reads = 0;
+      vi.mocked(f.github.getPR).mockImplementation(async () =>
+        ++reads === position ? { ...f.remote, base: advanced, start: advanced } : { ...f.remote },
+      );
+      vi.mocked(f.github.targetAdvanced).mockImplementation(
+        async (_ref, from, to) => from === base && to === advanced,
+      );
+      const verify = () =>
+        entry === 'retry'
+          ? f.engine.review(f.task.id, true)
+          : f.engine.action(f.task.id, 'verify-merge');
+      if (position) {
+        await expect(verify()).rejects.toMatchObject({
+          code: origin === 'refused' ? 'merge_unconfirmed' : 'draft_changed',
+        });
+        f.restart();
+        await verify();
+        expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+        expect(f.store.getTask(f.task.id).state).not.toBe('complete');
+        Object.assign(f.remote, { base: advanced, start: advanced });
+      }
+      await verify();
+      const { worker, run } = reviewer(f);
+      run.mockResolvedValue({
+        status: 'completed',
+        summary: 'Verified external merge',
+        checkedHead: f.remote.head,
+        verifiedCommentIds: origin === 'refused' ? [] : ['456'],
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id)).toMatchObject({
+            state: 'complete',
+            verifiedMerge: { base: position ? advanced : base },
+          }),
+        );
+        expect(run).toHaveBeenCalledOnce();
+        expect(run.mock.calls[0][0].task.revision?.base).toBe(position ? advanced : base);
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
 const routedRetryCase = 'carries retry clarification through %s PR routing (%s)';
 type RoutedRetryCase = [
   string,
@@ -8278,6 +8352,14 @@ it.each<RoutedRetryCase>([
       { history, retry },
     ]),
   ),
+  ...(['empty list', 'partial list'] as const).flatMap((history) =>
+    (['next review', 'next merge', 'new head'] as const).map<RoutedRetryCase>((retry) => [
+      'conflict then CI repeated',
+      'immediate',
+      undefined,
+      { history, retry },
+    ]),
+  ),
   ...['changed before 503', '503 before header'].map<RoutedRetryCase>((history) => [
     'conflict then CI repeated',
     'immediate',
@@ -8297,6 +8379,9 @@ it.each<RoutedRetryCase>([
     const held = await f.engine.review(f.task.id);
     expect(held).toMatchObject({ state: 'needs_input', reviewAdmission: '123' });
 
+    if (history === 'partial list') {
+      f.comments.push({ id: 457, body: 'Second finding', html_url: f.task.ref.url });
+    }
     const needsRepair = route !== 'clear';
     f.remote.mergeConflict = needsRepair;
     f.remote.mergeable = !needsRepair;
@@ -8382,6 +8467,9 @@ it.each<RoutedRetryCase>([
       // The confirmed earlier publication can supplement the CI repair.
       // An edited or unreadable review must not supply its old findings.
       if (route === 'conflict then CI') f.options.missing = 'comments';
+      const incomplete = history === 'empty list' || history === 'partial list';
+      const originalComments = [...f.comments];
+      if (incomplete) f.comments.shift();
       const ci = reviewer(f);
       const newHead = repeatedRead?.retry === 'new head' ? 'd'.repeat(40) : undefined;
       const nextMerge = repeatedRead?.retry === 'next merge';
@@ -8434,11 +8522,14 @@ it.each<RoutedRetryCase>([
       if (history) {
         f.options.commentsStatus = 200;
         f.options.directReadFailure = false;
-        const eligible = unchanged || history === '503 before header';
+        const eligible = unchanged || incomplete || history === '503 before header';
         f.reviews[0].state = 'COMMENTED';
         f.reviews[0].body = originalSummary;
-        f.comments[0].body = '**Original finding**';
-        f.comments.splice(1);
+        if (incomplete) f.comments.splice(0, f.comments.length, ...originalComments);
+        else {
+          f.comments[0].body = '**Original finding**';
+          f.comments.splice(1);
+        }
         if (nextReview) {
           f.remote.checks = 'passing';
           if (newHead)
@@ -8453,6 +8544,7 @@ it.each<RoutedRetryCase>([
             await f.engine.action(f.task.id, 'verify-merge');
           }
           const next = reviewer(f);
+          let omitFindings = incomplete && nextMerge;
           next.run.mockImplementation(async (input) => {
             if (eligible) {
               expect(
@@ -8465,10 +8557,37 @@ it.each<RoutedRetryCase>([
               status: 'completed',
               checkedHead: f.remote.head,
               summary: 'Reviewed the submitted fix',
-              verifiedCommentIds: eligible ? ['456'] : [],
+              verifiedCommentIds:
+                eligible && !omitFindings ? originalComments.map(({ id }) => String(id)) : [],
             };
           });
           try {
+            if (incomplete && nextMerge) {
+              f.comments.shift();
+              await next.worker.tick();
+              await vi.waitFor(() => {
+                expect(next.run).not.toHaveBeenCalled();
+                expect(f.store.activeJobs(f.task.id)).toMatchObject([
+                  {
+                    status: 'queued',
+                    errorCode: 'github_read_unavailable',
+                  },
+                ]);
+              });
+              const [queued] = f.store.activeJobs(f.task.id);
+              f.comments.splice(0, f.comments.length, ...originalComments);
+              f.store.saveJob({ ...queued, notBefore: undefined });
+              await next.worker.tick();
+              await vi.waitFor(() =>
+                expect(f.store.getTask(f.task.id)).toMatchObject({
+                  state: 'needs_input',
+                  reason: 'Reviewer has not verified all previously published findings',
+                }),
+              );
+              omitFindings = false;
+              next.run.mockClear();
+              await f.engine.action(f.task.id, 'verify-merge');
+            }
             await next.worker.tick();
             await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
             const input = next.run.mock.calls[0][0];
@@ -8487,7 +8606,10 @@ it.each<RoutedRetryCase>([
               expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
             }
             expect(f.store.setting('review.archive:' + f.task.id + ':123')).toMatchObject({
-              comments: [{ id: '456', body: '**Original finding**' }],
+              comments: [
+                { id: '456', body: '**Original finding**' },
+                ...(history === 'partial list' ? [{ id: '457', body: 'Second finding' }] : []),
+              ],
             });
           } finally {
             await next.worker.stop();

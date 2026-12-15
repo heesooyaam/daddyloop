@@ -110,6 +110,9 @@ it.each(
               'old task pause',
               'old session pause',
               'old task resume',
+              'old direct',
+              'old chain task direct resume',
+              'old chain direct task direct session pause',
               'old session resume',
               ...[
                 'task task',
@@ -213,17 +216,32 @@ it.each(
       );
       expect(review.status).toBe('completed');
 
-      const oldPauses = transition.startsWith('old ')
-        ? transition
-            .replace(/^old (?:chain )?/, '')
-            .replace(/ (?:pause|resume)$/, '')
-            .split(' ')
-        : [];
+      const oldPauses =
+        transition === 'old direct'
+          ? ['direct']
+          : transition.startsWith('old ')
+            ? transition
+                .replace(/^old (?:chain )?/, '')
+                .replace(/ (?:pause|resume)$/, '')
+                .split(' ')
+            : [];
       const openWhilePaused = transition.endsWith('pause') && oldPauses.length > 0;
       if (oldPauses.length) {
         // Main does not record an open question when it changes the generation.
         vi.spyOn(f.engine, 'preserveReviewQuestion').mockImplementation(() => {});
         for (const [index, scope] of oldPauses.entries()) {
+          if (scope === 'direct') {
+            const [coordinator] = f.store.daddyJobs(group.id);
+            coordinator.generation = f.store.getGroup(group.id).generation;
+            await f.daddy.call(
+              coordinator,
+              'resume_task',
+              { taskId: task.id },
+              'old-direct-resume',
+              new AbortController().signal,
+            );
+            continue;
+          }
           if (scope === 'task') await f.engine.action(task.id, 'pause');
           else await f.daddy.pause(group.id);
           if (openWhilePaused && index === oldPauses.length - 1) break;
@@ -264,6 +282,14 @@ it.each(
         const [coordinator] = reopened.daddyJobs(group.id);
         coordinator.generation = reopened.getGroup(group.id).generation;
         const signal = new AbortController().signal;
+        if (transition === 'old direct' || transition.includes('direct'))
+          await daddy.call(
+            coordinator,
+            'resume_task',
+            { taskId: task.id },
+            'new-direct-resume',
+            signal,
+          );
         const inspect = await daddy.call(
           coordinator,
           'read_task',
