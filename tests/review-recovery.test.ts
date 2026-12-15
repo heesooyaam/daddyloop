@@ -1,3 +1,5 @@
+import Fastify from 'fastify';
+import { registerDaddy } from '../src/server/daddy.js';
 import { expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { git } from '../src/runtime/git.js';
@@ -21,6 +23,7 @@ import {
   type AgentResult,
   type Job,
   type PullRequest,
+  type Task,
 } from '../src/core/types.js';
 import {
   recoveryEvidence,
@@ -28,6 +31,9 @@ import {
   reviewTarget,
 } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
+import { Worker } from '../src/runtime/worker.js';
+import { healthy } from './planning-fixture.js';
+import { GitHubQuotaError } from '../src/providers/github-quota.js';
 
 async function scenario() {
   const f = daddyFixture(true);
@@ -124,6 +130,39 @@ async function scenario() {
     reachArchitect,
   };
 }
+
+it('sets the architect of a native code task only from its current card', async () => {
+  const { f, group, task, current, architect } = await scenario();
+  const app = Fastify();
+  registerDaddy(app, f.daddy);
+  const profile = { engine: 'codex', model: 'next-architect' };
+  const expected = (shown: ReturnType<typeof current>) => ({
+    task: { generation: shown.generation, head: shown.revision!.head, revision: shown.revision },
+    groupGeneration: group.generation,
+    architectProfile: shown.architectProfile ?? null,
+  });
+  const save = (shown: ReturnType<typeof current>, next: typeof profile | null) =>
+    app.inject({
+      method: 'POST',
+      url: `/api/daddy/sessions/${group.id}/tasks/${task.id}/architect`,
+      payload: { profile: next, expected: expected(shown) },
+    });
+  try {
+    const old = current();
+    f.store.saveTask({ ...old, revision: { ...old.revision!, head: 'c'.repeat(40) } });
+    const stale = await save(old, profile);
+    expect(stale.statusCode).toBe(409);
+    expect(current().architectProfile).toEqual(architect);
+    expect((await save(current(), profile)).statusCode).toBe(200);
+    expect(current().architectProfile).toEqual(profile);
+    f.store.saveTask({ ...current(), reportOnly: true });
+    expect((await save(current(), null)).statusCode).toBe(409);
+    expect(current().architectProfile).toEqual(profile);
+  } finally {
+    await app.close();
+    await f.close();
+  }
+});
 
 it('replans two confirmed corrections with the task architect and returns the plan to the same worker before independent review', async () => {
   const { f, group, task, peer, architect, prepared, current, review, fix, reachArchitect } =
@@ -557,8 +596,23 @@ it.each([
   },
 );
 
-it.each(['unstarted', 'already ran', 'edited'])(
-  'resumes a cancelled architect at the review limit only with intact published evidence (%s)',
+it.each([
+  'unstarted',
+  'already ran',
+  'edited',
+  'stale revision',
+  'expired at entry',
+  'expired during review read',
+  'expired during ancestry read',
+  'failed receipt',
+  'moved before confirmation',
+  'moved after confirmation read',
+  'moved after enqueue and reopen',
+  'moved during feedback read',
+  'moved base after enqueue',
+  'moved while admission read was unavailable',
+])(
+  'resumes a cancelled architect at the review limit only with current approval and intact evidence (%s)',
   async (change) => {
     const { f, task, remote, current, reachArchitect, group, peer } = await scenario();
     try {
@@ -593,11 +647,164 @@ it.each(['unstarted', 'already ran', 'edited'])(
         review.comments[0].body = 'Changed by the owner';
         f.store.setSetting('demo-review:' + original.review!.id, review);
       }
-      f.store.saveTask({ ...held, reviewRoundLimit: held.round + 1 });
-      await f.engine.action(task.id, 'resume-review-limit', '', {
-        head: pr.head,
-        generation: held.generation,
+      const limit = held.round + 1;
+      f.store.saveTask({ ...held, reviewRoundLimit: limit });
+      const before = current();
+      const expected = {
+        groupGeneration: f.store.getGroup(group.id).generation,
+        limit,
+        task: {
+          head: pr.head,
+          revision: change === 'stale revision' ? original.revision : held.revision,
+          generation: held.generation,
+        },
+      };
+      let expired = change === 'expired at entry';
+      const moved =
+        change === 'moved base after enqueue'
+          ? { ...held.pr!, base: 'd'.repeat(40), start: 'd'.repeat(40) }
+          : { ...held.pr!, head: 'e'.repeat(40), checks: 'passing' };
+      const advance = () => f.store.setSetting('demo-pr:147', moved);
+      const readPR = remote.getPR.bind(remote);
+      const getPR = vi.spyOn(remote, 'getPR');
+      const readReview = remote.getReview.bind(remote);
+      const getReview = vi.spyOn(remote, 'getReview');
+      if (change === 'moved before confirmation') advance();
+      if (change === 'moved after confirmation read')
+        getPR.mockImplementationOnce(async (ref) => {
+          const snapshot = await readPR(ref);
+          advance();
+          return snapshot;
+        });
+      if (change === 'expired during review read') {
+        getReview.mockImplementationOnce(async (ref, handle) => {
+          const snapshot = await readReview(ref, handle);
+          expired = true;
+          return snapshot;
+        });
+      }
+      if (change === 'expired during ancestry read') {
+        targetAdvanced.mockImplementationOnce(async () => {
+          expired = true;
+          return true;
+        });
+      }
+      const check = () => {
+        if (expired) throw new Error('Approval expired');
+      };
+      const receipt = task.id + ':resume-receipt';
+      const onCommit = vi.fn(() => {
+        f.store.setSetting(receipt, true);
+        if (change === 'failed receipt') throw new Error('Receipt write failed');
       });
+      if (change.startsWith('moved')) {
+        const app = Fastify();
+        registerDaddy(app, f.daddy);
+        try {
+          const response = await app.inject({
+            method: 'POST',
+            url: `/api/daddy/sessions/${group.id}/tasks/${task.id}/review-limit/resume`,
+            payload: expected,
+          });
+          expect(response.statusCode).toBe(change === 'moved before confirmation' ? 409 : 200);
+        } finally {
+          await app.close();
+        }
+        if (change === 'moved after enqueue and reopen' || change === 'moved base after enqueue')
+          advance();
+        if (change === 'moved during feedback read')
+          getReview.mockImplementationOnce(async (ref, handle) => {
+            const snapshot = await readReview(ref, handle);
+            advance();
+            return snapshot;
+          });
+        if (change === 'moved while admission read was unavailable')
+          getReview.mockImplementationOnce(async (ref, handle) => {
+            const snapshot = await readReview(ref, handle);
+            getPR.mockRejectedValueOnce(new GitHubQuotaError(Date.now() + 60_000));
+            return snapshot;
+          });
+        const reopened =
+          change === 'moved after enqueue and reopen'
+            ? new Store(join(f.dir, 'state.sqlite'))
+            : undefined;
+        const provider = reopened
+          ? Object.assign(new DemoProvider(reopened), { targetAdvanced })
+          : remote;
+        const createReview = vi.spyOn(provider, 'createReview');
+        const worker = reopened
+          ? new Worker(
+              new Engine(reopened, () => provider),
+              f.checkouts,
+              f.agentRuntime,
+              f.agentRuntime,
+              healthy,
+              30000,
+              1,
+            )
+          : f.worker;
+        try {
+          if (change === 'moved while admission read was unavailable') {
+            await worker.tick();
+            await worker.waitForGroup(group.id);
+            expect(f.agentRuntime.run).not.toHaveBeenCalled();
+            expect(createReview).not.toHaveBeenCalled();
+            const [retry] = f.store.activeJobs(task.id);
+            expect(retry).toMatchObject({ kind: 'plan', status: 'queued' });
+            expect(current().reviewLimitResume?.revision).toEqual(held.revision);
+            advance();
+            f.store.saveJob({ ...retry, notBefore: new Date(0).toISOString() });
+          }
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await worker.tick();
+            await worker.waitForGroup(group.id);
+          }
+          expect.soft(createReview.mock.calls.map(([, revision]) => revision.head)).toEqual([]);
+          expect
+            .soft(f.agentRuntime.run.mock.calls.map(([input]) => input.task.revision?.head))
+            .toEqual([]);
+          expect(current()).toMatchObject({
+            state: 'paused',
+            round: original.round,
+            revision: { head: moved.head, base: moved.base },
+            feedback: original.feedback,
+          });
+          expect(current().reviewLimitResume).toBeUndefined();
+          expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        } finally {
+          if (reopened) {
+            await worker.stop();
+            reopened.close();
+          }
+        }
+        return;
+      }
+      const resume = f.daddy.resumeAfterReviewLimit(group.id, task.id, expected, check, onCommit);
+      if (
+        change.startsWith('expired') ||
+        change === 'stale revision' ||
+        change === 'failed receipt'
+      ) {
+        await expect(resume).rejects.toThrow(
+          change === 'stale revision'
+            ? 'The task changed'
+            : change === 'failed receipt'
+              ? 'Receipt write failed'
+              : 'Approval expired',
+        );
+        expect(current()).toEqual(before);
+        expect(f.store.activeJobs(task.id)).toHaveLength(0);
+        expect(f.store.setting(receipt)).toBeUndefined();
+        expect(onCommit).toHaveBeenCalledTimes(change === 'failed receipt' ? 1 : 0);
+        if (change === 'stale revision' || change === 'expired at entry') {
+          expect(getPR).not.toHaveBeenCalled();
+          expect(getReview).not.toHaveBeenCalled();
+        }
+        return;
+      }
+      await resume;
+      expect(onCommit).toHaveBeenCalledOnce();
+      expect(f.store.setting(receipt)).toBe(true);
       if (change !== 'unstarted') {
         expect(f.store.activeJobs(task.id)).toHaveLength(0);
         expect(current().state).toBe('queued');
@@ -610,13 +817,16 @@ it.each(['unstarted', 'already ran', 'edited'])(
         round: original.round,
         review: original.review,
         revision: original.revision,
+        reviewLimitResume: { revision: held.revision, previousRound: held.round },
         reviewRecovery: { runId: replacement.id, criteria: original.reviewRecovery!.criteria },
       });
       await f.worker.tick();
       await f.worker.waitForGroup(group.id);
       expect(f.agentRuntime.run).toHaveBeenCalledOnce();
       expect(f.agentRuntime.run.mock.calls[0][0].job.id).toBe(replacement.id);
+      expect(f.agentRuntime.run.mock.calls[0][0].task.revision).toEqual(original.revision);
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+      expect(current().reviewLimitResume).toBeUndefined();
     } finally {
       await f.close();
     }
@@ -1349,6 +1559,7 @@ it.each([
   ].flatMap((order) =>
     ['before', 'after'].map((boundary) => `${order} / restart ${boundary} plan commit`),
   ),
+  'new conflict during the architect runs / restart with deferred plan',
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const [order, interruption] = variant.split(' / ');
   variant = order;
@@ -1382,15 +1593,15 @@ it.each([
     const cloneUrl = 'ssh://git@github.com/test/repo.git';
     const group = f.daddy.create({ workspaceId: f.workspace.id });
     const provider = new DemoProvider(f.store);
-    vi.spyOn(f.engine, 'provider').mockImplementation(() =>
-      Object.assign(new DemoProvider(f.store), {
+    const localProvider = (store: Store) =>
+      Object.assign(new DemoProvider(store), {
         targetAdvanced: async (_ref: unknown, from: string, to: string) =>
           command('merge-base', '--is-ancestor', from, to).then(
             () => true,
             () => false,
           ),
-      }),
-    );
+      });
+    vi.spyOn(f.engine, 'provider').mockImplementation(() => localProvider(f.store));
     let pr: PullRequest = {
       ...(await provider.getPR(ref)),
       head: base,
@@ -2065,7 +2276,7 @@ it.each([
                 force: true,
                 expectedTaskId: task.id,
               }),
-            ).toEqual({ restarted: running });
+            ).toEqual({ restarted: running, profile });
           if (active) {
             const replaced = f.store
               .events(task.id)
@@ -2955,7 +3166,7 @@ it.each([
     if (newConflict && variant.includes(' before ')) exposeConflict();
     const restarted = new Store(join(f.dir, 'state.sqlite'));
     try {
-      const engine = new Engine(restarted, () => new DemoProvider(restarted));
+      const engine = new Engine(restarted, () => localProvider(restarted));
       if (!newConflict || variant.endsWith('after restart')) engine.recoverInterruptedJobs();
       const [planner] = restarted.activeJobs(task.id);
       expect(planner.kind).toBe('plan');
@@ -2964,6 +3175,7 @@ it.each([
         checkedHead: b,
         summary: 'Revised plan for the same worker',
       } satisfies AgentResult;
+      const deferredPlan = interruption === 'restart with deferred plan';
       const runPlan = async () => {
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.kind).toBe('plan');
@@ -2976,11 +3188,48 @@ it.each([
             expect(input.prompt).toContain(merge);
             expect(input.prompt).toContain('"criterion"');
           }
+          if (deferredPlan)
+            vi.spyOn(DemoProvider.prototype, 'getPR').mockRejectedValueOnce(
+              new GitHubQuotaError(Date.now() + 60_000),
+            );
           return planResult;
         });
         await runWorkerTurn();
       };
-      if (interruption) {
+      if (deferredPlan) {
+        await runPlan();
+        const [retry] = restarted.activeJobs(task.id);
+        expect(retry).toMatchObject({
+          id: planner.id,
+          status: 'queued',
+          deferredResult: planResult,
+        });
+        expect(restarted.getTask(task.id).reviewRecovery?.plan).toBeUndefined();
+        expect(
+          restarted.events(task.id).filter((e) => e.type === 'review.architect_planned'),
+        ).toHaveLength(0);
+        engine.recoverInterruptedJobs();
+        restarted.saveJob({ ...retry, notBefore: new Date(0).toISOString() });
+        const calls = f.agentRuntime.run.mock.calls.length;
+        const worker = new Worker(
+          engine,
+          f.checkouts,
+          f.agentRuntime,
+          f.agentRuntime,
+          healthy,
+          Infinity,
+        );
+        try {
+          await worker.tick();
+          await worker.waitForGroup(group.id);
+        } finally {
+          await worker.stop();
+        }
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
+        expect(
+          restarted.jobs(task.id).find(({ id }) => id === planner.id)?.deferredResult,
+        ).toBeUndefined();
+      } else if (interruption) {
         // Stop in the engine before the worker's separate finalization can write the job.
         const job = f.store.claim()!;
         expect(job.id).toBe(planner.id);
@@ -4852,6 +5101,21 @@ it.each([
                   await f.engine.action(task.id, 'resume');
                 }
               };
+              const expectQuestionReminder = (store: Store, task: Task) => {
+                expect(task.inputRequest?.runId).toBe(questionRun);
+                const revision = task.revision;
+                expect(taskRequestKey(store, task)).toBe(
+                  questionRun +
+                    ':' +
+                    JSON.stringify([
+                      task.generation,
+                      revision?.head,
+                      revision?.base,
+                      revision?.start,
+                      revision?.revisionId,
+                    ]),
+                );
+              };
               let requestKey: string | undefined;
               let questionRun: string | undefined;
               const finishChat = async (role: 'author' | 'reviewer', replacement?: string) => {
@@ -5125,7 +5389,7 @@ it.each([
                     expect(taskRequestKey(reopened, reopened.getTask(task.id))).toBeUndefined();
                     return;
                   }
-                  expect(taskRequestKey(reopened, reopened.getTask(task.id))).toBe(requestKey);
+                  expectQuestionReminder(reopened, reopened.getTask(task.id));
                 } finally {
                   reopened.close();
                 }
@@ -5136,8 +5400,7 @@ it.each([
                 await f.daddy.resume(group.id);
               } else if (!profileOrder) await f.engine.action(task.id, 'resume');
               if (questionRun) {
-                expect(current().inputRequest?.runId).toBe(questionRun);
-                expect(taskRequestKey(f.store, current())).toBe(requestKey);
+                expectQuestionReminder(f.store, current());
                 if (variant.includes('coordinator retry')) expect(current().reason).toBe(question);
               }
             }

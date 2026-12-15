@@ -1182,6 +1182,7 @@ it.each([
           const profile = { engine: 'claude', model: 'sonnet', effort: 'high' };
           expect(await f.daddy.configureWorker(group.id, 1, profile, { force: true })).toEqual({
             restarted: true,
+            profile,
           });
           finalFix = f.store.activeJobs(task.id).find(({ kind }) => kind === 'fix')!;
           expect(finalFix).toMatchObject({
@@ -1881,8 +1882,9 @@ it.each([
         const request = waiting.inputRequest;
         expect(request).toMatchObject({ runId: replacementChatId });
         const recover = pause.endsWith('-recovered');
+        const requestKey = reminder ? taskRequestKey(f.store, waiting) : undefined;
         if (reminder) {
-          expect(taskRequestKey(f.store, waiting)).toBe(replacementChatId);
+          expect(requestKey).toBeDefined();
           const reply = f.store
             .events(task.id)
             .find(({ runId, type }) => runId === replacementChatId && type === 'runtime.result')!;
@@ -1901,7 +1903,7 @@ it.each([
           new Engine(recoveryStore, f.engine.provider).recoverInterruptedJobs();
           const restored = recoveryStore.getTask(task.id);
           expect(restored.inputRequest).toEqual(request);
-          if (reminder) expect(taskRequestKey(recoveryStore, restored)).toBe(replacementChatId);
+          if (reminder) expect(taskRequestKey(recoveryStore, restored)).toBe(requestKey);
           const states = recoveryStore.events(task.id).filter(({ type }) => type === 'task.state');
           expect(states).toHaveLength(before + Number(recover));
           expect(states.at(-1)?.data).toMatchObject({

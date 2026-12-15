@@ -1,0 +1,582 @@
+[
+  {
+    "topic": false,
+    "scenario": "legacy new button",
+    "old": {
+      "update_id": 10,
+      "callback_query": {
+        "message": {
+          "chat": {
+            "id": 7,
+            "type": "private"
+          },
+          "message_id": 9
+        },
+        "from": {
+          "id": 7
+        },
+        "id": "10",
+        "data": "dad:new"
+      }
+    },
+    "secondConfirm": "dad:repo:rPvL6NhICttfYiIT:use",
+    "settings": {
+      "telegram.newSession:7:7:0": {
+        "id": "yBzlXlDRagRXaimG",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.repo:7Y5YwgcJrIBfv7Y6": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "NC9trMPo9poRHJGu"
+      },
+      "telegram.repo:lXDOX7G_2YVclICA": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "NC9trMPo9poRHJGu"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:7:0:12": "yBzlXlDRagRXaimG",
+      "telegram.repo:rPvL6NhICttfYiIT": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "yBzlXlDRagRXaimG"
+      },
+      "telegram.repo:kYBLRe78cnAWrbRX": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "yBzlXlDRagRXaimG"
+      }
+    }
+  },
+  {
+    "topic": false,
+    "scenario": "legacy plain text",
+    "old": {
+      "update_id": 10,
+      "message": {
+        "chat": {
+          "id": 7,
+          "type": "private"
+        },
+        "from": {
+          "id": 7
+        },
+        "message_id": 10,
+        "text": "Separate feature"
+      }
+    },
+    "secondConfirm": "dad:repo:WTvpsmIIEZrXN6Dw:use",
+    "settings": {
+      "telegram.newSession:7:7:0": {
+        "id": "vSx5cMhnMEmXb6K4",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:7:0:9": "ch_JYZQaqfz-KjKH",
+      "telegram.repo:t12I4wja46174-aO": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "qyNKRWdsPbAKaZze"
+      },
+      "telegram.repo:NlTYmXZoeyUwf4Cn": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "qyNKRWdsPbAKaZze"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:7:0:12": "vSx5cMhnMEmXb6K4",
+      "telegram.repo:WTvpsmIIEZrXN6Dw": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "vSx5cMhnMEmXb6K4"
+      },
+      "telegram.repo:sAGA7dBYWURhbpij": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "vSx5cMhnMEmXb6K4"
+      }
+    }
+  },
+  {
+    "topic": false,
+    "scenario": "legacy new button before split goal",
+    "old": {
+      "update_id": 10,
+      "callback_query": {
+        "message": {
+          "chat": {
+            "id": 7,
+            "type": "private"
+          },
+          "message_id": 9
+        },
+        "from": {
+          "id": 7
+        },
+        "id": "10",
+        "data": "dad:new"
+      }
+    },
+    "secondConfirm": "dad:repo:Q9lHjuBESJzv2nJH:use",
+    "settings": {
+      "telegram.newSession:7:7:0": {
+        "id": "dJSQzMFVR1ETfoW9",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.repo:MVqCgAG3dfzYvBzO": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "ZnTV8bbYDhLAWh-9"
+      },
+      "telegram.repo:ZOcky-wT8s1JVg6_": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "ZnTV8bbYDhLAWh-9"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:7:0:12": "QBFvVL_X2tzzEZ1V",
+      "telegram.repo:Q9lHjuBESJzv2nJH": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "dJSQzMFVR1ETfoW9"
+      },
+      "telegram.repo:TYBMw5qNwmrgh4HW": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "dJSQzMFVR1ETfoW9"
+      }
+    }
+  },
+  {
+    "topic": false,
+    "scenario": "legacy plain text before split goal",
+    "old": {
+      "update_id": 10,
+      "message": {
+        "chat": {
+          "id": 7,
+          "type": "private"
+        },
+        "from": {
+          "id": 7
+        },
+        "message_id": 10,
+        "text": "Separate feature"
+      }
+    },
+    "secondConfirm": "dad:repo:mzwVXmEf-T0m60YJ:use",
+    "settings": {
+      "telegram.newSession:7:7:0": {
+        "id": "6jtzMr5y5YQc7gxT",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:7:0:9": "7GG5OTSd2M1JesbI",
+      "telegram.repo:uSfJsrnWcDZBzbb9": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "HHURtfb5OTWzTB_V"
+      },
+      "telegram.repo:2Lgcb5okWIJm48nT": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "HHURtfb5OTWzTB_V"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:7:0:12": "00OviDKFNYhrKTR3",
+      "telegram.repo:mzwVXmEf-T0m60YJ": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "6jtzMr5y5YQc7gxT"
+      },
+      "telegram.repo:-TmizFfJtQjFI6fH": {
+        "destination": {
+          "chatId": 7
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "6jtzMr5y5YQc7gxT"
+      }
+    }
+  },
+  {
+    "topic": true,
+    "scenario": "legacy new button",
+    "old": {
+      "update_id": 10,
+      "callback_query": {
+        "message": {
+          "chat": {
+            "id": -10042,
+            "type": "supergroup"
+          },
+          "message_thread_id": 19,
+          "message_id": 9
+        },
+        "from": {
+          "id": 7
+        },
+        "id": "10",
+        "data": "dad:new"
+      }
+    },
+    "secondConfirm": "dad:repo:g9aiK1OWyPT_kmSw:use",
+    "settings": {
+      "telegram.newSession:7:-10042:19": {
+        "id": "W0kHVlCw7f_Waauo",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.repo:CanINwMSHkGqbkZa": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "jJxnFsY1EJr2wXJm"
+      },
+      "telegram.repo:tDTYbE4_Ajl1l7ld": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "jJxnFsY1EJr2wXJm"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:-10042:19:12": "W0kHVlCw7f_Waauo",
+      "telegram.repo:g9aiK1OWyPT_kmSw": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "W0kHVlCw7f_Waauo"
+      },
+      "telegram.repo:GM--PLjHnAFR1CV7": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "W0kHVlCw7f_Waauo"
+      }
+    }
+  },
+  {
+    "topic": true,
+    "scenario": "legacy plain text",
+    "old": {
+      "update_id": 10,
+      "message": {
+        "chat": {
+          "id": -10042,
+          "type": "supergroup"
+        },
+        "message_thread_id": 19,
+        "from": {
+          "id": 7
+        },
+        "message_id": 10,
+        "text": "Separate feature"
+      }
+    },
+    "secondConfirm": "dad:repo:zf5AzmnZol-7dg2S:use",
+    "settings": {
+      "telegram.newSession:7:-10042:19": {
+        "id": "wz-jvvy0vVS_ZPtY",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:-10042:19:9": "I59wWs74kUQx1ZRe",
+      "telegram.repo:R8qFdjdCsj4hutBt": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "idtbbwG1Ev7y27n_"
+      },
+      "telegram.repo:YEGCo7ckwdq3uIgg": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "idtbbwG1Ev7y27n_"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:-10042:19:12": "wz-jvvy0vVS_ZPtY",
+      "telegram.repo:zf5AzmnZol-7dg2S": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "wz-jvvy0vVS_ZPtY"
+      },
+      "telegram.repo:gbMj_Gi8j8JaePoi": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "wz-jvvy0vVS_ZPtY"
+      }
+    }
+  },
+  {
+    "topic": true,
+    "scenario": "legacy new button before split goal",
+    "old": {
+      "update_id": 10,
+      "callback_query": {
+        "message": {
+          "chat": {
+            "id": -10042,
+            "type": "supergroup"
+          },
+          "message_thread_id": 19,
+          "message_id": 9
+        },
+        "from": {
+          "id": 7
+        },
+        "id": "10",
+        "data": "dad:new"
+      }
+    },
+    "secondConfirm": "dad:repo:O223DeDFJWw1fgqx:use",
+    "settings": {
+      "telegram.newSession:7:-10042:19": {
+        "id": "JSKPuR7PO1CprDHm",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.repo:j3Jjc5F-cHEJQhaE": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "LEyNYhsNZ69K-O3t"
+      },
+      "telegram.repo:SUmHqYTMdPdDOnsJ": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "LEyNYhsNZ69K-O3t"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:-10042:19:12": "5QrpLo3Qrh9CBrR9",
+      "telegram.repo:O223DeDFJWw1fgqx": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "JSKPuR7PO1CprDHm"
+      },
+      "telegram.repo:xxEOqW7BzWOSBsGo": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "JSKPuR7PO1CprDHm"
+      }
+    }
+  },
+  {
+    "topic": true,
+    "scenario": "legacy plain text before split goal",
+    "old": {
+      "update_id": 10,
+      "message": {
+        "chat": {
+          "id": -10042,
+          "type": "supergroup"
+        },
+        "message_thread_id": 19,
+        "from": {
+          "id": 7
+        },
+        "message_id": 10,
+        "text": "Separate feature"
+      }
+    },
+    "secondConfirm": "dad:repo:sCYLeoGdETDKduik:use",
+    "settings": {
+      "telegram.newSession:7:-10042:19": {
+        "id": "KYtcWSVxstkmtxZ9",
+        "text": "New goal",
+        "expiresAt": 600000,
+        "workspaceId": "another"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:-10042:19:9": "SKUhXfziAK6BhzNJ",
+      "telegram.repo:wEwM5ffqWkk2RC84": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "RjXf_f-7FaiV7mCo"
+      },
+      "telegram.repo:cLpweva7coYUbCEP": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "first",
+        "ownerId": 7,
+        "expiresAt": 599999,
+        "creationExpiresAt": 599999,
+        "creationId": "RjXf_f-7FaiV7mCo"
+      },
+      "telegram.newSessionInput:telegram:bot:fixture_bot:7:-10042:19:12": "15Iwf1xaSWN2Ff-_",
+      "telegram.repo:sCYLeoGdETDKduik": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "KYtcWSVxstkmtxZ9"
+      },
+      "telegram.repo:nVrZ6ydwWX1hjT8c": {
+        "destination": {
+          "chatId": -10042,
+          "threadId": 19
+        },
+        "workspace": "another",
+        "ownerId": 7,
+        "expiresAt": 600000,
+        "creationExpiresAt": 600000,
+        "creationId": "KYtcWSVxstkmtxZ9"
+      }
+    }
+  }
+]

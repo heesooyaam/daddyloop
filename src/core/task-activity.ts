@@ -21,6 +21,19 @@ export function heldAtReviewLimit(task: Task) {
   );
 }
 
+export const checkWaiverReasonLimit = 4000;
+export function canWaiveChecks(state: State) {
+  return state === 'awaiting_checks' || state === 'awaiting_review_checks';
+}
+
+export function canResumeAfterReviewLimit(task: Task) {
+  return (
+    task.state === 'paused' &&
+    task.reason === reviewLimitReason &&
+    (task.reviewRoundLimit === undefined || task.round < task.reviewRoundLimit)
+  );
+}
+
 export const draftSyncPending =
   'Waiting to confirm the GitHub draft or its target branch before restarting review.';
 
@@ -38,7 +51,7 @@ export function waitingForDaddy(task: Task) {
   );
 }
 
-const statusLabels: Record<State, string> = {
+export const statusLabels: Record<State, string> = {
   discussing: 'Waiting for assignment',
   implementing: 'Implementing the task',
   ready_for_review: 'Ready for review',

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { mergeSetting } from './settings-edit.js';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -49,7 +51,7 @@ export class WorkspaceRegistry {
   ) {
     this.roots = roots.filter(existsSync).map((root) => realpathSync(root));
   }
-  private path(value: string) {
+  resolveDirectory(value: string) {
     const expanded =
       value === '~' ? homedir() : value.startsWith('~/') ? join(homedir(), value.slice(2)) : value;
     if (!isAbsolute(expanded) || /[\0\r\n]/.test(expanded))
@@ -74,7 +76,7 @@ export class WorkspaceRegistry {
         directories: this.roots.map((path) => ({ name: path, path })),
         truncated: false,
       };
-    const path = this.path(value),
+    const path = this.resolveDirectory(value),
       entries = await readdir(path, { withFileTypes: true });
     const candidates = entries
       .filter(
@@ -83,7 +85,7 @@ export class WorkspaceRegistry {
       .sort((a, b) => a.name.localeCompare(b.name));
     const directories = candidates.slice(0, 150).flatMap((entry) => {
       try {
-        const child = this.path(join(path, entry.name));
+        const child = this.resolveDirectory(join(path, entry.name));
         return [{ name: entry.name, path: child }];
       } catch {
         return [];
@@ -134,7 +136,7 @@ export class WorkspaceRegistry {
         updatedAt: now(),
       };
     }
-    const path = this.path(input.path);
+    const path = this.resolveDirectory(input.path);
     let root = path,
       vcs: Workspace['vcs'] | undefined;
     let gitRoot: string | undefined;
@@ -192,7 +194,7 @@ export class WorkspaceRegistry {
           422,
         );
       root = mount?.path ?? native!.mount;
-      this.path(root);
+      this.resolveDirectory(root);
       host = 'a.yandex-team.ru';
       repo = 'arcadia';
       provider = this.repositories.forRepository(
@@ -201,7 +203,7 @@ export class WorkspaceRegistry {
       ).id;
     } else if (vcs === 'git') {
       root = realpathSync(await git(['rev-parse', '--show-toplevel'], path));
-      this.path(root);
+      this.resolveDirectory(root);
       const remotes = (await git(['remote'], root)).split('\n').filter(Boolean);
       const remote =
         remotes.find((name) => name === 'origin') ??
@@ -272,7 +274,7 @@ export class WorkspaceRegistry {
         isGitAddress(saved) &&
         parseGitSource(value).url === parseGitSource(saved).url
       );
-    const path = this.path(value);
+    const path = this.resolveDirectory(value);
     return path === saved || path.startsWith(saved + sep);
   }
   async selection(workspace: Workspace, input?: RepositorySelection): Promise<Workspace> {
@@ -310,28 +312,75 @@ export class WorkspaceRegistry {
       : workspace.id;
     return { ...selected, id, createdAt: workspace.createdAt };
   }
-  async register(input: z.infer<typeof workspaceSchema>, id?: string): Promise<Workspace> {
-    const previous = id ? this.get(id) : undefined;
-    const sameSource = previous && this.sameSource(input.path, previous.repoPath);
-    const workspace = await this.inspect({
-      ...input,
-      provider: input.provider ?? (sameSource ? previous.provider : undefined),
-      copyMode: input.copyMode ?? (sameSource ? previous.copyMode : undefined),
-    });
-    const existing = id
-      ? this.get(id)
-      : this.store
-          .workspaces()
-          .find(
-            (saved) => saved.repoPath === workspace.repoPath && saved.scope === workspace.scope,
-          );
-    if (existing) {
-      workspace.id = existing.id;
-      workspace.createdAt = existing.createdAt;
+  defaults(workspace: Workspace): z.infer<typeof workspaceSchema> {
+    return {
+      name: workspace.name,
+      path: workspace.repoPath,
+      scope: workspace.scope,
+      base: workspace.base,
+      provider: workspace.provider,
+      copyMode: workspace.copyMode,
+    };
+  }
+
+  async register(
+    input: z.infer<typeof workspaceSchema>,
+    id?: string,
+    baseline?: z.infer<typeof workspaceSchema>,
+    onCommit?: () => void,
+  ): Promise<Workspace> {
+    for (;;) {
+      const previous = id ? this.get(id) : undefined;
+      const edited =
+        previous && baseline
+          ? mergeSetting(
+              'repository',
+              this.normalizeDefaults(baseline),
+              this.normalizeDefaults(input),
+              this.defaults(previous),
+            )
+          : input;
+      const sameSource = previous && this.sameSource(edited.path, previous.repoPath);
+      const workspace = await this.inspect({
+        ...edited,
+        provider: edited.provider ?? (sameSource ? previous.provider : undefined),
+        copyMode: edited.copyMode ?? (sameSource ? previous.copyMode : undefined),
+      });
+      const saved = this.store.transaction(() => {
+        const existing = id
+          ? this.get(id)
+          : this.store
+              .workspaces()
+              .find(
+                (entry) => entry.repoPath === workspace.repoPath && entry.scope === workspace.scope,
+              );
+        if (previous && !isDeepStrictEqual(existing, previous)) return false;
+        if (existing) {
+          workspace.id = existing.id;
+          workspace.createdAt = existing.createdAt;
+        }
+        this.store.saveWorkspace(workspace);
+        this.store.event('_system', 'workspace.saved', { id: workspace.id, name: workspace.name });
+        onCommit?.();
+        return true;
+      });
+      if (saved) return workspace;
+      if (!baseline)
+        throw new AppError(
+          'workspace_changed',
+          'This workspace changed. Reload it before saving.',
+          409,
+        );
     }
-    this.store.saveWorkspace(workspace);
-    this.store.event('_system', 'workspace.saved', { id: workspace.id, name: workspace.name });
-    return workspace;
+  }
+  private normalizeDefaults(input: z.infer<typeof workspaceSchema>) {
+    return {
+      ...input,
+      base: input.base || undefined,
+      copyMode: input.copyMode,
+      provider: input.provider,
+      scope: input.scope ?? '',
+    };
   }
   async suggestions() {
     const candidates = new Set<string>();
@@ -356,7 +405,7 @@ export class WorkspaceRegistry {
     return [...candidates]
       .filter((path) => {
         try {
-          return !!this.path(path);
+          return !!this.resolveDirectory(path);
         } catch {
           return false;
         }

@@ -272,6 +272,7 @@ export interface Task {
   round: number;
   noProgress: number;
   reviewRoundLimit?: number;
+  reviewLimitResume?: { revision: Revision; previousRound: number };
   reviewAfterChecks?: Pick<Job, 'input' | 'freshContextRetry' | 'timeoutRetry'>;
   /** Previously saved jobs held at CI admission. */
   reviewChecksJob?: string;
@@ -279,7 +280,7 @@ export interface Task {
   revision?: Revision;
   pr?: PullRequest;
   review?: ReviewHandle;
-  latestClarification?: { text: string; question?: string };
+  latestClarification?: { text: string; question?: string } | null;
   openReviewQuestion?: { head: string; text: string };
   partialReview?: {
     reviewId: string;
@@ -385,12 +386,14 @@ export interface Event {
 }
 export interface TelegramReply {
   messageId?: number;
+  taskId?: string;
   author?: string;
   text?: string;
   quote?: string;
 }
 export interface Message {
   needsReply?: boolean;
+  questionStartedEvent?: number;
   phase?: 'progress' | 'final';
   /** Used to mirror a conversation without echoing a Telegram message back into its own topic. */
   origin?: {
@@ -441,6 +444,7 @@ export interface Job {
   startedAt?: string;
   firstStartedAt?: string;
   reviewClaimId?: number;
+  preparingCIFix?: boolean;
   chatClaimEventId?: number;
   finishedAt?: string;
   createdAt: string;
@@ -476,6 +480,7 @@ export class AppError extends Error {
     public code: string,
     message: string,
     public statusCode = 409,
+    public taskConflict?: Pick<Task, 'id' | 'state'>,
   ) {
     super(message);
     this.name = 'AppError';
@@ -486,12 +491,14 @@ export interface ExpectedTask {
   head: string;
   generation: number;
   groupId?: string;
+  revision?: Revision;
 }
 export function assertTaskVersion(task: Task, expected?: ExpectedTask) {
   if (
     expected &&
-    (task.revision?.head !== expected.head ||
+    ((task.revision?.head ?? '') !== expected.head ||
       task.generation !== expected.generation ||
+      (expected.revision !== undefined && !sameRevision(task.revision, expected.revision)) ||
       (expected.groupId !== undefined && task.groupId !== expected.groupId))
   )
     throw new AppError('stale_task', 'The task changed. Refresh it before confirming this action.');

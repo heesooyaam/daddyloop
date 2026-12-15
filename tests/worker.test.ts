@@ -189,6 +189,84 @@ it('holds agent execution when resource thresholds are exceeded', async () => {
   }
 });
 
+it.each(['fix', 'pause', 'pending checks', 'agent running'])(
+  'stops during admission without treating a PR read as unfinished agent work: %s',
+  async (scenario) => {
+    const f = await fixture();
+    const runtime = new DemoRuntime();
+    const run = vi.spyOn(runtime, 'run');
+    const { id, ref } = f.task;
+    // Hold the admission read itself, without a periodic reconciliation before it.
+    const makeWorker = () =>
+      new Worker(f.engine, new Workspaces('/tmp'), runtime, runtime, healthy, Infinity);
+    let worker = makeWorker();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await f.engine.review(id);
+      if (scenario !== 'pending checks') {
+        const job = f.store.claim()!;
+        await f.engine.broker.call(job, 'add_comment', { key: 'reset', body: 'Check reset' });
+        await f.engine.completeJob(job, f.result());
+        f.store.saveJob({ ...job, status: 'completed' });
+        await f.engine.publish(id);
+      }
+      const current = f.store.getTask(id);
+      const [original] = f.store.activeJobs(id);
+      const pr = await f.provider.getPR(ref);
+      if (scenario === 'agent running') {
+        run.mockImplementationOnce(async ({ signal }) => {
+          await new Promise<void>((done) =>
+            signal.addEventListener('abort', () => done(), { once: true }),
+          );
+          throw new Error('Stopped');
+        });
+      } else {
+        vi.spyOn(f.provider, 'getPR').mockImplementationOnce(() => gate.then(() => pr));
+      }
+      await worker.tick();
+      if (scenario === 'agent running') await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      else expect(f.provider.getPR).toHaveBeenCalledOnce();
+      if (scenario === 'pause') await f.engine.action(id, 'pause');
+      const stopping = worker.stop();
+      release();
+      await stopping;
+      if (scenario === 'agent running' || scenario === 'pause') {
+        expect(f.store.getTask(id).state).toBe(scenario === 'pause' ? 'paused' : 'needs_input');
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+        expect(run).toHaveBeenCalledTimes(scenario === 'pause' ? 0 : 1);
+        return;
+      }
+      expect(run).not.toHaveBeenCalled();
+      expect(f.store.activeJobs(id)).toMatchObject([{ ...original, status: 'queued' }]);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: current.state,
+        generation: current.generation,
+        round: current.round,
+      });
+      if (scenario === 'pending checks')
+        f.store.setSetting('demo-pr:1', { ...pr, checks: 'pending' });
+      worker = makeWorker();
+      f.engine.recoverInterruptedJobs();
+      await worker.tick();
+      if (scenario === 'pending checks') {
+        await vi.waitFor(() => expect(f.store.getTask(id).state).toBe('awaiting_review_checks'));
+        expect(run).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() => expect(f.store.jobs(id).at(-1)?.status).toBe('completed'));
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(run.mock.calls[0][0].job.id).toBe(original.id);
+      }
+    } finally {
+      release();
+      await worker.stop();
+      f.store.close();
+    }
+  },
+);
+
 it('does not overwrite a human pause when workspace preparation finishes late', async () => {
   const f = await fixture();
   const task = f.store.getTask(f.task.id);
