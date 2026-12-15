@@ -973,6 +973,7 @@ export class Daddy {
       job.kind !== 'review' ||
       job.groupGeneration !== group.generation ||
       !job.nativeReviewMarker ||
+      job.deferredResult ||
       job.threadId ||
       job.turnId ||
       job.error
@@ -1049,9 +1050,9 @@ export class Daddy {
           .some(
             (job) =>
               job.groupId === group.id &&
+              !this.reviewRequeuedBeforeStart(job, group, tasks) &&
               ['failed', 'cancelled'].includes(job.status) &&
-              (job.finishedAt ?? '') > last &&
-              !this.reviewRequeuedBeforeStart(job, group, tasks),
+              (job.finishedAt ?? '') > last,
           ) ||
         tasks.some((task) => task.state === 'submitting')
       )
