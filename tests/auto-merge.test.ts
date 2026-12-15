@@ -454,6 +454,86 @@ describe('opt-in GitHub merging', () => {
     },
   );
 
+  it.each([
+    'advance',
+    'new head',
+    'different target',
+    'unrelated base',
+    'disabled',
+    'paused',
+    'retry',
+  ])('checks a waiting conflict before starting the worker: %s', async (scenario) => {
+    const f = await setup();
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      const group = f.store.getGroup(f.group.id);
+      const { id } = f.task;
+      saveWorkerSlots(f.store, group, [{ number: 1, taskId: id }]);
+      const base = 'c'.repeat(40);
+      f.setRemote({ base, start: base, mergeable: false, mergeConflict: true });
+      await f.engine.reconcile(id);
+      const repair = f.store.getTask(id);
+      const first = f.store.activeJobs(id)[0];
+      expect(repair.fixingMergeConflict).toBe(true);
+      const nextBase = 'd'.repeat(40);
+      const checkpoint = 'f'.repeat(40);
+      f.store.saveTask({ ...repair, conflictCheckpoint: checkpoint });
+      const advanced = vi.fn(async () => {
+        if (scenario === 'paused') await f.engine.action(id, 'pause');
+        return scenario !== 'unrelated base';
+      });
+      Object.assign(f.provider, { targetAdvanced: advanced });
+      f.setRemote({
+        base: nextBase,
+        start: nextBase,
+        ...(scenario === 'new head' && { head: 'e'.repeat(40) }),
+        ...(scenario === 'different target' && { targetBranch: 'release' }),
+      });
+      if (scenario === 'disabled') f.daddy.taskAutoMerge(group.id, id, 'off');
+      if (scenario === 'retry') f.store.saveJob({ ...first, firstAttemptId: 'earlier-run' });
+      const last = f.store.events(id).at(-1)!.id;
+      await f.worker.tick();
+      await vi.waitFor(() =>
+        expect(f.store.jobs(id).find((job) => job.id === first.id)?.status).toMatch(
+          /cancelled|failed/,
+        ),
+      );
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(f.send).not.toHaveBeenCalled();
+      if (scenario !== 'advance') {
+        if (scenario === 'paused') expect(f.store.getTask(id).state).toBe('paused');
+        expect(f.store.getTask(id).revision?.base).not.toBe(nextBase);
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+        return;
+      }
+      expect(advanced).toHaveBeenCalledWith(prRef(repair), base, nextBase);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'fixing',
+        generation: repair.generation + 1,
+        fixingMergeConflict: true,
+        conflictCheckpoint: checkpoint,
+        revision: { head: repair.revision!.head, base: nextBase },
+        round: repair.round,
+      });
+      expect(f.store.activeJobs(id)).toMatchObject([
+        { kind: 'fix', generation: repair.generation + 1, status: 'queued' },
+      ]);
+      expect(workerSlots(f.store, f.store.getGroup(group.id))[0].taskId).toBe(id);
+      expect(
+        f.store
+          .events(id, last)
+          .some(
+            (event) =>
+              event.type === 'job.failed' ||
+              (event.type === 'task.state' &&
+                (event.data as { state: string }).state === 'needs_input'),
+          ),
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
+
   it.each(['completed', 'incomplete'] as const)(
     'waits for GitHub before dispatching fixes from a %s review',
     async (status) => {
@@ -1392,7 +1472,25 @@ describe('opt-in GitHub merging', () => {
           authorId: 'owner',
           body: `Review in progress.\n\n<!-- ${handle.marker} -->`,
         });
+        const measuresResumedReview = scenario.startsWith('CI pending');
+        const reportTurnUsage = (
+          input: Parameters<typeof f.agentRuntime.run>[0],
+          turnId: string,
+        ) => {
+          const threadId = 'codex:review-usage';
+          input.onSession(threadId, turnId, { threadId, turnId, coverage: 'unknown' });
+          input.onTurnUsage!({
+            threadId,
+            turnId,
+            coverage: 'partial',
+            inputTokens: 10,
+            cachedInputTokens: 0,
+            outputTokens: 2,
+            totalTokens: 12,
+          });
+        };
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          if (measuresResumedReview) reportTurnUsage(input, 'before-quota-stop');
           if (!emptyDraft) {
             await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
             await input.onTool('set_summary', { body: 'One verified finding' }, 'summary');
@@ -1435,6 +1533,7 @@ describe('opt-in GitHub merging', () => {
               };
             }
             started++;
+            if (measuresResumedReview) reportTurnUsage(input, 'after-ci');
             if (partial) {
               await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
               await input.onTool('set_summary', { body: 'Initial' }, 'initial');
@@ -1522,6 +1621,33 @@ describe('opt-in GitHub merging', () => {
             expect(f.agentRuntime.run).toHaveBeenCalledTimes(
               scenario === 'CI pending changed' ? 1 : 2,
             );
+            if (measuresResumedReview) {
+              const rows = f.store.db
+                .prepare(
+                  `SELECT j.status, u.run_id, u.turn_id, u.total_tokens
+                 FROM run_turn_usage AS u JOIN jobs AS j ON j.id = u.run_id
+                 WHERE j.task_id = ? ORDER BY j.rowid`,
+                )
+                .all(id);
+              expect(rows).toEqual([
+                {
+                  status: 'failed',
+                  run_id: failureDuringHandoff!.id,
+                  turn_id: 'before-quota-stop',
+                  total_tokens: 12,
+                },
+                ...(scenario === 'CI pending unchanged'
+                  ? [
+                      {
+                        status: 'completed',
+                        run_id: f.store.jobs(id).at(-1)!.id,
+                        turn_id: 'after-ci',
+                        total_tokens: 12,
+                      },
+                    ]
+                  : []),
+              ]);
+            }
             if (publicationMatrix) {
               if (scenario.endsWith('removed finding')) {
                 const draft = await f.provider.getReview(prRef(reviewing), handle);

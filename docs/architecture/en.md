@@ -234,6 +234,8 @@ A transient GitHub read failure is retried by the scheduler, with a persistent b
 
 If creating a GitHub review draft returns a transient error, the task records the marker and retry time. The scheduler rechecks the current revision and the account’s reviews, then resumes its marked draft or creates it on the verified commit if the draft slot is free. The queue shows the retry time. Existing edits are preserved. Publication retries target the same review ID. The service checks its state and the recorded content of the draft before resubmitting it. If the base moves, the draft must be reviewed against the updated revision.
 
+If main advances while a conflict repair waits in the queue, the service checks the target history and [reassigns the repair](../../src/core/pr-routing.ts) before the first model call. The same worker keeps the saved checkpoint. This requires the original PR head and branches, an open conflict and enabled auto-merge.
+
 When a conflict repair times out, the same worker resumes in its existing checkout after 30 seconds, or after five minutes on subsequent timeouts. If the target branch advanced, the service verifies ancestry before continuing and reviews the result against the current base.
 
 ## 5. Which runs can work in parallel

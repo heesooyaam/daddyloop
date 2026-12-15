@@ -704,6 +704,14 @@ export class Worker {
             return;
           }
         }
+        if (
+          job.kind === 'fix' &&
+          task.fixingMergeConflict &&
+          (await this.engine.refreshWaitingConflict(job, startingPR))
+        ) {
+          job.status = 'cancelled';
+          return;
+        }
         if (job.kind === 'fix' && job.timeoutRetry && task.fixingMergeConflict)
           throw new AppError(
             'conflict_target_changed',
@@ -919,7 +927,13 @@ export class Worker {
         ]),
         signal: abort.signal,
         tools,
-        onSession: (threadId, turnId) => {
+        ...(job.role === 'reviewer' &&
+          (job.kind === 'review' || job.kind === 'verify_merge') && {
+            onTurnUsage: (usage) => {
+              if (!abort.signal.aborted) store.saveTurnUsage(job.id, usage);
+            },
+          }),
+        onSession: (threadId, turnId, initialUsage) => {
           const current = store.getTask(job.taskId);
           if (current.generation !== job.generation || abort.signal.aborted) return;
           if (job.role === 'reviewer' && current.groupId) {
@@ -952,9 +966,16 @@ export class Worker {
           } else if (job.role === 'author') current.authorThreadId = threadId;
           else current.reviewerThreadId = threadId;
           store.saveTask(current);
+          const attached = { ...job, threadId, turnId };
+          if (initialUsage) {
+            // Commit the confirmed turn and its early counters before recording the event.
+            store.transaction(() => {
+              store.saveJob(attached);
+              store.saveTurnUsage(job.id, initialUsage);
+            });
+          } else store.saveJob(attached);
           job.threadId = threadId;
           job.turnId = turnId;
-          store.saveJob(job);
           store.event(
             job.taskId,
             'session.attached',

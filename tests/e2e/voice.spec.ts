@@ -1,5 +1,10 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+
+async function waitForVoiceSession(page: Page, title: string) {
+  await expect(page.getByRole('dialog', { name: 'New daddy session', exact: true })).toBeHidden();
+  await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+}
 
 test.use({
   permissions: ['microphone'],
@@ -23,7 +28,7 @@ test('records a microphone phrase and leaves the transcript in the editable chat
   await page.getByLabel('What should daddy do?').fill('Test dictation');
   await page.getByLabel('Session name (optional)').fill('Voice session');
   await page.getByRole('button', { name: 'Start session', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Voice session', exact: true })).toBeVisible();
+  await waitForVoiceSession(page, 'Voice session');
   const input = page.getByLabel('Message daddy');
   await input.fill('My draft:');
   let bytes = 0;
@@ -66,7 +71,7 @@ test('keeps dictation scoped to the current session and records a task after vis
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     await page.getByLabel('Session name (optional)').fill(title);
     await page.getByRole('button', { name: 'Start session', exact: true }).click();
-    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    await waitForVoiceSession(page, title);
   }
   const sessions = page.getByRole('navigation', { name: 'Sessions' });
   await sessions.getByRole('button', { name: /Earlier voice chat/ }).click();
@@ -191,9 +196,42 @@ for (const exit of [
     if (delayPermission) await page.getByRole('button', { name: 'Sessions', exact: true }).click();
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     const title = `Voice before limits through ${exit}`;
+    const newSession = page.getByRole('dialog', { name: 'New daddy session', exact: true });
     await page.getByLabel('Session name (optional)').fill(title);
-    await page.getByRole('button', { name: 'Start session', exact: true }).click();
-    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    let releaseSessionList: (() => void) | undefined;
+    if (delayPermission) {
+      // The new heading can render before the session-list refresh finishes
+      // and the dialog and mobile sidebar release the composer.
+      let created = false;
+      const sessionList = new Promise<void>((resolve) => {
+        releaseSessionList = resolve;
+      });
+      await page.route('**/api/daddy/sessions', async (route) => {
+        if (route.request().method() === 'POST') {
+          const response = await route.fetch();
+          created = true;
+          return route.fulfill({ response });
+        }
+        if (created) await sessionList;
+        await route.continue();
+      });
+    }
+    try {
+      await newSession.getByRole('button', { name: 'Start session', exact: true }).click();
+      if (releaseSessionList) {
+        await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+        await expect(newSession).toBeVisible();
+        releaseSessionList();
+      }
+      await waitForVoiceSession(page, title);
+      if (delayPermission)
+        await expect(page.getByRole('button', { name: 'Sessions', exact: true })).toHaveAttribute(
+          'aria-expanded',
+          'false',
+        );
+    } finally {
+      releaseSessionList?.();
+    }
     const sessionId = new URL(page.url()).hash.slice('#session/'.length);
     const message = page.getByLabel('Message daddy');
     const back = page.getByRole('link', { name: 'Back to workspace', exact: true });
@@ -202,6 +240,7 @@ for (const exit of [
       await page.getByRole('link', { name: 'Open limits page', exact: true }).click();
     };
     await message.fill('Preserved text');
+    await expect(message).toHaveValue('Preserved text');
     if (exit === 'browser history') {
       await visitLimitsFromHeader();
       await back.click();
