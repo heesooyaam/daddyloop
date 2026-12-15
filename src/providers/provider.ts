@@ -28,6 +28,11 @@ export interface PublishedReviewRead {
   options: ReviewReadOptions;
 }
 
+export interface ReviewPublishOptions extends ReviewReadOptions {
+  /** Report a failure known to precede every publication write. */
+  onPublishPreflightFailure?: (error: unknown) => void;
+}
+
 export interface ReviewProvider {
   getPR(ref: PRRef): Promise<PullRequest>;
   targetAdvanced?(ref: PRRef, before: string, after: string): Promise<boolean>;
@@ -75,7 +80,7 @@ export interface ReviewProvider {
     options?: ReviewReadOptions,
   ): Promise<void>;
   updateSummary(ref: PRRef, review: ReviewHandle, body: string): Promise<void>;
-  publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions): Promise<void>;
+  publish(ref: PRRef, review: ReviewHandle, options?: ReviewPublishOptions): Promise<void>;
 }
 export const tag = (marker: string) => `<!-- ${marker} -->`;
 export function findingMarker(marker: string, body: string | undefined) {

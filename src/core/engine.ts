@@ -1041,6 +1041,10 @@ export class Engine {
       ref = prRef(task);
     const snapshot = await this.broker.observeReview(task, handle, provider);
     if (snapshot.status === 'published') return true;
+    if (this.broker.hasRecordedDraftFindings(task, handle)) {
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return false;
+    }
     const archiveKey = 'review.archive:' + task.id + ':' + handle.id;
     const archived = this.store.setting<typeof snapshot>(archiveKey);
     const key = handle.marker + ':retire:' + handle.id;

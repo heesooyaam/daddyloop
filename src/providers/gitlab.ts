@@ -12,6 +12,7 @@ import {
   type PublishedReviewRead,
   type ReviewProvider,
   type ReviewReadOptions,
+  type ReviewPublishOptions,
   findingMarker,
   tag,
 } from './provider.js';
@@ -330,7 +331,7 @@ export class GitLabProvider implements ReviewProvider {
       note: `${text}\n\n${tag(review.marker)}`,
     });
   }
-  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
+  private async publicationNotes(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
     const [drafts] = await Promise.all([
       this.http.pages<Note>(`${path(ref)}/draft_notes`),
       options?.previousPublications?.length
@@ -355,9 +356,16 @@ export class GitLabProvider implements ReviewProvider {
         'untracked_drafts',
         'There are untracked draft notes; review them in GitLab before publication.',
       );
+    return [...comments, summary];
+  }
+  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewPublishOptions) {
+    const notes = await this.publicationNotes(ref, review, options).catch((error: unknown) => {
+      options?.onPublishPreflightFailure?.(error);
+      throw error;
+    });
     // Publish only this review's notes, with the summary last as its completion marker.
     // Never call bulk_publish: it also publishes drafts outside our control.
-    for (const note of [...comments, summary])
+    for (const note of notes)
       await this.http.request('PUT', `${path(ref)}/draft_notes/${note.id}/publish`);
   }
 }

@@ -771,6 +771,17 @@ export class Broker {
     return notes;
   }
 
+  hasRecordedDraftFindings(task: Task, handle: ReviewHandle) {
+    const snapshot = task.snapshot;
+    const drafts =
+      task.review?.id === handle.id &&
+      snapshot?.status === 'draft' &&
+      sameRevision(snapshot.revision, handle.revision)
+        ? [snapshot]
+        : [];
+    return this.expectedDraftNotes(task, handle, drafts).size > 0;
+  }
+
   private publicationAccountsForDraft(
     task: Task,
     handle: ReviewHandle,
@@ -1337,10 +1348,8 @@ export class Broker {
     const baselineKey = publishContentKey(handle);
     let preflightRefusal: unknown;
     const send = async () => {
-      await provider.publish(
-        ref,
-        handle,
-        this.reviewReadOptions(
+      await provider.publish(ref, handle, {
+        ...this.reviewReadOptions(
           task,
           handle,
           {
@@ -1357,7 +1366,10 @@ export class Broker {
             }
           },
         ),
-      );
+        onPublishPreflightFailure: (error) => {
+          preflightRefusal = error;
+        },
+      });
       return null;
     };
     await this.outbox.perform(
@@ -1406,7 +1418,7 @@ export class Broker {
       },
       (error) =>
         (preflightRefusal !== undefined && error === preflightRefusal) ||
-        (['arcadia', 'gitlab'].includes(ref.provider) &&
+        (ref.provider === 'arcadia' &&
           error instanceof AppError &&
           error.code === 'feedback_unconfirmed'),
     );

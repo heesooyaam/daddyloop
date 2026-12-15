@@ -880,6 +880,8 @@ async function publicationFixture(provider: string) {
     deleted: -1,
     addedDraft: '',
     hideAddedDraft: false,
+    failPublicationAt: undefined as 'notes' | 'send' | undefined,
+    allowDraftDiscard: false,
     siblingReview: undefined as ReviewHandle | undefined,
     siblingFinding: 'visible' as 'visible' | 'missing' | 'deleted' | 'edited',
     siblingExtra: false,
@@ -948,6 +950,7 @@ async function publicationFixture(provider: string) {
     };
   };
   let nextDraft: ReviewHandle | undefined;
+  let nextPublished = false;
   const createRequest = vi
     .spyOn(f.provider as ReviewProvider, 'createReview')
     .mockImplementation(async (_ref, revision, marker, ...options) => {
@@ -1074,6 +1077,7 @@ async function publicationFixture(provider: string) {
       }
       if (method === 'DELETE') {
         nativeState.deletes++;
+        if (nativeState.allowDraftDiscard) return new Response(null, { status: 204 });
         throw new Error('Published review must not be deleted');
       }
       expect(method).toBe('GET');
@@ -1115,7 +1119,9 @@ async function publicationFixture(provider: string) {
     }
     if (method === 'PUT' && /draft_notes\/(30|5[0-26])\/publish$/.test(path)) {
       nativeState.sends++;
+      if (nativeState.failPublicationAt === 'send') return new Response(null, { status: 503 });
       if (path.endsWith('50/publish')) afterPublish();
+      if (path.endsWith('30/publish')) nextPublished = true;
       return {};
     }
     if (nativeState.createdWithFinding) {
@@ -1126,7 +1132,7 @@ async function publicationFixture(provider: string) {
     if (path.includes('draft_notes') && nativeState.failSibling) return unavailable();
     if (path.includes('draft_notes') && nativeState.published)
       return [
-        ...draftNotes(),
+        ...(nextPublished ? [] : draftNotes()),
         ...otherDrafts(),
         ...((nativeState.collision && nativeState.omitted === 1) || nativeState.sameNumberDraft
           ? [
@@ -1140,13 +1146,19 @@ async function publicationFixture(provider: string) {
           : []),
         ...(nativeState.summary === 'draft' ? [{ ...note(0), is_draft: true }] : []),
       ];
+    if (!path.includes('draft_notes') && nativeState.failPublicationAt === 'notes')
+      return new Response(null, { status: 503 });
     if (!path.includes('draft_notes') && !nativeState.published) return [];
     return reviewPage(
       path,
       readNotes(
         nativeState.summary ? [1, 2, 3] : [0, 1, 2, 3],
         nativeState.createdWithFinding && createRequest.mock.calls.length > 0 && !nextDraft,
-      ).concat(visibleAddedNote(!path.includes('draft_notes')), siblingNotes()),
+      ).concat(
+        visibleAddedNote(!path.includes('draft_notes')),
+        siblingNotes(),
+        nextPublished ? draftNotes().map((note) => ({ ...note, is_draft: false })) : [],
+      ),
     );
   });
   const bridge = new ArcBridge();
@@ -1408,6 +1420,108 @@ it.each(
       reopened?.close();
       store.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(
+  ['completed', 'incomplete', 'needs_input'].flatMap((status) =>
+    [false, true].flatMap((advanced) =>
+      ['visible', 'missing', 'empty'].map((finding) => ({ status, advanced, finding })),
+    ),
+  ),
+)(
+  'preserves a $finding GitHub draft at conflict ($status, advanced=$advanced)',
+  async ({ status, advanced, finding }) => {
+    const f = await publicationFixture('github');
+    const { task, store, nativeState } = f;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      if (finding !== 'empty')
+        await expect(
+          input.onTool('add_comment', {
+            key: 'third',
+            body: 'Initial wording',
+            path: 'a.ts',
+            line: 4,
+            side: 'RIGHT',
+          }),
+        ).resolves.toMatchObject({ id: '56' });
+      nativeState.hideAddedDraft = finding === 'missing';
+      const base = advanced ? 'e'.repeat(40) : task.pr!.base;
+      store.setSetting('demo-pr:1', {
+        ...task.pr,
+        draft: false,
+        mergeConflict: true,
+        mergeable: false,
+        base,
+        start: advanced ? base : task.pr!.start,
+      });
+      return {
+        status: status as 'completed' | 'incomplete' | 'needs_input',
+        summary: 'Reviewed',
+        checkedHead: task.revision!.head,
+      };
+    });
+    const worker = f.worker(run);
+    try {
+      nativeState.allowDraftDiscard = true;
+      nativeState.emptyReview = true;
+      const group: ReviewGroup = {
+        id: task.id,
+        title: 'Conflict review',
+        requirements: '',
+        rootTaskId: task.id,
+        daddy: { engine: 'codex' },
+        generation: 1,
+        createdAt: now(),
+        updatedAt: now(),
+        workspace: {
+          id: task.id,
+          name: 'Conflict review',
+          scope: '',
+          vcs: 'git',
+          provider: 'github',
+          host: task.ref.host,
+          repo: prRef(task).repo,
+          repoPath: '/tmp',
+          createdAt: now(),
+          updatedAt: now(),
+        },
+      };
+      task.groupId = group.id;
+      store.setSetting('demo-pr:1', { ...task.pr, draft: false });
+      store.saveGroup(group);
+      store.setSetting('autoMerge.mode:' + task.id, 'on');
+      const current = {
+        ...task,
+        state: 'reviewing' as const,
+        reviewFinished: false,
+        snapshot: { ...task.snapshot!, comments: [] },
+      };
+      store.saveTask(current);
+      store.enqueue(current, 'reviewer', 'review', 'Check the review');
+      await worker.tick();
+      await vi.waitFor(() =>
+        expect(store.jobs(task.id).find((job) => job.kind === 'review')?.status).toMatch(
+          /^(completed|cancelled)$/,
+        ),
+      );
+      expect(run).toHaveBeenCalledOnce();
+      const discard = finding === 'empty' && (advanced || status !== 'completed');
+      expect(nativeState.deletes).toBe(discard ? 1 : 0);
+      if (discard) expect(store.getTask(task.id).state).toBe('fixing');
+      if (finding === 'missing') {
+        expect(store.getTask(task.id)).toMatchObject({ state: 'needs_input', review: task.review });
+        expect(store.activeJobs(task.id)).toHaveLength(0);
+      }
+      if (finding === 'visible' && !advanced && status !== 'completed')
+        expect(store.getTask(task.id)).toMatchObject({
+          state: 'awaiting_publication',
+          snapshot: { comments: [{ id: '56' }] },
+        });
+    } finally {
+      await worker.stop();
+      store.close();
     }
   },
 );
@@ -3510,6 +3624,13 @@ it.each(
       'acceptance draft missing',
       ...(provider === 'arcadia' ? ['acceptance draft deleted'] : []),
       'publication sibling edit with new ID',
+      ...(provider === 'gitlab'
+        ? [
+            'publication retry before adapter',
+            'publication retry inside adapter',
+            'publication retry on PUT',
+          ]
+        : []),
       'acceptance sibling missing with new ID',
       'acceptance sibling edit with new ID',
       'acceptance sibling reverse with new ID',
@@ -3571,7 +3692,8 @@ it.each(
       };
       store.setSetting('demo-pr:1', next);
       await engine.reconcile(task.id);
-      nativeState.createdWithFinding = !acceptance && !siblingCase && !first.startsWith('later');
+      nativeState.createdWithFinding =
+        !acceptance && !first.startsWith('publication') && !first.startsWith('later');
       await engine.review(task.id);
       expect(store.getTask(task.id).review?.id).toBe('30');
       if (first.startsWith('later')) {
@@ -3586,6 +3708,38 @@ it.each(
             : {},
         );
         nativeState.discovered = false;
+      }
+      if (first.startsWith('publication retry')) {
+        worker = f.worker(run);
+        await worker.tick();
+        await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+        expect(store.getTask(task.id).state, store.getTask(task.id).reason).toBe(
+          'awaiting_publication',
+        );
+        const onPut = first.endsWith('PUT');
+        if (first.endsWith('before adapter')) {
+          nativeState.failPublicationAt = 'notes';
+        } else {
+          vi.mocked(f.provider.publish).mockImplementationOnce(async (...args) => {
+            nativeState.failPublicationAt = onPut ? 'send' : 'notes';
+            return f.native.publish(...args);
+          });
+        }
+        await worker.tick();
+        expect(store.getTask(task.id).state).toBe('needs_input');
+        expect(nativeState.sends).toBe(onPut ? 1 : 0);
+        nativeState.failPublicationAt = undefined;
+        await worker.stop();
+        await backup(store.db, path);
+        reopened = new Store(path);
+        const recovered = new Engine(reopened, () => f.provider);
+        recovered.recoverInterruptedJobs();
+        worker = f.worker(run, recovered);
+        await recovered.action(task.id, 'resume');
+        await worker.tick();
+        expect(nativeState.sends).toBe(1);
+        expect(reopened.getTask(task.id).state).toBe(onPut ? 'needs_input' : 'complete');
+        return;
       }
       if (first.startsWith('publication')) {
         worker = f.worker(run);
