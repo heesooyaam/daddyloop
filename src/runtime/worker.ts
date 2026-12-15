@@ -4,7 +4,7 @@ import { reviewDecisionTool } from '../core/review-decisions.js';
 import { retryConfirmedSubmission } from '../core/ticket-workflow.js';
 import { sameOpenTarget, staleConflictPreparation } from '../core/pr-routing.js';
 import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
-import { autoMergeEnabled, pollAutoMerge } from '../core/auto-merge.js';
+import { autoMergeEnabled, pollAutoMerge, reviewMergeWait } from '../core/auto-merge.js';
 import { confirmedSupersededDraft, type Engine } from '../core/engine.js';
 import type { Job, ResourceStatus, Task } from '../core/types.js';
 import { AppError, now, sameRevision, sameAgentProfile, prRef, isTicket } from '../core/types.js';
@@ -418,11 +418,13 @@ export class Worker {
             }
           }
         }
-      for (const task of store.tasks())
+      const tasks = store.tasks();
+      for (const task of tasks)
         if (task.deferredWorkerInstructions?.length && !store.busy(task.id))
           await this.engine.deliverWorkerInstruction(task.id);
       // Authors may be independent; each shared reviewer thread has one worker.
       reconcileWorkerPools(store, this.maxAgents);
+      const awaitingMerge = reviewMergeWait(store, tasks);
       const limit = Math.max(
         1,
         Math.min(8, store.setting<number>('worker.maxAgents') ?? this.maxAgents),
@@ -431,6 +433,7 @@ export class Worker {
         const job = store.claim(
           (candidate) =>
             !this.active.has(candidate.taskId) &&
+            !awaitingMerge(candidate) &&
             !githubWait(store, store.getTask(candidate.taskId).ref) &&
             (!candidate.groupId ||
               (() => {
