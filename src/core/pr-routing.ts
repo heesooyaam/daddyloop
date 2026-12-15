@@ -74,6 +74,7 @@ export type PrAction =
         | 'confirm-fix'
         | 'check-review-ci'
         | 'check-fix-base'
+        | 'check-plan-base'
         | 'hold-incomplete'
         | 'finish'
         | 'refresh'
@@ -222,12 +223,19 @@ export function nextPrAction(
     return { kind: 'repair', preparation: 'clean' };
 
   if (!unchanged) {
-    if (
-      task.state === 'fixing' &&
-      sameHead &&
-      jobs.some((j) => j.kind === 'fix' && j.generation === task.generation)
-    )
-      return { kind: 'check-fix-base' };
+    if (task.state === 'fixing' && sameHead) {
+      if (
+        jobs.some(
+          (j) =>
+            j.generation === task.generation &&
+            j.kind === 'plan' &&
+            task.reviewRecovery?.runId === (j.firstAttemptId ?? j.id),
+        )
+      )
+        return { kind: 'check-plan-base' };
+      if (jobs.some((j) => j.generation === task.generation && j.kind === 'fix'))
+        return { kind: 'check-fix-base' };
+    }
     return { kind: 'refresh' };
   }
 
