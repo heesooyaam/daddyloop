@@ -674,6 +674,14 @@ export class Worker {
             return;
           }
         }
+        if (
+          job.kind === 'fix' &&
+          task.fixingMergeConflict &&
+          (await this.engine.refreshWaitingConflict(job, startingPR))
+        ) {
+          job.status = 'cancelled';
+          return;
+        }
         if (job.kind === 'fix' && job.timeoutRetry && task.fixingMergeConflict)
           throw new AppError(
             'conflict_target_changed',

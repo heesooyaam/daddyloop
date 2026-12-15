@@ -446,6 +446,86 @@ describe('opt-in GitHub merging', () => {
     },
   );
 
+  it.each([
+    'advance',
+    'new head',
+    'different target',
+    'unrelated base',
+    'disabled',
+    'paused',
+    'retry',
+  ])('checks a waiting conflict before starting the worker: %s', async (scenario) => {
+    const f = await setup();
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      const group = f.store.getGroup(f.group.id);
+      const { id } = f.task;
+      saveWorkerSlots(f.store, group, [{ number: 1, taskId: id }]);
+      const base = 'c'.repeat(40);
+      f.setRemote({ base, start: base, mergeable: false, mergeConflict: true });
+      await f.engine.reconcile(id);
+      const repair = f.store.getTask(id);
+      const first = f.store.activeJobs(id)[0];
+      expect(repair.fixingMergeConflict).toBe(true);
+      const nextBase = 'd'.repeat(40);
+      const checkpoint = 'f'.repeat(40);
+      f.store.saveTask({ ...repair, conflictCheckpoint: checkpoint });
+      const advanced = vi.fn(async () => {
+        if (scenario === 'paused') await f.engine.action(id, 'pause');
+        return scenario !== 'unrelated base';
+      });
+      Object.assign(f.provider, { targetAdvanced: advanced });
+      f.setRemote({
+        base: nextBase,
+        start: nextBase,
+        ...(scenario === 'new head' && { head: 'e'.repeat(40) }),
+        ...(scenario === 'different target' && { targetBranch: 'release' }),
+      });
+      if (scenario === 'disabled') f.daddy.taskAutoMerge(group.id, id, 'off');
+      if (scenario === 'retry') f.store.saveJob({ ...first, firstAttemptId: 'earlier-run' });
+      const last = f.store.events(id).at(-1)!.id;
+      await f.worker.tick();
+      await vi.waitFor(() =>
+        expect(f.store.jobs(id).find((job) => job.id === first.id)?.status).toMatch(
+          /cancelled|failed/,
+        ),
+      );
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(f.send).not.toHaveBeenCalled();
+      if (scenario !== 'advance') {
+        if (scenario === 'paused') expect(f.store.getTask(id).state).toBe('paused');
+        expect(f.store.getTask(id).revision?.base).not.toBe(nextBase);
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+        return;
+      }
+      expect(advanced).toHaveBeenCalledWith(prRef(repair), base, nextBase);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'fixing',
+        generation: repair.generation + 1,
+        fixingMergeConflict: true,
+        conflictCheckpoint: checkpoint,
+        revision: { head: repair.revision!.head, base: nextBase },
+        round: repair.round,
+      });
+      expect(f.store.activeJobs(id)).toMatchObject([
+        { kind: 'fix', generation: repair.generation + 1, status: 'queued' },
+      ]);
+      expect(workerSlots(f.store, f.store.getGroup(group.id))[0].taskId).toBe(id);
+      expect(
+        f.store
+          .events(id, last)
+          .some(
+            (event) =>
+              event.type === 'job.failed' ||
+              (event.type === 'task.state' &&
+                (event.data as { state: string }).state === 'needs_input'),
+          ),
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
+
   it.each(['completed', 'incomplete'] as const)(
     'waits for GitHub before dispatching fixes from a %s review',
     async (status) => {

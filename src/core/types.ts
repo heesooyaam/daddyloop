@@ -450,6 +450,8 @@ export interface Job {
   createdAt: string;
   actionId?: string;
   firstAttemptId?: string;
+  /** A resumed task can have a new job ID and a merge already in progress. */
+  initialConflictBase?: string;
   notBefore?: string;
 }
 export function requestsHumanInput(result: AgentResult) {
