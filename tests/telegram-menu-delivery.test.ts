@@ -20,11 +20,13 @@ const text = (v: string) => new TelegramText().add(v);
 
 it.each(
   (['topic', 'private'] as const).flatMap((kind) =>
-    [false, true].map((afterFlood) => ({ kind, afterFlood })),
+    [false, true].flatMap((afterFlood) =>
+      [false, true].map((selected) => ({ kind, afterFlood, selected })),
+    ),
   ),
 )(
   'delivers /queue and status during an in-flight reply ($kind, drained 429=$afterFlood)',
-  async ({ kind, afterFlood }) => {
+  async ({ kind, afterFlood, selected }) => {
     const f = daddyFixture(true),
       started = gate(),
       release = gate(),
@@ -96,18 +98,19 @@ it.each(
     });
     f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
     f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
-    f.store.setSetting('telegram.currentDaddy', group.id);
-    f.store.db.prepare('INSERT INTO telegram_topics VALUES(?,?,?)').run(
-      '7:-10042:' + group.id,
-      group.id,
-      JSON.stringify({
-        chatId: -10042,
-        threadId: 17,
-        ownerId: 7,
-        groupId: group.id,
-        title: group.title,
-      }),
-    );
+    if (selected) f.store.setSetting('telegram.currentDaddy', group.id);
+    if (selected)
+      f.store.db.prepare('INSERT INTO telegram_topics VALUES(?,?,?)').run(
+        '7:-10042:' + group.id,
+        group.id,
+        JSON.stringify({
+          chatId: -10042,
+          threadId: 17,
+          ownerId: 7,
+          groupId: group.id,
+          title: group.title,
+        }),
+      );
     const before = f.store.jobs().length + f.store.daddyJobs().length;
     const options = { key: 'first', groupId: group.id, replace: afterFlood };
     let first: Promise<unknown> | undefined;
@@ -126,14 +129,17 @@ it.each(
       await started.promise;
       if (afterFlood) expect(blockedEditId).toBe(101);
       await api.delivery!.send(dest, text('Agent B'), { key: 'second', groupId: group.id });
-      const command = msg(2, kind === 'topic' ? '/queue@fixture_bot' : '/queue');
-      await bot.handle(command);
-      await bot.handle(cb);
+      const command = msg(2, kind === 'topic' ? '/QUEUE@fixture_bot' : '/queue');
+      const response = bot.handle(command);
+      const expectedMenus = selected ? 2 : 1;
+      await vi.waitFor(() => expect(confirmed).toHaveLength(1));
+      await response;
+      if (selected) await bot.handle(cb);
       await vi.waitFor(() =>
-        expect(outgoingMenus().map((x) => x.status)).toEqual(['sent', 'sent']),
+        expect(outgoingMenus().map((x) => x.status)).toEqual(Array(expectedMenus).fill('sent')),
       );
-      expect(confirmed).toHaveLength(2);
-      expect(confirmed[0]).toContain('Task queue');
+      expect(confirmed).toHaveLength(expectedMenus);
+      expect(confirmed[0]).toContain(selected ? 'Task queue' : 'Choose a session');
       expect(
         outgoingMenus().every(
           (x) => x.firstAttemptAt >= x.createdAt && x.sentAt >= x.firstAttemptAt,
@@ -143,10 +149,10 @@ it.each(
       // An accepted menu survives a lost incoming receipt. The same native input has one delivery.
       f.store.db.prepare('DELETE FROM bot_receipts WHERE id IN (2,3)').run();
       await bot.handle(command);
-      await bot.handle(cb);
-      expect(outgoingMenus()).toHaveLength(2);
+      if (selected) await bot.handle(cb);
+      expect(outgoingMenus()).toHaveLength(expectedMenus);
       await bot.handle(msg(4, '/queue@other_bot'));
-      expect(confirmed).toHaveLength(2);
+      expect(confirmed).toHaveLength(expectedMenus);
       release.open();
       await first;
       await api.delivery!.flush();
@@ -339,6 +345,59 @@ it('keeps the longest global flood wait and aborts both in-flight dispatches on 
     await f.close();
   }
 });
+
+it.each([false, true])(
+  'restores a queued legacy invitation alongside a blocked agent send, topic=%s',
+  async (topic) => {
+    const f = daddyFixture(true);
+    const started = gate(),
+      release = gate(),
+      sent: string[] = [];
+    const destination = topic ? { chatId: -10042, threadId: 20 } : { chatId: 7 };
+    let block = false;
+    const api = {
+      call: async (_method: string, body: { text: string }) => {
+        if (body.text === 'Agent A') {
+          started.open();
+          if (block) await release.promise;
+        }
+        sent.push(body.text);
+        return { message_id: sent.length };
+      },
+    } as unknown as TelegramApi;
+    const seed = new TelegramDelivery(f.store, api, 'fixture');
+    let restored: TelegramDelivery | undefined, opened: Store | undefined;
+    try {
+      f.store.setSetting('telegram.pairing', { chatId: 7, userId: 7 });
+      if (topic) f.store.setSetting('telegram.group', { chatId: -10042, ownerId: 7 });
+      await seed.stop();
+      await seed.send(destination, text('Agent A'), { key: 'agent-a' });
+      await seed.send(
+        destination,
+        {
+          ...text('Choose a session'),
+          buttons: [[{ text: 'A', callback_data: 'dad:choose:fixture' }]],
+        },
+        { key: 'session-choice:fixture' },
+      );
+      block = true;
+      opened = new Store(join(f.dir, 'state.sqlite'));
+      restored = new TelegramDelivery(opened, api, 'fixture');
+      const pending = restored.flush();
+      await started.promise;
+      await vi.waitFor(() => expect(sent).toEqual(['Choose a session']));
+      release.open();
+      await pending;
+      await restored.flush();
+      expect(sent).toEqual(['Choose a session', 'Agent A']);
+    } finally {
+      release.open();
+      await restored?.stop();
+      opened?.close();
+      await f.close();
+    }
+  },
+);
 
 it('keeps the first status ahead of requested menus in a new topic', async () => {
   const f = daddyFixture();

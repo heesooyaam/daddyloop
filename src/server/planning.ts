@@ -78,7 +78,7 @@ export function registerPlanning(
     paired: !!engine.store.setting('telegram.pairing'),
   }));
   app.post('/api/notifications', async (request) => {
-    const input = notificationsSchema.parse(request.body);
+    const input = notificationsSchema.partial().parse(request.body);
     setNotificationPreferences(engine.store, input);
     return {
       telegram: notificationPreferences(engine.store),

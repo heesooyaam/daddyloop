@@ -105,6 +105,10 @@ export class Worker {
   autoCleanup?: () => Promise<unknown>;
   refreshIssueSource?: (id: string) => Promise<void>;
   autoSubmit?: (id: string) => Promise<unknown>;
+  effectiveAgentLimit() {
+    return this.engine.store.setting<number>('worker.maxAgents') ?? this.maxAgents;
+  }
+
   constructor(
     readonly engine: Engine,
     private workspaces: Workspaces,
@@ -426,7 +430,7 @@ export class Worker {
         if (task.deferredWorkerInstructions?.length && !store.busy(task.id))
           await this.engine.deliverWorkerInstruction(task.id);
       // Authors may be independent; each shared reviewer thread has one worker.
-      reconcileWorkerPools(store);
+      reconcileWorkerPools(store, this.maxAgents);
       const limit = Math.max(
         1,
         Math.min(8, store.setting<number>('worker.maxAgents') ?? this.maxAgents),
@@ -448,6 +452,13 @@ export class Worker {
                   return false;
                 if (candidate.role === 'reviewer') return !this.reservedGroups.has(group.id);
                 const task = store.getTask(candidate.taskId);
+                if (
+                  group.daddyState === 'needs_input' &&
+                  candidate.kind === 'fix' &&
+                  task.ciRepairRevision &&
+                  !candidate.deferredResult
+                )
+                  return false;
                 if (
                   group.orchestrated &&
                   !selectWorker(
@@ -471,6 +482,10 @@ export class Worker {
               )
             ),
           (claimed) => {
+            if (claimed.kind === 'fix' && !claimed.deferredResult) {
+              const task = store.getTask(claimed.taskId);
+              if (sameRevision(task.ciRepairRevision, task.revision)) claimed.preparingCIFix = true;
+            }
             if (claimed.role === 'author' && claimed.groupId) {
               const group = store.getGroup(claimed.groupId);
               if (!group.orchestrated) return;
@@ -489,7 +504,7 @@ export class Worker {
                 const requestedSlot = task.workerRequest.slot;
                 task.workerRequest.slot = undefined;
                 if (task.workerRequest.profile) slot.profile = task.workerRequest.profile;
-                const profile = slot.profile;
+                const profile = slot.profile ?? group.worker ?? this.engine.defaultAgents().worker;
                 if (
                   profile &&
                   (!sameAgentProfile(task.agents?.worker, profile) ||
@@ -591,8 +606,15 @@ export class Worker {
         job.status = 'completed';
         return;
       }
+      const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
       let startingPR;
-      if (!isTicket(task) && !(job.kind === 'review' && task.reviewAdmission)) {
+      if (repairingCI) {
+        startingPR = await this.engine.admitCIFix(job);
+        if (!startingPR || abort.signal.aborted) {
+          if (job.status !== 'queued') job.status = 'cancelled';
+          return;
+        }
+      } else if (!isTicket(task) && !(job.kind === 'review' && task.reviewAdmission)) {
         this.readingBeforeStart.add(task.id);
         try {
           const observed = await this.engine.provider(prRef(task)).getPR(prRef(task));
@@ -637,11 +659,6 @@ export class Worker {
           job.status = 'cancelled';
           return;
         }
-      }
-      const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
-      if (repairingCI && startingPR && (await this.engine.skipObsoleteCIFix(job, startingPR))) {
-        job.status = 'cancelled';
-        return;
       }
       if (
         job.kind === 'fix' &&
@@ -807,6 +824,7 @@ export class Worker {
           );
         preservedCopy = await this.workspaces.prepareConflict(task, abort.signal);
       }
+      let checkedCI = false;
       if (job.kind === 'fix' && (!repairingCI || repairingConflict)) {
         const ref = prRef(task);
         const provider = this.engine.provider(ref);
@@ -869,10 +887,9 @@ export class Worker {
           task.feedback = undefined;
         }
       } else if (repairingCI && startingPR) {
-        const ref = prRef(task);
-        const observed = await this.engine.provider(ref).getPR(ref);
-        if (await this.engine.skipObsoleteCIFix(job, observed)) {
-          job.status = 'cancelled';
+        const observed = await this.engine.admitCIFix(job);
+        if (!observed || abort.signal.aborted) {
+          if (job.status !== 'queued') job.status = 'cancelled';
           return;
         }
         const publication =
@@ -883,8 +900,8 @@ export class Worker {
         const current = store.getTask(job.taskId);
         if (current.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');
-        if (await this.engine.skipObsoleteCIFix(job, pr)) {
-          job.status = 'cancelled';
+        if (!(await this.engine.admitCIFix(job, pr))) {
+          if (job.status !== 'queued') job.status = 'cancelled';
           return;
         }
         if (
@@ -902,6 +919,7 @@ export class Worker {
           task.feedback = publication.snapshot;
         }
         store.saveTask(task);
+        checkedCI = true;
         // Preserve historical findings in SQLite without passing them to CI-only work.
         if (!publication) task.feedback = undefined;
       } else if (revisingPlan) {
@@ -1015,11 +1033,12 @@ export class Worker {
             historicalFeedback,
           ).catch(() => undefined);
 
-          const pr = await provider.getPR(ref);
-          if (repairingCI && (await this.engine.skipObsoleteCIFix(job, pr))) {
-            job.status = 'cancelled';
+          const pr = repairingCI ? await this.engine.admitCIFix(job) : await provider.getPR(ref);
+          if (!pr) {
+            if (job.status !== 'queued') job.status = 'cancelled';
             return;
           }
+          checkedCI = repairingCI;
           const current = store.getTask(task.id);
           if (current.generation !== job.generation || abort.signal.aborted) {
             job.status = 'cancelled';
@@ -1040,6 +1059,21 @@ export class Worker {
             followsSavedCorrection = true;
           }
         }
+      }
+      if (repairingCI && !checkedCI) {
+        const pr = await this.engine.admitCIFix(job);
+        if (!pr || abort.signal.aborted) {
+          if (job.status !== 'queued') job.status = 'cancelled';
+          return;
+        }
+        task.pr = pr;
+      }
+      if (job.kind === 'review' && task.reviewLimitResume && !task.reviewAdmission) {
+        if (!(await this.engine.admitConfirmedReview(job)) || abort.signal.aborted) {
+          job.status = 'cancelled';
+          return;
+        }
+        task = store.getTask(job.taskId);
       }
       const admission = job.kind === 'review' && task.reviewAdmission;
       if (admission) this.readingBeforeStart.add(task.id);
@@ -1100,9 +1134,19 @@ export class Worker {
           ? sourcePublications(task, job)
           : [];
       const reviewTools = publications.length ? [...tools, sourceReviewTool] : tools;
+      if (job.preparingCIFix) {
+        if (this.stopped) {
+          if (!(await this.engine.preserveUnstartedCIFix(job))) job.status = 'cancelled';
+          return;
+        }
+        delete job.preparingCIFix;
+        store.saveJob(job);
+      }
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
       if (admission) {
         const current = store.getTask(task.id);
+        delete current.reviewLimitResume;
+        delete task.reviewLimitResume;
         delete current.reviewAdmission;
         delete task.reviewAdmission;
         store.saveTask(current);
@@ -1282,6 +1326,7 @@ export class Worker {
         parkInitialRead('reviewing');
         return;
       }
+      if (abort.signal.aborted && job.preparingCIFix && job.status === 'queued') return;
       const capacity =
         error instanceof AppError && error.code === 'workspace_capacity' && !abort.signal.aborted;
       const quota = error instanceof GitHubRetryError && !abort.signal.aborted;
@@ -1339,6 +1384,11 @@ export class Worker {
     // phase may already have written files, started an agent or sent a result.
     for (const [id, abort] of this.active) {
       if (this.readingBeforeStart.has(id)) continue;
+      const job = this.runningJobs.get(id);
+      if (job?.preparingCIFix && (await this.engine.preserveUnstartedCIFix(job))) {
+        this.active.get(id)?.abort();
+        continue;
+      }
       await this.engine.interruptTask(
         id,
         'The service stopped during this run. Inspect the saved work and resume or retry.',

@@ -7539,6 +7539,62 @@ it.each(['COMMENTED', 'DISMISSED', 'edited', 'unchanged'] as const)(
   },
 );
 
+it.each([
+  { status: 502, moves: true, draft: false },
+  { status: 502, moves: false, draft: false },
+  { status: 200, moves: true, draft: true },
+  { status: 200, moves: false, draft: true },
+])(
+  'pins a confirmed extra round while recovering its GitHub draft %j',
+  async ({ status, moves, draft }) => {
+    const f = await reviewFixture();
+    try {
+      f.remote.draft = draft;
+      f.store.saveTask({ ...f.store.getTask(f.task.id), round: 1, reviewRoundLimit: 1 });
+      await f.engine.review(f.task.id);
+      const paused = f.store.getTask(f.task.id);
+      expect(paused.state).toBe('paused');
+      f.store.saveTask({ ...paused, reviewRoundLimit: 2 });
+      await f.engine.action(f.task.id, 'resume');
+
+      f.options.firstPostStatus = status;
+      f.options.hidden = status === 502;
+      await f.engine.review(f.task.id);
+      expect(f.posts).toHaveLength(1);
+      f.restart();
+      if (moves) {
+        f.remote.base = 'c'.repeat(40);
+        f.remote.start = f.remote.base;
+      }
+      f.options.hidden = false;
+      f.due();
+      if (status === 502) await f.engine.review(f.task.id);
+      const worker = reviewer(f);
+      try {
+        await worker.worker.tick();
+        if (moves) {
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('needs_input'));
+          expect(worker.run).not.toHaveBeenCalled();
+          expect(f.store.getTask(f.task.id)).toMatchObject({
+            round: 1,
+            review: { id: '123' },
+            snapshot: { body: f.reviews[0].body },
+          });
+          expect(f.writeAttempts).toEqual(['POST']);
+        } else {
+          await vi.waitFor(() => expect(worker.run).toHaveBeenCalledOnce());
+          expect(worker.run.mock.calls[0][0].task.review?.id).toBe('123');
+        }
+        expect(f.posts).toHaveLength(1);
+      } finally {
+        await worker.worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it('recovers the original paginated draft after restart and starts exactly one reviewer', async () => {
   const f = await reviewFixture();
   try {

@@ -53,14 +53,21 @@ export function botSettings(locale: Locale): TelegramCard {
   };
 }
 
-export function workspacePicker(locale: Locale, workspaces: Workspace[]): TelegramCard {
+export function workspacePicker(
+  locale: Locale,
+  workspaces: Workspace[],
+  creationId?: string,
+): TelegramCard {
   const t = translator(locale);
   return {
     ...new TelegramText().add(t('Choose a repository'), 'bold'),
     buttons: [
-      ...workspaces
-        .slice(0, 20)
-        .map((workspace) => [{ text: workspace.name, callback_data: `dad:new:${workspace.id}` }]),
+      ...workspaces.slice(0, 20).map((workspace) => [
+        {
+          text: workspace.name,
+          callback_data: `dad:new:${workspace.id}${creationId ? ':' + creationId : ''}`,
+        },
+      ]),
       [{ text: '＋ ' + t('Add repository'), callback_data: 'dad:add-workspace' }],
       [{ text: t('Find on server'), callback_data: 'dad:discover' }],
       [{ text: t('Back'), callback_data: 'dad:home' }],
