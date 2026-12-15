@@ -1,3 +1,6 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
+import { gfmFromMarkdown } from 'mdast-util-gfm';
+import { gfm } from 'micromark-extension-gfm';
 import { GitHubRetryError } from '../providers/github-quota.js';
 import type { Engine } from './engine.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -26,15 +29,63 @@ import { taskReference } from './task-activity.js';
 
 // Only a declared source or a standalone issue URL identifies the work item.
 // Links in acceptance criteria can refer to parent issues or unrelated examples.
-export function githubTaskIssue(
-  text: string,
-  workspace: Pick<Workspace, 'host' | 'provider' | 'repo'>,
-) {
+function githubTaskSource(text: string, workspace: Pick<Workspace, 'host' | 'provider' | 'repo'>) {
   if (workspace.provider !== 'github') return;
-  const declared = text.match(
-    /^(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)\s*$/im,
-  )?.[1];
-  const url = declared ?? text.trim().match(/^['"]?(https:\/\/[^\s'"]+)['"]?$/)?.[1];
+  // The Markdown tokenizer consumes an initial BOM before assigning positions.
+  const inputOffset = text.startsWith('\uFEFF') ? 1 : 0;
+  const input = text.slice(inputOffset);
+  const candidates = input.matchAll(
+    /^[ \t]*(?:GitHub issue|Тикет GitHub)\s*[:—-]\s*(https:\/\/[^\s]+)[ \t]*$/gim,
+  );
+  const plainText: { start: number; end: number }[] = [];
+  const syntax = { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] };
+  const visit = (source: string, offset: number) => {
+    for (const block of fromMarkdown(source, syntax).children) {
+      if (block.type === 'paragraph') {
+        let current: (typeof plainText)[number] | undefined;
+        for (const inline of block.children) {
+          const start = inline.position?.start.offset;
+          const end = inline.position?.end.offset;
+          // GFM wraps a bare URL in a link even when there is no link markup.
+          const bareUrl = inline.type === 'link' && source.slice(start, end) === inline.url;
+          if (
+            start === undefined ||
+            end === undefined ||
+            (inline.type !== 'text' && inline.type !== 'break' && !bareUrl)
+          ) {
+            current = undefined;
+            continue;
+          }
+          if (current) current.end = offset + end;
+          else if (inline.type === 'text') {
+            current = { start: offset + start, end: offset + end };
+            plainText.push(current);
+          }
+        }
+      }
+      if (block.type !== 'html' || !block.position) continue;
+      const start = block.position.start.offset!;
+      const end = block.position.end.offset!;
+      // CommonMark can absorb subsequent text into a raw HTML block.
+      // Resume at the next line after standalone line breaks and rules.
+      const transparent =
+        /^(?: {0,3}<(?:br|hr)(?:[ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n"'=<>`]+))?)*[ \t\r\n]*\/?>[ \t]*(?:\r\n|\r|\n))+/i.exec(
+          source.slice(start, end),
+        );
+      if (transparent) {
+        const next = start + transparent[0].length;
+        visit(source.slice(next, end), offset + next);
+      }
+    }
+  };
+  visit(input, 0);
+  const declared = [...candidates].find((match) => {
+    // The parser positions exclude indentation and may omit trailing spaces.
+    const start = match.index! + match[0].length - match[0].trimStart().length;
+    const end = match.index! + match[0].trimEnd().length;
+    return plainText.some((range) => range.start <= start && end <= range.end);
+  });
+  const url = declared?.[1] ?? text.trim().match(/^['"]?(https:\/\/[^\s'"]+)['"]?$/)?.[1];
   if (!url) return;
   try {
     const address = parseTicket(url);
@@ -42,11 +93,33 @@ export function githubTaskIssue(
       address.kind === 'github_issue' &&
       address.host === workspace.host &&
       address.repo.toLowerCase() === workspace.repo.toLowerCase()
-    )
-      return address.url;
+    ) {
+      const before = inputOffset + (declared?.index ?? 0);
+      const body = declared
+        ? text.slice(0, before) + text.slice(before + declared[0].length).replace(/^\r?\n|^\r/, '')
+        : '';
+      return { url: address.url, sourceOnly: !body.trim(), body };
+    }
   } catch {
     /* Free-form tasks need no native ticket. */
   }
+}
+
+export function githubTaskIssue(
+  text: string,
+  workspace: Pick<Workspace, 'host' | 'provider' | 'repo'>,
+) {
+  return githubTaskSource(text, workspace)?.url;
+}
+
+export function sameTicketRequirements(task: Task, requirements: string) {
+  const content = (text: string) => {
+    const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    const source = githubTaskSource(normalized, task.ref);
+    const body = source && source.url === task.source?.url ? source.body : normalized;
+    return body.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
+  };
+  return content(requirements) === content(task.requirements);
 }
 
 const oldLinkFailure =
@@ -187,6 +260,7 @@ export class TicketWorkflow {
     scope?: string;
     workspaceIsolation?: Workspace['copyMode'];
     createdByAction?: string;
+    onCommit?: (task: Task, queued?: boolean) => void;
   }) {
     const parent = input.parentTaskId ? this.engine.store.getTask(input.parentTaskId) : undefined;
     const path = input.repoPath ?? parent?.repoPath;
@@ -227,6 +301,7 @@ export class TicketWorkflow {
       scope: input.scope,
       workspaceIsolation: input.workspaceIsolation,
       createdByAction: input.createdByAction,
+      onCommit: input.onCommit,
     });
     return task;
   }
@@ -246,12 +321,12 @@ export class TicketWorkflow {
     reportOnly?: boolean;
     validatePlan?: boolean;
     discussedBrief?: boolean;
+    onCommit?: (task: Task, queued?: boolean) => void;
   }) {
     const id = randomUUID(),
       workspace = input.workspace;
-    const issue = input.source
-      ? githubTaskIssue(input.source, workspace)
-      : githubTaskIssue(input.requirements, workspace);
+    const briefSource = githubTaskSource(input.requirements, workspace);
+    const issue = input.source ? githubTaskIssue(input.source, workspace) : briefSource?.url;
     if (input.source && !issue)
       throw new AppError(
         'workspace_mismatch',
@@ -263,6 +338,8 @@ export class TicketWorkflow {
         .tasks(input.groupId)
         .find((t) => t.source?.url === issue && t.state !== 'complete');
       if (existing) {
+        const requirements =
+          briefSource?.sourceOnly && briefSource.url === issue ? undefined : input.requirements;
         if (existing.repoPath !== workspace.repoPath || existing.scope !== workspace.scope)
           throw new AppError(
             'ticket_workspace_conflict',
@@ -283,22 +360,30 @@ export class TicketWorkflow {
                 'stale_task',
                 'The task changed while saving its architecture brief',
               );
-            current.requirements = input.requirements;
+            this.engine.updateTicketRequirements(current, requirements);
             current.reportOnly = input.reportOnly || undefined;
             if (input.architectProfile) current.architectProfile = input.architectProfile;
             if (input.validatePlan !== undefined)
-              current.planning = input.validatePlan ? {} : undefined;
+              current.planning = input.validatePlan ? (current.planning ?? {}) : undefined;
             this.engine.store.saveTask(current);
           });
         }
-        if (input.startImplementation && existing.state === 'discussing')
+        if (input.startImplementation)
           await this.engine.implement(
             existing.id,
             input.createdByAction,
             undefined,
             input.validatePlan,
             input.architectProfile,
+            {
+              groupGeneration: input.groupGeneration,
+              onCommit: input.onCommit,
+              workerRequest: input.workerRequest,
+              requirements,
+            },
           );
+        else if (input.onCommit)
+          this.engine.store.transaction(() => input.onCommit!(existing, false));
         return this.engine.store.getTask(existing.id);
       }
       return this.start({
@@ -333,6 +418,7 @@ export class TicketWorkflow {
       id,
       groupId: input.groupId,
       groupGeneration: input.groupGeneration,
+      onCommit: input.onCommit,
       workspaceId: workspace.id,
       scope: workspace.scope,
       workspaceIsolation: workspace.copyMode,

@@ -86,6 +86,7 @@ export function setTaskMergeMode(
   task: Task,
   mode: AutoMergeMode,
   effectKey?: string,
+  onCommit?: () => void,
 ) {
   if (group.workspace?.provider !== 'github' || task.ref.provider !== 'github')
     throw new AppError('merge_unsupported', 'Auto-merge is available for GitHub sessions', 400);
@@ -94,6 +95,7 @@ export function setTaskMergeMode(
   return store.transaction(() => {
     store.setSetting(`autoMerge.mode:${task.id}`, mode);
     store.event(task.id, 'automerge.setting', { mode });
+    onCommit?.();
     return store.recordEffect(effectKey, autoMergeSettings(store, group, task));
   });
 }
