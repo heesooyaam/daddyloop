@@ -497,6 +497,118 @@ const unknown = {
 };
 
 it.each([
+  ['absent', false, false, null],
+  ['zero', false, false, 0],
+  ['zero', false, true, 0],
+  ['positive', false, false, 131],
+  ['positive', false, true, 131],
+  ['positive', true, true, null], // Codex labels A's retained sample with B's turn ID.
+] as const)(
+  'attributes the first review usage (%s, prior measurement %s, duplicate %s)',
+  async (kind, priorMeasurement, repeat, total) => {
+    const dir = mkdtempSync(join(tmpdir(), 'daddyloop-first-review-usage-'));
+    const f = await fixture({}, new Store(join(dir, 'live.sqlite')));
+    const group = {
+      id: 'shared',
+      rootTaskId: f.task.id,
+      title: 'Shared reviewer',
+      requirements: '',
+      daddy: f.engine.effectiveAgents(f.task).daddy,
+      generation: 1,
+      createdAt: f.task.createdAt,
+      updatedAt: f.task.updatedAt,
+    };
+    f.store.saveGroup(group);
+    f.store.saveTask({ ...f.task, groupId: group.id });
+    const rollout = join(dir, 'rollout-thread-fixture.jsonl');
+    const a = runtime(
+      'first-review-usage:prior-' + (priorMeasurement ? 'measured' : 'unmeasured'),
+      f.store,
+      rollout,
+    );
+    const b = runtime('first-review-usage:' + kind + (repeat ? ':repeat' : ''), f.store, rollout);
+    const runA = a.run.bind(a);
+    const run = vi
+      .spyOn(a, 'run')
+      .mockImplementation((input) => (input.task.id === f.task.id ? runA(input) : b.run(input)));
+    const agent = registry(f.store, a);
+    const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
+    const waitForSamples = (taskId: string) =>
+      vi.waitFor(() =>
+        expect(
+          f.store
+            .events(taskId)
+            .some(
+              (event) =>
+                event.type === 'runtime.text' &&
+                (event.data as { delta?: string }).delta === 'samples sent',
+            ),
+        ).toBe(true),
+      );
+    try {
+      await worker.tick();
+      await waitForSamples(f.task.id);
+      const first = f.store.jobs(f.task.id)[0];
+      await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
+      await worker.waitForGroup(group.id);
+      const child = await f.engine.create({
+        ...f.task,
+        ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
+        groupId: group.id,
+      });
+      await worker.tick();
+      await waitForSamples(child.id);
+      expect(run.mock.calls.at(-1)?.[0].task.reviewerThreadId).toBe('thread-fixture');
+      const second = f.store.jobs(child.id)[0];
+      const expected = {
+        id: second.id,
+        turn_id: 'turn-second',
+        ...(total === null
+          ? unknown
+          : {
+              input_tokens: total ? 100 : 0,
+              cached_input_tokens: total ? 25 : 0,
+              output_tokens: total ? 31 : 0,
+              total_tokens: total,
+              coverage: 'partial',
+            }),
+      };
+      expect
+        .soft(f.store.db.prepare(query).get(second.id))
+        .toEqual({ ...expected, status: 'running' });
+      const recoverPath = join(dir, 'recover.sqlite');
+      await backup(f.store.db, recoverPath);
+      const recovered = new Store(recoverPath);
+      try {
+        new Engine(recovered, () => f.provider).recoverInterruptedJobs();
+        expect.soft(recovered.db.prepare(query).get(second.id)).toMatchObject(expected);
+      } finally {
+        recovered.close();
+      }
+      await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
+      const copyPath = join(dir, 'cancelled.sqlite');
+      await backup(f.store.db, copyPath);
+      const copy = new DatabaseSync(copyPath, { readOnly: true });
+      try {
+        expect
+          .soft(copy.prepare(query).get(second.id))
+          .toEqual({ ...expected, status: 'cancelled' });
+        expect(copy.prepare(query).get(first.id)).toMatchObject({
+          ...unknown,
+          status: 'cancelled',
+        });
+      } finally {
+        copy.close();
+      }
+    } finally {
+      await worker.stop();
+      f.store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([
   ['zero', 'complete'],
   ['silent', 'unknown'],
   ['echo', 'unknown'],

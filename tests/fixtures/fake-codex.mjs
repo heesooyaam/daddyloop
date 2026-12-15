@@ -3,6 +3,8 @@ import { createInterface } from 'node:readline';
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const mode = process.argv[2] ?? 'happy';
 const sharedAbort = mode.startsWith('shared-usage-abort');
+const firstUsage = mode.startsWith('first-review-usage:');
+const firstUsageCase = mode.split(':')[1];
 const sharedOrder = mode.split(':')[1];
 const resumedUsage = mode.startsWith('resumed-usage-');
 const resumedWithoutBaseline = mode.startsWith('resumed-usage-no-baseline-');
@@ -49,7 +51,11 @@ const threadId = 'thread-fixture',
         ? 'turn-fourth'
         : checkpointSuccessor
           ? 'turn-third'
-          : sharedAbort || resumedUsage || resumedWindow || checkpointConsumer
+          : sharedAbort ||
+              resumedUsage ||
+              resumedWindow ||
+              checkpointConsumer ||
+              (firstUsage && !firstUsageCase.startsWith('prior'))
             ? 'turn-second'
             : 'turn-fixture';
 const counts = (n, totalTokens = 131 * n) => ({
@@ -560,10 +566,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     send({
       id: m.id,
       result: {
-        thread: { id: threadId },
+        thread: { id: threadId, ...(firstUsage && { path: process.argv[4] }) },
         ...(m.method === 'thread/resume' && m.params.initialTurnsPage && !mode.endsWith(':no-page')
           ? {
               initialTurnsPage: {
+                ...(firstUsage && { nextCursor: null }),
                 data: checkpointProducer
                   ? []
                   : [
@@ -575,7 +582,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
                             : checkpointSuccessor
                               ? 'turn-second'
                               : 'turn-fixture',
-                        status: 'completed',
+                        status: firstUsage ? 'interrupted' : 'completed',
                       },
                     ],
               },
@@ -790,6 +797,47 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     }, 40);
   }
   if (m.method === 'turn/start') {
+    if (firstUsage) {
+      send({ id: m.id, result: { turn: { id: turnId } } });
+      if (firstUsageCase.startsWith('prior')) {
+        const rows = [
+          { type: 'session_meta', payload: { id: threadId } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } },
+          { type: 'turn_context', payload: { turn_id: turnId } },
+        ];
+        if (firstUsageCase === 'prior-measured') {
+          // Codex can persist the measurement before daddyloop receives it.
+          rows.push({
+            type: 'token_usage_record',
+            payload: { turn_id: turnId, usage: { total_tokens: 131 } },
+          });
+        }
+        appendFileSync(process.argv[4], rows.map((row) => JSON.stringify(row) + '\n').join(''));
+      } else {
+        send({
+          id: 'first-usage-tool',
+          method: 'item/tool/call',
+          params: {
+            threadId,
+            turnId,
+            callId: 'call-1',
+            namespace: null,
+            tool: 'read_review',
+            arguments: {},
+          },
+        });
+        if (firstUsageCase !== 'absent') {
+          const sample = firstUsageCase === 'zero' ? counts(0) : { ...counts(1), outputTokens: 31 };
+          sendUsage(turnId, { total: sample, last: sample });
+          if (mode.endsWith(':repeat')) sendUsage(turnId, { total: sample, last: sample });
+        }
+      }
+      send({
+        method: 'item/agentMessage/delta',
+        params: { threadId, turnId, delta: 'samples sent' },
+      });
+      return;
+    }
     if (mode.startsWith('direct-usage:')) {
       send({ id: m.id, result: { turn: { id: turnId } } });
       if (mode.includes(':leading-reset:')) {

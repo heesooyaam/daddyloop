@@ -3,6 +3,7 @@ import { reviewDecisionTool } from '../../../core/review-decisions.js';
 import { codexExecutable } from './executable.js';
 import { z } from 'zod';
 import { CodexConnection, type RpcMessage } from './protocol.js';
+import { hasUnmeasuredOrigin } from './rollout-usage.js';
 import {
   resultSchema,
   executionInstructions,
@@ -40,6 +41,11 @@ interface UsageCheckpoint {
 }
 interface ResumeTurnPage {
   data: { id: string; status: string }[];
+  nextCursor?: string | null;
+}
+interface ResumedThread {
+  thread?: { id: string; path?: string | null; forkedFromId?: string | null };
+  initialTurnsPage?: ResumeTurnPage | null;
 }
 
 const checkpointKey = (threadId: string) => 'codex.reviewUsage:' + threadId;
@@ -176,6 +182,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     let confirmedBoundary: UsageBoundary | undefined;
     let baselineTurnId: string | undefined;
     let resumePage: ResumeTurnPage | null | undefined;
+    let unmeasuredOrigin = false;
     let startingTurn = false;
     const precedingUsage = new Map<string, UsageSnapshot[]>();
     const earlyUsage: { turnId: string; snapshot: UsageSnapshot }[] = [];
@@ -184,6 +191,8 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     let boundaryLimit: UsageSnapshot['total'] | undefined;
     let candidates: UsageSnapshot[] = [];
     let usage: ReturnType<typeof trackUsage> | undefined;
+    const startsAtZero = () =>
+      !input.threadId || (unmeasuredOrigin && !confirmedBoundary && !candidates.length);
     const precedingSamples = () =>
       confirmedBoundary ? [confirmedBoundary.latest, ...candidates] : candidates;
     const foldBoundary = (samples: UsageSnapshot[], limit?: UsageSnapshot['total']) => {
@@ -206,7 +215,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         activeThread,
         id,
         preceding && serializeUsageBoundary(preceding),
-        !input.threadId,
+        startsAtZero(),
         !!useSaved && !selected?.uncertain,
       );
     };
@@ -230,7 +239,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
           activeThread,
           id,
           baseline && serializeUsageBoundary(baseline),
-          !input.threadId,
+          startsAtZero(),
           !uncertainStart,
         );
       } else {
@@ -541,19 +550,28 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         developerInstructions: executionInstructions(input),
       };
       if (threadId) {
-        const resumed = await rpc.request<{ initialTurnsPage?: ResumeTurnPage | null }>(
-          'thread/resume',
-          {
-            ...common,
-            threadId,
-            excludeTurns: true,
-            ...(input.onTurnUsage &&
-              !compacting && {
-                initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' },
-              }),
-          },
-        );
+        const resumed = await rpc.request<ResumedThread>('thread/resume', {
+          ...common,
+          threadId,
+          excludeTurns: true,
+          ...(input.onTurnUsage &&
+            !compacting && {
+              initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' },
+            }),
+        });
         resumePage = resumed.initialTurnsPage;
+        const previous = resumePage?.data?.[0];
+        if (
+          input.onTurnUsage &&
+          !compacting &&
+          previous?.status === 'interrupted' &&
+          resumePage?.nextCursor === null &&
+          checkpoint?.turnId !== previous.id &&
+          resumed.thread?.id === threadId &&
+          !resumed.thread.forkedFromId
+        ) {
+          unmeasuredOrigin = await hasUnmeasuredOrigin(resumed.thread.path, threadId, previous.id);
+        }
         if (compacting) {
           if (usageStore?.setting(checkpointKey(threadId)))
             usageStore.setSetting(checkpointKey(threadId), null);
