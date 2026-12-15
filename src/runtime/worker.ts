@@ -7,7 +7,15 @@ import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
 import { autoMergeEnabled, pollAutoMerge } from '../core/auto-merge.js';
 import { confirmedSupersededDraft, type Engine } from '../core/engine.js';
 import type { Job, ResourceStatus, ReviewSnapshot, Task } from '../core/types.js';
-import { AppError, now, sameRevision, sameAgentProfile, prRef, isTicket } from '../core/types.js';
+import {
+  AppError,
+  now,
+  sameRevision,
+  sameAgentProfile,
+  prRef,
+  isTicket,
+  requestsHumanInput,
+} from '../core/types.js';
 import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
@@ -981,7 +989,19 @@ export class Worker {
             job.id,
           );
         },
-        onEvent: (type, data) => store.event(job.taskId, type, redactEvent(data), job.id),
+        onEvent: (type, data) => {
+          const record = () => store.event(job.taskId, type, redactEvent(data), job.id);
+          if (type !== 'runtime.result' || job.kind !== 'review') return record();
+          store.transaction(() => {
+            record();
+            store.event(
+              job.taskId,
+              unconfirmedTools.length ? 'job.result_delivery_blocked' : 'job.result_delivery_ready',
+              {},
+              job.id,
+            );
+          });
+        },
         onTool: async (name, args, callId) => {
           try {
             if (abort.signal.aborted)
@@ -1061,7 +1081,9 @@ export class Worker {
         if (
           !isTicket(task) &&
           (job.kind === 'review' ||
-            (job.kind === 'fix' && saveFix && result.status === 'completed'))
+            (job.kind === 'fix' &&
+              saveFix &&
+              (result.status === 'completed' || requestsHumanInput(result))))
         ) {
           // Persist the accepted response before delivery can read or write anything.
           store.saveJob({
@@ -1140,12 +1162,7 @@ export class Worker {
     for (const [id, abort] of this.active) {
       const job = this.runningJobs.get(id);
       // An admission read parks its original job. Let accepted responses finish delivery.
-      if (
-        this.readingInitialPR.has(id) ||
-        (job &&
-          (job.kind === 'fix' || job.kind === 'review') &&
-          this.engine.store.job(job.id)?.deferredResult)
-      )
+      if (this.readingInitialPR.has(id) || (job && this.engine.hasAcceptedNativeResult(job)))
         continue;
       if (job?.preparingCIFix && (await this.engine.preserveUnstartedCIFix(job))) {
         this.active.get(id)?.abort();

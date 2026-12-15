@@ -4,8 +4,9 @@ import { feedbackFingerprint } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
 import type { SessionInput } from '../src/runtime/agent.js';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { git } from '../src/runtime/git.js';
 import { describe, expect, it, vi } from 'vitest';
 import { reconcileWorkerPools, workerSlots, saveWorkerSlots } from '../src/core/worker-pool.js';
@@ -2383,6 +2384,401 @@ describe('opt-in GitHub merging', () => {
         vi.useRealTimers();
         await reopened?.close();
         if (!closed) await f.close();
+      }
+    },
+  );
+
+  it.each([
+    ['review', 'first read', 'unchanged', 'completed'],
+    ['review', 'first read', 'removed', 'completed'],
+    ['review', 'first read', 'comment', 'completed'],
+    ['review', 'first read', 'summary', 'completed'],
+    ['review', 'first read', 'head', 'completed'],
+    ['review', 'before publish', 'comment', 'completed'],
+    ['review', 'first read', 'unchanged', 'incomplete'],
+    ['review', 'before publish', 'removed', 'incomplete'],
+    ['fix', 'before commit', 'unchanged', 'completed'],
+    ['fix', 'before commit', 'comment', 'completed'],
+    ['fix', 'before commit', 'summary', 'completed'],
+    ['fix', 'before commit', 'advanced base', 'completed'],
+    ['fix', 'first read', 'unchanged', 'needs_input'],
+    ['review', 'runtime result', 'unchanged', 'completed'],
+    ['review', 'runtime result', 'unchanged', 'needs_input'],
+    ['review', 'runtime result', 'unconfirmed', 'completed'],
+    ['review', 'runtime result', 'refused write', 'completed'],
+    ['review', 'runtime result', 'legacy refused write', 'completed'],
+    ['review', 'runtime result', 'written without receipt', 'completed'],
+    ['review', 'runtime result', 'invalid', 'completed'],
+    ['fix', 'runtime result', 'unchanged', 'completed'],
+    ['fix', 'runtime result', 'unchanged', 'needs_input'],
+    ['review', 'runtime after quota', 'unchanged', 'completed'],
+    ['review', 'runtime after quota', 'unchanged', 'needs_input'],
+    ['review', 'stop after runtime', 'unchanged', 'needs_input'],
+    ['fix', 'runtime after quota', 'unchanged', 'completed'],
+    ['fix', 'runtime after quota', 'unchanged', 'needs_input'],
+    ['review', 'failed receipt', 'summary', 'completed'],
+    ['review', 'failed row', 'summary', 'completed'],
+    ['fix', 'failed receipt', 'summary', 'completed'],
+    ['fix', 'failed row', 'summary', 'completed'],
+  ] as const)(
+    'restarts native result delivery (%s, %s, %s, %s)',
+    async (kind, boundary, change, status) => {
+      const f = await setup(daddyFixture(true));
+      let reopened: ReturnType<typeof daddyFixture> | undefined;
+      let closed = false;
+      try {
+        const { id } = f.task;
+        const originalFailure = boundary === 'failed receipt' || boundary === 'failed row';
+        const quotaRetry = originalFailure || boundary === 'runtime after quota';
+        const runtimeBoundary =
+          boundary === 'runtime result' ||
+          boundary === 'runtime after quota' ||
+          boundary === 'stop after runtime';
+        let stopping: Promise<void> | undefined;
+        const copy = join(f.dir, 'delivery.sqlite');
+        const capture = () => f.store.db.prepare('VACUUM INTO ?').run(copy);
+        const temporary = new GitHubRetryError(
+          'github_read_unavailable',
+          '503',
+          Date.now() + 1000,
+          false,
+          503,
+        );
+        await f.engine.review(id, true);
+        const task = f.store.getTask(id);
+        const ref = prRef(task);
+        const handle = { ...task.review!, authorId: 'owner' };
+        const empty = await f.provider.getReview(ref, handle);
+        f.store.saveTask({ ...task, review: handle });
+        f.store.setSetting('demo-review:' + handle.id, {
+          ...empty,
+          authorId: handle.authorId,
+          body: 'Review in progress.\n\n<!-- ' + handle.marker + ' -->',
+        });
+        const writeReview = async (
+          finding: (name: string, args: unknown, callId: string) => Promise<unknown>,
+        ) => {
+          await finding('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
+          await finding('set_summary', { body: 'Initial summary' }, 'summary');
+        };
+        if (kind === 'fix') {
+          const review = f.store.claim()!;
+          await writeReview((name, args, callId) =>
+            f.engine.broker.call(review, name, args, callId),
+          );
+          await f.engine.completeJob(review, {
+            status: 'completed',
+            checkedHead: task.revision!.head,
+            summary: 'Reviewed',
+          });
+          f.store.saveJob({ ...review, status: 'completed' });
+          await f.engine.publish(id);
+        }
+
+        vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+        if (quotaRetry) {
+          const denied = new CodexRuntime({
+            executable: process.execPath,
+            args: [resolve('tests/fixtures/fake-codex.mjs'), 'usage-limit'],
+            timeoutMs: 5000,
+          });
+          f.agentRuntime.run.mockImplementationOnce((input) => denied.run({ ...input, tools: [] }));
+          f.engine.codexQuota = new CodexQuota(f.store, {
+            read: async () => ({
+              engine: 'codex',
+              name: 'Codex',
+              source: 'fixture',
+              available: true,
+              stale: false,
+              ordinaryUsageAllowed: true,
+              retrievedAt: new Date().toISOString(),
+              buckets: [],
+              resets: { availableCount: 1, canUse: true, credits: [] },
+            }),
+          });
+          const interrupted = f.store.activeJobs(id).at(-1)!;
+          await f.worker.tick();
+          await f.worker.waitForGroup(f.group.id);
+          expect(f.store.job(interrupted.id)).toMatchObject({
+            status: 'failed',
+            errorCode: 'agent_quota_exhausted',
+          });
+          await vi.waitFor(async () => {
+            await f.engine.recoverQuotaJob(id);
+            expect(f.store.activeJobs(id)).toEqual([
+              expect.objectContaining({
+                kind,
+                firstAttemptId: interrupted.id,
+                quotaReview: {
+                  id: handle.id,
+                  revision: task.revision,
+                  fingerprint: expect.any(String),
+                },
+              }),
+            ]);
+          });
+        }
+        const run = f.store.activeJobs(id).at(-1)!;
+        expect(run.kind).toBe(kind);
+        const localCommit = vi.spyOn(f.checkouts, 'commitFix').mockImplementation(async () => {
+          if (boundary === 'before commit') {
+            capture();
+            throw temporary;
+          }
+          return 'd'.repeat(40);
+        });
+        if (boundary === 'failed receipt') {
+          const failJob = f.engine.failJob.bind(f.engine);
+          vi.spyOn(f.engine, 'failJob').mockImplementation((job, error) => {
+            failJob(job, error);
+            capture();
+          });
+        }
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          expect(input.job.id).toBe(run.id);
+          const answer = {
+            status,
+            checkedHead: task.revision!.head,
+            summary: 'Result from original run',
+            question: status === 'needs_input' ? 'Which queue?' : null,
+            verifiedCommentIds: [],
+            disputedCommentIds: [],
+          };
+          if (kind === 'review' && status !== 'needs_input') await writeReview(input.onTool);
+          if (originalFailure) await f.provider.updateSummary(ref, handle, 'External summary');
+          if (boundary === 'first read' || boundary === 'before publish')
+            f.getPR.mockImplementationOnce(async () => {
+              capture();
+              throw temporary;
+            });
+          if (!runtimeBoundary) return { ...answer, question: answer.question ?? undefined };
+          const legacyRefusal = change === 'legacy refused write';
+          if (
+            change === 'unconfirmed' ||
+            change === 'written without receipt' ||
+            change === 'refused write'
+          ) {
+            const refusal = change === 'refused write' ? temporary.beforeWrite() : temporary;
+            const updateSummary = DemoProvider.prototype.updateSummary;
+            const operation = vi
+              .spyOn(DemoProvider.prototype, 'updateSummary')
+              .mockImplementationOnce(async function (this: DemoProvider, ...args) {
+                if (change === 'written without receipt') await updateSummary.apply(this, args);
+                throw refusal;
+              });
+            try {
+              await expect(
+                input.onTool('set_summary', { body: 'Unconfirmed' }, 'pending'),
+              ).rejects.toBe(refusal);
+            } finally {
+              operation.mockRestore();
+            }
+            expect(f.store.pendingReviewWrites(id, handle.marker)).toHaveLength(
+              change === 'refused write' ? 0 : 1,
+            );
+          }
+          const codex = new CodexRuntime({
+            executable: process.execPath,
+            args: [
+              resolve('tests/fixtures/fake-codex.mjs'),
+              legacyRefusal ? 'reply-json-refused-write' : 'reply-json',
+              change === 'invalid' ? 'plain text' : JSON.stringify(answer),
+            ],
+            timeoutMs: 5000,
+          });
+          const oldProviderRefusal = legacyRefusal
+            ? vi
+                .spyOn(DemoProvider.prototype, 'updateSummary')
+                .mockRejectedValueOnce(temporary.beforeWrite())
+            : undefined;
+          try {
+            return await codex.run({
+              ...input,
+              tools: legacyRefusal ? input.tools : [],
+              onEvent(type, data) {
+                if (legacyRefusal && type === 'runtime.result') {
+                  // Main recorded the validated reply and failed tool event without a delivery marker.
+                  f.store.event(id, type, data, run.id);
+                  expect(f.store.pendingReviewWrites(id, handle.marker)).toHaveLength(0);
+                  expect(
+                    f.store.events(id).some((e) => e.runId === run.id && e.type === 'tool.failed'),
+                  ).toBe(true);
+                } else input.onEvent(type, data);
+                if (type === 'runtime.result') {
+                  expect(f.store.job(run.id)?.deferredResult).toBeUndefined();
+                  expect(f.store.recordedAgentResult(id, run.id)).toEqual(answer);
+                  if (boundary === 'stop after runtime') stopping = f.worker.stop();
+                  else capture();
+                }
+              },
+            });
+          } catch (error) {
+            if (change === 'invalid') capture();
+            throw error;
+          } finally {
+            oldProviderRefusal?.mockRestore();
+          }
+        });
+        await f.worker.tick();
+        await f.worker.waitForGroup(f.group.id);
+        if (boundary === 'stop after runtime') {
+          await stopping;
+          expect(f.store.job(run.id)?.status).toBe('completed');
+          capture();
+        }
+        if (boundary === 'failed row') capture();
+        expect(existsSync(copy), f.store.job(run.id)?.error).toBe(true);
+        if (originalFailure) expect(f.store.job(run.id)?.status).toBe('failed');
+        expect(localCommit).toHaveBeenCalledTimes(
+          boundary === 'before commit' ||
+            (runtimeBoundary && kind === 'fix' && status === 'completed')
+            ? 1
+            : 0,
+        );
+        await f.close(true);
+        closed = true;
+        renameSync(copy, join(f.dir, 'state.sqlite'));
+
+        const next = (reopened = daddyFixture(true, 1, f.dir));
+        const provider = new DemoProvider(next.store);
+        if (change === 'advanced base')
+          Object.assign(provider, {
+            targetAdvanced: vi.fn(
+              async (_ref, from: string, to: string) =>
+                from === task.revision!.base && to === 'e'.repeat(40),
+            ),
+          });
+        vi.spyOn(next.engine, 'provider').mockReturnValue(provider);
+        vi.spyOn(next.checkouts, 'prepare').mockResolvedValue(f.dir);
+        const commit = vi.spyOn(next.checkouts, 'commitFix').mockResolvedValue('d'.repeat(40));
+        const update = async () => {
+          const snapshot = await provider.getReview(ref, handle);
+          if (change === 'removed')
+            await provider.deleteComment(ref, handle, snapshot.comments[0]!.id);
+          if (change === 'comment')
+            await provider.updateComment(ref, handle, snapshot.comments[0]!.id, 'Change the API');
+          if (change === 'summary') await provider.updateSummary(ref, handle, 'External summary');
+          if (change === 'advanced base')
+            next.store.setSetting('demo-pr:' + ref.number, {
+              ...(await provider.getPR(ref)),
+              base: 'e'.repeat(40),
+              start: 'e'.repeat(40),
+            });
+          if (change === 'head')
+            next.store.setSetting('demo-pr:' + ref.number, {
+              ...(await provider.getPR(ref)),
+              head: 'c'.repeat(40),
+            });
+        };
+        if (!originalFailure && boundary !== 'before publish') await update();
+        next.engine.recoverInterruptedJobs();
+        if (originalFailure) {
+          next.daddy.start();
+          expect(next.store.job(run.id)).toMatchObject({ status: 'failed' });
+          expect(
+            next.store.events(id).filter((e) => e.runId === run.id && e.type === 'job.completed'),
+          ).toEqual([]);
+          expect(
+            next.store.daddyJobs(f.group.id).filter((job) => job.trigger === 'recovery'),
+          ).toHaveLength(1);
+          return;
+        }
+
+        if (
+          change === 'refused write' ||
+          change === 'legacy refused write' ||
+          change === 'invalid' ||
+          change === 'unconfirmed' ||
+          change === 'written without receipt'
+        ) {
+          expect(next.store.job(run.id)).toMatchObject({
+            status: 'failed',
+            errorCode: 'server_restarted',
+          });
+          expect((await provider.getReview(ref, handle)).status).toBe('draft');
+          expect(next.store.getTask(id).state).toBe('needs_input');
+          return;
+        }
+
+        await next.worker.tick();
+        await next.worker.waitForGroup(f.group.id);
+        expect(next.agentRuntime.run).not.toHaveBeenCalled();
+        expect(
+          next.store
+            .jobs(id)
+            .filter((job) => job.kind === kind)
+            .at(-1)?.id,
+        ).toBe(run.id);
+        if (status === 'needs_input') {
+          expect(next.store.getTask(id)).toMatchObject({
+            state: 'needs_input',
+            reason: 'Which queue?',
+            inputRequest: { runId: run.id },
+          });
+          if (kind === 'review') {
+            next.runtime.runSession.mockImplementationOnce(async (input) => {
+              await expect(
+                input.onTool('retry_review', { taskId: id }, 'retry'),
+              ).rejects.toMatchObject({ code: 'review_clarification_required' });
+              return { status: 'completed', checkedHead: '', summary: 'Waiting for clarification' };
+            });
+            next.daddy.chat(f.group.id, 'Retry the review', 'retry-request');
+            await vi.waitFor(() => {
+              next.daddy.tick();
+              expect(next.store.daddyJobs(f.group.id).at(-1)?.status).toBe('completed');
+            });
+          }
+          expect(commit).not.toHaveBeenCalled();
+        } else if (kind === 'review') {
+          if (boundary === 'before publish') {
+            await update();
+            await expect(next.engine.publish(id)).rejects.toMatchObject({ code: 'draft_changed' });
+          } else if (next.store.getTask(id).state === 'awaiting_publication') {
+            await next.engine.publish(id);
+          }
+          const snapshot = await provider.getReview(ref, handle);
+          expect(snapshot.status).toBe(change === 'unchanged' ? 'published' : 'draft');
+          if (change === 'unchanged') {
+            expect(snapshot.comments.map((c) => c.body)).toEqual([
+              expect.stringContaining('Fix the queue'),
+            ]);
+            expect(next.store.getTask(id).state).toBe('fixing');
+          } else {
+            expect(next.store.getTask(id).state).not.toBe('complete');
+            expect(next.store.activeJobs(id).filter((job) => job.kind === 'fix')).toEqual([]);
+          }
+        } else if (change === 'unchanged' || change === 'advanced base') {
+          expect(commit).toHaveBeenCalledTimes(1);
+          expect(next.store.getTask(id).state).toBe('awaiting_push');
+          const push = vi.fn(async (_task, head: string) => {
+            next.store.setSetting('demo-pr:' + ref.number, {
+              ...(await provider.getPR(ref)),
+              head,
+            });
+          });
+          await next.engine.submitSavedFix(id, push);
+          expect(push).toHaveBeenCalledTimes(1);
+          next.agentRuntime.run.mockImplementationOnce(async ({ job, task }) => {
+            expect(job.kind).toBe('review');
+            expect(task.revision?.head).toBe('d'.repeat(40));
+            return {
+              status: 'completed',
+              checkedHead: task.revision!.head,
+              summary: 'Independent review',
+            };
+          });
+          await next.worker.tick();
+          await next.worker.waitForGroup(f.group.id);
+          expect(next.agentRuntime.run).toHaveBeenCalledTimes(1);
+          expect(next.store.jobs(id).at(-1)?.status).toBe('completed');
+        } else {
+          expect(commit).not.toHaveBeenCalled();
+          expect(next.store.events(id).filter((e) => e.type === 'author.fixes_saved')).toEqual([]);
+          expect(next.store.getTask(id).state).toBe('needs_input');
+        }
+      } finally {
+        if (reopened) await reopened.close();
+        else if (!closed) await f.close();
       }
     },
   );

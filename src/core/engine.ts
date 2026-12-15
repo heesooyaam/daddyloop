@@ -75,6 +75,7 @@ import {
 } from './types.js';
 import type { ReviewProvider } from '../providers/provider.js';
 import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
+import { resultSchema } from '../runtime/agent.js';
 import { inheritedProfiles } from './agents.js';
 
 const interruptedSubmission =
@@ -1031,6 +1032,14 @@ export class Engine {
     if (action.kind === 'repair' && !job.quotaReview && !codexQuotaFailure(job))
       return this.applyRepair(task, pr, action, { snapshot, finishingRun: true });
     if (action.kind !== 'publish-findings') return false;
+    const recoveredReview = job.deferredResult && !job.quotaReview && task.ref.provider !== 'demo';
+    if (
+      recoveredReview &&
+      ((job.nativeReviewMarker && job.nativeReviewMarker !== task.review.marker) ||
+        !sameRevision(pr, task.review.revision) ||
+        !this.matchesLatestDraftWrites(task, snapshot))
+    )
+      return false;
     try {
       await this.verifyPartialDraft(task, pr, snapshot, job.id);
     } catch (error) {
@@ -1049,6 +1058,8 @@ export class Engine {
       limitation: result.summary,
     };
     task.snapshot = snapshot;
+    if (recoveredReview)
+      task.quotaReviewPublication = this.reviewPublicationEvidence(task, snapshot);
     task.resumeState = 'reviewing';
     this.state(
       task,
@@ -1062,16 +1073,18 @@ export class Engine {
     const partial = task.partialReview!;
     if (task.review?.id !== partial.reviewId)
       throw new AppError('stale_review', 'The draft review changed before publication.');
-    const snapshot = await this.broker.publish(task, (pr, native) =>
-      this.verifyPartialDraft(task, pr, native, partial.runId),
-    );
+    const verify = async (pr: PullRequest, native: ReviewSnapshot) =>
+      task.quotaReviewPublication
+        ? this.verifyDeliveredPublication(task, pr, native)
+        : this.verifyPartialDraft(task, pr, native, partial.runId);
+    const snapshot = await this.broker.publish(task, verify);
     const pr = await this.provider(prRef(task)).getPR(prRef(task));
     if (snapshot.status !== 'published')
       throw new AppError(
         'publication_unconfirmed',
         'Waiting for GitHub to confirm publication of the review findings.',
       );
-    await this.verifyPartialDraft(task, pr, snapshot, partial.runId);
+    await verify(pr, snapshot);
     task.snapshot = snapshot;
     task.feedback = snapshot;
     if (partial.question)
@@ -3175,7 +3188,7 @@ export class Engine {
     }
     if (task.quotaReviewPublication) {
       try {
-        this.verifyQuotaPublication(task, pr, snapshot);
+        this.verifyDeliveredPublication(task, pr, snapshot);
       } catch (error) {
         if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
         this.state(task, 'needs_input', draftInspectionRequired);
@@ -3408,7 +3421,17 @@ export class Engine {
       this.queuePublishedFix(task, 'Continuing against the saved published findings');
     }
   }
-  private verifyQuotaPublication(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
+  private reviewPublicationEvidence(task: Task, snapshot: ReviewSnapshot) {
+    return {
+      reviewId: task.review!.id,
+      fingerprint: draftFingerprint(snapshot),
+      markedFingerprint:
+        task.ref.provider === 'gitlab'
+          ? markedDraftFingerprint(snapshot, task.review!.marker)
+          : undefined,
+    };
+  }
+  private verifyDeliveredPublication(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     const expected = task.quotaReviewPublication!;
     const matches =
       snapshot.status === 'published' && task.ref.provider === 'gitlab'
@@ -3444,7 +3467,7 @@ export class Engine {
         const publication = await this.broker.publish(
           task,
           task.quotaReviewPublication
-            ? async (pr, snapshot) => this.verifyQuotaPublication(task, pr, snapshot)
+            ? async (pr, snapshot) => this.verifyDeliveredPublication(task, pr, snapshot)
             : undefined,
         );
         return await this.reconcileLocked(id, publication);
@@ -3637,6 +3660,16 @@ export class Engine {
           .get(task.id, job.deferredResultRunId ?? job.id);
       if (!saved && job.quotaReview && job.kind !== 'review')
         await this.checkQuotaReview(task, job, await this.provider(prRef(task)).getPR(prRef(task)));
+      if (
+        !saved &&
+        job.deferredResult &&
+        job.kind === 'fix' &&
+        result.status !== 'incomplete' &&
+        !job.quotaReview &&
+        !isTicket(task) &&
+        task.ref.provider !== 'demo'
+      )
+        await this.checkDeferredFix(task, job, fixFeedback);
       if (
         !saved &&
         saveFix &&
@@ -3945,12 +3978,17 @@ export class Engine {
           return;
         }
         const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review!);
+        const validateDraft =
+          job.quotaReview || (job.deferredResult && task.ref.provider !== 'demo');
         if (
-          job.quotaReview &&
-          (task.review?.id !== job.quotaReview.id ||
-            !this.quotaTargetMatches(task, job, pr) ||
-            !sameRevision(job.quotaReview.revision, snapshot.revision) ||
-            (task.review?.authorId &&
+          validateDraft &&
+          (!this.quotaTargetMatches(task, job, pr) ||
+            !sameRevision(task.review?.revision, snapshot.revision) ||
+            (job.nativeReviewMarker && job.nativeReviewMarker !== task.review?.marker) ||
+            (job.quotaReview &&
+              (task.review?.id !== job.quotaReview.id ||
+                !sameRevision(job.quotaReview.revision, snapshot.revision))) ||
+            ((task.review?.authorId || !job.quotaReview) &&
               (!this.matchesLatestDraftWrites(task, snapshot) ||
                 this.broker.hasUnsettledDraftWrites(task, snapshot))))
         )
@@ -4004,15 +4042,8 @@ export class Engine {
         }
         task.reviewLessonProof = await attestReviewLesson(this.store, task, job, snapshot);
         task.reviewFinished = true;
-        task.quotaReviewPublication = job.quotaReview
-          ? {
-              reviewId: task.review!.id,
-              fingerprint: draftFingerprint(snapshot),
-              markedFingerprint:
-                task.ref.provider === 'gitlab'
-                  ? markedDraftFingerprint(snapshot, task.review!.marker)
-                  : undefined,
-            }
+        task.quotaReviewPublication = validateDraft
+          ? this.reviewPublicationEvidence(task, snapshot)
           : undefined;
         delete task.openReviewQuestion;
         for (const id of verified)
@@ -4661,8 +4692,11 @@ export class Engine {
           job.kind === 'fix' ? 'fixing' : job.kind === 'review' ? 'reviewing' : undefined;
         if (job.status === 'running' && deliveryStep) {
           const sameGeneration = pending.generation === job.generation;
-          if (sameGeneration && pending.state === deliveryStep && job.kind === 'fix')
-            job.deferredResult ??= this.savedFixReply(pending, job);
+          if (this.restoreDeliveryFailure(job)) continue;
+          if (sameGeneration && pending.state === deliveryStep && !job.deferredResult) {
+            if (job.kind === 'fix') job.deferredResult = this.savedFixReply(pending, job);
+            if (!job.deferredResult) Object.assign(job, this.runtimeDelivery(pending, job));
+          }
           if (job.deferredResult && (!sameGeneration || pending.state !== deliveryStep)) {
             // Delivery left the active step, or a more recent generation took over.
             job.status = sameGeneration ? 'completed' : 'cancelled';
@@ -4750,6 +4784,125 @@ export class Engine {
         this.store.event(task.id, 'job.interrupted', {}, job.id);
       }
   }
+  private restoreDeliveryFailure(job: Job) {
+    const failure = this.store.db
+      .prepare(
+        `SELECT at,data FROM events WHERE task_id=? AND run_id=? AND type='job.failed'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(job.taskId, job.id);
+    if (!failure) return false;
+    const { error, errorCode } = JSON.parse(String(failure.data));
+    this.store.saveJob({
+      ...job,
+      status: 'failed',
+      error,
+      errorCode: errorCode ?? job.errorCode,
+      finishedAt: String(failure.at),
+    });
+    return true;
+  }
+
+  private releasedFixFeedback(job: Job) {
+    const row = this.store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(job.taskId, job.deferredResultRunId ?? job.id);
+    return row && (JSON.parse(String(row.data)) as ReviewSnapshot);
+  }
+
+  hasAcceptedNativeResult(job: Job) {
+    if (job.kind !== 'fix' && job.kind !== 'review') return false;
+    const persisted = this.store.job(job.id);
+    if (!persisted || persisted.status !== 'running') return false;
+    if (persisted.deferredResult) return true;
+    const task = this.store.getTask(job.taskId);
+    return (
+      task.generation === persisted.generation &&
+      task.state === (job.kind === 'fix' ? 'fixing' : 'reviewing') &&
+      !!this.runtimeDelivery(task, persisted)
+    );
+  }
+
+  private runtimeDelivery(task: Task, job: Job) {
+    if (
+      job.profile?.engine !== 'codex' ||
+      isTicket(task) ||
+      task.ref.provider === 'demo' ||
+      !task.review ||
+      (job.nativeReviewMarker && job.nativeReviewMarker !== task.review.marker) ||
+      (job.groupId && job.groupGeneration !== this.store.getGroup(job.groupId).generation) ||
+      this.store.pendingReviewWrites(task.id, task.review.marker).length
+    )
+      return;
+    // Only the adapter's validated final result, after the tool chain settled, is deliverable.
+    const reply = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
+    if (!reply?.structured) return;
+    if (job.kind === 'review') {
+      const delivery = this.store.db
+        .prepare(
+          `SELECT type FROM events WHERE task_id=? AND run_id=? AND id>?
+           AND type IN ('job.result_delivery_ready','job.result_delivery_blocked') ORDER BY id LIMIT 1`,
+        )
+        .get(task.id, job.id, reply.eventId);
+      if (delivery?.type === 'job.result_delivery_blocked') return;
+      // Older workers recorded the tool name without a call ID on failure.
+      // A later tool success alone cannot establish that the same write was confirmed.
+      if (
+        !delivery &&
+        this.store.db
+          .prepare(
+            `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND id<?
+             AND type='tool.failed' AND json_extract(data,'$.tool')
+             IN ('add_comment','edit_comment','remove_comment','set_summary','record_decision') LIMIT 1`,
+          )
+          .get(task.id, job.id, reply.eventId)
+      )
+        return;
+    }
+    const decoded = resultSchema.safeParse(reply.result);
+    if (!decoded.success || decoded.data.checkedHead !== task.revision?.head) return;
+    const result = { ...decoded.data, question: decoded.data.question ?? undefined };
+    if (result.status !== 'completed' && !requestsHumanInput(result)) return;
+    const feedback = job.kind === 'fix' ? this.releasedFixFeedback(job) : undefined;
+    if (job.kind === 'fix' && !feedback && !task.ciRepairRevision && !task.fixingMergeConflict)
+      return;
+    return {
+      deferredResult: result,
+      deferredResultRunId: job.id,
+      deferredFixFeedback: feedback,
+    };
+  }
+
+  private async checkDeferredFix(task: Task, job: Job, feedback?: ReviewSnapshot | null) {
+    const provider = this.provider(prRef(task));
+    const pr = await provider.getPR(prRef(task));
+    const sameTarget = this.quotaTargetMatches(task, job, pr);
+    if (task.fixingMergeConflict || sameRevision(task.ciRepairRevision, task.revision)) {
+      if (sameTarget) return;
+    } else if (sameTarget || (await this.fixCanContinueOnAdvancedBase(task, pr))) {
+      const expected = feedback ?? this.releasedFixFeedback(job);
+      const review = task.review;
+      if (
+        review &&
+        expected?.status === 'published' &&
+        sameRevision(expected.revision, review.revision)
+      ) {
+        const observed = await provider.getReview(prRef(task), review);
+        if (
+          observed.status === 'published' &&
+          sameRevision(observed.revision, expected.revision) &&
+          publishedFeedbackForFingerprint(task, observed, feedbackFingerprint(expected)) &&
+          !this.broker.hasUnsettledDraftWrites(task, observed)
+        )
+          return;
+      }
+    }
+    throw new AppError('stale_revision', 'The PR or published review changed before fix delivery.');
+  }
+
   private savedFixReply(task: Task, job: Job): AgentResult | undefined {
     const receipt = this.store.db
       .prepare(
@@ -4946,7 +5099,12 @@ export class Engine {
     } else {
       this.state(task, 'needs_input', quota ? quotaWaitReason : reason);
     }
-    this.store.event(task.id, 'job.failed', { error: redact(String(error)) }, job.id);
+    this.store.event(
+      task.id,
+      'job.failed',
+      { error: redact(String(error)), errorCode: job.errorCode },
+      job.id,
+    );
   }
   defaultAgents(): AgentProfiles {
     return this.store.setting<AgentProfiles>('agents.defaults') ?? inheritedProfiles();
