@@ -143,7 +143,15 @@ export class Engine {
     readonly provider: (ref: PRRef) => ReviewProvider,
     defaults?: AgentProfiles,
   ) {
-    this.broker = new Broker(store, provider);
+    this.broker = new Broker(store, provider, async (task, observed) => {
+      const current = store.getTask(task.id);
+      if (
+        isDeepStrictEqual(task.ref, current.ref) &&
+        sameReviewTarget(task.pr, observed) &&
+        task.pr?.head === observed.head
+      )
+        await this.conflictingObservedMerge(current, observed, true);
+    });
     if (!store.setting('agents.defaults'))
       store.setSetting('agents.defaults', defaults ?? inheritedProfiles());
   }
@@ -3345,7 +3353,7 @@ export class Engine {
       const handle = task.review;
       const tracked = handle && this.broker.hasReviewObservation(task, handle);
       if (!tracked && !task.previousPublishedReview) return true;
-      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      const pr = await this.broker.readReviewPR(task);
       if (
         !sameOpenTarget(task.pr, pr) ||
         !sameReviewTarget(task.pr, pr) ||
@@ -5280,10 +5288,7 @@ export class Engine {
       try {
         if (
           (task.previousPublishedReview || task.reviewedDraft) &&
-          !(await this.confirmOpenReviewSources(
-            task,
-            await this.provider(prRef(task)).getPR(prRef(task)),
-          ))
+          !(await this.confirmOpenReviewSources(task, await this.broker.readReviewPR(task)))
         )
           return task;
         if (task.partialReview) return await this.releaseReviewFindings(task);

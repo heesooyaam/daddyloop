@@ -167,9 +167,18 @@ export class Broker {
   constructor(
     private store: Store,
     private provider: (ref: PRRef) => ReviewProvider,
+    private observeMerge?: (task: Task, pr: PullRequest) => Promise<void>,
   ) {
     this.outbox = new Outbox(store);
   }
+
+  async readReviewPR(task: Task, provider = this.provider(prRef(task))) {
+    const pr = await provider.getPR(prRef(task));
+    // Keep evidence for merge verification even when this open review must stop.
+    if (pr.state === 'merged') await this.observeMerge?.(task, pr);
+    return pr;
+  }
+
   async ensureReview(task: Task) {
     if (task.review) return task.review;
     const marker =
@@ -977,11 +986,9 @@ export class Broker {
           )
           .get(task.id, key)
       : undefined;
-    const header = original
-      ? this.store.setting<ReviewHeaderEvidence>(
-          'review.header:' + this.reviewObservationKey(task, handle),
-        )
-      : undefined;
+    const headerKey = 'review.header:' + this.reviewObservationKey(task, handle);
+    const reviewHeader = () => this.store.setting<ReviewHeaderEvidence>(headerKey);
+    const header = original ? reviewHeader() : undefined;
     const followsLegacyWrite = (previous: string, commentId?: string) => {
       if (!receipt || !original || !Number(receipt.seq)) return false;
       const rows = this.store.db
@@ -1143,7 +1150,7 @@ export class Broker {
     };
     let snapshot: ReviewSnapshot;
     if (original) {
-      const pr = await provider.getPR(ref);
+      const pr = await this.readReviewPR(task, provider);
       if (
         !sameReviewTarget(task.pr, pr) ||
         !sameRevision(task.revision, pr) ||
@@ -1161,36 +1168,50 @@ export class Broker {
           'The original GitHub review no longer applies to this task.',
         );
       await this.confirmReviewAccount(task, handle, provider);
-      snapshot = await this.readReviewObservation(
-        task,
-        handle,
-        task.review?.id === handle.id ? task.snapshot : task.feedback,
-        provider,
-        replaySummary,
-        legacySummaryReceipt,
-      );
+      const readOriginal = () =>
+        this.readReviewObservation(
+          task,
+          handle,
+          task.review?.id === handle.id ? task.snapshot : task.feedback,
+          provider,
+          replaySummary,
+          legacySummaryReceipt,
+        );
+      snapshot = await readOriginal();
       assertReviewNotDismissed(snapshot);
-      const latest = await provider.getPR(ref);
+      const latest = await this.readReviewPR(task, provider);
       await this.confirmReviewAccount(task, handle);
-      const currentTask = this.store.getTask(task.id);
-      const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      const runIsCurrent = () => {
+        const currentTask = this.store.getTask(task.id);
+        const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+        return (
+          currentTask.generation === job.generation &&
+          currentTask.state !== 'paused' &&
+          currentGroup?.generation === job.groupGeneration &&
+          currentGroup?.daddyState !== 'paused' &&
+          currentGroup?.daddyState !== 'archived' &&
+          !currentGroup?.deletedAt &&
+          !currentGroup?.deletion
+        );
+      };
       if (
         !sameReviewTarget(pr, latest) ||
         !sameRevision(pr, latest) ||
         latest.state !== 'open' ||
         latest.draft ||
-        currentTask.generation !== job.generation ||
-        currentTask.state === 'paused' ||
-        currentGroup?.generation !== job.groupGeneration ||
-        currentGroup?.daddyState === 'paused' ||
-        currentGroup?.daddyState === 'archived' ||
-        currentGroup?.deletedAt ||
-        currentGroup?.deletion
+        !runIsCurrent()
       )
         throw new AppError(
           'draft_changed',
           'The original GitHub review no longer applies to this task.',
         );
+      if (tool === 'set_summary') {
+        // The owner could edit or publish while the final PR read was pending.
+        // Recheck the draft before starting an outbox operation.
+        snapshot = await readOriginal();
+        if (!runIsCurrent() || snapshot.status !== 'draft')
+          throw new AppError('draft_changed', 'The original GitHub review changed before editing.');
+      }
     } else {
       snapshot = await provider.getReview(ref, handle);
       if (!readOnly) {
@@ -1453,7 +1474,19 @@ export class Broker {
         .get(task.id, key);
     if (original && receipt && snapshot.body !== next)
       throw new AppError('draft_changed', 'The summary changed after the recorded edit.');
-    if (original && !replay && seen?.body !== snapshot.body)
+    const beforeWrite = original ? reviewHeader() : undefined;
+    const matchesReceipt =
+      replaySummary === snapshot.body &&
+      header?.draftBody === beforeWrite?.draftBody &&
+      header?.observedAfter === beforeWrite?.observedAfter;
+    if (
+      original &&
+      (beforeWrite?.terminalState ||
+        (beforeWrite?.draftBody !== undefined &&
+          beforeWrite.draftBody !== snapshot.body &&
+          !matchesReceipt) ||
+        (!replay && seen?.body !== snapshot.body))
+    )
       throw new AppError('draft_changed', 'The draft summary changed during this review run.');
     await this.outbox.perform(
       task.id,
@@ -1469,13 +1502,26 @@ export class Broker {
       },
     );
     if (original) {
-      const headerKey = 'review.header:' + this.reviewObservationKey(task, handle);
-      const header = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
-      const superseded = new Set(header.superseded);
-      if (header.draftBody !== undefined) superseded.add(reviewCommentDigest(header.draftBody));
-      superseded.delete(reviewCommentDigest(next));
+      const current = reviewHeader() ?? {};
+      const superseded = new Set(current.superseded);
+      const written = reviewCommentDigest(next);
+      // The write receipt must not replace a newer observation made while it was in flight.
+      if (
+        current.terminalState ||
+        (current.draftBody !== next &&
+          (current.draftBody !== beforeWrite?.draftBody ||
+            current.observedAfter !== beforeWrite?.observedAfter))
+      ) {
+        if (current.draftBody !== next) {
+          superseded.add(written);
+          this.store.setSetting(headerKey, { ...current, superseded: [...superseded] });
+        }
+        return { summaryUpdated: true };
+      }
+      if (current.draftBody !== undefined) superseded.add(reviewCommentDigest(current.draftBody));
+      superseded.delete(written);
       this.store.setSetting(headerKey, {
-        ...header,
+        ...current,
         draftBody: next,
         superseded: [...superseded],
         observedAfter: this.observationSequence(task.id),
@@ -1551,7 +1597,7 @@ export class Broker {
     const original = this.hasReviewObservation(task, handle);
     const key = handle.marker + ':publish';
     const read = async () => {
-      const pr = await provider.getPR(ref);
+      const pr = original ? await this.readReviewPR(task, provider) : await provider.getPR(ref);
       if (
         !sameOpenTarget(task.pr, pr) ||
         (original && (!sameReviewTarget(task.pr, pr) || pr.draft)) ||
@@ -1566,7 +1612,7 @@ export class Broker {
       const draft = await this.readCurrentReview(task, handle, task.snapshot, provider);
       if (verifyFindings) await verifyFindings(pr, draft);
       if (original) {
-        const fresh = await provider.getPR(ref);
+        const fresh = await this.readReviewPR(task, provider);
         await this.confirmReviewAccount(task, handle);
         if (
           !sameOpenTarget(pr, fresh) ||

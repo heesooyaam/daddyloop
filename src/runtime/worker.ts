@@ -617,14 +617,10 @@ export class Worker {
       } else if (!isTicket(task) && !(job.kind === 'review' && task.reviewAdmission)) {
         this.readingBeforeStart.add(task.id);
         try {
-          const observed = await this.engine.provider(prRef(task)).getPR(prRef(task));
-          startingPR = observed;
-          if (observed.state === 'merged' && (job.kind === 'review' || job.kind === 'verify_merge'))
-            await this.engine.lock(task.id, async () => {
-              const current = store.getTask(task.id);
-              if (isDeepStrictEqual(task.ref, current.ref))
-                await this.engine.conflictingObservedMerge(current, observed, true);
-            });
+          startingPR =
+            job.kind === 'review' || job.kind === 'verify_merge'
+              ? await this.engine.broker.readReviewPR(task)
+              : await this.engine.provider(prRef(task)).getPR(prRef(task));
         } catch (error) {
           if (!cancelled()) throw error;
           parkInitialRead(task.state);
