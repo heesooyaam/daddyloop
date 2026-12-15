@@ -1261,30 +1261,42 @@ export class Engine {
         if (sameRevision(task.revision, pr)) {
           const previous = await this.readPreviousPublication(task, pr);
           const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
-          if (
-            !this.currentReviewStart(task) ||
-            (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
-          )
-            return false;
-          if (previous || earlier.snapshots.length) {
-            if (confirmedAutoMergeConflict(earlier.pr, autoMergeEnabled(this.store, task)))
-              throw new AppError('draft_changed', draftInspectionRequired);
-            if (needsReviewChecks(task, earlier.pr)) {
-              this.parkReviewForCI(task, job, earlier.pr);
-              return false;
-            }
-            task.pr = earlier.pr;
-          }
-          this.excludeChangedHistoricalFeedback(task, pr);
-          if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
-          task.earlierPublishedFeedback = earlier.snapshots.length ? earlier.snapshots : undefined;
-          if ((await this.provider(ref).reviewAccount?.()) !== owner)
+          const sourcesRefreshed = !!previous || earlier.snapshots.length > 0;
+          const latestDraft = sourcesRefreshed
+            ? await this.broker.readReviewObservation(task, task.review, snapshot, provider)
+            : snapshot;
+          const latestPR = sourcesRefreshed ? await this.recheckReviewPR(task, earlier.pr) : pr;
+          if ((await provider.reviewAccount?.()) !== owner)
             throw new AppError('draft_changed', draftInspectionRequired);
           if (
             !this.currentReviewStart(task) ||
             (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
           )
             return false;
+          if (sourcesRefreshed) {
+            assertReviewNotDismissed(latestDraft);
+            if (latestDraft.status === 'missing' && !latestDraft.authorId)
+              throw new AppError(
+                'draft_lookup_pending',
+                'Waiting for the original GitHub review to become visible.',
+              );
+            if (!this.initialDraftMatches(task, latestDraft, owner)) {
+              task.snapshot = latestDraft;
+              task.resumeState = 'reviewing';
+              this.state(task, 'needs_input', draftInspectionRequired);
+              return false;
+            }
+            if (confirmedAutoMergeConflict(latestPR, autoMergeEnabled(this.store, task)))
+              throw new AppError('draft_changed', draftInspectionRequired);
+            if (needsReviewChecks(task, latestPR)) {
+              this.parkReviewForCI(task, job, latestPR);
+              return false;
+            }
+            task.pr = latestPR;
+          }
+          this.excludeChangedHistoricalFeedback(task, latestPR);
+          if (previous) task.feedback = task.sourcePublishedFeedback = previous.snapshot;
+          task.earlierPublishedFeedback = earlier.snapshots.length ? earlier.snapshots : undefined;
           delete task.reviewAdmission;
           this.store.saveTask(task);
           return true;
@@ -2951,6 +2963,7 @@ export class Engine {
           .filter((observed) => sameReviewTarget(saved, observed) && observed.head === saved.head);
     const observed = evidence ? (evidence.pending ?? [evidence.observed]) : legacy;
     const confirmed = evidence?.confirmed;
+    const deferred = task.draftStart?.mergeVerification;
     const commits = new Set(
       [
         saved.state === 'merged' ? saved.mergeCommit : undefined,
@@ -2963,9 +2976,17 @@ export class Engine {
     const knownCommit = commits.values().next().value;
     if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
       return saved.state === 'merged' || !!evidence || !!observed.length;
-    if (knownCommit && knownCommit !== pr.mergeCommit) return true;
+    if (
+      (knownCommit && knownCommit !== pr.mergeCommit) ||
+      (deferred &&
+        (deferred.mergeCommit !== pr.mergeCommit ||
+          (!deferred.mergeCommit && !sameRevision(deferred, pr))))
+    )
+      return true;
 
-    const baseline = confirmed ?? saved;
+    // The deferred request was pinned only after confirming its base. Later
+    // confirmations already include that base, so they can be reused here.
+    const baseline = confirmed ?? deferred ?? saved;
     const pending = observed.filter((entry) => !sameRevision(entry, baseline));
     if (!sameRevision(pr, baseline) && !pending.some((entry) => sameRevision(entry, pr)))
       pending.push(pr);
@@ -3347,11 +3368,12 @@ export class Engine {
       );
     if (await this.conflictingObservedMerge(task, pr)) return task;
     const intent = task.draftStart;
+    const deferred = intent?.mergeVerification;
     if (
       (task.pr && !sameReviewTarget(task.pr, pr)) ||
-      (intent?.mergeVerification &&
-        (!sameRevision(intent.mergeVerification, pr) ||
-          intent.mergeVerification.mergeCommit !== pr.mergeCommit))
+      (!task.pr &&
+        deferred &&
+        (!sameRevision(deferred, pr) || deferred.mergeCommit !== pr.mergeCommit))
     )
       throw new AppError('draft_changed', draftInspectionRequired);
     if (task.pendingAuthorHead && task.pendingAuthorHead !== pr.head)

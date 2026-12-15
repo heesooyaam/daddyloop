@@ -109,15 +109,18 @@ export async function readHistoricalPublication(
       if (published) observeComments(comments);
     },
   );
-  if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
   if (!observeHeader(snapshot)) return;
   observeComments(snapshot.comments);
   if (store.setting(key) === true) return;
   const seen = new Set(snapshot.comments.map((comment) => comment.id));
   const incomplete = original.comments.some(({ id }) => !seen.has(id));
-  if (incomplete || store.setting(key) === 'incomplete')
-    store.setSetting(key, incomplete ? 'incomplete' : false);
-  if (!incomplete) return snapshot;
+  // Keep the omission from the matching publication even if the final
+  // account check fails. Only an authenticated full read can clear it.
+  if (incomplete) store.setSetting(key, 'incomplete');
+  if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
+  if (incomplete || store.setting(key) === true) return;
+  if (store.setting(key) === 'incomplete') store.setSetting(key, false);
+  return snapshot;
 }
 
 export function savedCorrectionPublication(store: Store, task: Task, feedback: ReviewSnapshot) {

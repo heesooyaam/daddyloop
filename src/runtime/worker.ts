@@ -952,28 +952,23 @@ export class Worker {
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
-      if (
-        job.kind === 'review' &&
-        task.reviewAdmission &&
-        !(await this.engine.checkInitialGitHubDraft(job))
-      ) {
-        job.status = 'cancelled';
-        return;
-      }
-      if (
+      const refreshReviewSources =
         job.kind === 'review' &&
         (task.previousPublishedReview ||
-          (task.review && this.engine.broker.hasReviewObservation(task, task.review)))
-      ) {
-        if (!task.reviewAdmission && !(await this.engine.refreshOpenReviewSources(job))) {
-          job.status = 'cancelled';
-          return;
-        }
+          (task.review && this.engine.broker.hasReviewObservation(task, task.review)));
+      const loadReviewSources = () => {
         const current = store.getTask(task.id);
         task.snapshot = current.snapshot;
         task.feedback = current.feedback;
         task.sourcePublishedFeedback = current.sourcePublishedFeedback;
         task.earlierPublishedFeedback = current.earlierPublishedFeedback;
+      };
+      if (refreshReviewSources && !task.reviewAdmission) {
+        if (!(await this.engine.refreshOpenReviewSources(job))) {
+          job.status = 'cancelled';
+          return;
+        }
+        loadReviewSources();
       }
       if (abort.signal.aborted) {
         job.status = 'cancelled';
@@ -1045,6 +1040,15 @@ export class Worker {
               503,
             );
         }
+      }
+      // The historical reads may take time. Check the current draft and PR
+      // after that wait, while the admission guard is still in place.
+      if (job.kind === 'review' && task.reviewAdmission) {
+        if (!(await this.engine.checkInitialGitHubDraft(job))) {
+          job.status = 'cancelled';
+          return;
+        }
+        if (refreshReviewSources) loadReviewSources();
       }
       if (task.pr && ['fix', 'review', 'verify_merge'].includes(job.kind))
         this.engine.excludeChangedHistoricalFeedback(task, task.pr);
