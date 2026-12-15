@@ -564,6 +564,11 @@ it('hands off one plan per publication when two sets of recurring criteria alter
     await fix('Second change');
     await review(['delivery', 'ordering'], 'Third revision');
     await accept(['delivery']);
+    const [worker] = f.store.activeJobs(task.id);
+    const handoff = buildContext(f.store, current(), worker);
+    expect(handoff).toContain('Implement the plan for delivery');
+    expect(handoff).toContain('"ordering":2');
+    expect(handoff).not.toContain('"delivery":3');
     await fix('Apply first architecture plan');
     await review(['delivery', 'ordering'], 'Fourth revision');
     const [queued] = f.store.activeJobs(task.id);
@@ -571,6 +576,7 @@ it('hands off one plan per publication when two sets of recurring criteria alter
     // Ordering triggered this plan. Delivery also failed, despite the preceding plan.
     expect(prompt).toContain('Implement the plan for delivery');
     expect(prompt).toContain('alsoRecurring');
+    expect(prompt).not.toContain('Recurring criteria in the last');
     await accept(['ordering']);
     await f.daddy.pause(current().groupId!);
     await f.daddy.resume(current().groupId!);
