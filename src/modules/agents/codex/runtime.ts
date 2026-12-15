@@ -561,16 +561,23 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         });
         resumePage = resumed.initialTurnsPage;
         const previous = resumePage?.data?.[0];
+        const nextCursor = resumePage?.nextCursor;
         if (
           input.onTurnUsage &&
           !compacting &&
-          previous?.status === 'interrupted' &&
-          resumePage?.nextCursor === null &&
-          checkpoint?.turnId !== previous.id &&
+          previous &&
+          ['interrupted', 'failed', 'completed'].includes(previous.status) &&
+          (nextCursor === null || (typeof nextCursor === 'string' && nextCursor.length > 0)) &&
+          !checkpoint &&
           resumed.thread?.id === threadId &&
           !resumed.thread.forkedFromId
         ) {
-          unmeasuredOrigin = await hasUnmeasuredOrigin(resumed.thread.path, threadId, previous.id);
+          unmeasuredOrigin = await hasUnmeasuredOrigin(
+            resumed.thread.path,
+            threadId,
+            previous.id,
+            nextCursor !== null,
+          );
         }
         if (compacting) {
           if (usageStore?.setting(checkpointKey(threadId)))

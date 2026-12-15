@@ -5,6 +5,8 @@ const mode = process.argv[2] ?? 'happy';
 const sharedAbort = mode.startsWith('shared-usage-abort');
 const firstUsage = mode.startsWith('first-review-usage:');
 const firstUsageCase = mode.split(':')[1];
+const firstUsageLater = mode.includes(':later');
+const firstUsagePrior = firstUsage && firstUsageCase.startsWith('prior-');
 const sharedOrder = mode.split(':')[1];
 const resumedUsage = mode.startsWith('resumed-usage-');
 const resumedWithoutBaseline = mode.startsWith('resumed-usage-no-baseline-');
@@ -45,19 +47,21 @@ const interveningTurn = sharedOrder === 'intervening';
 const replayAfterWindowGrowth = mode === 'compact-usage-window-reset-repeat';
 const threadId = 'thread-fixture',
   turnId =
-    mode === 'shared-usage-intervening'
-      ? 'turn-intervening'
-      : checkpointFourth
-        ? 'turn-fourth'
-        : checkpointSuccessor
-          ? 'turn-third'
-          : sharedAbort ||
-              resumedUsage ||
-              resumedWindow ||
-              checkpointConsumer ||
-              (firstUsage && !firstUsageCase.startsWith('prior'))
-            ? 'turn-second'
-            : 'turn-fixture';
+    firstUsagePrior && firstUsageLater
+      ? 'turn-prior-second'
+      : mode === 'shared-usage-intervening'
+        ? 'turn-intervening'
+        : checkpointFourth
+          ? 'turn-fourth'
+          : checkpointSuccessor
+            ? 'turn-third'
+            : sharedAbort ||
+                resumedUsage ||
+                resumedWindow ||
+                checkpointConsumer ||
+                (firstUsage && !firstUsageCase.startsWith('prior'))
+              ? 'turn-second'
+              : 'turn-fixture';
 const counts = (n, totalTokens = 131 * n) => ({
   inputTokens: 100 * n,
   cachedInputTokens: 25 * n,
@@ -570,19 +574,29 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         ...(m.method === 'thread/resume' && m.params.initialTurnsPage && !mode.endsWith(':no-page')
           ? {
               initialTurnsPage: {
-                ...(firstUsage && { nextCursor: null }),
+                ...(firstUsage && {
+                  nextCursor: firstUsageLater && !firstUsagePrior ? 'older' : null,
+                }),
                 data: checkpointProducer
                   ? []
                   : [
                       {
-                        id: interveningTurn
-                          ? 'turn-intervening'
-                          : checkpointFourth
-                            ? 'turn-third'
-                            : checkpointSuccessor
-                              ? 'turn-second'
-                              : 'turn-fixture',
-                        status: firstUsage ? 'interrupted' : 'completed',
+                        id:
+                          firstUsage && firstUsageLater && !firstUsagePrior
+                            ? 'turn-prior-second'
+                            : interveningTurn
+                              ? 'turn-intervening'
+                              : checkpointFourth
+                                ? 'turn-third'
+                                : checkpointSuccessor
+                                  ? 'turn-second'
+                                  : 'turn-fixture',
+                        status:
+                          !firstUsage || mode.includes(':after-completed')
+                            ? 'completed'
+                            : mode.includes(':after-failed')
+                              ? 'failed'
+                              : 'interrupted',
                       },
                     ],
               },
@@ -797,11 +811,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     }, 40);
   }
   if (m.method === 'turn/start') {
+    result = JSON.stringify({
+      status: 'completed',
+      summary: 'Verified callback ordering',
+      checkedHead:
+        mode === 'review-turn' || mode === 'review-compact' ? process.argv[4] : 'a'.repeat(40),
+      question: null,
+      verifiedCommentIds: [],
+      disputedCommentIds: [],
+    });
     if (firstUsage) {
-      send({ id: m.id, result: { turn: { id: turnId } } });
-      if (firstUsageCase.startsWith('prior')) {
+      if (firstUsagePrior) {
         const rows = [
-          { type: 'session_meta', payload: { id: threadId } },
+          ...(!firstUsageLater ? [{ type: 'session_meta', payload: { id: threadId } }] : []),
           { type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } },
           { type: 'turn_context', payload: { turn_id: turnId } },
         ];
@@ -812,8 +834,20 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
             payload: { turn_id: turnId, usage: { total_tokens: 131 } },
           });
         }
+        if (firstUsageCase === 'prior-completed' || firstUsageCase === 'prior-silent') {
+          rows.push({ type: 'event_msg', payload: { type: 'token_count', info: null } });
+        }
         appendFileSync(process.argv[4], rows.map((row) => JSON.stringify(row) + '\n').join(''));
+        send({ id: m.id, result: { turn: { id: turnId } } });
+        if (firstUsageCase === 'prior-completed') complete(turnId);
+        if (firstUsageCase === 'prior-failed')
+          send({
+            method: 'turn/completed',
+            params: { threadId, turn: { id: turnId, status: 'failed' } },
+          });
+        return;
       } else {
+        send({ id: m.id, result: { turn: { id: turnId } } });
         send({
           id: 'first-usage-tool',
           method: 'item/tool/call',
@@ -829,13 +863,17 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if (firstUsageCase !== 'absent') {
           const sample = firstUsageCase === 'zero' ? counts(0) : { ...counts(1), outputTokens: 31 };
           sendUsage(turnId, { total: sample, last: sample });
-          if (mode.endsWith(':repeat')) sendUsage(turnId, { total: sample, last: sample });
+          if (mode.includes(':repeat')) sendUsage(turnId, { total: sample, last: sample });
+          if (firstUsageCase === 'two') {
+            sendUsage(turnId, { total: { ...counts(2), outputTokens: 62 }, last: sample });
+          }
         }
       }
       send({
         method: 'item/agentMessage/delta',
         params: { threadId, turnId, delta: 'samples sent' },
       });
+      if (mode.includes(':finish')) complete(turnId);
       return;
     }
     if (mode.startsWith('direct-usage:')) {
@@ -1061,15 +1099,6 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     if (mode === 'exit') {
       process.exit(2);
     }
-    result = JSON.stringify({
-      status: 'completed',
-      summary: 'Verified callback ordering',
-      checkedHead:
-        mode === 'review-turn' || mode === 'review-compact' ? process.argv[4] : 'a'.repeat(40),
-      question: null,
-      verifiedCommentIds: [],
-      disputedCommentIds: [],
-    });
     if (mode === 'reply-json') result = process.argv[3];
     if (mode === 'malformed') result = 'Agent said done, but no valid structured result';
     if (mode === 'review-history') {

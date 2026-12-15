@@ -496,16 +496,32 @@ const unknown = {
   coverage: 'unknown',
 };
 
-it.each([
-  ['absent', false, false, null],
-  ['zero', false, false, 0],
-  ['zero', false, true, 0],
-  ['positive', false, false, 131],
-  ['positive', false, true, 131],
-  ['positive', true, true, null], // Codex labels A's retained sample with B's turn ID.
-] as const)(
-  'attributes the first review usage (%s, prior measurement %s, duplicate %s)',
-  async (kind, priorMeasurement, repeat, total) => {
+const firstUsageHistories = ['unmeasured', 'unmeasured+unmeasured', 'failed', 'completed'] as const;
+
+it.each<{
+  history: string;
+  kind: string;
+  total: number | null;
+  repeat?: boolean;
+  finish?: boolean;
+  truncated?: boolean;
+}>([
+  ...firstUsageHistories.flatMap((history) => [
+    { history, kind: 'absent', total: null },
+    { history, kind: 'zero', total: 0 },
+    { history, kind: 'positive', total: 131, repeat: true },
+    { history, kind: 'two', total: 262 },
+    { history, kind: 'two', total: 262, finish: true },
+  ]),
+  { history: 'unmeasured', kind: 'zero', total: 0, repeat: true },
+  { history: 'unmeasured', kind: 'positive', total: 131 },
+  { history: 'measured', kind: 'positive', total: null, repeat: true },
+  { history: 'measured+unmeasured', kind: 'positive', total: null, repeat: true },
+  { history: 'unmeasured+silent', kind: 'positive', total: 131 },
+  { history: 'unmeasured+unmeasured', kind: 'positive', total: null, truncated: true },
+])(
+  'attributes the first review usage ($history, $kind, repeat $repeat, finish $finish, truncated $truncated)',
+  async ({ history, kind, repeat, total, finish, truncated }) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-first-review-usage-'));
     const f = await fixture({}, new Store(join(dir, 'live.sqlite')));
     const group = {
@@ -521,17 +537,27 @@ it.each([
     f.store.saveGroup(group);
     f.store.saveTask({ ...f.task, groupId: group.id });
     const rollout = join(dir, 'rollout-thread-fixture.jsonl');
-    const a = runtime(
-      'first-review-usage:prior-' + (priorMeasurement ? 'measured' : 'unmeasured'),
-      f.store,
-      rollout,
+    const previousTurns = history.split('+');
+    const previousStatus = previousTurns.at(-1);
+    const successor = (kind: string, later: boolean, after?: string) =>
+      runtime(
+        ['first-review-usage', kind, later && 'later', after && 'after-' + after]
+          .filter(Boolean)
+          .join(':'),
+        f.store,
+        rollout,
+      );
+    const b = successor(
+      kind + (repeat ? ':repeat' : '') + (finish ? ':finish' : ''),
+      previousTurns.length > 1,
+      previousStatus,
     );
-    const b = runtime('first-review-usage:' + kind + (repeat ? ':repeat' : ''), f.store, rollout);
-    const runA = a.run.bind(a);
+    let current = b;
+    const runB = b.run.bind(b);
     const run = vi
-      .spyOn(a, 'run')
-      .mockImplementation((input) => (input.task.id === f.task.id ? runA(input) : b.run(input)));
-    const agent = registry(f.store, a);
+      .spyOn(b, 'run')
+      .mockImplementation((input) => (current === b ? runB(input) : current.run(input)));
+    const agent = registry(f.store, b);
     const worker = new Worker(f.engine, new Workspaces('/tmp'), agent, agent, healthy, 0);
     const waitForSamples = (taskId: string) =>
       vi.waitFor(() =>
@@ -546,18 +572,42 @@ it.each([
         ).toBe(true),
       );
     try {
-      await worker.tick();
-      await waitForSamples(f.task.id);
-      const first = f.store.jobs(f.task.id)[0];
-      await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
-      await worker.waitForGroup(group.id);
-      const child = await f.engine.create({
-        ...f.task,
-        ref: { ...f.task.ref, number: 2, url: 'https://demo.local/pull/2' },
-        groupId: group.id,
-      });
+      const sibling = (number: number) =>
+        f.engine.create({
+          ...f.task,
+          ref: { ...f.task.ref, number, url: 'https://demo.local/pull/' + number },
+          groupId: group.id,
+        });
+      const priorJobs: { id: string; status: string }[] = [];
+      for (const [index, prior] of previousTurns.entries()) {
+        const task = index ? await sibling(index + 1) : f.task;
+        current = successor('prior-' + prior, index > 0, previousTurns[index - 1]);
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.jobs(task.id)[0]).toMatchObject({
+            turnId: index ? 'turn-prior-second' : 'turn-fixture',
+            status: prior === 'completed' || prior === 'failed' ? prior : 'running',
+          }),
+        );
+        if (prior !== 'completed' && prior !== 'failed')
+          await f.engine.interruptTask(task.id, 'Review interrupted', 'test.interrupted');
+        await worker.waitForGroup(group.id);
+        const { id } = f.store.jobs(task.id)[0];
+        priorJobs.push({
+          id,
+          status: prior === 'completed' || prior === 'failed' ? prior : 'cancelled',
+        });
+      }
+      if (truncated) {
+        const [header, , , ...rest] = readFileSync(rollout, 'utf8').split('\n');
+        writeFileSync(rollout, [header, ...rest].join('\n'));
+      }
+      current = b;
+      const child = await sibling(previousTurns.length + 1);
       await worker.tick();
       await waitForSamples(child.id);
+      if (finish)
+        await vi.waitFor(() => expect(f.store.jobs(child.id)[0].status).toBe('completed'));
       expect(run.mock.calls.at(-1)?.[0].task.reviewerThreadId).toBe('thread-fixture');
       const second = f.store.jobs(child.id)[0];
       const expected = {
@@ -566,16 +616,16 @@ it.each([
         ...(total === null
           ? unknown
           : {
-              input_tokens: total ? 100 : 0,
-              cached_input_tokens: total ? 25 : 0,
-              output_tokens: total ? 31 : 0,
+              input_tokens: (total / 131) * 100,
+              cached_input_tokens: (total / 131) * 25,
+              output_tokens: (total / 131) * 31,
               total_tokens: total,
-              coverage: 'partial',
+              coverage: finish ? 'complete' : 'partial',
             }),
       };
       expect
         .soft(f.store.db.prepare(query).get(second.id))
-        .toEqual({ ...expected, status: 'running' });
+        .toEqual({ ...expected, status: finish ? 'completed' : 'running' });
       const recoverPath = join(dir, 'recover.sqlite');
       await backup(f.store.db, recoverPath);
       const recovered = new Store(recoverPath);
@@ -585,18 +635,17 @@ it.each([
       } finally {
         recovered.close();
       }
-      await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
+      if (!finish) await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
       const copyPath = join(dir, 'cancelled.sqlite');
       await backup(f.store.db, copyPath);
       const copy = new DatabaseSync(copyPath, { readOnly: true });
       try {
         expect
           .soft(copy.prepare(query).get(second.id))
-          .toEqual({ ...expected, status: 'cancelled' });
-        expect(copy.prepare(query).get(first.id)).toMatchObject({
-          ...unknown,
-          status: 'cancelled',
-        });
+          .toEqual({ ...expected, status: finish ? 'completed' : 'cancelled' });
+        for (const job of priorJobs) {
+          expect(copy.prepare(query).get(job.id)).toMatchObject({ ...job, ...unknown });
+        }
       } finally {
         copy.close();
       }
