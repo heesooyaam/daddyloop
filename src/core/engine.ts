@@ -303,7 +303,8 @@ export class Engine {
     provider: ReviewProvider,
     check?: () => void,
   ) {
-    const snapshot = task.review && (await provider.getReview(prRef(task), task.review));
+    // Keep observations linked to their native review before invalidating the round.
+    const snapshot = task.review && (await this.broker.observeReview(task, task.review, provider));
     check?.();
     const needsInspection = snapshot && !['missing', 'published'].includes(snapshot.status);
     this.store.transaction(() => {

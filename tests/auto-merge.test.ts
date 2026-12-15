@@ -3032,3 +3032,158 @@ it.each(
     await f.close();
   }
 });
+
+it.each(['before workspace', 'after workspace', 'reconcile', 'already observed'] as const)(
+  'retains a publication when the approved review comparison moves (%s)',
+  async (entry) => {
+    const f = await setup(daddyFixture(true));
+    let reopened: Store | undefined;
+    let worker: Worker | undefined;
+    const app = Fastify();
+    registerDaddy(app, f.daddy);
+    try {
+      const id = f.task.id;
+      const head = 'f'.repeat(40);
+      const base = 'd'.repeat(40);
+      const run = vi.spyOn(f.agentRuntime, 'run');
+      await f.engine.review(id, true);
+      const prior = f.store.claim()!;
+      const firstFinding = (await f.engine.broker.call(prior, 'add_comment', {
+        key: 'first',
+        body: 'Earlier finding',
+      })) as { id: string };
+      await f.engine.completeJob(prior, {
+        status: 'completed',
+        summary: 'Found a defect',
+        checkedHead: f.task.revision!.head,
+      });
+      f.store.saveJob({ ...prior, status: 'completed' });
+      await f.engine.publish(id);
+      const repair = f.store.claim()!;
+      await f.engine.completeJob(
+        repair,
+        {
+          status: 'completed',
+          summary: 'Saved a correction',
+          checkedHead: f.task.revision!.head,
+        },
+        async () => head,
+      );
+      f.store.saveJob({ ...repair, status: 'completed' });
+      const push = vi.fn(async (_task: Task, saved: string) => f.setRemote({ head: saved }));
+      await f.engine.submitSavedFix(id, push);
+      f.store.saveTask({ ...f.store.getTask(id), reviewRoundLimit: f.store.getTask(id).round });
+      await f.engine.review(id);
+      const held = f.store.getTask(id);
+      expect(held.state).toBe('paused');
+      const limit = held.round + 1;
+      f.store.saveTask({ ...held, reviewRoundLimit: limit });
+      const resume = async () => {
+        const task = f.store.getTask(id);
+        const response = await app.inject({
+          method: 'POST',
+          url: `/api/daddy/sessions/${f.group.id}/tasks/${id}/review-limit/resume`,
+          payload: {
+            groupGeneration: f.store.getGroup(f.group.id).generation,
+            limit,
+            task: { head, revision: task.revision, generation: task.generation },
+          },
+        });
+        expect(response.statusCode).toBe(200);
+      };
+      await resume();
+      await f.engine.review(id);
+      const queued = f.store.getTask(id);
+      expect(queued.state).toBe('reviewing');
+      const handle = queued.review!;
+      const ref = prRef(queued);
+      const finding = await f.provider.createComment(ref, handle, 'Owner wording', 'owner', {
+        path: 'a.ts',
+        line: 4,
+        side: 'RIGHT',
+      });
+      const manualPublish = vi.spyOn(f.provider, 'publish');
+      await f.provider.publish(ref, handle);
+      if (entry === 'already observed')
+        await f.engine.broker.observeReview(queued, handle, f.provider);
+      const advance = () => f.setRemote({ base, start: base });
+      const prepare = vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      if (entry === 'after workspace') {
+        prepare.mockImplementationOnce(async () => {
+          advance();
+          return f.dir;
+        });
+      } else advance();
+      if (entry === 'reconcile') await f.engine.reconcile(id);
+      else {
+        worker = new Worker(
+          f.engine,
+          f.checkouts,
+          f.agentRuntime,
+          f.agentRuntime,
+          healthy,
+          Infinity,
+        );
+        await worker.tick();
+        await worker.waitForGroup(f.group.id);
+        await worker.stop();
+        worker = undefined;
+      }
+      expect(run).not.toHaveBeenCalled();
+      reopened = new Store(join(f.dir, 'state.sqlite'));
+      const engine = new Engine(reopened, () => f.provider);
+      engine.recoverInterruptedJobs();
+      const paused = reopened.getTask(id);
+      expect(paused).toMatchObject({ state: 'paused', revision: { head, base } });
+      expect(engine.broker.recordedFindings(paused, handle).known).toEqual([finding.id]);
+      await f.provider.updateComment(ref, handle, finding.id, 'Updated wording');
+      await resume();
+      await engine.review(id);
+      expect(reopened.getTask(id).review?.id).not.toBe(handle.id);
+      worker = new Worker(engine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy, Infinity);
+      let expectedWording = 'Updated wording';
+      const verify = async (verifiedCommentIds: string[], editDuringReview = false) => {
+        run.mockImplementationOnce(async () => {
+          if (editDuringReview)
+            await f.provider.updateComment(ref, handle, finding.id, 'Edited during verification');
+          return {
+            status: 'completed',
+            summary: 'Checked',
+            checkedHead: head,
+            verifiedCommentIds,
+          };
+        });
+        const calls = run.mock.calls.length;
+        await worker!.tick();
+        await worker!.waitForGroup(f.group.id);
+        expect(run).toHaveBeenCalledTimes(calls + 1);
+        const input = run.mock.calls[calls][0];
+        expect(input.job.reviewFindingIds?.[handle.id]).toEqual([finding.id]);
+        expect(input.prompt).toContain(expectedWording);
+        expect(input.prompt).not.toContain('Owner wording');
+      };
+      await verify([firstFinding.id]);
+      expect(reopened.getTask(id).state).toBe('needs_input');
+      f.setRemote({ state: 'merged', mergeCommit: 'external', checks: 'passing' });
+      await engine.action(id, 'verify-merge');
+      await verify([firstFinding.id]);
+      expect(reopened.getTask(id).state).toBe('needs_input');
+      if (entry === 'after workspace') {
+        await engine.action(id, 'verify-merge');
+        await verify([firstFinding.id, finding.id], true);
+        expect(reopened.getTask(id).state).toBe('needs_input');
+        expectedWording = 'Edited during verification';
+      }
+      await engine.action(id, 'verify-merge');
+      await verify([firstFinding.id, finding.id]);
+      expect(reopened.getTask(id).state).toBe('complete');
+      expect(push).toHaveBeenCalledExactlyOnceWith(expect.anything(), head);
+      expect(manualPublish).toHaveBeenCalledTimes(1);
+    } finally {
+      await worker?.stop();
+      reopened?.close();
+      await app.close();
+      await f.close();
+    }
+  },
+);
