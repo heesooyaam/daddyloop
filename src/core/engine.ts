@@ -1753,12 +1753,18 @@ export class Engine {
       }
       task.fixingMergeConflict = true;
       this.state(task, 'fixing', 'Worker assigned to resolve the GitHub merge conflict');
-      this.store.enqueue(
+      const repair = this.store.enqueue(
         task,
         'author',
         'fix',
         'Resolve the merge conflicts in the prepared working copy. Preserve the intended behavior of both branches and verify the result.',
       );
+      // A task resume also allocates a new job ID, even after a merge has begun.
+      if (
+        action.preparation !== 'resume' &&
+        (action.preparation !== 'preserve-checkpoint' || options.finishingRun)
+      )
+        this.store.saveJob({ ...repair, initialConflictBase: pr.base });
       if (action.preparation === 'checkpoint')
         this.store.event(task.id, 'author.conflict_checkpoint', {
           head: checkpoint,

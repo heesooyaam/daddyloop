@@ -150,6 +150,7 @@ export function nextPrAction(
       first.role === 'author' &&
       first.kind === 'fix' &&
       first.status === 'running' &&
+      first.initialConflictBase === pinned.base &&
       first.startedAt &&
       first.firstStartedAt === first.startedAt &&
       !first.firstAttemptId &&
