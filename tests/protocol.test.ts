@@ -92,10 +92,12 @@ it.each(['compact-success', 'compact-fails', 'compact-overflows-again'])(
         timeoutMs: 5000,
       });
       const event = vi.fn();
+      const started = Date.now();
       const result = runtime.run({
         task: f.task,
         job: f.job(),
         cwd: dir,
+        processScope: { cacheDir: dir, env: { DADDYLOOP_RUN_SCOPE: 'compact' } },
         prompt: 'Review the pinned change',
         signal: new AbortController().signal,
         onSession: () => {},
@@ -113,12 +115,19 @@ it.each(['compact-success', 'compact-fails', 'compact-overflows-again'])(
         .split('\n')
         .map((x) => JSON.parse(x));
       expect(calls.filter((x) => x.method === 'thread/start')).toHaveLength(1);
+      const deadlines = new Set<number>();
       for (const call of calls.filter((x) =>
         ['thread/start', 'thread/resume'].includes(x.method),
       )) {
+        const env = call.params.config['shell_environment_policy.set'];
+        deadlines.add(Number(env.DADDYLOOP_RUN_DEADLINE_MS));
         expect(call.params.config.model_auto_compact_token_limit).toBe(110000);
         expect(call.params.config).not.toHaveProperty('model_context_window');
       }
+      expect(deadlines.size).toBe(1);
+      const [deadline] = deadlines;
+      expect(deadline).toBeGreaterThanOrEqual(started + 5000);
+      expect(deadline).toBeLessThanOrEqual(Date.now() + 5000);
       expect(
         calls.filter((x) => x.method === 'thread/resume').map((x) => x.params.threadId),
       ).toEqual(['thread-fixture']);
@@ -334,6 +343,7 @@ it.each(['host', 'sandbox'] as const)(
       expect(start.config['shell_environment_policy.set']).toEqual({
         DADDYLOOP_RUN_SCOPE: 'fixture-owned-run',
         DADDYLOOP_RUN_CACHE: dir,
+        DADDYLOOP_RUN_DEADLINE_MS: expect.stringMatching(/^\d+$/),
       });
       expect(start.developerInstructions.includes('inspect filenames under ~/.tokens')).toBe(
         execution === 'host',
