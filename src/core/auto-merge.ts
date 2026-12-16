@@ -329,7 +329,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         ]);
         const final = await observe(fresh, review);
         if (final !== 'merge') return final === 'refresh';
-        await engine.broker.confirmPublishedWrite(task, task.review!, review);
+        if (!(await engine.confirmReviewCompletion(task, fresh, review))) return;
         if (stopping() || !enabled(store, store.getTask(task.id))) return;
         const commit = await engine.broker.outbox.perform(
           task.id,

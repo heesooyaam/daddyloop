@@ -2437,7 +2437,8 @@ export class Daddy {
               'worker_busy',
               'This worker is working. Wait for the next report before sending follow-up instructions.',
             );
-          if (task.ref.kind !== 'ticket') {
+          const ciAnswerRunId = this.engine.ciFixQuestionRunId(task);
+          if (task.ref.kind !== 'ticket' && !ciAnswerRunId) {
             if (!task.review)
               throw new AppError(
                 'review_pending',
@@ -2458,7 +2459,14 @@ export class Daddy {
                 'Worker instructions wait for the current review to be published',
               );
           }
-          await this.engine.chat(task.id, 'author', options.instruction!, actionId);
+          await this.engine.chat(
+            task.id,
+            'author',
+            options.instruction!,
+            actionId,
+            false,
+            ciAnswerRunId,
+          );
         } else if (name === 'pause_task' && task.state !== 'paused')
           await this.engine.action(task.id, 'pause', options.reason);
         else if (name === 'resume_task') {
