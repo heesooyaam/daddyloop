@@ -29,6 +29,9 @@ it('submits the saved commit when a PR poll overlaps fix finalization', async ()
       pendingAuthorHead: savedHead,
     });
     f.store.saveJob({ ...job, status: 'completed' });
+    await f.engine.action(f.task.id, 'pause');
+    await f.engine.action(f.task.id, 'resume');
+    expect(f.store.getTask(f.task.id).state).toBe('awaiting_push');
     await expect(f.engine.review(f.task.id, true)).rejects.toMatchObject({ code: 'fix_pending' });
     const push = vi.fn(async (_task, head: string) => {
       read.mockResolvedValue({ ...pr, head });

@@ -131,6 +131,11 @@ export function confirmedSupersededDraft(task: Task) {
   );
 }
 
+function savedFixToSubmit(task: Task) {
+  const head = task.pendingAuthorHead;
+  return task.revision && head && task.revision.head !== head ? head : undefined;
+}
+
 export class Engine {
   readonly broker: Broker;
   codexQuota?: CodexQuota;
@@ -345,13 +350,13 @@ export class Engine {
         this.store.transaction(() => this.queueReportReview(task));
         return task;
       }
-      if (
-        (task.pendingFix && task.pendingAuthorHead !== task.revision?.head) ||
-        task.state === 'awaiting_push'
-      )
+      const savedHead = savedFixToSubmit(task);
+      if (task.pendingFix && !task.pendingAuthorHead)
+        throw new AppError('missing_fix', 'The saved fix commit is missing');
+      if (savedHead && (task.pendingFix || task.state === 'awaiting_push'))
         throw new AppError(
           'fix_pending',
-          `Resume submission of saved fix ${task.pendingAuthorHead} before review.`,
+          `Resume submission of saved fix ${savedHead} before review.`,
         );
       const provider = this.provider(prRef(task));
       const waitingForCI = task.state === 'awaiting_review_checks';
@@ -1862,11 +1867,14 @@ export class Engine {
         pr.mergeCommit === task.pr?.mergeCommit &&
         sameOpenTarget(task.pr, { ...pr, state: 'open' })
       );
-    return (
-      sameOpenTarget(task.pr, pr) &&
-      pr.draft !== true &&
-      (task.ref.provider !== 'github' || pr.draft === false)
-    );
+    if (!sameOpenTarget(task.pr, pr)) return false;
+    // Review and ordinary fixes can already be running on a draft PR.
+    if (pr.draft === true)
+      return (
+        task.pr?.draft === true &&
+        (job.kind === 'review' || (job.kind === 'fix' && !task.fixingMergeConflict))
+      );
+    return task.ref.provider !== 'github' || pr.draft === false;
   }
 
   async checkQuotaReview(task: Task, job: Job, pr: PullRequest, observed?: ReviewSnapshot) {
@@ -2587,12 +2595,7 @@ export class Engine {
         !this.matchesReviewLimitRevision(task, pr, task.reviewLimitResume.revision))
     )
       return this.holdMovedReviewLimit(task, pr, provider);
-    if (
-      task.pendingFix ||
-      (task.state === 'awaiting_push' &&
-        !!task.pendingAuthorHead &&
-        task.pendingAuthorHead !== task.revision?.head)
-    ) {
+    if (task.pendingFix || (task.state === 'awaiting_push' && savedFixToSubmit(task))) {
       await this.checkSavedFix(task, pr);
       return task;
     }
@@ -2819,15 +2822,8 @@ export class Engine {
   async submitSavedFix(id: string, push: (task: Task, head: string) => Promise<void>) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
-      const head = task.pendingAuthorHead;
-      if (
-        task.state !== 'awaiting_push' ||
-        !task.revision ||
-        !head ||
-        head === task.revision.head ||
-        this.store.busy(id)
-      )
-        return;
+      const head = savedFixToSubmit(task);
+      if (task.state !== 'awaiting_push' || !task.revision || !head || this.store.busy(id)) return;
       const provider = this.provider(prRef(task));
       if (!(await this.checkSavedFix(task, await provider.getPR(prRef(task))))) return;
       if (task.fixingMergeConflict && !autoMergeEnabled(this.store, task)) {
@@ -3306,8 +3302,7 @@ export class Engine {
       return true;
     } catch (error) {
       if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
-      this.state(task, 'needs_input', draftInspectionRequired);
-      return false;
+      return this.holdReviewPublication(task);
     }
   }
   async confirmReviewCompletion(
@@ -3338,11 +3333,17 @@ export class Engine {
       snapshot.comments.length ||
       (!!review.authorId && review.authorId !== snapshot.authorId)
     ) {
-      this.state(task, 'needs_input', draftInspectionRequired);
-      return false;
+      return this.holdReviewPublication(task);
     }
     return this.acceptPublication(task, snapshot, pr, task.feedback);
   }
+
+  private holdReviewPublication(task: Task) {
+    task.resumeState = 'needs_input';
+    this.state(task, 'needs_input', draftInspectionRequired);
+    return false;
+  }
+
   private async afterPublishedReview(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     delete task.publicationRetry;
     const action = this.prAction(task, pr, { nativeReview: snapshot });
@@ -4465,7 +4466,10 @@ export class Engine {
           this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
           return task;
         }
-        if (task.pendingFix && task.pendingAuthorHead) {
+        if (
+          !isTicket(task) &&
+          (savedFixToSubmit(task) || (task.pendingFix && task.pendingAuthorHead))
+        ) {
           if (
             await this.checkSavedFix(
               task,
@@ -4473,7 +4477,7 @@ export class Engine {
               true,
             )
           ) {
-            task.pendingFix.attempted = false;
+            task.pendingFix!.attempted = false;
             this.state(task, 'awaiting_push', 'Resuming submission of the saved fix');
           }
           return task;
@@ -4495,6 +4499,13 @@ export class Engine {
             );
           return task;
         }
+        if (
+          task.state === 'needs_input' &&
+          task.reason === draftInspectionRequired &&
+          task.reviewFinished &&
+          task.snapshot?.status === 'published'
+        )
+          return task;
         if (
           task.reviewRecovery &&
           !task.reviewRecovery.plan &&
@@ -4520,6 +4531,13 @@ export class Engine {
             'awaiting_merge',
             'Review complete. Waiting for GitHub to merge the PR.',
           );
+          return task;
+        }
+        if (
+          task.resumeState === 'awaiting_checks' ||
+          task.resumeState === 'awaiting_plan_approval'
+        ) {
+          this.state(task, task.resumeState, resumedProviderState);
           return task;
         }
         if (task.resumeState === 'fixing' && task.fixingMergeConflict) {
@@ -4553,11 +4571,9 @@ export class Engine {
           return task;
         }
         const target = task.review
-          ? !task.reviewFinished
-            ? 'needs_input'
-            : task.snapshot?.status === 'published'
-              ? 'awaiting_push'
-              : 'awaiting_publication'
+          ? task.reviewFinished && task.snapshot?.status !== 'published'
+            ? 'awaiting_publication'
+            : 'needs_input'
           : 'queued';
         if (this.reviewWaitingForResources(task)) {
           this.store.transaction(() => {
