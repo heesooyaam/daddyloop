@@ -307,19 +307,13 @@ export class Engine {
     const handle = task.review;
     const snapshot = handle && (await this.broker.observeReview(task, handle, provider));
     check?.();
-    // GitHub can hide review metadata while a known draft is being published.
-    const unknownPublication =
-      handle &&
-      snapshot?.status === 'missing' &&
-      task.ref.provider === 'github' &&
-      this.broker.hasRecordedDraftFindings(task, handle) &&
-      !this.broker.recordedFindings(task, handle).publicationConfirmed;
-    const needsInspection = snapshot && !['missing', 'published'].includes(snapshot.status);
+    const needsInspection =
+      handle && snapshot && this.broker.reviewBlocksReplacement(task, handle, snapshot);
     this.store.transaction(() => {
       if (task.reviewLimitResume) task.round = task.reviewLimitResume.previousRound;
-      if (needsInspection || unknownPublication) {
+      if (needsInspection) {
         this.store.cancelJobs(task.id);
-        if (needsInspection) task.snapshot = snapshot;
+        if (snapshot.status !== 'missing' && !snapshot.readUnavailable) task.snapshot = snapshot;
         this.state(task, 'needs_input', draftInspectionRequired);
         return;
       }
@@ -439,7 +433,7 @@ export class Engine {
         if (retry && (await this.resumeReviewAfterResourcePause(task, pr, clarification)))
           return task;
         const previous = await this.broker.observeReview(task, task.review, provider);
-        if (previous.status === 'draft' || previous.status === 'partial')
+        if (this.broker.reviewBlocksReplacement(task, task.review, previous))
           throw new AppError(
             'stale_draft',
             `Inspect the earlier draft review ${task.review.id} before reviewing ${pr.head}.`,
@@ -1190,6 +1184,9 @@ export class Engine {
   ) {
     const handle = task.review!,
       ref = prRef(task);
+    // Keep the saved-head admission reason so reconciliation can retry this
+    // exact review after a failed preflight.
+    const inspectionReason = next === 'review-saved-head' ? task.reason : draftInspectionRequired;
     const snapshot =
       next === 'review-saved-head'
         ? await this.broker.readCurrentReview(task, [], provider)
@@ -1203,10 +1200,11 @@ export class Engine {
     // An earlier empty draft cannot authorize an author run once publication was observed.
     if (
       snapshot.status === 'published' ||
+      snapshot.readUnavailable ||
       this.broker.recordedFindings(task, handle).publicationConfirmed ||
       this.broker.hasRecordedDraftFindings(task, handle)
     ) {
-      this.state(task, 'needs_input', draftInspectionRequired);
+      this.state(task, 'needs_input', inspectionReason);
       return false;
     }
     const archiveKey = 'review.archive:' + task.id + ':' + handle.id;
@@ -1226,7 +1224,7 @@ export class Engine {
       !provider.discardSupersededDraft ||
       (archived && archived.body !== body)
     ) {
-      this.state(task, 'needs_input', draftInspectionRequired);
+      this.state(task, 'needs_input', inspectionReason);
       return false;
     }
     if (!archived)
@@ -1238,25 +1236,33 @@ export class Engine {
           archiveKey,
         });
       });
-    await this.broker.outbox.perform(
-      task.id,
-      key,
-      { review: handle.id, head: source.revision.head, body },
-      async () => {
-        await provider.discardSupersededDraft!(
-          ref,
-          handle,
-          source,
-          this.broker.reviewReadOptions(task, handle),
-        );
-        return null;
-      },
-      async () => ({
-        found: (await this.broker.observeReview(task, handle, provider)).status === 'missing',
-        value: null,
-      }),
-      (error) => error instanceof AppError && error.code === 'draft_changed',
-    );
+    try {
+      await this.broker.outbox.perform(
+        task.id,
+        key,
+        { review: handle.id, head: source.revision.head, body },
+        async () => {
+          await provider.discardSupersededDraft!(
+            ref,
+            handle,
+            source,
+            this.broker.reviewReadOptions(task, handle),
+          );
+          return { deleted: true };
+        },
+        async () => ({
+          found: (await this.broker.observeReview(task, handle, provider)).status === 'missing',
+          value: { deleted: false },
+        }),
+        (error) =>
+          error instanceof AppError &&
+          ['draft_changed', 'draft_read_unavailable'].includes(error.code),
+      );
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== 'draft_read_unavailable') throw error;
+      this.state(task, 'needs_input', inspectionReason);
+      return false;
+    }
     return true;
   }
   private invalidate(task: Task, pr: Task['pr'], cancelRunning = true) {
@@ -2615,12 +2621,13 @@ export class Engine {
         old && !task.reviewFinished
           ? await this.broker.observeReview(task, old, this.provider(prRef(task)))
           : undefined;
+      const previous = task.snapshot;
       this.store.transaction(() => {
         this.invalidate(task, pr, false);
         task.pendingAuthorHead = head;
-        if (old && (snapshot?.status === 'draft' || snapshot?.status === 'partial')) {
+        if (old && snapshot && this.broker.reviewBlocksReplacement(task, old, snapshot)) {
           task.review = old;
-          task.snapshot = snapshot;
+          task.snapshot = snapshot.readUnavailable ? previous : snapshot;
           this.state(
             task,
             'needs_input',

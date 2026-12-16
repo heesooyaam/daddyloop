@@ -212,6 +212,8 @@ export interface ReviewHandle {
 export interface ReviewSnapshot {
   authorId?: string;
   status: 'draft' | 'published' | 'missing' | 'partial';
+  /** A known native review could not be read in full. */
+  readUnavailable?: true;
   body: string;
   comments: ReviewComment[];
   /** Identified published findings in a partial response. Draft IDs are excluded. */

@@ -14,10 +14,10 @@ import {
 export interface ReviewReadOptions {
   previousPublications?: readonly PublishedReviewRead[];
   publishedEvidence?: boolean;
-  publicationConfirmed?: boolean;
   onPublicationConfirmed?: () => void;
   onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean | 'same-kind') => void;
   onPublishedList?: (comments: ReviewComment[], scope: 'all' | 'pr' | 'diff') => void;
+  onUnconfirmedFindings?: (ids: readonly string[]) => void;
   onDraftFindings?: (comments: ReviewComment[]) => void;
   expectedDraftIds?: readonly string[];
   onDraftCreated?: (id: string) => void;
@@ -130,7 +130,6 @@ export function parsePR(url: string, provider?: string): PRRef {
     );
   return allRepositories().parse(parsed, provider);
 }
-
 
 export interface ReviewSteps {
   head: string;

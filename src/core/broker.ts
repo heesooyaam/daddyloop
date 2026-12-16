@@ -842,6 +842,19 @@ export class Broker {
     return this.expectedDraftNotes(task, handle, drafts).size > 0;
   }
 
+  reviewBlocksReplacement(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+    if (snapshot.status === 'draft') return true;
+    if (snapshot.status === 'published') return false;
+    const confirmed = this.recordedFindings(task, handle).publicationConfirmed;
+    if (snapshot.status === 'partial') return !(snapshot.readUnavailable && confirmed);
+    return (
+      snapshot.status === 'missing' &&
+      task.ref.provider === 'github' &&
+      !confirmed &&
+      this.hasRecordedDraftFindings(task, handle)
+    );
+  }
+
   private publicationAccountsForDraft(
     task: Task,
     handle: ReviewHandle,
@@ -887,6 +900,35 @@ export class Broker {
       ...this.expectedDraftNotes(task, handle).keys(),
     ];
     const observedDraftIds = new Set(expectedDraftIds);
+    const observeDraftIds =
+      task.ref.provider === 'github' && handle.marker
+        ? (commentIds: readonly string[]) => {
+            const ids = [...new Set(commentIds)].filter(
+              (id) => !observedDraftIds.has(id) && /^\d+$/.test(id),
+            );
+            if (!ids.length) return;
+            this.store.event(task.id, 'review.draft_findings_observed', {
+              reviewId: handle.id,
+              marker: handle.marker,
+              head: handle.revision.head,
+              ids,
+            });
+            for (const id of ids) observedDraftIds.add(id);
+          }
+        : undefined;
+    const savedDraft = task.snapshot;
+    if (
+      observeDraftIds &&
+      task.review?.id === handle.id &&
+      handle.authorId &&
+      savedDraft?.status === 'draft' &&
+      savedDraft.authorId === handle.authorId &&
+      sameRevision(savedDraft.revision, handle.revision) &&
+      !this.hasUnmatchedReviewLink(task, savedDraft, handle.id)
+    )
+      // Earlier installations saved the inspected draft in the task. Carry
+      // its IDs across round replacement even if the next list is missing.
+      observeDraftIds(savedDraft.comments.map(({ id }) => id));
     return {
       ...options,
       expectedDraftIds,
@@ -894,23 +936,9 @@ export class Broker {
         ? this.previousPublications(task, handle, observePrevious)
         : undefined,
       knownCommentIds: options.knownCommentIds ?? recorded.known,
-      publicationConfirmed: recorded.publicationConfirmed,
       onDraftFindings:
-        task.ref.provider === 'github' && handle.marker
-          ? (comments) => {
-              const ids = [...new Set(comments.map(({ id }) => id))].filter(
-                (id) => !observedDraftIds.has(id) && /^\d+$/.test(id),
-              );
-              if (!ids.length) return;
-              this.store.event(task.id, 'review.draft_findings_observed', {
-                reviewId: handle.id,
-                marker: handle.marker,
-                head: handle.revision.head,
-                ids,
-              });
-              for (const id of ids) observedDraftIds.add(id);
-            }
-          : undefined,
+        observeDraftIds && ((comments) => observeDraftIds(comments.map(({ id }) => id))),
+      onUnconfirmedFindings: observeDraftIds,
       onPublicationConfirmed: () => {
         if (this.recordedFindings(task, handle).publicationConfirmed) return;
         this.store.event(task.id, 'review.findings_observed', { handle, ids: [], confirmed: true });
@@ -934,6 +962,20 @@ export class Broker {
     };
   }
 
+  private confirmedReviewDeletion(task: Task, handle: ReviewHandle) {
+    const key = handle.marker + ':retire:' + handle.id;
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM operations o WHERE o.task_id=? AND o.id=? AND o.status='done' AND (
+           json_extract(o.result,'$.deleted')=1 OR EXISTS (
+             SELECT 1 FROM events e WHERE e.task_id=o.task_id AND e.type='operation.completed'
+               AND json_extract(e.data,'$.operationId')=o.id
+           )
+         )`,
+      )
+      .get(task.id, key);
+  }
+
   async observeReview(
     task: Task,
     handle: ReviewHandle,
@@ -947,6 +989,17 @@ export class Broker {
       this.reviewReadOptions(task, handle, options, true, observePrevious),
     );
     this.rememberPublishedFindings(task, handle, snapshot);
+    // A confirmed DELETE can be replayed after a restart. A pending DELETE
+    // followed by a transport 404 cannot establish what happened.
+    if (
+      snapshot.readUnavailable &&
+      this.confirmedReviewDeletion(task, handle) &&
+      !this.hasRecordedDraftFindings(task, handle) &&
+      !this.recordedFindings(task, handle).publicationConfirmed
+    ) {
+      const { readUnavailable: _, ...result } = snapshot;
+      return { ...result, status: 'missing' as const };
+    }
     return snapshot;
   }
 
@@ -1356,7 +1409,13 @@ export class Broker {
       );
     };
     if (native.status === 'partial' || native.status === 'missing') {
-      if (recorded.publicationConfirmed || nativeIds.size || draftNotes.size) hold();
+      if (
+        native.readUnavailable ||
+        recorded.publicationConfirmed ||
+        nativeIds.size ||
+        draftNotes.size
+      )
+        hold();
       return native;
     }
     const ids = new Set(native.comments.map((comment) => comment.id));

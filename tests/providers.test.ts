@@ -873,6 +873,7 @@ async function publicationFixture(provider: string) {
     extraPageFiller: 0,
     nextPage: undefined as 'failure' | 'success' | undefined,
     publishOnDiscard: 0,
+    hidePublishedReview: false,
     deletes: 0,
     copyMarker: false,
     fencedCopy: false,
@@ -1120,8 +1121,11 @@ async function publicationFixture(provider: string) {
       }
       if (nativeState.publishOnDiscard && !--nativeState.publishOnDiscard) {
         nativeState.omitted = -1;
+        if (nativeState.hidePublishedReview) nativeState.addedDraft = 'Owner finding';
         markPublished();
       }
+      if (nativeState.published && nativeState.hidePublishedReview)
+        return new Response(null, { status: 404 });
       return {
         id: 10,
         user: { id: 7 },
@@ -1499,6 +1503,7 @@ it.each(
         'owner edit',
         'owner removal',
         'published between',
+        'published between with review 404',
         ...(status === 'incomplete' && !advanced
           ? ['published before', 'published after', 'published after with queued base advance']
           : []),
@@ -1525,7 +1530,7 @@ it.each(
           await expect(
             input.onTool('remove_comment', { id: '56', reason: 'Obsolete', outcome: 'withdrawn' }),
           ).resolves.toEqual({ removed: '56' });
-      } else if (finding !== 'empty')
+      } else if (finding !== 'empty' && finding !== 'published between with review 404')
         await expect(
           input.onTool('add_comment', {
             key: 'third',
@@ -1536,7 +1541,8 @@ it.each(
           }),
         ).resolves.toMatchObject({ id: '56' });
       nativeState.hideAddedDraft = ['missing', 'owner read', 'owner edit'].includes(finding);
-      if (finding === 'published between') nativeState.publishOnDiscard = 2;
+      if (finding.startsWith('published between')) nativeState.publishOnDiscard = 2;
+      if (finding === 'published between with review 404') nativeState.hidePublishedReview = true;
       if (finding === 'published before') f.markPublished();
       const base = advanced ? 'e'.repeat(40) : task.pr!.base;
       store.setSetting('demo-pr:1', {
@@ -1607,10 +1613,12 @@ it.each(
       if (discard) expect(store.getTask(task.id).state).toBe('fixing');
       if (
         ['missing', 'owner read', 'owner edit', 'published before'].includes(finding) ||
-        (finding === 'published between' && (advanced || status !== 'completed'))
+        (finding.startsWith('published between') && (advanced || status !== 'completed'))
       ) {
-        expect(store.getTask(task.id)).toMatchObject({ state: 'needs_input', review: task.review });
-        expect(store.activeJobs(task.id)).toHaveLength(0);
+        expect
+          .soft(store.getTask(task.id))
+          .toMatchObject({ state: 'needs_input', review: task.review });
+        expect.soft(store.activeJobs(task.id)).toHaveLength(0);
       }
       if (finding === 'visible' && !advanced && status !== 'completed')
         expect(store.getTask(task.id)).toMatchObject({
@@ -1625,6 +1633,8 @@ it.each(
         await backup(store.db, path);
         reopened = new Store(path);
         const recovered = new Engine(reopened, () => f.provider);
+        recovered.recoverInterruptedJobs();
+        nativeState.hidePublishedReview = false;
         if (allowed) {
           expect(reopened.getTask(task.id).state).toBe('awaiting_publication');
           f.markPublished();

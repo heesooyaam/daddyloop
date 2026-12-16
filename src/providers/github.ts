@@ -84,6 +84,18 @@ const comment = (c: GHComment): ReviewComment => ({
       }
     : {}),
 });
+function matchesReview(review: ReviewHandle, value: GHReview) {
+  return (
+    String(value.id) === review.id &&
+    value.commit_id === review.revision.head &&
+    (!review.authorId || String(value.user.id) === review.authorId)
+  );
+}
+
+function reviewReadUnavailable(error: unknown) {
+  return error instanceof AppError && error.code === 'provider_404';
+}
+
 export class GitHubProvider implements ReviewProvider {
   readonly http: ProviderHttp;
   constructor(host: string, token: string, fetcher?: Fetch, store?: Store) {
@@ -355,6 +367,14 @@ export class GitHubProvider implements ReviewProvider {
   ): Promise<ReviewSnapshot> {
     try {
       const [value, comments] = await this.reviewDetails(ref, review, options);
+      if (!matchesReview(review, value))
+        return {
+          status: 'partial',
+          body: '',
+          comments: [],
+          url: ref.url,
+          revision: { ...review.revision, head: value.commit_id },
+        };
       return {
         status:
           value.state === 'PENDING'
@@ -369,9 +389,10 @@ export class GitHubProvider implements ReviewProvider {
         revision: { ...review.revision, head: value.commit_id },
       };
     } catch (error) {
-      if (error instanceof AppError && error.code === 'provider_404')
+      if (reviewReadUnavailable(error))
         return {
-          status: 'missing',
+          status: 'partial',
+          readUnavailable: true,
           body: '',
           comments: [],
           url: ref.url,
@@ -380,37 +401,43 @@ export class GitHubProvider implements ReviewProvider {
       throw error;
     }
   }
-  private reviewDetails(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
+  private async reviewDetails(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
     const url = `${path(ref)}/reviews/${review.id}`;
-    const matchesReview = (value: GHReview) =>
-      String(value.id) === review.id &&
-      value.commit_id === review.revision.head &&
-      (!review.authorId || String(value.user.id) === review.authorId);
     const isPublished = (value: GHReview) =>
-      matchesReview(value) && value.state !== 'PENDING' && value.state !== 'DISMISSED';
+      matchesReview(review, value) && value.state !== 'PENDING' && value.state !== 'DISMISSED';
+    let reviewMetadata: GHReview | undefined;
     const metadata = this.http.request<GHReview>('GET', url).then((value) => {
       if (isPublished(value)) options?.onPublicationConfirmed?.();
+      reviewMetadata = value;
       return value;
     });
     const observePublished = options?.onPublishedFindings;
     const observeDraft = options?.onDraftFindings;
-    return Promise.all([
+    const [reviewResult, commentResult] = await Promise.allSettled([
       metadata,
       this.http.pages<GHComment>(
         url + '/comments',
-        (observePublished || observeDraft) &&
-          (async (items) => {
-            if (options?.publicationConfirmed) {
-              observePublished?.(items.map(comment));
+        (observePublished || observeDraft || options?.onUnconfirmedFindings) &&
+          ((items) => {
+            const value = reviewMetadata;
+            if (!value) {
+              // Keep candidate IDs even if metadata is delayed. Only a
+              // validated review may supply Markdown or prove publication.
+              options?.onUnconfirmedFindings?.(items.map(({ id }) => String(id)));
               return;
             }
-            const value = await metadata;
-            if (value.state === 'PENDING' && review.authorId && matchesReview(value))
+            if (value.state === 'PENDING' && review.authorId && matchesReview(review, value))
               observeDraft?.(items.map(comment));
             if (isPublished(value)) observePublished?.(items.map(comment));
           }),
       ),
     ]);
+    // Retain provider backoff if the other endpoint also returned 404.
+    if (commentResult.status === 'rejected' && !reviewReadUnavailable(commentResult.reason))
+      throw commentResult.reason;
+    if (reviewResult.status === 'rejected') throw reviewResult.reason;
+    if (commentResult.status === 'rejected') throw commentResult.reason;
+    return [reviewResult.value, commentResult.value] as const;
   }
   async discardSupersededDraft(
     ref: PRRef,
@@ -420,14 +447,18 @@ export class GitHubProvider implements ReviewProvider {
   ) {
     const url = `${path(ref)}/reviews/${review.id}`;
     const [[value, comments], user] = await Promise.all([
-      this.reviewDetails(ref, review, options),
+      this.reviewDetails(ref, review, options).catch((error: unknown) => {
+        if (reviewReadUnavailable(error))
+          throw new AppError('draft_read_unavailable', 'Could not confirm the old GitHub draft.');
+        throw error;
+      }),
       this.http.request<{ id: number }>('GET', '/user'),
     ]);
     if (
       value.state !== 'PENDING' ||
       String(user.id) !== review.authorId ||
       value.user.id !== user.id ||
-      value.commit_id !== review.revision.head ||
+      !matchesReview(review, value) ||
       value.body !== snapshot.body ||
       !value.body.endsWith(tag(review.marker)) ||
       comments.length

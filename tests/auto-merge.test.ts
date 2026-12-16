@@ -11,7 +11,7 @@ import { git } from '../src/runtime/git.js';
 import { describe, expect, it, vi } from 'vitest';
 import { reconcileWorkerPools, workerSlots, saveWorkerSlots } from '../src/core/worker-pool.js';
 import { autoMergeSettings, githubActivityStatus, pollAutoMerge } from '../src/core/auto-merge.js';
-import { taskActivity } from '../src/core/task-activity.js';
+import { draftInspectionRequired, taskActivity } from '../src/core/task-activity.js';
 import { AppError, prRef, type PullRequest, type Task } from '../src/core/types.js';
 import { queueCard, taskCard } from '../src/integrations/telegram-tasks.js';
 import { TelegramProgress } from '../src/integrations/telegram-progress.js';
@@ -1420,17 +1420,27 @@ describe('opt-in GitHub merging', () => {
     },
   );
 
-  it.each(['draft', 'publication'])('reconciles the old %s after push', async (earlier) => {
-    const f = await setup();
+  const retirementCases = [
+    'draft',
+    'publication',
+    'read unavailable',
+    'uncertain DELETE',
+    'confirmed DELETE',
+  ];
+  it.each(retirementCases)('reconciles the old %s after push', async (earlier) => {
+    const f = await setup(daddyFixture(true));
+    let reopened: Store | undefined;
     try {
       const t = f.store.getTask(f.task.id),
         head = 'e'.repeat(40);
+      const created = await f.provider.createReview(
+        prRef(t),
+        t.revision!,
+        `daddyloop:${t.id}:${t.generation}:${t.round + 1}`,
+      );
       const old = {
-        ...(await f.provider.createReview(
-          prRef(t),
-          t.revision!,
-          `daddyloop:${t.id}:${t.generation}:${t.round + 1}`,
-        )),
+        ...created,
+        ...(earlier !== 'draft' && earlier !== 'publication' ? { id: '10' } : {}),
         authorId: '123',
       };
       await f.daddy.settings(f.group.id, { autoMerge: true });
@@ -1443,7 +1453,7 @@ describe('opt-in GitHub merging', () => {
       t.reason = `Saved fix ${head} is on the PR. Inspect the earlier draft review ${old.id} before starting another review.`;
       f.setRemote({ head, mergeConflict: true });
       const key = 'demo-review:' + old.id,
-        snapshot = await f.provider.getReview(prRef(t), old);
+        snapshot = await f.provider.getReview(prRef(t), created);
       const draft = {
         ...snapshot,
         status: 'draft' as const,
@@ -1457,6 +1467,89 @@ describe('opt-in GitHub merging', () => {
       });
       Object.assign(f.provider, { discardSupersededDraft: discard });
       f.store.saveTask(t);
+      if (earlier !== 'draft' && earlier !== 'publication') {
+        let hidden = false;
+        let preflight = earlier === 'read unavailable';
+        let readsInDiscard = false;
+        let deletes = 0;
+        const native = new GitHubProvider('github.com', 'fixture', async (url, init) => {
+          const path = new URL(String(url)).pathname;
+          if (path === '/user') return Response.json({ id: 123 });
+          if (init?.method === 'DELETE') {
+            deletes++;
+            hidden = true;
+            return new Response(null, { status: earlier === 'uncertain DELETE' ? 503 : 204 });
+          }
+          if (hidden || (preflight && readsInDiscard)) return new Response(null, { status: 404 });
+          if (path.endsWith('/comments')) return Response.json([]);
+          return Response.json({
+            id: Number(old.id),
+            user: { id: 123 },
+            commit_id: old.revision.head,
+            state: 'PENDING',
+            body: draft.body,
+          });
+        });
+        const read = f.provider.getReview.bind(f.provider);
+        vi.spyOn(f.provider, 'getReview').mockImplementation(
+          (...args: Parameters<GitHubProvider['getReview']>) =>
+            args[1].id === old.id ? native.getReview(...args) : read(args[0], args[1]),
+        );
+        Object.assign(f.provider, {
+          discardSupersededDraft: async (
+            ...args: Parameters<GitHubProvider['discardSupersededDraft']>
+          ) => {
+            readsInDiscard = true;
+            try {
+              await native.discardSupersededDraft(...args);
+            } finally {
+              readsInDiscard = false;
+            }
+          },
+        });
+        const stopped = new Error('Stopped before saving the revision');
+        if (earlier === 'confirmed DELETE') {
+          const event = f.store.event.bind(f.store);
+          const spy = vi.spyOn(f.store, 'event').mockImplementation((...args) => {
+            if (args[1] === 'revision.changed') throw stopped;
+            return event(...args);
+          });
+          try {
+            await expect(f.engine.review(t.id, true)).rejects.toBe(stopped);
+          } finally {
+            spy.mockRestore();
+          }
+        } else if (earlier === 'uncertain DELETE') {
+          await expect(f.engine.review(t.id, true)).rejects.toMatchObject({
+            code: 'provider_503',
+          });
+        } else await f.engine.review(t.id, true);
+        expect(deletes).toBe(earlier === 'read unavailable' ? 0 : 1);
+        reopened = new Store(join(f.dir, 'state.sqlite'));
+        const resumed = new Engine(reopened, () => f.provider);
+        resumed.recoverInterruptedJobs();
+        const operation = reopened.db
+          .prepare('SELECT status FROM operations WHERE id=?')
+          .get(old.marker + ':retire:' + old.id);
+        expect(operation?.status).toBe(
+          earlier === 'uncertain DELETE'
+            ? 'pending'
+            : earlier === 'confirmed DELETE'
+              ? 'done'
+              : undefined,
+        );
+        preflight = false;
+        await resumed.review(t.id, true);
+        expect(deletes).toBe(1);
+        if (earlier === 'uncertain DELETE') {
+          expect(reopened.getTask(t.id)).toMatchObject({ state: 'needs_input', review: old });
+          expect(reopened.activeJobs(t.id)).toHaveLength(0);
+        } else {
+          expect(reopened.activeJobs(t.id)).toMatchObject([{ kind: 'review' }]);
+          expect(reopened.getTask(t.id).review?.revision.head).toBe(head);
+        }
+        return;
+      }
       f.store.setSetting(key, { ...draft, body: 'Human edit' });
       await f.engine.review(t.id, true);
       expect(discard).not.toHaveBeenCalled();
@@ -1490,6 +1583,7 @@ describe('opt-in GitHub merging', () => {
         expect(job.reviewFindingIds).toMatchObject({ [old.id]: ['56'] });
       }
     } finally {
+      reopened?.close();
       await f.close();
     }
   });
@@ -3044,6 +3138,21 @@ it.each([
   'comments 404',
   'both 404',
   'review 404 after confirmation',
+  'before workspace / first review 404',
+  'after workspace / first both 404',
+  'reconcile / first review 404',
+  'reconcile / list 404 before metadata',
+  'reconcile / review 404 before list',
+  'retry / review 404',
+  'reconcile / first review 404, then missing finding',
+  'reconcile / saved draft with comments 404, then missing finding',
+  'retry / comments 404',
+  'reconcile / first review 404 / before finding receipt',
+  'reconcile / first review 404 / after finding receipt',
+  'reconcile / list 404 before metadata / before publication receipt',
+  'reconcile / list 404 before metadata / after publication receipt',
+  'reconcile / list 404 before metadata / before round reset',
+  'reconcile / list 404 before metadata / after round reset',
 ] as const)(
   'retains a publication when the approved review comparison moves (%s)',
   async (entry) => {
@@ -3057,13 +3166,21 @@ it.each([
       const id = f.task.id;
       const head = 'f'.repeat(40);
       const base = 'd'.repeat(40);
+      const [step, outage = entry, cut] = entry.split(' / ');
+      const retry = step === 'retry';
+      const savedDraft = outage.startsWith('saved draft');
+      const firstRead = outage.startsWith('first ') || outage.endsWith('before metadata');
       const confirmedBefore404 = entry === 'review 404 after confirmation';
-      const reviewMissing = entry === 'review 404' || entry === 'both 404' || confirmedBefore404;
-      const commentsMissing = entry === 'comments 404' || entry === 'both 404';
+      const reviewMissing = outage.includes('review 404') || outage.includes('both 404');
+      const commentsMissing =
+        outage.includes('comments 404') ||
+        outage.includes('both 404') ||
+        outage.startsWith('list 404');
       const usingGitHub = reviewMissing || commentsMissing;
       let interrupted = false;
       let published = false;
       let ownerAddedFinding = false;
+      let hideFinding = false;
       const findingLocation = { path: 'a.ts', line: 4, side: 'RIGHT' } as const;
       const nativeFinding = {
         id: 56,
@@ -3092,9 +3209,16 @@ it.each([
           const path = new URL(String(url)).pathname;
           expect(path).toMatch(/^\/repos\/test\/repo\/pulls\/12\/reviews\/10(?:\/comments)?$/);
           const comments = path.endsWith('/comments');
+          if (
+            interrupted &&
+            ((outage.endsWith('before metadata') && !comments) ||
+              (outage.endsWith('before list') && comments))
+          )
+            await new Promise((resolve) => setTimeout(resolve, 25));
           if (interrupted && (comments ? commentsMissing : reviewMissing))
             return Response.json({ message: 'Not Found' }, { status: 404 });
-          if (comments) return Response.json(ownerAddedFinding ? [nativeFinding] : []);
+          if (comments)
+            return Response.json(ownerAddedFinding && !hideFinding ? [nativeFinding] : []);
           return Response.json({
             id: 10,
             commit_id: head,
@@ -3136,12 +3260,14 @@ it.each([
       f.store.saveJob({ ...repair, status: 'completed' });
       const push = vi.fn(async (_task: Task, saved: string) => f.setRemote({ head: saved }));
       await f.engine.submitSavedFix(id, push);
-      f.store.saveTask({ ...f.store.getTask(id), reviewRoundLimit: f.store.getTask(id).round });
-      await f.engine.review(id);
-      const held = f.store.getTask(id);
-      expect(held.state).toBe('paused');
-      const limit = held.round + 1;
-      f.store.saveTask({ ...held, reviewRoundLimit: limit });
+      const limit = f.store.getTask(id).round + 1;
+      if (!retry) {
+        f.store.saveTask({ ...f.store.getTask(id), reviewRoundLimit: limit - 1 });
+        await f.engine.review(id);
+        const held = f.store.getTask(id);
+        expect(held.state).toBe('paused');
+        f.store.saveTask({ ...held, reviewRoundLimit: limit });
+      }
       const resume = async () => {
         const task = f.store.getTask(id);
         const response = await app.inject({
@@ -3155,7 +3281,7 @@ it.each([
         });
         expect(response.statusCode).toBe(200);
       };
-      await resume();
+      if (!retry) await resume();
       await f.engine.review(id);
       const queued = f.store.getTask(id);
       expect(queued.state).toBe('reviewing');
@@ -3168,27 +3294,88 @@ it.each([
       const publish = vi.spyOn(f.provider, 'publish');
       if (usingGitHub) {
         ownerAddedFinding = true;
-        advance();
-        await f.engine.reconcile(id);
-        expect(f.store.getTask(id)).toMatchObject({
-          state: 'needs_input',
-          review: { id: '10' },
-          snapshot: { status: 'draft', comments: [{ id: finding.id }] },
-        });
+        if (!firstRead) {
+          advance();
+          if (savedDraft) {
+            // The installed round-limit handler saved the provider snapshot
+            // without a separate finding receipt.
+            const snapshot = await f.provider.getReview(ref, handle);
+            f.store.cancelJobs(id);
+            f.store.saveTask({
+              ...queued,
+              round: queued.reviewLimitResume!.previousRound,
+              state: 'needs_input',
+              reason: draftInspectionRequired,
+              snapshot,
+            });
+          } else await f.engine.reconcile(id);
+          expect(f.store.getTask(id)).toMatchObject({
+            state: 'needs_input',
+            review: { id: '10' },
+            ...(!retry ? { snapshot: { status: 'draft', comments: [{ id: finding.id }] } } : {}),
+          });
+        }
       }
+      if (retry)
+        expect(f.engine.broker.hasRecordedDraftFindings(f.store.getTask(id), handle)).toBe(true);
       if (usingGitHub) published = true;
       else await f.provider.publish(ref, handle);
       if (entry === 'already observed' || confirmedBefore404)
         await f.engine.broker.observeReview(queued, handle, f.provider);
       interrupted = usingGitHub;
       const prepare = vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
-      if (entry === 'after workspace') {
+      if (step === 'after workspace') {
         prepare.mockImplementationOnce(async () => {
           advance();
           return f.dir;
         });
       } else advance();
-      if (entry === 'reconcile' || usingGitHub) await f.engine.reconcile(id);
+      if (cut) {
+        const stop = new Error('Review handoff interrupted');
+        const eventType = cut.endsWith('finding receipt')
+          ? 'review.draft_findings_observed'
+          : 'review.findings_observed';
+        if (cut.endsWith('round reset')) {
+          const transaction = f.store.transaction.bind(f.store);
+          const spy = vi.spyOn(f.store, 'transaction').mockImplementation((callback) =>
+            transaction(() => {
+              const result = callback();
+              if (f.store.getTask(id).state === 'paused') {
+                if (cut.startsWith('before')) throw stop;
+              }
+              return result;
+            }),
+          );
+          try {
+            if (cut.startsWith('before')) {
+              await expect(f.engine.reconcile(id)).rejects.toBe(stop);
+            } else {
+              await f.engine.reconcile(id);
+              expect(f.store.getTask(id).state).toBe('paused');
+            }
+          } finally {
+            spy.mockRestore();
+          }
+        } else {
+          const event = f.store.event.bind(f.store);
+          const spy = vi.spyOn(f.store, 'event').mockImplementation((...args) => {
+            if (args[1] !== eventType) return event(...args);
+            if (cut.startsWith('after')) event(...args);
+            throw stop;
+          });
+          try {
+            await expect(f.engine.reconcile(id)).rejects.toBe(stop);
+          } finally {
+            spy.mockRestore();
+          }
+        }
+      } else if (retry) {
+        if (reviewMissing)
+          await expect
+            .soft(f.engine.review(id, true))
+            .rejects.toMatchObject({ code: 'stale_draft' });
+        else await f.engine.review(id, true);
+      } else if (step === 'reconcile' || (usingGitHub && !firstRead)) await f.engine.reconcile(id);
       else {
         worker = new Worker(
           f.engine,
@@ -3207,13 +3394,27 @@ it.each([
       reopened = new Store(join(f.dir, 'state.sqlite'));
       const engine = new Engine(reopened, () => f.provider);
       engine.recoverInterruptedJobs();
+      if (cut) {
+        const type = cut.endsWith('finding receipt')
+          ? 'review.draft_findings_observed'
+          : 'review.findings_observed';
+        const recorded = reopened.db
+          .prepare(
+            "SELECT 1 FROM events WHERE task_id=? AND type=? AND COALESCE(json_extract(data,'$.handle.id'),json_extract(data,'$.reviewId'))=?",
+          )
+          .get(id, type, handle.id);
+        expect(!!recorded).toBe(cut.startsWith('after') || cut.endsWith('round reset'));
+        await engine.reconcile(id);
+      }
       if (reviewMissing && !confirmedBefore404) {
         expect.soft(reopened.getTask(id)).toMatchObject({
           state: 'needs_input',
           review: { id: handle.id },
-          snapshot: { status: 'draft', comments: [{ id: finding.id }] },
+          ...(!firstRead && !retry
+            ? { snapshot: { status: 'draft', comments: [{ id: finding.id }] } }
+            : {}),
         });
-        if (reopened.getTask(id).state === 'needs_input') {
+        if (!retry && reopened.getTask(id).state === 'needs_input') {
           await engine.action(id, 'resume');
           expect(reopened.getTask(id).state).toBe('needs_input');
           await engine.review(id, true);
@@ -3226,18 +3427,32 @@ it.each([
         else await f.provider.updateComment(ref, handle, finding.id, body);
       };
       await update('Updated wording');
-      if (reopened.getTask(id).state === 'needs_input') {
-        if (entry === 'both 404') await engine.reconcile(id);
-        else await engine.action(id, 'resume');
+      const incompleteReadback = outage.endsWith('then missing finding');
+      if (incompleteReadback) hideFinding = true;
+      if (retry) {
+        if (reopened.getTask(id).state === 'needs_input') await engine.review(id, true);
+      } else {
+        if (reopened.getTask(id).state === 'needs_input') {
+          if (outage.includes('both 404')) await engine.reconcile(id);
+          else await engine.action(id, 'resume');
+        }
+        const paused = reopened.getTask(id);
+        expect(paused).toMatchObject({ state: 'paused', revision: { head, base } });
+        if (!usingGitHub)
+          expect(engine.broker.recordedFindings(paused, handle).known).toEqual([finding.id]);
+        await resume();
+        await engine.review(id);
       }
-      const paused = reopened.getTask(id);
-      expect(paused).toMatchObject({ state: 'paused', revision: { head, base } });
-      if (!usingGitHub)
-        expect(engine.broker.recordedFindings(paused, handle).known).toEqual([finding.id]);
-      await resume();
-      await engine.review(id);
       expect(reopened.getTask(id).review?.id).not.toBe(handle.id);
       worker = new Worker(engine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy, Infinity);
+      if (incompleteReadback) {
+        await worker.tick();
+        await worker.waitForGroup(f.group.id);
+        expect(run).not.toHaveBeenCalled();
+        expect(reopened.getTask(id).state).toBe('needs_input');
+        hideFinding = false;
+        await engine.review(id, true);
+      }
       let expectedWording = 'Updated wording';
       const verify = async (verifiedCommentIds: string[], editDuringReview = false) => {
         run.mockImplementationOnce(async () => {
