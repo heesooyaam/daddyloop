@@ -89,6 +89,114 @@ async function setup(f = daddyFixture(), initial: Partial<PullRequest> = {}, rep
 }
 
 describe('opt-in GitHub merging', () => {
+  it.each([
+    'same target',
+    'other branch',
+    'other repository',
+    'waiting',
+    'slow provider',
+    'manual',
+    'author',
+  ])('does not race the next review against a ready merge: %s', async (scenario) => {
+    const f = await setup();
+    let release!: () => void;
+    const pending = new Promise<void>((done) => {
+      release = done;
+    });
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      f.engine.finishReviewedTask(f.store.getTask(f.task.id));
+      const second = f.daddy.create({ workspaceId: f.workspace.id });
+      const repo = scenario === 'other repository' ? 'test/other' : 'test/repo';
+      const ref = {
+        ...prRef(f.task),
+        repo,
+        number: 13,
+        url: `https://github.com/${repo}/pull/13`,
+      };
+      const provider = new DemoProvider(f.store);
+      const pr = {
+        ...(await provider.getPR(ref)),
+        draft: false,
+        targetBranch: scenario === 'other branch' ? 'release' : 'main',
+      };
+      f.store.setSetting('demo-pr:13', pr);
+      vi.mocked(f.engine.provider).mockImplementation((r) =>
+        r.number === 13 ? provider : f.provider,
+      );
+      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      const task = await f.engine.create({
+        groupId: second.id,
+        requirements: 'Review the next change',
+        ref,
+        repoPath: f.dir,
+      });
+      await f.engine.review(task.id);
+      if (scenario === 'manual') f.daddy.taskAutoMerge(f.group.id, f.task.id, 'off');
+      if (scenario === 'author') {
+        const review = f.store.claim()!;
+        await f.engine.broker.call(review, 'add_comment', { key: 'missing', body: 'Check reset' });
+        await f.engine.completeJob(review, {
+          status: 'completed',
+          summary: 'Checked',
+          checkedHead: pr.head,
+        });
+        f.store.saveJob({ ...review, status: 'completed' });
+        await f.engine.publish(task.id);
+        vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue('e'.repeat(40));
+      }
+      const [original] = f.store.activeJobs(task.id);
+      if (scenario === 'waiting') f.setRemote({ checks: 'pending' });
+      else
+        f.send.mockImplementationOnce(async () => {
+          await pending;
+          return 'confirmed';
+        });
+      await f.worker.tick();
+      await f.worker.waitForGroup(second.id);
+      if (['other branch', 'other repository', 'manual', 'author'].includes(scenario)) {
+        expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+        expect(f.agentRuntime.run.mock.calls[0][0].job.kind).toBe(
+          scenario === 'author' ? 'fix' : 'review',
+        );
+        return;
+      }
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ id: original.id, status: 'queued' }]);
+      if (scenario === 'waiting') {
+        await vi.waitFor(() =>
+          expect(
+            autoMergeSettings(f.store, f.group, f.store.getTask(f.task.id)).result?.state,
+          ).toBe('waiting'),
+        );
+      } else {
+        await vi.waitFor(() => expect(f.send).toHaveBeenCalledOnce());
+        await f.worker.tick();
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        if (scenario === 'slow provider') {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.advanceTimersByTime(31_000);
+        } else {
+          f.store.setSetting('demo-pr:13', { ...pr, checks: 'pending' });
+          release();
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('complete'));
+        }
+      }
+      await f.worker.tick();
+      await f.worker.waitForGroup(second.id);
+      if (scenario === 'same target') {
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        expect(f.store.getTask(task.id).state).toBe('awaiting_review_checks');
+      } else {
+        expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+      }
+    } finally {
+      vi.useRealTimers();
+      release();
+      await f.close();
+    }
+  });
+
   function expectStatus(
     f: Awaited<ReturnType<typeof setup>>,
     label: string,
@@ -2093,103 +2201,122 @@ describe('opt-in GitHub merging', () => {
     }
   });
 
-  it('uses the exact Git checkpoint for conflict repair even when the author copy advances', async () => {
-    const fixture = daddyFixture();
-    try {
-      const repo = join(fixture.dir, 'source');
-      mkdirSync(repo);
-      await git(['init'], repo);
-      const commit = (cwd: string, subject: string) =>
-        git(['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-am', subject], cwd);
-      writeFileSync(join(repo, 'file'), 'H1\n');
-      await git(['add', '.'], repo);
-      await commit(repo, 'H1');
-      const head = await git(['rev-parse', 'HEAD'], repo);
-      const remote = join(fixture.dir, 'remote.git');
-      await git(['clone', '--bare', repo, remote], fixture.dir);
-      await git(['push', remote, 'HEAD:refs/heads/feature'], repo);
-      writeFileSync(join(repo, 'file'), 'target\n');
-      await commit(repo, 'Target branch advanced');
-      const target = await git(['rev-parse', 'HEAD'], repo);
-      const cloneUrl = 'ssh://git@github.com/test/repo.git';
-      const f = await setup(
-        fixture,
-        { head, base: head, start: head, branch: 'feature', cloneUrl },
-        repo,
-      );
-      await f.daddy.settings(f.group.id, { autoMerge: true });
-      const task = f.store.getTask(f.task.id);
-      task.state = 'fixing';
-      const author = await f.checkouts.prepare(task, 'author');
-      f.store.saveTask(task);
-      saveWorkerSlots(f.store, f.store.getGroup(f.group.id), [{ number: 1, taskId: task.id }]);
-      f.setRemote({ base: target, start: target, mergeable: false, mergeConflict: true });
-      f.store.enqueue(task, 'author', 'fix', 'Fix the published findings');
-      const job = f.store.claim()!;
-      writeFileSync(join(author, 'file'), 'H2\n');
-      let h2 = '',
-        h3 = '';
-      await f.engine.completeJob(
-        job,
-        { status: 'incomplete', summary: 'Integration blocked on conflict', checkedHead: head },
-        async (current, save) => {
-          expect(save?.runId).toBe(job.id);
-          h2 = await f.checkouts.commitFix(current, 'H2', undefined, save);
-          writeFileSync(join(author, 'file'), 'H3\n');
-          await commit(author, 'H3');
-          h3 = await git(['rev-parse', 'HEAD'], author);
-          writeFileSync(join(author, 'staged.txt'), 'keep in index');
-          await git(['add', 'staged.txt'], author);
-          writeFileSync(join(author, 'untracked.txt'), 'keep untracked');
-          await git(['config', 'protocol.allow', 'never'], author);
-          await git(['config', 'protocol.file.allow', 'always'], author);
-          await git(['config', 'url.' + remote + '.insteadOf', cloneUrl], author);
-          return h2;
-        },
-      );
-      expect(h2).not.toBe(h3);
-      expect(f.store.getTask(task.id)).toMatchObject({
-        state: 'fixing',
-        fixingMergeConflict: true,
-        conflictCheckpoint: h2,
-      });
-      expect(await git(['rev-parse', 'HEAD'], author)).toBe(h3);
-      expect(readFileSync(join(author, 'file'), 'utf8')).toBe('H3\n');
-      const preserved = author + '-before-conflict-' + h2;
-      f.agentRuntime.run.mockImplementationOnce(async (input) => {
-        expect(input.job.role).toBe('author');
-        expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(h2);
-        expect(await git(['rev-parse', 'MERGE_HEAD'], input.cwd)).toBe(target);
+  it.each(['ordinary', 'restart after moving the copy'])(
+    'uses the exact Git checkpoint for conflict repair even when the author copy advances (%s)',
+    async (interruption) => {
+      const fixture = daddyFixture(true);
+      try {
+        const repo = join(fixture.dir, 'source');
+        mkdirSync(repo);
+        await git(['init'], repo);
+        const commit = (cwd: string, subject: string) =>
+          git(
+            ['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-am', subject],
+            cwd,
+          );
+        writeFileSync(join(repo, 'file'), 'H1\n');
+        await git(['add', '.'], repo);
+        await commit(repo, 'H1');
+        const head = await git(['rev-parse', 'HEAD'], repo);
+        const remote = join(fixture.dir, 'remote.git');
+        await git(['clone', '--bare', repo, remote], fixture.dir);
+        await git(['push', remote, 'HEAD:refs/heads/feature'], repo);
+        writeFileSync(join(repo, 'file'), 'target\n');
+        await commit(repo, 'Target branch advanced');
+        const target = await git(['rev-parse', 'HEAD'], repo);
+        const cloneUrl = 'ssh://git@github.com/test/repo.git';
+        const f = await setup(
+          fixture,
+          { head, base: head, start: head, branch: 'feature', cloneUrl },
+          repo,
+        );
+        await f.daddy.settings(f.group.id, { autoMerge: true });
+        const task = f.store.getTask(f.task.id);
+        task.state = 'fixing';
+        const author = await f.checkouts.prepare(task, 'author');
+        f.store.saveTask(task);
+        saveWorkerSlots(f.store, f.store.getGroup(f.group.id), [{ number: 1, taskId: task.id }]);
+        f.setRemote({ base: target, start: target, mergeable: false, mergeConflict: true });
+        f.store.enqueue(task, 'author', 'fix', 'Fix the published findings');
+        const job = f.store.claim()!;
+        writeFileSync(join(author, 'file'), 'H2\n');
+        let h2 = '',
+          h3 = '';
+        await f.engine.completeJob(
+          job,
+          { status: 'incomplete', summary: 'Integration blocked on conflict', checkedHead: head },
+          async (current, save) => {
+            expect(save?.runId).toBe(job.id);
+            h2 = await f.checkouts.commitFix(current, 'H2', undefined, save);
+            writeFileSync(join(author, 'file'), 'H3\n');
+            await commit(author, 'H3');
+            h3 = await git(['rev-parse', 'HEAD'], author);
+            writeFileSync(join(author, 'staged.txt'), 'keep in index');
+            await git(['add', 'staged.txt'], author);
+            writeFileSync(join(author, 'untracked.txt'), 'keep untracked');
+            await git(['config', 'protocol.allow', 'never'], author);
+            await git(['config', 'protocol.file.allow', 'always'], author);
+            await git(['config', 'url.' + remote + '.insteadOf', cloneUrl], author);
+            return h2;
+          },
+        );
+        expect(h2).not.toBe(h3);
+        expect(f.store.getTask(task.id)).toMatchObject({
+          state: 'fixing',
+          fixingMergeConflict: true,
+          conflictCheckpoint: h2,
+        });
+        expect(await git(['rev-parse', 'HEAD'], author)).toBe(h3);
+        expect(readFileSync(join(author, 'file'), 'utf8')).toBe('H3\n');
+        const preserved = author + '-before-conflict-' + h2;
+        if (interruption === 'restart after moving the copy') {
+          await git(['worktree', 'move', author, preserved], author);
+          const reopened = new Store(join(f.dir, 'state.sqlite'));
+          try {
+            new Engine(reopened, () => f.provider).recoverInterruptedJobs();
+            expect(reopened.getTask(task.id).conflictCheckpoint).toBe(h2);
+          } finally {
+            reopened.close();
+          }
+        }
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          expect(input.job.role).toBe('author');
+          expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(h2);
+          expect(await git(['rev-parse', 'MERGE_HEAD'], input.cwd)).toBe(target);
+          expect(await git(['rev-parse', 'HEAD'], preserved)).toBe(h3);
+          expect(await git(['show', ':staged.txt'], preserved)).toBe('keep in index');
+          expect(readFileSync(join(preserved, 'untracked.txt'), 'utf8')).toBe('keep untracked');
+          writeFileSync(join(input.cwd, 'file'), 'combined\n');
+          return { status: 'completed', summary: 'Both branches preserved', checkedHead: head };
+        });
+        await f.worker.tick();
+        await vi.waitFor(() => {
+          const current = f.store.getTask(task.id);
+          expect(current.state, current.reason).toBe('awaiting_push');
+        });
+        const saved = f.store.getTask(task.id).pendingAuthorHead!;
+        await f.engine.submitSavedFix(task.id, async (current, sha) => {
+          await f.checkouts.pushSavedFix(current, sha);
+          expect(await git(['rev-parse', 'refs/heads/feature'], remote)).toBe(saved);
+          expect(await git(['show', '-s', '--format=%P', saved], remote)).toBe(h2 + ' ' + target);
+          f.setRemote({ head: saved, mergeable: true, mergeConflict: false });
+        });
+        await f.engine.review(task.id);
+        expect(f.store.getTask(task.id).review?.revision.head).toBe(saved);
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          expect(input.job.role).toBe('reviewer');
+          expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(saved);
+          return { status: 'completed', summary: 'Checked the repaired merge', checkedHead: saved };
+        });
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('awaiting_publication'));
         expect(await git(['rev-parse', 'HEAD'], preserved)).toBe(h3);
-        expect(await git(['show', ':staged.txt'], preserved)).toBe('keep in index');
-        expect(readFileSync(join(preserved, 'untracked.txt'), 'utf8')).toBe('keep untracked');
-        writeFileSync(join(input.cwd, 'file'), 'combined\n');
-        return { status: 'completed', summary: 'Both branches preserved', checkedHead: head };
-      });
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('awaiting_push'));
-      const saved = f.store.getTask(task.id).pendingAuthorHead!;
-      await f.engine.submitSavedFix(task.id, async (current, sha) => {
-        await f.checkouts.pushSavedFix(current, sha);
-        expect(await git(['rev-parse', 'refs/heads/feature'], remote)).toBe(saved);
-        expect(await git(['show', '-s', '--format=%P', saved], remote)).toBe(h2 + ' ' + target);
-        f.setRemote({ head: saved, mergeable: true, mergeConflict: false });
-      });
-      await f.engine.review(task.id);
-      expect(f.store.getTask(task.id).review?.revision.head).toBe(saved);
-      f.agentRuntime.run.mockImplementationOnce(async (input) => {
-        expect(input.job.role).toBe('reviewer');
-        expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(saved);
-        return { status: 'completed', summary: 'Checked the repaired merge', checkedHead: saved };
-      });
-      await f.worker.tick();
-      await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('awaiting_publication'));
-      expect(await git(['rev-parse', 'HEAD'], preserved)).toBe(h3);
-      expect(f.daddy.board(f.group.id).workers.slots[0].taskId).toBe(task.id);
-    } finally {
-      await fixture.close();
-    }
-  });
+        expect(f.daddy.board(f.group.id).workers.slots[0].taskId).toBe(task.id);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
 
   it('assigns one conflict repair, pushes a two-parent commit, then requires fresh review and CI', async () => {
     const fixture = daddyFixture();
@@ -2390,6 +2517,7 @@ it.each(
             phase,
             legacy: undefined as string | undefined,
             retarget: false,
+            unchanged: false,
           })),
         ),
       )
@@ -2401,6 +2529,7 @@ it.each(
           phase: 'before preparation' as const,
           legacy,
           retarget: false,
+          unchanged: false,
         })),
       )
       .concat([
@@ -2408,15 +2537,25 @@ it.each(
           publication,
           conflict: true,
           omit: false,
+          phase: 'before preparation' as const,
+          legacy: undefined,
+          retarget: false,
+          unchanged: true,
+        },
+        {
+          publication,
+          conflict: true,
+          omit: false,
           phase: 'during preparation' as const,
           legacy: undefined,
           retarget: true,
+          unchanged: false,
         },
       ]),
   ),
 )(
-  'hands off current findings after $publication publication (conflict=$conflict, missing=$omit, $phase, legacy=$legacy, retarget=$retarget)',
-  async ({ publication, conflict, omit, phase, legacy, retarget }) => {
+  'hands off current findings after $publication publication (conflict=$conflict, missing=$omit, $phase, legacy=$legacy, retarget=$retarget, unchanged=$unchanged)',
+  async ({ publication, conflict, omit, phase, legacy, retarget, unchanged }) => {
     const f = await setup(daddyFixture(!!legacy));
     let reopened: Store | undefined;
     let restartedWorker: Worker | undefined;
@@ -2459,7 +2598,10 @@ it.each(
       expect(!!queued.fixingMergeConflict).toBe(conflict);
       expect(queued.feedbackReview?.id).toBe(review.id);
       const edited = 'Updated **Markdown** from the published review';
+      const expected = unchanged ? 'Original finding' : edited;
+      const recheck = conflict && !unchanged && !omit && legacy !== 'ambiguous' && !retarget;
       const update = async () => {
+        if (unchanged) return;
         if (omit) await f.provider.deleteComment(ref, review, finding);
         else await f.provider.updateComment(ref, review, finding, edited);
       };
@@ -2489,27 +2631,37 @@ it.each(
       }
       const store = reopened ?? f.store;
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
-        expect(input.job.kind).toBe('fix');
-        if (!omit) {
-          expect(input.prompt).toContain(edited);
-          expect(input.task.feedback?.comments).toMatchObject([{ id: finding, body: edited }]);
+        expect(input.job.kind).toBe(recheck ? 'review' : 'fix');
+        expect(input.prompt).toContain(expected);
+        expect(input.task.feedback?.comments).toMatchObject([{ id: finding }]);
+        expect(input.task.feedback?.comments[0].body).toContain(expected);
+        if (!recheck)
           expect(await input.onTool('read_review', {})).toMatchObject({
             status: 'published',
-            comments: [{ id: finding, body: edited }],
+            comments: [{ id: finding, body: expect.stringContaining(expected) }],
           });
-        }
         return {
           status: 'needs_input',
           summary: 'Author received the findings',
           checkedHead: input.task.revision!.head,
         };
       });
-      await (restartedWorker ?? f.worker).tick();
+      const worker = restartedWorker ?? f.worker;
+      await worker.tick();
+      if (recheck) {
+        await vi.waitFor(() => {
+          expect(store.busy(id)).toBe(false);
+          expect(store.getTask(id).state).toBe('queued');
+        });
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        expect(prepareConflict).toHaveBeenCalledTimes(phase === 'during preparation' ? 1 : 0);
+        await worker.tick();
+      }
       await vi.waitFor(() => expect(store.getTask(id).state).toBe('needs_input'));
       if (retarget) {
         expect(f.agentRuntime.run).not.toHaveBeenCalled();
         expect(prepareConflict).toHaveBeenCalledOnce();
-        expect(store.getTask(id).reason).toContain('before the queued fix started');
+        expect(store.getTask(id).reason).toContain('before the queued job started');
         expect(store.getTask(id).pr?.targetBranch).toBe(queued.pr?.targetBranch);
       } else if (omit || legacy === 'ambiguous') {
         expect(f.agentRuntime.run).not.toHaveBeenCalled();
@@ -2520,7 +2672,9 @@ it.each(
       } else {
         expect(f.agentRuntime.run).toHaveBeenCalledOnce();
         expect(store.getTask(id).reason).toBe('Author received the findings');
-        expect(prepareConflict).toHaveBeenCalledTimes(conflict ? 1 : 0);
+        expect(prepareConflict).toHaveBeenCalledTimes(
+          conflict && (!recheck || phase === 'during preparation') ? 1 : 0,
+        );
       }
     } finally {
       await restartedWorker?.stop();

@@ -1365,14 +1365,12 @@ export class Daddy {
       task.state === 'needs_input' ? task.id : undefined,
     );
   };
-  // A base update can replace a queued review before any agent runs. Its
-  // cancellation alone is not interrupted work for the coordinator to recover.
+  // The scheduler can move a review back to CI or replace it after a base update.
+  // Neither transition needs a coordinator turn if the agent never started.
   private reviewRequeuedBeforeStart(job: Job, group: ReviewGroup, tasks: Task[]) {
     if (
       job.status !== 'cancelled' ||
-      job.kind !== 'review' ||
       job.groupGeneration !== group.generation ||
-      !job.nativeReviewMarker ||
       job.deferredResult ||
       job.threadId ||
       job.turnId ||
@@ -1380,13 +1378,27 @@ export class Daddy {
     )
       return false;
     const task = tasks.find((candidate) => candidate.id === job.taskId);
-    if (
-      task?.state !== 'reviewing' ||
-      task.generation <= job.generation ||
-      task.review?.marker !== job.nativeReviewMarker
-    )
-      return false;
-    return (
+    if (!task) return false;
+    const sameDraft =
+      job.kind === 'review' &&
+      job.nativeReviewMarker &&
+      task.review?.marker === job.nativeReviewMarker;
+    // A CI repair can become unnecessary while queued. A review with the same
+    // cancellation code can also have handed findings to conflict resolution.
+    const waiting = task.state === 'awaiting_review_checks';
+    const parked =
+      job.errorCode === 'review_admission_changed' &&
+      task.generation === job.generation &&
+      ((job.kind === 'fix' &&
+        job.role === 'author' &&
+        job.preparingCIFix &&
+        !task.ciRepairRevision &&
+        (waiting || (task.state === 'paused' && task.reason === reviewLimitReason))) ||
+        (sameDraft && waiting && task.reviewAfterChecks));
+    const replaced =
+      sameDraft &&
+      task.state === 'reviewing' &&
+      task.generation > job.generation &&
       this.store
         .activeJobs(task.id)
         .some(
@@ -1397,7 +1409,9 @@ export class Daddy {
             next.groupGeneration === group.generation &&
             next.generation === task.generation &&
             next.nativeReviewMarker === job.nativeReviewMarker,
-        ) &&
+        );
+    return (
+      !!(parked || replaced) &&
       !this.store.db
         .prepare(
           "SELECT 1 FROM events WHERE task_id=? AND run_id=? AND type IN ('runtime.execution','session.attached') LIMIT 1",
@@ -2317,7 +2331,8 @@ export class Daddy {
             if (
               review.status !== 'published' ||
               latest.generation !== task.generation ||
-              !sameRevision(review.revision, latest.revision)
+              latest.review?.id !== task.review.id ||
+              !sameRevision(review.revision, this.engine.workerPublicationRevision(latest))
             )
               throw new AppError(
                 'unpublished_feedback',

@@ -16,6 +16,13 @@ test.use({
     ],
   },
 });
+
+async function startChat(page: Page, title: string) {
+  const dialog = page.getByRole('dialog', { name: 'New daddy session', exact: true });
+  await dialog.getByRole('button', { name: 'Start session', exact: true }).click();
+  await waitForVoiceSession(page, title);
+}
+
 test('records a microphone phrase and leaves the transcript in the editable chat draft', async ({
   page,
 }) => {
@@ -27,8 +34,7 @@ test('records a microphone phrase and leaves the transcript in the editable chat
   await page.getByRole('button', { name: 'New session', exact: true }).click();
   await page.getByLabel('What should daddy do?').fill('Test dictation');
   await page.getByLabel('Session name (optional)').fill('Voice session');
-  await page.getByRole('button', { name: 'Start session', exact: true }).click();
-  await waitForVoiceSession(page, 'Voice session');
+  await startChat(page, 'Voice session');
   const input = page.getByLabel('Message daddy');
   await input.fill('My draft:');
   let bytes = 0;
@@ -70,8 +76,7 @@ test('keeps dictation scoped to the current session and records a task after vis
   for (const title of ['Earlier voice chat', 'Current voice chat']) {
     await page.getByRole('button', { name: 'New session', exact: true }).click();
     await page.getByLabel('Session name (optional)').fill(title);
-    await page.getByRole('button', { name: 'Start session', exact: true }).click();
-    await waitForVoiceSession(page, title);
+    await startChat(page, title);
   }
   const sessions = page.getByRole('navigation', { name: 'Sessions' });
   await sessions.getByRole('button', { name: /Earlier voice chat/ }).click();

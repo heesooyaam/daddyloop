@@ -5,6 +5,8 @@ import { DemoRuntime } from '../src/runtime/demo.js';
 import { Workspaces } from '../src/runtime/workspaces.js';
 import { fixture } from './helpers.js';
 import { taskSession } from '../src/runtime/agent.js';
+import { daddyFixture } from './daddy-fixture.js';
+import { DemoProvider } from '../src/providers/demo.js';
 
 async function setup() {
   const f = await fixture();
@@ -155,6 +157,81 @@ it('rechecks a previously queued reviewer before the model and resumes the same 
     f.store.close();
   }
 });
+
+it.each(['review', 'fix', 'round limit', 'model started', 'other failure', 'lost handoff'])(
+  'restarts after CI changed before the model ran (%s)',
+  async (scenario) => {
+    let f = daddyFixture(true);
+    try {
+      const group = f.daddy.create({ workspaceId: f.workspace.id });
+      const ref = {
+        provider: 'github',
+        host: 'github.com',
+        repo: 'test/repo',
+        number: 12,
+        url: 'https://github.com/test/repo/pull/12',
+      };
+      const demo = new DemoProvider(f.store);
+      const pr = await demo.getPR(ref);
+      const setChecks = (checks: PullRequest['checks']) =>
+        f.store.setSetting('demo-pr:12', { ...pr, checks });
+      setChecks(scenario === 'review' ? 'passing' : 'failing');
+      const task = await f.engine.create({
+        groupId: group.id,
+        requirements: 'Review',
+        ref,
+        repoPath: f.dir,
+      });
+      if (scenario === 'round limit') f.store.saveTask({ ...task, round: 1, reviewRoundLimit: 1 });
+      await f.engine.review(task.id);
+      const [job] = f.store.activeJobs(task.id);
+      expect(job.kind).toBe(scenario === 'review' ? 'review' : 'fix');
+      setChecks('pending');
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.store.getTask(task.id).state).toBe('awaiting_review_checks');
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      if (scenario === 'lost handoff')
+        f.store.saveTask({ ...f.store.getTask(task.id), state: 'needs_input' });
+      if (scenario === 'model started') f.store.event(task.id, 'runtime.execution', {}, job.id);
+      if (scenario === 'other failure') {
+        const other = await f.daddy.createTask(group.id, {
+          requirements: 'Other',
+          requestId: 'other',
+        });
+        const [failed] = f.store.activeJobs(other.id);
+        f.store.saveJob({ ...failed, status: 'failed', finishedAt: new Date().toISOString() });
+      }
+      if (scenario === 'round limit') {
+        setChecks('passing');
+        await f.engine.review(task.id);
+        expect(f.store.getTask(task.id).state).toBe('paused');
+      }
+      const prior = f.store.getTask(task.id);
+      await f.daddy.stop();
+      await f.worker.stop();
+      f.store.close();
+      f = daddyFixture(true, 1, f.dir);
+      f.engine.recoverInterruptedJobs();
+      f.daddy.start();
+      const recovery = f.store.daddyJobs(group.id).filter((j) => j.trigger === 'recovery');
+      expect(recovery).toHaveLength(['review', 'fix', 'round limit'].includes(scenario) ? 0 : 1);
+      expect(f.store.getTask(task.id)).toMatchObject({
+        state: prior.state,
+        round: prior.round,
+        revision: prior.revision,
+      });
+      if (scenario === 'review' || scenario === 'fix') {
+        setChecks('passing');
+        await f.engine.review(task.id);
+        expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'review' }]);
+        expect(f.store.getTask(task.id).round).toBe(1);
+      }
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('a revision-bound CI waiver admits review without completing it, and expires on a different head', async () => {
   const f = await setup();

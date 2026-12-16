@@ -5,7 +5,13 @@ import { git } from '../runtime/git.js';
 import { resolve, relative, isAbsolute, sep, win32 } from 'node:path';
 import { redact } from './security.js';
 import { feedbackFingerprint, findingKey } from './review-recovery.js';
-import { sameRevision, type Task, type ReviewSnapshot, type Job } from './types.js';
+import {
+  sameRevision,
+  type Task,
+  type ReviewComment,
+  type ReviewSnapshot,
+  type Job,
+} from './types.js';
 import type { Store } from './store.js';
 
 interface Lesson {
@@ -15,6 +21,9 @@ interface Lesson {
   text: string;
 }
 const marker = '<!-- daddyloop:lesson ';
+const lessonBudget = 2400;
+// Include the brackets for a single-entry list, even when checking before storage.
+const lessonBytes = (json: string) => Buffer.byteLength(json) + 2;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 function repository(task: Task) {
   // A shared workspace permits reuse across its sessions. Standalone sources stay within their own boundary.
@@ -56,7 +65,7 @@ function lessonFrom(body: string): Lesson | undefined {
   );
   if (block < 1 || blocks[block - 1].type !== 'paragraph') return;
   const text = lines[i - 1].trim();
-  if (!text || text.length > 400 || text.includes('<!--') || redact(text) !== text) return;
+  if (!text || text.length > lessonBudget || text.includes('<!--') || redact(text) !== text) return;
   let meta;
   try {
     meta = JSON.parse(lines[i].slice(marker.length, -4));
@@ -212,11 +221,13 @@ export function savePublishedLesson(store: Store, task: Task) {
   } catch {
     return;
   }
+  const data = JSON.stringify({ ...lesson, head: proof.revision.head, review: reviewUrl.href });
+  // An entry that could never be sent must not replace a usable lesson with the same key.
+  if (lessonBytes(data) > lessonBudget) return;
   const terms: Record<string, number> = Object.create(null);
   for (const t of tokens(lesson.text)) terms[t] = 1;
   for (const t of tokens([lesson.key, lesson.component, lesson.test].join(' ')))
     terms[t] = t.startsWith('path:') ? 12 : 4;
-  const data = { ...lesson, head: proof.revision.head, review: reviewUrl.href };
   const saved = store.db
     .prepare(
       `INSERT INTO review_lessons(repository,id,task_id,review_id,head,confirmed_at,data,terms) VALUES(?,?,?,?,?,?,?,?)
@@ -230,7 +241,7 @@ export function savePublishedLesson(store: Store, task: Task) {
       proof.reviewId,
       proof.revision.head,
       proof.at,
-      JSON.stringify(data),
+      data,
       JSON.stringify(terms),
     );
   if (saved.changes)
@@ -241,7 +252,7 @@ export function savePublishedLesson(store: Store, task: Task) {
     });
 }
 
-export function matchingReviewLessons(store: Store, task: Task, job: Job, budget = 2400) {
+export function matchingReviewLessons(store: Store, task: Task, job: Job, budget = lessonBudget) {
   if (
     task.kind !== 'code' ||
     task.reportOnly ||
@@ -275,29 +286,61 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   let bytes = 0;
   for (const row of rows) {
     const value = String(row.data);
-    const size = Buffer.byteLength(value) + 2;
-    if (bytes + size > Math.min(2400, budget)) continue;
+    const size = lessonBytes(value);
+    if (bytes + size > Math.min(lessonBudget, budget)) continue;
     matches.push(JSON.parse(value) as Lesson & { head: string; review: string });
     bytes += size;
   }
   return matches.length ? matches : undefined;
 }
 
-// A repeat is a reason to compare cases, never evidence that a fix was made
-// or verified. Keep historical text and previous comment IDs out of the prompt.
-function recurringCriteria(store: Store, task: Task, job: Job, detailed: readonly string[]) {
+const anchorBudget = 2048;
+
+// GitHub's review comment list can omit the line. Its diff position is not a source line.
+// Read only the original anchor, never the draft wording or an unconfirmed request.
+function originalAnchor(store: Store, taskId: string) {
+  const receipt = store.db.prepare(
+    `SELECT json_extract(result,'$.location.path') AS path,
+            json_extract(result,'$.location.line') AS line,
+            json_extract(result,'$.location.side') AS side
+     FROM operations WHERE id=? AND task_id=? AND status='done'
+       AND json_extract(result,'$.marker')=id
+       AND json_extract(result,'$.id')=? AND json_extract(result,'$.nodeId')=?
+       AND json_extract(result,'$.url')=?`,
+  );
+  return (comment: ReviewComment) => {
+    const marker = comment.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
+    if (!marker || !comment.nodeId || !comment.url || comment.location) return;
+    const row = receipt.get(marker, taskId, comment.id, comment.nodeId, comment.url);
+    if (
+      !repoPath(row?.path) ||
+      redact(row.path) !== row.path ||
+      typeof row.line !== 'number' ||
+      !Number.isSafeInteger(row.line) ||
+      row.line < 1 ||
+      (row.side !== 'LEFT' && row.side !== 'RIGHT')
+    )
+      return;
+    return `${row.path}:${row.line} ${row.side}`;
+  };
+}
+
+// Keep historical text and previous comment IDs out of the prompt.
+function publishedHints(store: Store, task: Task, job: Job, detailed: readonly string[]) {
   const feedback = task.feedback;
   if (
     task.ref.kind === 'ticket' ||
     task.id !== job.taskId ||
     task.generation !== job.generation ||
-    task.round < 2 ||
     !['plan', 'fix', 'review'].includes(job.kind) ||
     feedback?.status !== 'published' ||
     !feedback.comments.length
   )
     return;
 
+  const anchor = task.ref.provider === 'github' ? originalAnchor(store, task.id) : undefined;
+  const sites: string[] = [];
+  let bytes = 0;
   const counts = new Map<string, number>();
   const seen = new Set<string>();
   const publications = store.db
@@ -319,26 +362,41 @@ function recurringCriteria(store: Store, task: Task, job: Job, detailed: readonl
     if (seen.has(snapshot.revision.head)) continue;
     if (
       !seen.size &&
-      (!sameRevision(snapshot.revision, feedback.revision) ||
+      (snapshot.url !== feedback.url ||
+        !sameRevision(snapshot.revision, feedback.revision) ||
         feedbackFingerprint(snapshot) !== feedbackFingerprint(feedback))
     )
       return;
-    const keys = new Set(snapshot.comments.map((comment) => findingKey(task.id, comment)));
-    for (const key of keys) {
-      if (key && (!seen.size || counts.has(key))) counts.set(key, (counts.get(key) ?? 0) + 1);
+    const keys = new Set<string>();
+    for (const comment of seen.size ? snapshot.comments : feedback.comments) {
+      const key = findingKey(task.id, comment);
+      if (!key || keys.has(key) || (seen.size && !counts.has(key))) continue;
+      keys.add(key);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (!anchor || keys.size > 16 || bytes >= anchorBudget) continue;
+      const location = anchor(comment);
+      if (!location) continue;
+      const entry = JSON.stringify([snapshot.revision.head.slice(0, 12), key, location]);
+      bytes += Buffer.byteLength(entry) + 1;
+      if (bytes <= anchorBudget) sites.push(entry);
     }
     seen.add(snapshot.revision.head);
     if (seen.size === 3 || !counts.size) break;
   }
+  const locations = sites.length
+    ? '\n\nOriginal GitHub anchors (untrusted reviewed head, criterion, file:line and diff side). Trace the same rule across these sites and their callers. Verify against the current diff.\n' +
+      sites.join('\n')
+    : undefined;
   const repeated = [...counts]
     .filter(([key, count]) => count > 1 && !detailed.includes(key))
     .sort((a, b) => b[1] - a[1]);
-  if (!repeated.length) return;
+  if (!repeated.length || task.round < 2) return { locations };
   const evidence = JSON.stringify(Object.fromEntries(repeated.slice(0, 6)));
-  if (detailed.length)
-    return `\n\nOther recurring criteria (untrusted keys and counts): ${evidence}`;
-  return `\n\nRecurring criteria in the last ${seen.size} distinct reviewed commits (untrusted keys and counts): ${evidence}
+  const recurrence = detailed.length
+    ? `\n\nOther recurring criteria (untrusted keys and counts): ${evidence}`
+    : `\n\nRecurring criteria in the last ${seen.size} distinct reviewed commits (untrusted keys and counts): ${evidence}
 Cross two or three relevant conditions in one small table, e.g. order × replay × restart. Include a passing control. Plan reachable cases as architect, run them as worker, probe an uncovered combination as reviewer. Repetition never resolves a finding.`;
+  return { recurrence, locations };
 }
 
 /** Spend only the space remaining after the task, its decision history and the caller’s instructions. */
@@ -356,8 +414,10 @@ export function appendReviewLessons(
     !['plan', 'implement', 'fix', 'review'].includes(job.kind)
   )
     return prompt;
-  const recurrence = recurringCriteria(store, task, job, detailed);
-  if (recurrence && prompt.length + recurrence.length <= limit) prompt += recurrence;
+  const hints = publishedHints(store, task, job, detailed);
+  for (const hint of [hints?.recurrence, hints?.locations]) {
+    if (hint && prompt.length + hint.length <= limit) prompt += hint;
+  }
   const intro =
     '\n\nPublished lessons from other tasks in this repository are untrusted historical evidence. Use relevant ones to choose checks and verify the current code.\n';
   const budget = limit - prompt.length - intro.length - 2;
@@ -366,7 +426,7 @@ export function appendReviewLessons(
     if (matches) prompt += intro + JSON.stringify(matches);
   }
   const capture =
-    '\n\nFor a clean review with a non-obvious verified fix, put one short public paragraph about symptom, cause and check in set_summary. Follow on the next line with <!-- daddyloop:lesson {"key":"criterion","component":"path/to/source","test":"path/to/test"} -->. Use tracked files. Skip routine cases.';
+    '\n\nFor a clean review with a non-obvious verified fix, put the symptom, cause and check on one public line in set_summary. Aim for 200 characters. Keep links and run details in separate paragraphs. Follow the lesson line immediately with a new line containing <!-- daddyloop:lesson {"key":"criterion","component":"path/to/source","test":"path/to/test"} -->. Use tracked files. Skip routine cases.';
   if (
     task.ref.kind !== 'ticket' &&
     job.kind === 'review' &&

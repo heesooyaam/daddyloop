@@ -1653,15 +1653,19 @@ it.each(
           Object.assign(f.provider, { targetAdvanced: vi.fn(async () => true) });
           store.setSetting('demo-pr:1', { ...currentPR, base, start: base });
         }
-        nativeState.addedDraft = 'Revised wording';
+        const recheck = allowed && !refreshQueuedRepair;
+        if (!refreshQueuedRepair) nativeState.addedDraft = 'Revised wording';
+        const expected = refreshQueuedRepair ? 'Initial wording' : 'Revised wording';
         vi.spyOn(f.workspaces, 'prepareConflict').mockResolvedValue(undefined);
         const repair = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
-          expect(input.job.kind).toBe('fix');
-          expect(input.prompt).toContain('Revised wording');
-          await expect(input.onTool('read_review', {})).resolves.toMatchObject({
-            status: 'published',
-            comments: [{ id: '56', body: 'Revised wording' }],
-          });
+          expect(input.job.kind).toBe(recheck ? 'review' : 'fix');
+          expect(input.prompt).toContain(expected);
+          expect(input.task.feedback?.comments).toMatchObject([{ id: '56' }]);
+          if (!recheck)
+            await expect(input.onTool('read_review', {})).resolves.toMatchObject({
+              status: 'published',
+              comments: [{ id: '56', body: expect.stringContaining(expected) }],
+            });
           return {
             status: 'needs_input' as const,
             summary: 'Repair started with the published comments',
@@ -1686,8 +1690,15 @@ it.each(
           await author.tick();
           await vi.waitFor(() => expect(reopened!.busy(task.id)).toBe(false));
         }
-        expect(repair).toHaveBeenCalledTimes(allowed ? 1 : 0);
-        if (allowed) expect(reopened.getTask(task.id).reason).toBe('Continue?');
+        if (recheck) {
+          expect(repair).not.toHaveBeenCalled();
+          expect(reopened.getTask(task.id)).toMatchObject({
+            state: 'queued',
+            feedback: { comments: [{ id: '56', body: expected }] },
+          });
+        }
+        expect(repair).toHaveBeenCalledTimes(allowed && !recheck ? 1 : 0);
+        if (allowed && !recheck) expect(reopened.getTask(task.id).reason).toBe('Continue?');
       }
     } finally {
       await author?.stop();

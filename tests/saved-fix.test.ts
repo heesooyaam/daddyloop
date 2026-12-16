@@ -252,6 +252,8 @@ it('retains a worker message through push confirmation and delivers it once on t
 
 it.each([
   'restart onto H1',
+  'restart after saving a pending merge',
+  'restart after amending a saved merge',
   'restore onto H3',
   'restart through a symlinked data root',
   'restart with GitLab diff lag',
@@ -394,19 +396,35 @@ it.each([
           pathCount === 6500,
         );
       }
+      const conflict = scenario.endsWith('merge');
       await git(['add', '.'], source);
+      if (conflict) {
+        await commit(source, 'Common ancestor');
+        await git(['branch', 'target'], source);
+        writeFileSync(join(source, 'tracked'), 'proposed\n');
+      }
       await commit(source, 'H1');
       const h1 = await git(['rev-parse', 'HEAD'], source);
       await git(['push', remote, 'HEAD:refs/heads/worker'], source);
+      let base = h1;
+      if (conflict) {
+        await git(['switch', 'target'], source);
+        writeFileSync(join(source, 'tracked'), 'upstream\n');
+        await commit(source, 'Target change');
+        base = await git(['rev-parse', 'HEAD'], source);
+        await git(['push', remote, 'HEAD:refs/heads/main'], source);
+        await git(['switch', '--detach', h1], source);
+      }
       const original = open(data);
       const pr = {
         ...(await original.provider.getPR(ref)),
         head: h1,
-        base: h1,
-        start: h1,
+        base,
+        start: base,
         branch: 'worker',
         cloneUrl: url,
         draft: false,
+        ...(conflict && { mergeConflict: true, mergeable: false }),
       };
       store.setSetting('demo-pr:159', pr);
       const task = await original.engine.create({
@@ -414,7 +432,43 @@ it.each([
         repoPath: source,
         requirements: 'Fix tracked file',
       });
+      if (conflict) {
+        const { id, createdAt, updatedAt } = task;
+        store.saveGroup({
+          id,
+          title: 'Conflict repair',
+          requirements: '',
+          generation: 1,
+          rootTaskId: id,
+          daddy: { engine: 'codex' },
+          createdAt,
+          updatedAt,
+          workspace: {
+            id,
+            name: 'Conflict repair',
+            scope: '',
+            vcs: 'git',
+            provider: 'github',
+            host,
+            repo: ref.repo,
+            repoPath: source,
+            createdAt,
+            updatedAt,
+          },
+        });
+        task.groupId = id;
+        task.fixingMergeConflict = true;
+      }
       const author = await original.workspaces.prepare(task, 'author');
+      if (conflict) {
+        store.setSetting('autoMerge.mode:' + task.id, 'on');
+        await original.workspaces.prepareConflict(task);
+        expect(await git(['rev-parse', 'MERGE_HEAD'], author)).toBe(base);
+        if (scenario.includes('amending')) {
+          writeFileSync(join(author, 'tracked'), 'first resolution\n');
+          await original.workspaces.commitFix(task, 'Unrecorded local merge');
+        }
+      }
       task.state = 'fixing';
       store.saveTask(task);
       store.enqueue(task, 'author', 'fix', 'Apply published feedback');
@@ -445,6 +499,10 @@ it.each([
         ),
       ).rejects.toThrow('interrupted');
       expect(store.getTask(task.id).pendingAuthorHead).toBeUndefined();
+      if (conflict) {
+        expect(await git(['show', '-s', '--format=%P', h2], author)).toBe(h1 + ' ' + base);
+        expect(await git(['show', h2 + ':tracked'], author)).toBe('corrected');
+      }
       const portable = scenario === 'restore onto H3';
       if (portable) {
         writeFileSync(join(author, 'tracked'), 'separate follow-up\n');
@@ -476,7 +534,11 @@ it.each([
         expect(head).toBe(h2);
         await restarted.workspaces.pushSavedFix(current, head);
         expect(await git(['rev-parse', 'refs/heads/worker'], remote)).toBe(h2);
-        store.setSetting('demo-pr:159', { ...pr, head });
+        store.setSetting('demo-pr:159', {
+          ...pr,
+          head,
+          ...(conflict && { mergeConflict: false, mergeable: true }),
+        });
         throw new Error('Response lost after push');
       });
       const runtime = {
@@ -503,7 +565,10 @@ it.each([
       );
       worker.autoSubmit = (id) => restarted.engine.submitSavedFix(id, send);
       await worker.tick();
-      await vi.waitFor(() => expect(store.getTask(task.id).revision?.head).toBe(h2));
+      await vi.waitFor(() => {
+        const current = store.getTask(task.id);
+        expect(current.revision?.head, current.reason).toBe(h2);
+      });
       if (feedback) {
         expect(store.events(task.id)).toContainEqual(
           expect.objectContaining({
