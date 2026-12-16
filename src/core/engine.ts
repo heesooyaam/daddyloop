@@ -34,6 +34,7 @@ import {
   sameReviewTarget,
   staleConflictPreparation,
   confirmedAutoMergeConflict,
+  blocksIndependentReviewForConflict,
   type PrAction,
   type PrEvidence,
 } from './pr-routing.js';
@@ -819,10 +820,7 @@ export class Engine {
       if (!sameOpenTarget(task.pr, pr) || task.revision?.head !== pr.head) return false;
       restoreFeedbackRecheck(this.store, task);
       if (
-        !needsFeedbackRecheck(task, pr) &&
-        autoMergeEnabled(this.store, task) &&
-        pr.draft === false &&
-        pr.mergeConflict &&
+        this.blocksReviewForConflict(task, pr) &&
         (await this.stageReviewFindings(
           task,
           job,
@@ -1188,10 +1186,7 @@ export class Engine {
   }
 
   private blocksReviewForConflict(task: Task, pr: PullRequest) {
-    return (
-      !needsFeedbackRecheck(task, pr) &&
-      confirmedAutoMergeConflict(pr, autoMergeEnabled(this.store, task))
-    );
+    return blocksIndependentReviewForConflict(task, pr, autoMergeEnabled(this.store, task));
   }
 
   private async startGitHubDraft(task: Task, provider: ReviewProvider, retry = false) {
@@ -2098,6 +2093,15 @@ export class Engine {
       (!request || (request.runId === open.runId && !request.reviewDispute))
     )
       return { question: redact(open.text), head: open.head, runId: open.runId };
+    // Pause and resume carry a named input request to the current generation.
+    // The reply job still belongs to the generation that asked the question.
+    if (
+      task.state === 'needs_input' &&
+      request?.generation === task.generation &&
+      job?.id === request.runId &&
+      job.role === request.role
+    )
+      return { question: redact(task.reason), head: task.revision?.head, runId: job.id };
     if (
       task.partialReview?.question &&
       (task.state === 'needs_input' || task.snapshot?.status === 'published')
@@ -2140,8 +2144,6 @@ export class Engine {
         return { reason: redact(task.reason) };
       return { step: 'review', head: task.revision?.head };
     }
-    const currentRequest = request?.generation === task.generation ? request : undefined;
-    const delivery = this.store.recordedDelivery(job, Number.MAX_SAFE_INTEGER);
     const reply = this.recordedInputReply(task, job);
     const result = reply?.result;
     if (
@@ -2150,43 +2152,6 @@ export class Engine {
       matchesRecordedReplyText(task.reason.trim(), result.question.trim(), reply.structured)
     )
       return { question: redact(task.reason), head: result.checkedHead, runId: job.id };
-    if (
-      !reply &&
-      currentRequest &&
-      job.status === 'completed' &&
-      job.role === currentRequest.role &&
-      job.generation === task.generation &&
-      !delivery
-    ) {
-      // Older workers persisted the active request when delivering a deferred
-      // answer. Use it to ask for clarification, never to verify delivery.
-      const accepted = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
-      if (
-        accepted &&
-        accepted.result.checkedHead === task.revision?.head &&
-        requestsHumanInput(accepted.result) &&
-        accepted.result.question?.trim() &&
-        matchesRecordedReplyText(
-          task.reason.trim(),
-          accepted.result.question.trim(),
-          accepted.structured,
-        )
-      )
-        return { question: redact(task.reason), head: task.revision?.head, runId: job.id };
-    }
-    if (
-      !delivery &&
-      !reply &&
-      request?.role === 'reviewer' &&
-      request.generation === task.generation &&
-      !request.reviewDispute &&
-      job?.id === request.runId &&
-      job.generation === task.generation &&
-      task.resumeState === 'reviewing' &&
-      !task.reviewFinished &&
-      task.revision
-    )
-      return { question: redact(task.reason.trim()), head: task.revision.head, runId: job.id };
     if (task.resumeState !== 'reviewing' && (!task.review || task.reviewFinished))
       return { reason: redact(task.reason) };
     return {
@@ -5912,7 +5877,6 @@ export class Engine {
         if (prepared && feedback && binding) {
           task.feedback = feedback.snapshot;
           task.conflictFeedbackReview = binding.review;
-          this.store.event(task.id, 'author.feedback_snapshot', feedback.snapshot, job.id);
         }
         this.store.saveTask(task);
         if (!prepared)
