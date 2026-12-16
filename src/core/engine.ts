@@ -143,15 +143,20 @@ export class Engine {
     readonly provider: (ref: PRRef) => ReviewProvider,
     defaults?: AgentProfiles,
   ) {
-    this.broker = new Broker(store, provider, async (task, observed) => {
-      const current = store.getTask(task.id);
-      if (
-        isDeepStrictEqual(task.ref, current.ref) &&
-        sameReviewTarget(task.pr, observed) &&
-        task.pr?.head === observed.head
-      )
-        await this.conflictingObservedMerge(current, observed, true);
-    });
+    this.broker = new Broker(
+      store,
+      provider,
+      async (task, observed) => {
+        const current = store.getTask(task.id);
+        if (
+          isDeepStrictEqual(task.ref, current.ref) &&
+          sameReviewTarget(task.pr, observed) &&
+          task.pr?.head === observed.head
+        )
+          await this.conflictingObservedMerge(current, observed, true);
+      },
+      (task) => this.hasObservedMerge(task),
+    );
     if (!store.setting('agents.defaults'))
       store.setSetting('agents.defaults', defaults ?? inheritedProfiles());
   }
@@ -1461,6 +1466,8 @@ export class Engine {
           task.pr?.targetCloneUrl === pr.targetCloneUrl &&
           (!pr.draft || !!approval) &&
           !confirmedAutoMergeConflict(pr, autoMergeEnabled(this.store, task));
+        if (pr.state === 'open' && this.hasObservedMerge(task))
+          throw new AppError('draft_changed', draftInspectionRequired);
         if (open && this.initialDraftMatches(task, snapshot, owner)) {
           if (needsReviewChecks(task, pr)) {
             this.parkReviewForCI(task, job, pr);
@@ -1485,6 +1492,7 @@ export class Engine {
               (task.groupId && this.store.getGroup(task.groupId).generation !== group?.generation)
             )
               return false;
+            this.broker.assertOpenReview(task);
             assertReviewNotDismissed(latestDraft);
             if (latestDraft.status === 'missing' && !latestDraft.authorId)
               throw new AppError(
@@ -1767,7 +1775,11 @@ export class Engine {
   private async stageReviewFindings(task: Task, job: Job, result: AgentResult, pr: PullRequest) {
     if (job.kind !== 'review' || !task.review) return false;
     const evidence: PrEvidence = { report: { kind: 'review', result } };
-    if (this.prAction(task, pr, evidence).kind !== 'publish-findings') return false;
+    if (
+      this.hasObservedMerge(task) ||
+      this.prAction(task, pr, evidence).kind !== 'publish-findings'
+    )
+      return false;
     const snapshot = await this.broker.readCurrentReview(task, task.review, task.snapshot);
     if (snapshot.status !== 'draft') return false;
     const action = this.prAction(task, pr, { ...evidence, nativeReview: snapshot });
@@ -1785,6 +1797,7 @@ export class Engine {
       throw error;
     }
     task.reviewFinished = false;
+    this.broker.assertOpenReview(task);
     task.partialReview = {
       reviewId: task.review.id,
       runId: job.id,
@@ -1808,7 +1821,8 @@ export class Engine {
     const snapshot = await this.broker.publish(task, (pr, native) =>
       this.verifyPartialDraft(task, pr, native, partial.runId),
     );
-    const pr = await this.provider(prRef(task)).getPR(prRef(task));
+    const pr = await this.broker.readReviewPR(task, this.provider(prRef(task)));
+    this.broker.assertOpenReview(task);
     if (snapshot.status !== 'published')
       throw new AppError(
         'publication_unconfirmed',
@@ -2980,6 +2994,7 @@ export class Engine {
       !sameReviewTarget(observed, latest) ||
       !sameRevision(observed, latest) ||
       observed.state !== latest.state ||
+      (latest.state === 'open' && this.hasObservedMerge(task)) ||
       (observed.mergeCommit !== latest.mergeCommit &&
         !(observed.state === 'merged' && !observed.mergeCommit && latest.mergeCommit)) ||
       (latest.draft &&
@@ -3187,6 +3202,7 @@ export class Engine {
     const previous = await this.readPreviousPublication(task, pr);
     const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
     const checked = tracked ? await this.recheckReviewPR(task, earlier.pr) : pr;
+    if (checked.state === 'open') this.broker.assertOpenReview(task);
     const sameSources = missingReviewedSource
       ? !!previous && this.reviewedLegacySources(task, [...earlier.snapshots, previous.snapshot])
       : (!previous || isDeepStrictEqual(baseline, JSON.parse(JSON.stringify(previous.snapshot)))) &&
@@ -3218,9 +3234,7 @@ export class Engine {
     return false;
   }
 
-  async conflictingObservedMerge(task: Task, pr: PullRequest, observeOnly = false) {
-    const saved = task.pr;
-    if (!saved) return false;
+  private mergeEvidence(task: Task, saved: PullRequest) {
     const key =
       'merge.observation:' +
       JSON.stringify([
@@ -3245,6 +3259,19 @@ export class Engine {
           .map((row) => JSON.parse(String(row.value)) as PullRequest)
           .filter((observed) => sameReviewTarget(saved, observed) && observed.head === saved.head);
     const observed = evidence ? (evidence.pending ?? [evidence.observed]) : legacy;
+    return { key, evidence, observed };
+  }
+
+  hasObservedMerge(task: Task) {
+    if (!task.pr || task.ref.provider !== 'github') return false;
+    const { evidence, observed } = this.mergeEvidence(task, task.pr);
+    return task.pr.state === 'merged' || !!evidence || observed.length > 0;
+  }
+
+  async conflictingObservedMerge(task: Task, pr: PullRequest, observeOnly = false) {
+    const saved = task.pr;
+    if (!saved) return false;
+    const { key, evidence, observed } = this.mergeEvidence(task, saved);
     const confirmed = evidence?.confirmed;
     const deferred = task.draftStart?.mergeVerification;
     const commits = new Set(
@@ -3391,6 +3418,7 @@ export class Engine {
         return false;
       const latest = tracked ? await this.recheckReviewPR(task, earlier.pr) : earlier.pr;
       if (tracked && !(await confirmDraft(handle))) return false;
+      this.broker.assertOpenReview(task);
       if (needsReviewChecks(task, latest)) {
         this.parkReviewForCI(task, job, latest);
         return false;
@@ -5298,6 +5326,26 @@ export class Engine {
         const current = this.store.getTask(id);
         if (
           error instanceof AppError &&
+          ['draft_changed', 'stale_revision'].includes(error.code) &&
+          current.state === 'awaiting_publication' &&
+          this.hasObservedMerge(current)
+        ) {
+          delete current.publicationRetry;
+          this.state(
+            current,
+            'needs_input',
+            'GitHub already reported a merge. Verify the merged revision.',
+          );
+          try {
+            await this.broker.reconcilePublicationAfterMerge(current);
+          } catch (readError) {
+            if (!(readError instanceof AppError)) throw readError;
+            // Keep the receipt pending. Merge verification still reads the original review.
+          }
+          throw error;
+        }
+        if (
+          error instanceof AppError &&
           error.code === 'stale_revision' &&
           !task.partialReview &&
           task.ref.provider === 'github' &&
@@ -5631,7 +5679,18 @@ export class Engine {
         });
         return;
       }
-      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      const pr =
+        job.kind === 'review'
+          ? await this.broker.readReviewPR(task, this.provider(prRef(task)))
+          : await this.provider(prRef(task)).getPR(prRef(task));
+      if (job.kind === 'review' && pr.state === 'open' && this.hasObservedMerge(task)) {
+        this.state(
+          task,
+          'needs_input',
+          'GitHub already reported a merge. Verify the merged revision.',
+        );
+        return;
+      }
       if (job.kind === 'plan') {
         await this.finishReviewRecovery(task, job, result, pr);
         return;
@@ -5824,6 +5883,7 @@ export class Engine {
         }
         if (!(await this.confirmOpenReviewSources(task, pr))) return;
         const snapshot = await this.broker.readCurrentReview(task, task.review!, task.snapshot);
+        this.broker.assertOpenReview(task);
         const verified = new Set(result.verifiedCommentIds ?? []);
         if (
           !snapshot.comments.length &&

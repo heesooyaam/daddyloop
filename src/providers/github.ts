@@ -508,8 +508,10 @@ export class GitHubProvider implements ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    beforeWrite?: (current: ReviewComment) => void,
   ) {
     const item = await this.draftComment(ref, review, id, current);
+    beforeWrite?.(item);
     const result = await this.mutation<{
       updatePullRequestReviewComment: {
         pullRequestReviewComment: { id: string; body: string; url: string };
@@ -527,8 +529,15 @@ export class GitHubProvider implements ReviewProvider {
       );
     return { ...item, body: updated.body, url: updated.url };
   }
-  async deleteComment(ref: PRRef, review: ReviewHandle, id: string, current?: ReviewComment) {
+  async deleteComment(
+    ref: PRRef,
+    review: ReviewHandle,
+    id: string,
+    current?: ReviewComment,
+    beforeWrite?: (current: ReviewComment) => void,
+  ) {
     const item = await this.draftComment(ref, review, id, current);
+    beforeWrite?.(item);
     const result = await this.mutation<{
       deletePullRequestReviewComment: { clientMutationId: string };
     }>(

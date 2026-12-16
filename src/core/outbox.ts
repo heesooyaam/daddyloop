@@ -33,6 +33,7 @@ export class Outbox {
     write: () => Promise<T>,
     recover: () => Promise<{ found: true; value: T } | { found: false }>,
     refused?: (error: unknown) => boolean,
+    confirm?: (value: T) => void,
   ): Promise<T> {
     if (this.active.has(id))
       throw new AppError('operation_busy', 'This operation is already running');
@@ -45,7 +46,11 @@ export class Outbox {
           'idempotency_conflict',
           'This operation key was already used with different arguments',
         );
-      if (existing?.status === 'done') return JSON.parse(existing.result as string) as T;
+      if (existing?.status === 'done') {
+        const value = JSON.parse(existing.result as string) as T;
+        if (confirm) this.store.transaction(() => confirm(value));
+        return value;
+      }
       if (existing) {
         const result = await recover();
         if (!result.found)
@@ -53,7 +58,7 @@ export class Outbox {
             'ambiguous_write',
             'The previous provider write has an uncertain result. Inspect the native review; automatic retry is stopped.',
           );
-        this.complete(id, result.value);
+        this.complete(id, result.value, confirm);
         this.store.event(taskId, 'operation.recovered', { operationId: id });
         return result.value;
       }
@@ -63,7 +68,7 @@ export class Outbox {
       this.store.event(taskId, 'operation.started', { operationId: id });
       try {
         const result = await write();
-        this.complete(id, result);
+        this.complete(id, result, confirm);
         this.store.event(taskId, 'operation.completed', { operationId: id });
         return result;
       } catch (error) {
@@ -83,9 +88,12 @@ export class Outbox {
       this.active.delete(id);
     }
   }
-  private complete(id: string, value: unknown) {
-    this.store.db
-      .prepare("UPDATE operations SET status='done',result=? WHERE id=?")
-      .run(JSON.stringify(value ?? null), id);
+  private complete<T>(id: string, value: T, confirm?: (value: T) => void) {
+    this.store.transaction(() => {
+      this.store.db
+        .prepare("UPDATE operations SET status='done',result=? WHERE id=?")
+        .run(JSON.stringify(value ?? null), id);
+      confirm?.(value);
+    });
   }
 }

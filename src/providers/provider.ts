@@ -61,12 +61,14 @@ export interface ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    beforeWrite?: (current: ReviewComment) => void,
   ): Promise<ReviewComment>;
   deleteComment(
     ref: PRRef,
     review: ReviewHandle,
     id: string,
     current?: ReviewComment,
+    beforeWrite?: (current: ReviewComment) => void,
   ): Promise<void>;
   updateSummary(ref: PRRef, review: ReviewHandle, body: string): Promise<void>;
   publish(ref: PRRef, review: ReviewHandle): Promise<void>;
@@ -94,7 +96,6 @@ export function parsePR(url: string, provider?: string): PRRef {
     );
   return allRepositories().parse(parsed, provider);
 }
-
 
 export interface ReviewSteps {
   head: string;

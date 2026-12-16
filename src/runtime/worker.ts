@@ -1141,6 +1141,7 @@ export class Worker {
         delete job.preparingCIFix;
         store.saveJob(job);
       }
+      if (job.kind === 'review' && !isTicket(task)) this.engine.broker.assertOpenReview(task);
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
       if (admission) {
         const current = store.getTask(task.id);
