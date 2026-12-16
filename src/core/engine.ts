@@ -1793,8 +1793,7 @@ export class Engine {
               snapshot.status !== 'published' ||
               !expected ||
               !publishedFeedbackForFingerprint(task, snapshot, expected) ||
-              (this.store.pendingReviewWrites(task.id, handle.marker).length &&
-                this.broker.hasUnsettledDraftWrites(task, snapshot))
+              this.broker.hasUnsettledPublishedWrites(task, handle, snapshot)
             ) {
               stale();
               return;
@@ -1865,7 +1864,8 @@ export class Engine {
       if (
         snapshot.status === (job.kind === 'review' ? 'draft' : 'published') &&
         sameRevision(snapshot.revision, pr) &&
-        feedbackFingerprint(snapshot) === expected.fingerprint
+        feedbackFingerprint(snapshot) === expected.fingerprint &&
+        (job.kind === 'review' || !this.broker.hasUnsettledPublishedWrites(task, handle, snapshot))
       )
         return;
     }
@@ -3252,14 +3252,13 @@ export class Engine {
       );
       return true;
     }
-    if (task.quotaReviewPublication) {
-      try {
-        this.verifyDeliveredPublication(task, pr, snapshot);
-      } catch (error) {
-        if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
-        this.state(task, 'needs_input', draftInspectionRequired);
-        return true;
-      }
+    try {
+      if (task.quotaReviewPublication) this.verifyDeliveredPublication(task, pr, snapshot);
+      await this.broker.confirmPublishedWrite(task, task.review, snapshot);
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return true;
     }
     task.snapshot = snapshot;
     task.feedback = snapshot;
@@ -4905,10 +4904,20 @@ export class Engine {
       task.ref.provider === 'demo' ||
       (job.kind === 'review' && !task.review) ||
       (job.nativeReviewMarker && job.nativeReviewMarker !== task.review?.marker) ||
-      (job.groupId && job.groupGeneration !== this.store.getGroup(job.groupId).generation) ||
-      (task.review && this.store.pendingReviewWrites(task.id, task.review.marker).length)
+      (job.groupId && job.groupGeneration !== this.store.getGroup(job.groupId).generation)
     )
       return;
+    const feedback = job.kind === 'fix' ? this.releasedFixFeedback(job) : undefined;
+    if (task.review && this.store.pendingReviewWrites(task.id, task.review.marker).length) {
+      // Older draft operations may belong to a confirmed publication that the
+      // author already received. The delivery path will recheck it at the provider.
+      if (
+        feedback?.status !== 'published' ||
+        !sameRevision(feedback.revision, task.review.revision) ||
+        this.broker.hasUnsettledPublishedWrites(task, task.review, feedback)
+      )
+        return;
+    }
     // Only the adapter's validated final result, after the tool chain settled, is deliverable.
     const reply = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
     if (!reply?.structured) return;
@@ -4943,7 +4952,6 @@ export class Engine {
       !(job.kind === 'review' && result.status === 'incomplete')
     )
       return;
-    const feedback = job.kind === 'fix' ? this.releasedFixFeedback(job) : undefined;
     if (
       job.kind === 'fix' &&
       !feedback &&
@@ -5000,7 +5008,7 @@ export class Engine {
       sameRevision(expected.revision, handle.revision) &&
       sameRevision(snapshot.revision, expected.revision) &&
       feedbackFingerprint(snapshot) === feedbackFingerprint(expected) &&
-      !this.store.pendingReviewWrites(task.id, handle.marker).length
+      !this.broker.hasUnsettledPublishedWrites(task, handle, snapshot)
     )
       return { handle, snapshot };
   }
@@ -5010,11 +5018,13 @@ export class Engine {
     job: Job,
     pr: PullRequest,
     feedback = publishedFixFeedback(task, job),
+    delivering = false,
   ) {
     const quota = job.quotaReview;
     if (
       this.quotaTargetMatches(task, job, pr) ||
-      (!quota && (await this.fixCanContinueOnAdvancedBase(task, pr, job.timeoutRetry)))
+      (!quota &&
+        (await this.fixCanContinueOnAdvancedBase(task, pr, delivering || job.timeoutRetry)))
     ) {
       if (!feedback && !quota) return;
       const proof = feedback && (await this.readConflictFeedback(task, feedback));
@@ -5080,7 +5090,7 @@ export class Engine {
       observed.status === 'published' &&
       sameRevision(observed.revision, expected.revision) &&
       !!publishedFeedbackForFingerprint(task, observed, feedbackFingerprint(expected)) &&
-      !this.broker.hasUnsettledDraftWrites(task, observed)
+      !this.broker.hasUnsettledPublishedWrites(task, review, observed)
     );
   }
 
@@ -5092,11 +5102,12 @@ export class Engine {
         job,
         pr,
         feedback ?? this.releasedFixFeedback(job) ?? publishedFixFeedback(task, job),
+        true,
       );
 
-    const sameTarget = this.quotaTargetMatches(task, job, pr);
+    const sameTarget = sameRevision(task.revision, pr) && sameOpenTarget(task.pr, pr);
     if (sameRevision(task.ciRepairRevision, task.revision)) {
-      if (sameTarget) return;
+      if (this.quotaTargetMatches(task, job, pr)) return;
     } else if (sameTarget || (await this.fixCanContinueOnAdvancedBase(task, pr))) {
       const expected = feedback ?? this.releasedFixFeedback(job);
       if (expected && (await this.matchesPublishedFixFeedback(task, expected))) return;

@@ -444,14 +444,34 @@ export class Broker {
     return { summaryUpdated: true };
   }
   hasUnsettledDraftWrites(task: Task, draft: ReviewSnapshot, publishing = false) {
-    const marker = task.review!.marker,
-      publish = marker + ':publish';
+    const handle = task.review!;
     const reviewed =
-      task.reviewFinished &&
+      task.reviewFinished === true &&
       task.snapshot?.status === 'draft' &&
-      task.review?.authorId &&
-      task.review.authorId === draft.authorId &&
+      !!handle.authorId &&
+      handle.authorId === draft.authorId &&
       draftFingerprint(task.snapshot) === draftFingerprint(draft);
+    return this.hasUnsettledReviewWrites(task, handle, draft, reviewed, publishing);
+  }
+
+  // The caller has already matched this publication to its accepted review evidence.
+  hasUnsettledPublishedWrites(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
+    const reviewed =
+      publication.status === 'published' &&
+      !!handle.authorId &&
+      handle.authorId === publication.authorId;
+    return this.hasUnsettledReviewWrites(task, handle, publication, reviewed, false);
+  }
+
+  private hasUnsettledReviewWrites(
+    task: Task,
+    handle: ReviewHandle,
+    draft: ReviewSnapshot,
+    reviewed: boolean,
+    publishing: boolean,
+  ) {
+    const { marker } = handle;
+    const publish = marker + ':publish';
     // An absent add is never replayed. A later confirmed summary can supersede an
     // earlier uncertain edit. Keep both operation receipts for the audit trail.
     return this.store.pendingReviewWrites(task.id, marker).some((row) => {
@@ -487,6 +507,37 @@ export class Broker {
         .get(task.id, marker + ':*:set_summary:*', digest, task.id, id);
     });
   }
+
+  private verifyPublishedWrite(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
+    if (
+      task.ref.provider === 'github' &&
+      (!handle.authorId ||
+        handle.authorId !== publication.authorId ||
+        !sameRevision(handle.revision, publication.revision) ||
+        this.store.setting<string>(publishContentKey(handle)) !== draftFingerprint(publication))
+    )
+      throw new AppError(
+        'draft_changed',
+        'The review changed before publication could be confirmed. Its contents have been preserved.',
+      );
+  }
+
+  async confirmPublishedWrite(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
+    const key = handle.marker + ':publish';
+    if (!this.store.pendingReviewWrites(task.id, handle.marker).some((row) => row.id === key))
+      return;
+    this.verifyPublishedWrite(task, handle, publication);
+    await this.outbox.perform(
+      task.id,
+      key,
+      { review: handle.id },
+      async () => {
+        throw new AppError('publication_unconfirmed', 'The recorded publication is missing.');
+      },
+      async () => ({ found: true, value: null }),
+    );
+  }
+
   async publish(
     task: Task,
     verifyFindings?: (pr: PullRequest, snapshot: ReviewSnapshot) => Promise<void>,
@@ -513,18 +564,7 @@ export class Broker {
     };
     const draft = await read();
     if (draft.status === 'published') {
-      if (
-        this.store.db
-          .prepare("SELECT 1 FROM operations WHERE id=? AND task_id=? AND status='pending'")
-          .get(key, task.id)
-      )
-        await this.outbox.perform(
-          task.id,
-          key,
-          { review: handle.id },
-          async () => null,
-          async () => ({ found: true, value: null }),
-        );
+      await this.confirmPublishedWrite(task, handle, draft);
       return draft;
     }
     assertDraft(draft);
@@ -543,7 +583,10 @@ export class Broker {
       },
       async () => {
         const current = await read();
-        if (current.status === 'published') return { found: true, value: null };
+        if (current.status === 'published') {
+          this.verifyPublishedWrite(task, handle, current);
+          return { found: true, value: null };
+        }
         if (ref.provider !== 'github') return { found: false };
         assertDraft(current);
         const latest = this.store.getTask(task.id),
