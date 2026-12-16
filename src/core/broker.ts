@@ -130,9 +130,10 @@ export class Broker {
   findingCheckpoint(taskId: string): number {
     return this.store.db
       .prepare(
-        `SELECT COALESCE(MAX(id), 0) AS id FROM events WHERE task_id=? AND type IN (
-        'review.findings_observed', 'review.finding_versions_observed'
-      )`,
+        `SELECT COALESCE(MAX(id), 0) AS id FROM events WHERE task_id=? AND (
+          type IN ('review.findings_observed', 'review.finding_versions_observed')
+          OR (type='review.draft_findings_observed' AND json_extract(data, '$.fromSnapshot') IS NOT 1)
+        )`,
       )
       .get(taskId)!.id as number;
   }
@@ -141,7 +142,7 @@ export class Broker {
     if (this.findingCheckpoint(taskId) !== checkpoint)
       throw new AppError(
         'feedback_unconfirmed',
-        'Published findings changed while checking the PR. Read the updated review before continuing.',
+        'Review findings changed while checking the PR. Read the updated review before continuing.',
       );
   }
 
@@ -1001,21 +1002,30 @@ export class Broker {
     const expectedDraftIds = options.expectedDraftIds ?? [
       ...this.expectedDraftNotes(task, handle).keys(),
     ];
-    const observedDraftIds = new Set(expectedDraftIds);
+    const observedDraftIds = new Set([...expectedDraftIds, ...recorded.known]);
     const observeDraftIds =
       task.ref.provider === 'github' && handle.marker
-        ? (commentIds: readonly string[]) => {
-            const ids = [...new Set(commentIds)].filter(
+        ? (commentIds: readonly string[], fromSnapshot = false) => {
+            const candidates = [...new Set(commentIds)].filter(
               (id) => !observedDraftIds.has(id) && /^\d+$/.test(id),
             );
+            if (!candidates.length) return;
+            // A parallel read may already have journaled these candidates.
+            // Only a new obligation should invalidate work using a checkpoint.
+            const recordedIds = new Set([
+              ...this.githubDraftFindingIds(task, handle),
+              ...this.recordedFindings(task, handle).known,
+            ]);
+            const ids = candidates.filter((id) => !recordedIds.has(id));
+            for (const id of candidates) observedDraftIds.add(id);
             if (!ids.length) return;
             this.store.event(task.id, 'review.draft_findings_observed', {
               reviewId: handle.id,
               marker: handle.marker,
               head: handle.revision.head,
               ids,
+              ...(fromSnapshot && { fromSnapshot }),
             });
-            for (const id of ids) observedDraftIds.add(id);
           }
         : undefined;
     const savedDraft = task.snapshot;
@@ -1030,7 +1040,11 @@ export class Broker {
     )
       // Earlier installations saved the inspected draft in the task. Carry
       // its IDs across round replacement even if the next list is missing.
-      observeDraftIds(savedDraft.comments.map(({ id }) => id));
+      // Copying existing evidence into the journal cannot invalidate a check.
+      observeDraftIds(
+        savedDraft.comments.map(({ id }) => id),
+        true,
+      );
     return {
       ...options,
       expectedDraftIds,

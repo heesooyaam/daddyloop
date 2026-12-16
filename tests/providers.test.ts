@@ -4152,3 +4152,75 @@ it.each([
     }
   },
 );
+
+it.each([
+  ['manual', 1, 404],
+  ['manual', 2, 404],
+  ['automatic', 2, 503],
+] as const)(
+  'rechecks a new GitHub finding before the author starts (%s publication, PR read %d, HTTP %d)',
+  async (publication, timing, status) => {
+    const f = await publicationFixture('github');
+    const { task, store, engine, nativeState } = f;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      expect(await input.onTool('read_review', {})).toMatchObject({
+        status: 'published',
+        comments: [
+          expect.objectContaining({ id: '11' }),
+          expect.objectContaining({ id: '12' }),
+          expect.objectContaining({ id: '13', body: 'Updated discovered Markdown' }),
+        ],
+      });
+      return {
+        status: 'needs_input' as const,
+        summary: 'Author received the latest findings',
+        checkedHead: input.task.revision!.head,
+      };
+    });
+    const worker = f.worker(run);
+    try {
+      if (publication === 'manual') {
+        f.markPublished();
+        await engine.reconcile(task.id);
+      } else await engine.publish(task.id);
+      expect(store.getTask(task.id).state).toBe('fixing');
+      const read = f.provider.getPR.bind(f.provider);
+      let reads = 0;
+      vi.spyOn(f.provider, 'getPR').mockImplementation(async (ref) => {
+        const pr = await read(ref);
+        if (++reads === timing) {
+          nativeState.discovered = true;
+          nativeState.edited = true;
+          nativeState.editOnly = 3;
+          nativeState.hidePublishedReview = status === 404;
+          nativeState.failMetadata = status === 503;
+          try {
+            const observation = engine.broker.observeReview(
+              store.getTask(task.id),
+              task.review!,
+              f.provider,
+            );
+            if (status === 404)
+              await expect(observation).resolves.toMatchObject({ status: 'partial', comments: [] });
+            else await expect(observation).rejects.toMatchObject({ code: 'provider_503' });
+          } finally {
+            nativeState.hidePublishedReview = nativeState.failMetadata = false;
+          }
+        }
+        return pr;
+      });
+      await worker.tick();
+      await vi.waitFor(() =>
+        expect(store.getTask(task.id).reason).toBe('Author received the latest findings'),
+      );
+      expect(run).toHaveBeenCalledOnce();
+      const [input] = run.mock.calls[0];
+      expect(input.task.feedback?.comments.map(({ id }) => id)).toEqual(['11', '12', '13']);
+      expect(input.prompt).toContain('Updated discovered Markdown');
+      expect(nativeState.sends).toBe(publication === 'manual' ? 0 : 1);
+    } finally {
+      await worker.stop();
+      store.close();
+    }
+  },
+);

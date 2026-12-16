@@ -3415,6 +3415,16 @@ function readTaskReview(f: Awaited<ReturnType<typeof setup>>) {
   return reading.promise;
 }
 
+function hasDraftFinding(store: Store, taskId: string, reviewId: string, findingId: string) {
+  return !!store.db
+    .prepare(
+      `SELECT 1 FROM events, json_each(events.data, '$.ids') AS finding
+       WHERE task_id=? AND events.type='review.draft_findings_observed'
+         AND json_extract(data, '$.reviewId')=? AND finding.value=?`,
+    )
+    .get(taskId, reviewId, findingId);
+}
+
 it.each([
   'metadata first',
   'comments first',
@@ -3943,14 +3953,18 @@ it.each([
 it.each([
   ['early', 'add'],
   ['last', 'add'],
+  ['last', 'add', 'late metadata'],
+  ['last', 'add', 404],
+  ['last', 'add', 503],
   ['last', 'edit'],
   ['last', 'overlap'],
   ['last', 'move'],
   ['last', 'missing'],
   ['last', 'unchanged'],
+  ['last', 'unchanged', 404],
 ] as const)(
-  'keeps published finding versions current through the final PR read (%s, %s)',
-  async (timing, change) => {
+  'keeps published finding versions current through the final PR read (%s, %s, %s)',
+  async (timing, change, partialRead = undefined) => {
     const f = await setup(daddyFixture(true));
     const { id } = f.task;
     const head = 'f'.repeat(40);
@@ -3967,6 +3981,9 @@ it.each([
     let rows: (typeof initial)[] = [];
     const oldList = deferred<void>();
     const finishOldList = deferred<void>();
+    const finishMetadata = deferred<void>();
+    let inspectMetadata = false;
+    let inspection: Promise<unknown> | undefined;
     let delayList = false;
     const native = new GitHubProvider('github.com', 'fixture', async (url) => {
       if (new URL(String(url)).pathname.endsWith('/comments')) {
@@ -3977,6 +3994,11 @@ it.each([
           await finishOldList.promise;
         }
         return Response.json(snapshot);
+      }
+      if (inspectMetadata) {
+        inspectMetadata = false;
+        if (typeof partialRead === 'number') return new Response(null, { status: partialRead });
+        await finishMetadata.promise;
       }
       return Response.json({
         id: 10,
@@ -4042,7 +4064,14 @@ it.each([
           }
           rows = change === 'missing' ? [] : [changed];
           try {
-            observed = await readTaskReview(f);
+            if (partialRead === undefined) observed = await readTaskReview(f);
+            else {
+              inspectMetadata = true;
+              inspection = readTaskReview(f).catch((error: unknown) => error);
+              if (change !== 'unchanged')
+                await vi.waitFor(() => expect(hasDraftFinding(f.store, id, '10', '56')).toBe(true));
+              if (typeof partialRead === 'number') await inspection;
+            }
           } finally {
             finishOldList.resolve();
             await stale;
@@ -4054,8 +4083,17 @@ it.each([
       await engine.action(id, 'verify-merge');
       await worker.tick();
       await worker.waitForGroup(f.group.id);
-      expect(observed).toBeDefined();
-      if (change !== 'missing')
+      if (partialRead !== undefined) {
+        // The metadata response has not vouched for these IDs yet.
+        expect(reopened.getTask(id).state).toBe(
+          change === 'unchanged' ? 'complete' : 'needs_input',
+        );
+        expect(inspection).toBeDefined();
+        expect(hasDraftFinding(f.store, id, '10', '56')).toBe(change !== 'unchanged');
+        finishMetadata.resolve();
+        await inspection;
+      } else expect(observed).toBeDefined();
+      if (change !== 'missing' && partialRead === undefined)
         expect(observed).toMatchObject({
           task: {
             review: {
@@ -4097,6 +4135,8 @@ it.each([
       expect(push).toHaveBeenCalledExactlyOnceWith(expect.anything(), head);
       expect(f.send).not.toHaveBeenCalled();
     } finally {
+      finishMetadata.resolve();
+      await inspection;
       await worker?.stop();
       reopened?.close();
       restarted?.close();
@@ -4106,14 +4146,44 @@ it.each([
   },
 );
 
-it.each(['early', 'last', 'in flight', 'lost response', 'unchanged'] as const)(
-  'checks the latest findings at the GitHub merge request (%s)',
-  async (timing) => {
+it.each([
+  ['early'],
+  ['last'],
+  ['last', 404],
+  ['in flight'],
+  ['in flight', 503],
+  ['lost response'],
+  ['lost response', 404],
+  ['unchanged'],
+] as const)(
+  'checks the latest findings at the GitHub merge request (%s, %s)',
+  async (timing, partialRead = undefined) => {
     const f = await setup(daddyFixture(true));
     const { id } = f.task;
     const task = f.store.getTask(id);
     const key = 'demo-review:' + task.review!.id;
     const inject = async () => {
+      if (partialRead !== undefined) {
+        const native = new GitHubProvider('github.com', 'fixture', async (url) =>
+          new URL(String(url)).pathname.endsWith('/comments')
+            ? Response.json([{ id: 56, body: 'Owner wording', path: 'a.ts', line: 4 }])
+            : new Response(null, { status: partialRead }),
+        );
+        const read = f.provider.getReview.bind(f.provider);
+        const spy = vi
+          .spyOn(f.provider, 'getReview')
+          .mockImplementation((...args) =>
+            args[1].id === task.review!.id ? native.getReview(...args) : read(args[0], args[1]),
+          );
+        try {
+          expect(JSON.stringify(await readTaskReview(f).catch(() => null))).not.toContain(
+            'Owner wording',
+          );
+        } finally {
+          spy.mockRestore();
+        }
+        return;
+      }
       const before = f.store.setting<import('../src/core/types.js').ReviewSnapshot>(key)!;
       f.store.setSetting(key, {
         ...before,
@@ -4140,6 +4210,8 @@ it.each(['early', 'last', 'in flight', 'lost response', 'unchanged'] as const)(
         });
       }
       await f.poll();
+      if (partialRead !== undefined)
+        expect(hasDraftFinding(f.store, id, task.review!.id, '56')).toBe(true);
       const sent = ['in flight', 'lost response', 'unchanged'].includes(timing) ? 1 : 0;
       expect(f.send).toHaveBeenCalledTimes(sent);
       if (timing === 'unchanged') expect(f.store.getTask(id).state).toBe('complete');
