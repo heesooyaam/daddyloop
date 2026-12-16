@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import { registerDaddy } from '../src/server/daddy.js';
 import { expect, it, vi } from 'vitest';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { daddyFixture } from './daddy-fixture.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { taskSession } from '../src/runtime/agent.js';
@@ -13,13 +13,15 @@ import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
 import { AppError, prRef, type AgentResult, type Job } from '../src/core/types.js';
 import { repeatedReviewFindings } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
+import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { CodexQuota, quotaWaitReason } from '../src/core/agent-quota.js';
 import { Worker } from '../src/runtime/worker.js';
 import { healthy } from './planning-fixture.js';
 import { GitHubQuotaError } from '../src/providers/github-quota.js';
 
 async function scenario(native?: {
-  provider: 'gitlab' | 'arcadia';
+  provider: 'gitlab' | 'arcadia' | 'github';
+  draft?: boolean;
   authorId: string;
   legacy: boolean;
 }) {
@@ -38,15 +40,21 @@ async function scenario(native?: {
       return native.legacy ? loaded : { ...loaded, authorId: native.authorId };
     });
   }
+  const ref = {
+    provider: native?.provider ?? 'fixture',
+    host: 'fixture.local',
+    repo: 'test/repo',
+    number: 147,
+    url: 'https://fixture.local/test/repo/pull/147',
+  };
+  if (native?.provider === 'github')
+    f.store.setSetting(`demo-pr:${ref.number}`, {
+      ...(await remote.getPR(ref)),
+      draft: native.draft,
+    });
   const group = f.daddy.create({ workspaceId: f.workspace.id });
   const task = await f.engine.create({
-    ref: {
-      provider: native?.provider ?? 'fixture',
-      host: 'fixture.local',
-      repo: 'test/repo',
-      number: 147,
-      url: 'https://fixture.local/test/repo/pull/147',
-    },
+    ref,
     repoPath: f.dir,
     groupId: group.id,
     requirements: 'Deliver the original text through src/queue.ts to the reviewer.',
@@ -69,7 +77,7 @@ async function scenario(native?: {
   const finish = (job: Job) =>
     f.store.saveJob({ ...job, status: 'completed', finishedAt: new Date().toISOString() });
   const current = () => f.store.getTask(task.id);
-  const review = async (key: string | string[] | undefined, text = '') => {
+  const review = async (key: string | string[] | undefined, text = '', waitForCI = false) => {
     await f.engine.review(task.id);
     const t = current(),
       job = claimed();
@@ -90,6 +98,7 @@ async function scenario(native?: {
       verifiedCommentIds: key ? [] : t.feedback?.comments.map((c) => c.id),
     });
     finish(job);
+    if (waitForCI) f.store.setSetting(`demo-pr:${ref.number}`, { ...t.pr, checks: 'missing' });
     await f.engine.publish(task.id);
   };
   const fix = async (text: string) => {
@@ -240,25 +249,54 @@ const recoveryStages = [
   { stage: 'plan', quotaFailure: false, legacy: true, change: 'during plan' },
 ] as const;
 
-it.each(
-  (['gitlab', 'arcadia'] as const).flatMap((provider) =>
-    recoveryStages.map((stage) => ({ provider, ...stage })),
+const githubQuotaStages = (['plan', 'chat'] as const).flatMap((stage) =>
+  [
+    { draft: true, quotaFailure: false, change: 'none' },
+    ...[false, true].flatMap((draft) =>
+      ['none', 'head'].map((change) => ({ draft, quotaFailure: true, change })),
+    ),
+    { draft: true, quotaFailure: true, change: 'head after queue' },
+    ...(stage === 'plan' ? [{ draft: true, quotaFailure: true, change: 'summary' }] : []),
+  ].map((condition) => ({ provider: 'github' as const, stage, legacy: false, ...condition })),
+);
+
+it.each([
+  ...(['gitlab', 'arcadia'] as const).flatMap((provider) =>
+    recoveryStages.map((stage) => ({ provider, draft: undefined, ...stage })),
   ),
-)(
-  'preserves native architecture work across restart ($provider $stage quota=$quotaFailure legacy=$legacy change=$change)',
-  async ({ provider, stage, quotaFailure, legacy, change }) => {
-    const staleBeforeRun = change === 'summary' || change === 'owner';
+  ...githubQuotaStages,
+])(
+  'preserves native architecture work across restart ($provider $stage quota=$quotaFailure legacy=$legacy change=$change draft=$draft)',
+  async ({ provider, stage, quotaFailure, legacy, change, draft }) => {
+    const staleBeforeRun = ['summary', 'owner', 'head'].includes(change);
     const authorId = provider === 'gitlab' ? '12' : 'tester';
-    const { f, remote, task, peer, claimed, finish, current, reachArchitect } = await scenario({
-      provider,
-      authorId,
-      legacy,
-    });
+    const { f, group, remote, task, peer, claimed, finish, current, reachArchitect, review } =
+      await scenario({
+        provider,
+        draft,
+        authorId,
+        legacy,
+      });
     let closed = false;
     let restarted: ReturnType<typeof daddyFixture> | undefined;
     try {
       f.store.saveTask({ ...peer, state: 'paused' });
-      await reachArchitect();
+      const instruction = 'Check the implementation';
+      if (stage === 'chat') {
+        await review(undefined, 'Reviewed', true);
+        expect(current().state).toBe('awaiting_checks');
+        f.runtime.runSession.mockImplementationOnce(async ({ onTool }) => {
+          await onTool('message_worker', { taskId: task.id, instruction }, 'inspect');
+          return { status: 'completed', checkedHead: '', summary: 'Sent' };
+        });
+        f.daddy.chat(group.id, instruction, 'inspect-chat');
+        await vi.waitFor(() => {
+          f.daddy.tick();
+          expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'chat', input: instruction }]);
+        });
+      } else {
+        await reachArchitect();
+      }
       const plan = 'Exercise the final queue consumer on the pinned revision.';
       if (stage === 'fix') {
         const job = claimed();
@@ -275,17 +313,26 @@ it.each(
       expect(assigned.kind).toBe(stage);
       expect(current().feedback?.authorId).toBe(legacy ? undefined : authorId);
       if (quotaFailure) {
-        f.agentRuntime.run.mockRejectedValueOnce(
-          new AppError(
-            'incomplete_turn',
-            'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
-          ),
-        );
+        if (provider === 'github') {
+          const denied = new CodexRuntime({
+            executable: process.execPath,
+            args: [resolve('tests/fixtures/fake-codex.mjs'), 'usage-limit'],
+            timeoutMs: 5000,
+          });
+          f.agentRuntime.run.mockImplementationOnce((input) => denied.run({ ...input, tools: [] }));
+        } else {
+          f.agentRuntime.run.mockRejectedValueOnce(
+            new AppError(
+              'incomplete_turn',
+              'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+            ),
+          );
+        }
         await f.worker.tick();
         await vi.waitFor(() =>
           expect(f.store.job(assigned.id)).toMatchObject({
             status: 'failed',
-            errorCode: 'incomplete_turn',
+            errorCode: provider === 'github' ? 'agent_quota_exhausted' : 'incomplete_turn',
           }),
         );
         expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
@@ -296,6 +343,7 @@ it.each(
         await remote.updateSummary(prRef(t), t.review!, 'Edited on the same revision');
       }
       const pinned = current();
+      if (change === 'head') await remote.advance(prRef(pinned));
       await f.close(true);
       closed = true;
 
@@ -307,7 +355,7 @@ it.each(
         ...(await getReview(...args)),
         authorId: change === 'owner' ? 'different owner' : authorId,
       }));
-      restarted.engine.codexQuota = new CodexQuota(restarted.store, {
+      const quota = new CodexQuota(restarted.store, {
         read: async () => ({
           engine: 'codex',
           name: 'Codex',
@@ -320,6 +368,7 @@ it.each(
           resets: { availableCount: null, canUse: false, credits: [] },
         }),
       });
+      restarted.engine.codexQuota = quota;
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(Date.now() + 61_000);
       vi.spyOn(restarted.checkouts, 'prepare').mockResolvedValue(f.dir);
@@ -342,6 +391,7 @@ it.each(
           };
         }
         expect(input.job.kind).toBe(stage);
+        expect(input.job.input).toBe(assigned.input);
         if (stage === 'fix') expect(input.prompt).toContain(plan);
         if (change === 'during plan')
           await providerOnRestart.updateSummary(
@@ -352,11 +402,34 @@ it.each(
         return observe();
       });
       const instance = restarted;
+      if (change === 'head after queue') {
+        const stoppedAt = instance.store.job(assigned.id)!.finishedAt!;
+        await vi.waitFor(() => expect(quota.waiting(assigned.profile, stoppedAt)).toBe(false));
+        await instance.engine.recoverQuotaJob(task.id);
+        expect(instance.store.activeJobs(task.id)).toMatchObject([
+          { kind: stage, firstAttemptId: assigned.id, status: 'queued' },
+        ]);
+        await providerOnRestart.advance(prRef(pinned));
+        for (let poll = 0; poll < 2; poll++) {
+          vi.setSystemTime(Date.now() + 65_000);
+          await instance.worker.tick();
+          await instance.worker.waitForGroup(group.id);
+        }
+        expect(instance.agentRuntime.run).not.toHaveBeenCalled();
+        expect(commit).not.toHaveBeenCalled();
+        expect(instance.store.job(assigned.id)?.status).toBe('failed');
+        expect(
+          instance.store.events(task.id).filter((event) => event.type === 'job.quota_resumed'),
+        ).toHaveLength(1);
+        return;
+      }
       if (!quotaFailure) await instance.worker.tick();
       await vi.waitFor(async () => {
         if (quotaFailure) await instance.worker.tick();
         if (staleBeforeRun) {
           expect(instance.store.getTask(task.id).state).toBe('needs_input');
+          if (provider === 'github')
+            expect(instance.store.getTask(task.id).reason).toContain('changed while waiting');
         } else {
           expect(
             instance.store
@@ -386,6 +459,10 @@ it.each(
         expect(
           instance.store.events(task.id).some((event) => event.type === 'review.architect_planned'),
         ).toBe(false);
+      } else if (!staleBeforeRun && stage === 'chat') {
+        expect(
+          instance.store.messages(task.id).filter((message) => message.text === plan),
+        ).toHaveLength(1);
       } else if (!staleBeforeRun) {
         const result = instance.store.getTask(task.id);
         expect(result.reviewRecovery?.runId).toBe(pinned.reviewRecovery?.runId);
@@ -393,6 +470,19 @@ it.each(
         if (stage === 'plan')
           expect(instance.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
         else expect(result.state).toBe('awaiting_push');
+      }
+      if (provider === 'github' && quotaFailure) {
+        const resumed = () =>
+          instance.store.events(task.id).filter((event) => event.type === 'job.quota_resumed');
+        expect(resumed()).toHaveLength(staleBeforeRun ? 0 : 1);
+        expect(instance.store.job(assigned.id)?.status).toBe('failed');
+        if (staleBeforeRun || stage === 'chat') {
+          vi.setSystemTime(Date.now() + 65_000);
+          await instance.worker.tick();
+          await instance.worker.waitForGroup(group.id);
+          expect(resumed()).toHaveLength(staleBeforeRun ? 0 : 1);
+          expect(observe).toHaveBeenCalledTimes(staleBeforeRun ? 0 : 1);
+        }
       }
     } finally {
       vi.useRealTimers();

@@ -1,5 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import { fixture } from './helpers.js';
+import { daddyFixture } from './daddy-fixture.js';
+import { ticketInput } from './planning-fixture.js';
+import { DemoProvider } from '../src/providers/demo.js';
+import { TicketWorkflow } from '../src/core/ticket-workflow.js';
+import { TicketReader } from '../src/modules/repositories/tickets.js';
 import { prRef } from '../src/core/types.js';
 
 const savedHead = 'f'.repeat(40);
@@ -227,3 +232,143 @@ it('retains a worker message through push confirmation and delivers it once on t
     f.store.close();
   }
 });
+
+it.each([
+  [false, 'none'],
+  [false, 'clean'],
+  [true, 'none'],
+  [true, 'clean'],
+  [true, 'confirmed fix after lost response'],
+])(
+  'reviews the successor of a submitted ticket after pause (restart=%s, prior review=%s)',
+  async (restart, priorReview) => {
+    let f = daddyFixture(true);
+    try {
+      let provider = new DemoProvider(f.store);
+      const input = ticketInput();
+      const group = f.daddy.create({ workspaceId: f.workspace.id });
+      const ticket = await f.engine.createTicket({ ...input, repoPath: f.dir, groupId: group.id });
+      const { id } = ticket;
+      await f.engine.implement(id);
+      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      const implemented = f.store.getTask(id);
+      expect(implemented.state).toBe('ready_for_review');
+      const implementation = implemented.pendingAuthorHead!;
+      const ref = {
+        ...input.ref,
+        kind: undefined,
+        number: 73,
+        url: 'https://github.com/test/repo/pull/73',
+      };
+      const initial = {
+        ...(await provider.getPR(ref)),
+        branch: implemented.ticketRepository!.branch,
+        head: implementation,
+        draft: false,
+      };
+      f.store.setSetting('demo-pr:73', initial);
+      const reader = new TicketReader(
+        async (url, options) => {
+          if (String(url).endsWith('/user')) return Response.json({ id: 7 });
+          if (options?.method === 'POST')
+            return Response.json({ number: ref.number, html_url: ref.url });
+          throw Error('Unexpected request');
+        },
+        () => '',
+        () => 'fixture-token',
+      );
+      vi.spyOn(f.checkouts, 'pushTicket').mockResolvedValue(undefined);
+      await new TicketWorkflow(f.engine, f.checkouts, reader).submit(id);
+      let previouslySubmitted = implementation;
+      if (priorReview !== 'none') {
+        const lostPushResponse = priorReview === 'confirmed fix after lost response';
+        await f.engine.review(id);
+        if (lostPushResponse) {
+          const [review] = f.store.activeJobs(id);
+          f.agentRuntime.run.mockImplementationOnce(async ({ task, job }) => {
+            await f.engine.broker.call(job, 'add_comment', {
+              key: 'queue',
+              body: 'Check the final consumer',
+            });
+            return { status: 'completed', summary: 'Reviewed', checkedHead: task.revision!.head };
+          });
+          expect(review.kind).toBe('review');
+        }
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        await f.engine.publish(id);
+        if (lostPushResponse) {
+          const save = vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue(savedHead);
+          await f.worker.tick();
+          await f.worker.waitForGroup(group.id);
+          expect(save).toHaveBeenCalledOnce();
+          const send = vi.fn(async () => {
+            f.store.setSetting('demo-pr:73', { ...initial, head: savedHead });
+            throw new Error('Lost response after push');
+          });
+          await f.engine.submitSavedFix(id, send);
+          expect(send).toHaveBeenCalledOnce();
+          previouslySubmitted = savedHead;
+          await f.engine.review(id);
+          f.agentRuntime.run.mockImplementationOnce(async ({ task }) => ({
+            status: 'completed',
+            summary: 'Verified the queue',
+            checkedHead: task.revision!.head,
+            verifiedCommentIds: task.feedback!.comments.map((comment) => comment.id),
+          }));
+          await f.worker.tick();
+          await f.worker.waitForGroup(group.id);
+          await f.engine.publish(id);
+        }
+        expect(f.store.getTask(id).state).toBe('complete');
+      }
+      await provider.advance(ref);
+      const newerHead = (await provider.getPR(ref)).head;
+      await f.engine.review(id, true);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'reviewing',
+        revision: { head: newerHead },
+        pendingAuthorHead: previouslySubmitted,
+      });
+      expect(f.store.getTask(id).pendingFix).toBeUndefined();
+      await f.engine.action(id, 'pause');
+      if (restart) {
+        const dir = f.dir;
+        await f.close(true);
+        f = daddyFixture(true, 1, dir);
+        provider = new DemoProvider(f.store);
+        f.engine.recoverInterruptedJobs();
+        vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      }
+      const push = vi
+        .spyOn(f.checkouts, 'pushSavedFix')
+        .mockRejectedValue(new Error('Non-fast-forward'));
+      f.worker.autoSubmit = (taskId) => f.tickets.pushFixes(taskId);
+      f.agentRuntime.run.mockClear();
+      await f.engine.action(id, 'resume');
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(push).not.toHaveBeenCalled();
+      await f.engine.review(id, true);
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.agentRuntime.run).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          job: expect.objectContaining({ kind: 'review' }),
+          task: expect.objectContaining({ revision: expect.objectContaining({ head: newerHead }) }),
+        }),
+      );
+      await f.engine.publish(id);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'complete',
+        revision: { head: newerHead },
+      });
+      expect(push).not.toHaveBeenCalled();
+      expect((await provider.getPR(ref)).head).toBe(newerHead);
+    } finally {
+      await f.close();
+    }
+  },
+);

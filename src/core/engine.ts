@@ -1868,12 +1868,9 @@ export class Engine {
         sameOpenTarget(task.pr, { ...pr, state: 'open' })
       );
     if (!sameOpenTarget(task.pr, pr)) return false;
-    // Review and ordinary fixes can already be running on a draft PR.
+    // The usual step admission still runs. Readiness is required for merge repair.
     if (pr.draft === true)
-      return (
-        task.pr?.draft === true &&
-        (job.kind === 'review' || (job.kind === 'fix' && !task.fixingMergeConflict))
-      );
+      return task.pr?.draft === true && !(job.kind === 'fix' && task.fixingMergeConflict);
     return task.ref.provider !== 'github' || pr.draft === false;
   }
 
@@ -4466,10 +4463,8 @@ export class Engine {
           this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
           return task;
         }
-        if (
-          !isTicket(task) &&
-          (savedFixToSubmit(task) || (task.pendingFix && task.pendingAuthorHead))
-        ) {
+        // A linked ticket or confirmed fix can still carry its previously submitted head.
+        if (!isTicket(task) && task.pendingFix && task.pendingAuthorHead) {
           if (
             await this.checkSavedFix(
               task,
@@ -4477,7 +4472,7 @@ export class Engine {
               true,
             )
           ) {
-            task.pendingFix!.attempted = false;
+            task.pendingFix.attempted = false;
             this.state(task, 'awaiting_push', 'Resuming submission of the saved fix');
           }
           return task;
