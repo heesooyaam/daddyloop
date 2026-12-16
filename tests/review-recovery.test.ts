@@ -1901,6 +1901,7 @@ it.each([
   'edited partial finding with target advance retaining conflict with premerge edits',
   'legacy third full review without summary marker',
   'third full publication without summary marker',
+  'third full publication without summary marker edited before saving',
   'legacy timeout with unrelated reason',
   'accepted conflict recheck after target advance',
   'legacy recheck with failed CI on a replaced head',
@@ -2119,7 +2120,7 @@ it.each([
       store.db
         .prepare("SELECT * FROM operations WHERE task_id=? AND status='pending' ORDER BY id")
         .all(task.id);
-    const review = async (finding?: string, beforePublish?: () => void, incomplete = false) => {
+    const review = async (finding?: string, afterPublish?: () => void, incomplete = false) => {
       await f.engine.review(task.id);
       if (
         reviewWrite &&
@@ -2302,11 +2303,18 @@ it.each([
         verifiedCommentIds: finding ? [] : current().feedback?.comments.map((c) => c.id),
       });
       f.store.saveJob({ ...job, status: 'completed' });
-      if (beforePublish) {
+      if (markerlessFull && finding === 'third failure') {
+        // The owner changed the draft before submission. The publication receipt
+        // must pin that text so later polls and the conflict worker see the same review.
+        const key = 'demo-review:' + current().review!.id;
+        const draft = f.store.setting<NonNullable<ReturnType<typeof current>['snapshot']>>(key)!;
+        f.store.setSetting(key, { ...draft, body: 'Plain external summary' });
+      }
+      if (afterPublish) {
         const publish = f.engine.broker.publish.bind(f.engine.broker);
         vi.spyOn(f.engine.broker, 'publish').mockImplementationOnce(async (pinned) => {
           const snapshot = await publish(pinned);
-          beforePublish();
+          afterPublish();
           return f.store.setting<typeof snapshot>('demo-review:' + pinned.review!.id) ?? snapshot;
         });
       }
@@ -2545,7 +2553,7 @@ it.each([
       partialEdited || variant === 'partial review unchanged before conflict fix';
     const mixed = queuedLegacy || provenMixed || partialMixed || variant === 'review count only';
     const movedAtPublication = variant === 'conflict with base advancing at publication';
-    const markerlessFull = variant.endsWith('without summary marker');
+    const markerlessFull = variant.includes('without summary marker');
     const thirdAlreadyQueued =
       variant === 'third review already queued as legacy conflict' ||
       variant === 'legacy third full review without summary marker';
@@ -2845,8 +2853,11 @@ it.each([
         const [repair] = f.store.activeJobs(task.id);
         expect(await f.engine.admitConflictWork(repair, pr)).toBe(true);
         const saved = current();
-        expect(saved.conflictFeedback?.snapshot.body).toBe('Plain external summary');
-        delete saved.conflictFeedback!.marker;
+        // The old admission path had already saved the owner's markerless summary.
+        saved.conflictFeedback = {
+          reviewId: bound.reviewId,
+          snapshot: { ...bound.snapshot, body: 'Plain external summary' },
+        };
         f.store.saveTask(saved);
         await f.engine.action(task.id, 'pause');
         await f.engine.action(task.id, 'resume');
@@ -3728,12 +3739,6 @@ it.each([
       finalConflict
         ? () => {
             preHandoff = current();
-            if (markerlessFull) {
-              const key = 'demo-review:' + preHandoff.review!.id;
-              const snapshot = f.store.setting<NonNullable<typeof preHandoff.feedback>>(key)!;
-              snapshot.body = 'Plain external summary';
-              f.store.setSetting(key, snapshot);
-            }
             update({
               ...(movedAtPublication && { base: lastBase, start: lastBase }),
               mergeable: false,
@@ -7125,6 +7130,32 @@ it.each([
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 2);
           return;
         }
+      }
+      if (markerlessFull && variant.endsWith('edited before saving')) {
+        const { reviewId, snapshot } = current().conflictFeedback!;
+        expect(snapshot.body).toBe('Plain external summary');
+        const commit = vi.spyOn(f.checkouts, 'commitFix');
+        const push = vi.spyOn(f.checkouts, 'pushSavedFix');
+        f.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
+          expect(job.kind).toBe('fix');
+          const key = 'demo-review:' + reviewId;
+          const published = f.store.setting<typeof snapshot>(key)!;
+          f.store.setSetting(key, {
+            ...published,
+            body: 'Edited after the conflict worker started',
+          });
+          return { status: 'completed', summary: 'Resolved conflict', checkedHead: b };
+        });
+        await runWorkerTurn();
+        await runWorkerTurn();
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 1);
+        expect(current()).toMatchObject({
+          state: 'needs_input',
+          reason: expect.stringContaining('published review changed'),
+        });
+        expect(commit).not.toHaveBeenCalled();
+        expect(push).not.toHaveBeenCalled();
+        return;
       }
       third = await fix('third fix', false, 'third failure');
       if (afterQuestion || pollDuringFix || queueEvent === 'resource pause') {

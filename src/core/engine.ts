@@ -90,7 +90,7 @@ import {
   type Workspace,
   type WorkerRequest,
 } from './types.js';
-import { tag, type ReviewProvider } from '../providers/provider.js';
+import type { ReviewProvider } from '../providers/provider.js';
 import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
 import { resultSchema } from '../runtime/agent.js';
 import { inheritedProfiles } from './agents.js';
@@ -921,27 +921,27 @@ export class Engine {
       group?.daddyState !== 'archived'
     );
   }
-  private knownDraftSummary(taskId: string, handle: ReviewHandle, body: string) {
+  private knownDraftSummary(taskId: string, handle: ReviewHandle, body: string, runId?: string) {
     const suffix = `\n\n<!-- ${handle.marker} -->`;
     const digest = createHash('sha256')
       .update(JSON.stringify({ body: body.slice(0, -suffix.length) }))
       .digest('hex');
     return (
-      body === 'Review in progress.' + suffix ||
+      (!runId && body === 'Review in progress.' + suffix) ||
       (body.endsWith(suffix) &&
         this.store.db
           .prepare(
             "SELECT 1 FROM operations WHERE task_id=? AND id GLOB ? AND request=? AND status='done'",
           )
-          .get(taskId, handle.marker + ':*:set_summary:*', digest))
+          .get(taskId, `${handle.marker}:${runId ?? '*'}:set_summary:*`, digest))
     );
   }
-  private recordedDraft(task: Task, draft: ReviewSnapshot) {
+  private recordedDraft(task: Task, draft: ReviewSnapshot, summaryRunId?: string) {
     const handle = task.review!;
     if (
       !handle.authorId ||
       draft.authorId !== handle.authorId ||
-      !this.knownDraftSummary(task.id, handle, draft.body)
+      !this.knownDraftSummary(task.id, handle, draft.body, summaryRunId)
     )
       return false;
     const receipt = this.store.db.prepare(
@@ -1058,7 +1058,7 @@ export class Engine {
     pr: PullRequest,
     snapshot: ReviewSnapshot,
     runId: string,
-    publishing = false,
+    { publishing = false, liveRecheck = false } = {},
   ) {
     const handle = task.review!;
     if (
@@ -1081,13 +1081,18 @@ export class Engine {
     this.broker.reconcileDraftEdits(task, snapshot);
     const failed = this.store.job(runId);
     const accepted = task.quotaReviewPublication;
+    // A live recheck confirms the visible findings anew. Receipt order can differ
+    // from provider write order, and older removed findings may lack journal entries.
+    const confirmed = accepted
+      ? accepted.reviewId === handle.id && accepted.fingerprint === draftFingerprint(snapshot)
+      : liveRecheck
+        ? this.recordedDraft(task, snapshot, runId)
+        : this.matchesLatestDraftWrites(task, snapshot);
     if (
-      (accepted &&
-        (accepted.reviewId !== handle.id || accepted.fingerprint !== draftFingerprint(snapshot))) ||
+      !confirmed ||
       (failed &&
         (failed.quotaReview || codexQuotaFailure(failed)) &&
-        !sameRevision(pr, handle.revision)) ||
-      !this.matchesLatestDraftWrites(task, snapshot)
+        !sameRevision(pr, handle.revision))
     )
       throw new AppError('draft_changed', draftInspectionRequired);
     for (const row of this.store.pendingReviewWrites(task.id, handle.marker)) {
@@ -1121,7 +1126,14 @@ export class Engine {
     )
       return false;
     try {
-      await this.verifyPartialDraft(task, pr, snapshot, job.id);
+      const liveRecheck =
+        task.ref.provider === 'github' &&
+        !!(task.draftRecheck || task.feedbackRecheck) &&
+        job.status === 'running' &&
+        !job.deferredResult &&
+        !job.quotaReview &&
+        !job.quotaStoppedAt;
+      await this.verifyPartialDraft(task, pr, snapshot, job.id, { liveRecheck });
     } catch (error) {
       if (
         error instanceof AppError &&
@@ -1155,7 +1167,7 @@ export class Engine {
     if (task.review?.id !== partial.reviewId)
       throw new AppError('stale_review', 'The draft review changed before publication.');
     const verify = async (pr: PullRequest, native: ReviewSnapshot) =>
-      this.verifyPartialDraft(task, pr, native, partial.runId, true);
+      this.verifyPartialDraft(task, pr, native, partial.runId, { publishing: true });
     const snapshot = await this.broker.publish(task, verify);
     const pr = await this.provider(prRef(task)).getPR(prRef(task));
     if (snapshot.status !== 'published')
@@ -6437,10 +6449,11 @@ export class Engine {
     const handle = this.boundConflictReview(task, feedback)?.review;
     if (!handle) return;
     const snapshot = await this.provider(prRef(task)).getReview(prRef(task), handle);
+    // The pinned publication can have a markerless summary. Read it by native ID
+    // and require the exact contents, including the summary and author.
     if (
       expected.status === 'published' &&
       snapshot.status === 'published' &&
-      (!handle.marker || snapshot.body.trimEnd().endsWith(tag(handle.marker))) &&
       (!handle.authorId || snapshot.authorId === handle.authorId) &&
       sameRevision(expected.revision, handle.revision) &&
       sameRevision(snapshot.revision, expected.revision) &&
