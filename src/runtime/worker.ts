@@ -879,7 +879,8 @@ export class Worker {
         );
       };
       if (job.quotaReview && executionPR) {
-        if (!observedFeedback) await this.engine.checkQuotaReview(task, job, executionPR);
+        if (!observedFeedback && !repairingConflict)
+          await this.engine.checkQuotaReview(task, job, executionPR);
         if (abort.signal.aborted || store.getTask(task.id).generation !== job.generation)
           throw new AppError(
             'run_cancelled',
@@ -913,8 +914,20 @@ export class Worker {
         store.saveJob(job);
       }
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
-      if (repairingConflict && fixFeedback)
-        store.event(task.id, 'author.feedback_snapshot', fixFeedback, job.id);
+      if (repairingConflict) {
+        const pr = await this.engine.provider(prRef(task)).getPR(prRef(task));
+        await this.engine.checkConflictFix(task, job, pr, fixFeedback ?? undefined);
+        if (
+          abort.signal.aborted ||
+          store.getTask(task.id).generation !== job.generation ||
+          (job.groupId && store.getGroup(job.groupId).generation !== job.groupGeneration)
+        )
+          throw new AppError(
+            'run_cancelled',
+            'Task changed while the published review was being read',
+          );
+        if (fixFeedback) store.event(task.id, 'author.feedback_snapshot', fixFeedback, job.id);
+      }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,

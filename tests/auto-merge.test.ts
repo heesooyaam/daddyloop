@@ -2510,6 +2510,17 @@ describe('opt-in GitHub merging', () => {
     ['review', 'before failed receipt', 'summary', 'completed'],
     ['fix', 'before failed receipt', 'summary', 'completed'],
     ['review', 'runtime result', 'unchanged', 'incomplete'],
+    ['review', 'runtime result', 'partial unchanged', 'incomplete'],
+    ['review', 'runtime result', 'partial old text', 'incomplete'],
+    ['review', 'runtime result', 'partial removed', 'incomplete'],
+    ['review', 'job saved', 'partial removed', 'incomplete'],
+    ['review', 'job saved', 'partial old summary', 'incomplete'],
+    ['review', 'runtime after quota', 'partial old text', 'incomplete'],
+    ['review', 'before publish', 'partial old text', 'incomplete'],
+    ['review', 'publish retry', 'partial unchanged', 'incomplete'],
+    ['review', 'publish retry', 'partial old text', 'incomplete'],
+    ['review', 'publish retry after write', 'partial unchanged', 'incomplete'],
+    ['review', 'publish retry after write', 'partial old summary', 'incomplete'],
     ['review', 'runtime after quota', 'unchanged', 'incomplete'],
     ['review', 'job saved', 'unchanged', 'incomplete'],
     ['review', 'runtime after quota', 'summary', 'incomplete'],
@@ -2531,7 +2542,15 @@ describe('opt-in GitHub merging', () => {
     ['fix', 'before commit after quota', 'conflict unchanged', 'completed'],
     ['fix', 'waiting for quota', 'conflict comment', 'completed'],
     ['fix', 'after quota queued', 'conflict comment', 'completed'],
+    ['fix', 'after quota queued', 'conflict restored', 'completed'],
     ['fix', 'before commit', 'conflict head', 'completed'],
+    ['fix', 'before commit', 'conflict after save', 'completed'],
+    ['fix', 'before commit', 'conflict confirmed after save', 'completed'],
+    ['fix', 'during model', 'conflict unchanged', 'completed'],
+    ['fix', 'during model', 'conflict comment', 'completed'],
+    ['fix', 'during model', 'summary', 'completed'],
+    ['fix', 'during model', 'checkpoint unchanged', 'incomplete'],
+    ['fix', 'during model', 'checkpoint summary', 'incomplete'],
     ['review', 'failed receipt', 'summary', 'completed'],
     ['review', 'failed row', 'summary', 'completed'],
     ['fix', 'failed receipt', 'summary', 'completed'],
@@ -2551,10 +2570,41 @@ describe('opt-in GitHub merging', () => {
         const conflict = change.includes('conflict');
         const legacyConflict = change === 'legacy conflict unchanged';
         const ci = change === 'CI repair';
+        const checkpoint = change.startsWith('checkpoint ');
         const runtimeBoundary =
           boundary === 'runtime result' ||
           boundary === 'runtime after quota' ||
           boundary === 'stop after runtime';
+        const partial = change.startsWith('partial ');
+        const publishRetry = boundary.startsWith('publish retry');
+        const publicationSent = boundary === 'publish retry after write';
+        const unchanged = change === 'unchanged' || change === 'partial unchanged';
+        let initialComment: string | undefined;
+        const resumeRejectedConflict = async (fixture: ReturnType<typeof daddyFixture>) => {
+          fixture.runtime.runSession.mockImplementationOnce(async (input) => {
+            await expect(
+              input.onTool(
+                'message_worker',
+                { taskId: id, instruction: 'Continue' },
+                'message-after-refusal',
+              ),
+            ).rejects.toMatchObject({ code: 'review_pending' });
+            await input.onTool('retry_review', { taskId: id }, 'review-after-refusal');
+            expect(fixture.store.activeJobs(id)).toHaveLength(0);
+            await input.onTool('resume_task', { taskId: id }, 'resume-after-refusal');
+            return { status: 'completed', checkedHead: '', summary: 'Resumed' };
+          });
+          fixture.daddy.start();
+          await vi.waitFor(() => {
+            fixture.daddy.tick();
+            const recovery = fixture.store
+              .daddyJobs(f.group.id)
+              .find((job) => job.trigger === 'recovery');
+            expect(recovery?.status, recovery?.error).toBe('completed');
+          });
+          await fixture.worker.tick();
+          await fixture.worker.waitForGroup(f.group.id);
+        };
         let stopping: Promise<void> | undefined;
         const copy = join(f.dir, 'delivery.sqlite');
         const capture = () => f.store.db.prepare('VACUUM INTO ?').run(copy);
@@ -2583,8 +2633,19 @@ describe('opt-in GitHub merging', () => {
         ) => {
           await finding('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
           await finding('set_summary', { body: 'Initial summary' }, 'summary');
+          if (partial) {
+            const first = (await f.provider.getReview(ref, handle)).comments[0]!;
+            initialComment = first.body;
+            await finding('add_comment', { key: 'other', body: 'Check the timeout' }, 'other');
+            await finding(
+              'edit_comment',
+              { id: first.id, body: 'Use a transactional write' },
+              'edit',
+            );
+            await finding('set_summary', { body: 'Updated summary' }, 'update-summary');
+          }
         };
-        if (conflict || ci) await f.daddy.settings(f.group.id, { autoMerge: true });
+        if (conflict || ci || checkpoint) await f.daddy.settings(f.group.id, { autoMerge: true });
         if (kind === 'fix' && change !== 'pure conflict' && !ci) {
           const review = f.store.claim()!;
           await writeReview((name, args, callId) =>
@@ -2627,6 +2688,8 @@ describe('opt-in GitHub merging', () => {
           expect(repair.review).toBeUndefined();
           expect(repair.fixingMergeConflict).toBe(true);
         }
+
+        if (checkpoint) f.store.saveTask({ ...f.store.getTask(id), authorWorktree: f.dir });
 
         vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
         if (conflict) vi.spyOn(f.checkouts, 'prepareConflict').mockResolvedValue(undefined);
@@ -2673,6 +2736,15 @@ describe('opt-in GitHub merging', () => {
             await f.worker.waitForGroup(f.group.id);
             expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
             expect(f.store.activeJobs(id)).toEqual([]);
+            const commit = vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue('d'.repeat(40));
+            await f.engine.action(id, 'resume');
+            await f.worker.tick();
+            await f.worker.waitForGroup(f.group.id);
+            const push = vi.fn();
+            await f.engine.submitSavedFix(id, push);
+            expect(push).not.toHaveBeenCalled();
+            expect(commit).not.toHaveBeenCalled();
+            expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
             return;
           }
           await vi.waitFor(async () => {
@@ -2695,7 +2767,8 @@ describe('opt-in GitHub merging', () => {
         }
         if (boundary === 'after quota queued') {
           const published = await f.provider.getReview(ref, handle);
-          await f.provider.updateComment(ref, handle, published.comments[0]!.id, 'Change the API');
+          const original = published.comments[0]!;
+          await f.provider.updateComment(ref, handle, original.id, 'Change the API');
           const commit = vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue('d'.repeat(40));
           await f.worker.tick();
           await f.worker.waitForGroup(f.group.id);
@@ -2703,6 +2776,28 @@ describe('opt-in GitHub merging', () => {
           expect(commit).not.toHaveBeenCalled();
           expect(f.store.getTask(id).state).toBe('needs_input');
           expect(f.store.activeJobs(id)).toEqual([]);
+          const restored = change === 'conflict restored';
+          if (restored) {
+            await f.provider.updateComment(ref, handle, original.id, original.body);
+            f.agentRuntime.run.mockImplementationOnce(async ({ prompt }) => {
+              expect(prompt).toContain('Fix the queue');
+              expect(prompt).not.toContain('Change the API');
+              return {
+                status: 'completed',
+                checkedHead: task.revision!.head,
+                summary: 'Conflict resolved',
+              };
+            });
+          }
+          await resumeRejectedConflict(f);
+          const push = vi.fn(async (_task, head: string) =>
+            f.setRemote({ head, mergeable: true, mergeConflict: false }),
+          );
+          await f.engine.submitSavedFix(id, push);
+          expect(push).toHaveBeenCalledTimes(Number(restored));
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(1 + Number(restored));
+          expect(commit).toHaveBeenCalledTimes(Number(restored));
+          expect(f.store.getTask(id).state).toBe(restored ? 'queued' : 'needs_input');
           return;
         }
         const run = f.store.activeJobs(id).at(-1)!;
@@ -2756,7 +2851,20 @@ describe('opt-in GitHub merging', () => {
           };
           if (kind === 'review' && status !== 'needs_input') await writeReview(input.onTool);
           if (originalFailure) await f.provider.updateSummary(ref, handle, 'External summary');
-          if (boundary === 'first read' || boundary === 'before publish')
+          if (checkpoint) f.setRemote({ mergeable: false, mergeConflict: true });
+          if (boundary === 'during model' && !change.endsWith('unchanged')) {
+            if (change.endsWith('summary')) await f.provider.updateSummary(ref, handle, 'External');
+            else {
+              const published = await f.provider.getReview(ref, handle);
+              await f.provider.updateComment(
+                ref,
+                handle,
+                published.comments[0]!.id,
+                'Change the API',
+              );
+            }
+          }
+          if (boundary === 'first read' || boundary === 'before publish' || publishRetry)
             f.getPR.mockImplementationOnce(async () => {
               capture();
               throw temporary;
@@ -2836,6 +2944,23 @@ describe('opt-in GitHub merging', () => {
           expect(f.store.job(run.id)?.status).toBe('completed');
           capture();
         }
+        if (boundary === 'during model') {
+          const push = vi.fn(async (_task, head: string) => f.setRemote({ head }));
+          await f.engine.submitSavedFix(id, push);
+          const valid = change.endsWith('unchanged');
+          expect(push).toHaveBeenCalledTimes(valid && !checkpoint ? 1 : 0);
+          expect(localCommit).toHaveBeenCalledTimes(valid ? 1 : 0);
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+          const current = f.store.getTask(id);
+          if (!valid) {
+            expect(current.state).toBe('needs_input');
+            expect(current.conflictCheckpoint).toBeUndefined();
+          } else if (checkpoint) {
+            expect(current.conflictCheckpoint).toBe('d'.repeat(40));
+            expect(current.fixingMergeConflict).toBe(true);
+          }
+          return;
+        }
         if (boundary === 'failed row') capture();
         expect(existsSync(copy), f.store.job(run.id)?.error).toBe(true);
         if (originalFailure) expect(f.store.job(run.id)?.status).toBe('failed');
@@ -2868,6 +2993,12 @@ describe('opt-in GitHub merging', () => {
             await provider.deleteComment(ref, handle, snapshot.comments[0]!.id);
           if (change === 'comment' || change === 'conflict comment')
             await provider.updateComment(ref, handle, snapshot.comments[0]!.id, 'Change the API');
+          if (change === 'partial old text')
+            await provider.updateComment(ref, handle, snapshot.comments[0]!.id, initialComment!);
+          if (change === 'partial removed')
+            await provider.deleteComment(ref, handle, snapshot.comments[0]!.id);
+          if (change === 'partial old summary')
+            await provider.updateSummary(ref, handle, 'Initial summary');
           if (change === 'summary' || change === 'conflict summary')
             await provider.updateSummary(ref, handle, 'External summary');
           if (change === 'advanced base')
@@ -2882,7 +3013,7 @@ describe('opt-in GitHub merging', () => {
               head: 'c'.repeat(40),
             });
         };
-        if (!originalFailure && boundary !== 'before publish') await update();
+        if (!originalFailure && boundary !== 'before publish' && !publishRetry) await update();
         next.engine.recoverInterruptedJobs();
         if (originalFailure) {
           if (boundary === 'before failed receipt') {
@@ -2950,19 +3081,76 @@ describe('opt-in GitHub merging', () => {
           }
           expect(commit).not.toHaveBeenCalled();
         } else if (kind === 'review') {
-          if (boundary === 'before publish') {
-            await update();
-            await expect(next.engine.publish(id)).rejects.toMatchObject({ code: 'draft_changed' });
-          } else if (next.store.getTask(id).state === 'awaiting_publication') {
-            await next.engine.publish(id);
+          const publishReview = DemoProvider.prototype.publish;
+          const publish = vi.spyOn(DemoProvider.prototype, 'publish');
+          try {
+            if (publishRetry) {
+              publish.mockImplementationOnce(async function (this: DemoProvider, ...args) {
+                if (publicationSent) await publishReview.apply(this, args);
+                throw temporary;
+              });
+              await next.engine.publish(id);
+              expect(next.store.pendingReviewWrites(id, handle.marker)).toEqual([
+                expect.objectContaining({ id: handle.marker + ':publish' }),
+              ]);
+              await update();
+            }
+            if (partial && boundary !== 'before publish' && !publishRetry) {
+              if (!unchanged) expect(next.store.getTask(id).state).toBe('needs_input');
+              const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 32_000);
+              try {
+                await next.worker.tick();
+                await next.worker.waitForGroup(f.group.id);
+              } finally {
+                clock.mockRestore();
+              }
+              expect(next.agentRuntime.run.mock.calls.map(([input]) => input.job.kind)).toEqual(
+                unchanged ? ['fix'] : [],
+              );
+              if (unchanged) {
+                const [[input]] = next.agentRuntime.run.mock.calls;
+                expect(input.prompt).toContain('Use a transactional write');
+                expect(input.prompt).toContain('Check the timeout');
+              }
+            }
+            if (boundary === 'before publish') {
+              await update();
+              await expect(next.engine.publish(id)).rejects.toMatchObject({
+                code: 'draft_changed',
+              });
+            } else if (publishRetry) {
+              const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 32_000);
+              try {
+                if (unchanged) await next.engine.publish(id);
+                else
+                  await expect(next.engine.publish(id)).rejects.toMatchObject({
+                    code: 'draft_changed',
+                  });
+              } finally {
+                clock.mockRestore();
+              }
+            } else if (next.store.getTask(id).state === 'awaiting_publication') {
+              await next.engine.publish(id);
+            }
+            expect(publish).toHaveBeenCalledTimes(
+              Number(unchanged && !publicationSent) + Number(publishRetry),
+            );
+          } finally {
+            publish.mockRestore();
           }
           const snapshot = await provider.getReview(ref, handle);
-          expect(snapshot.status).toBe(change === 'unchanged' ? 'published' : 'draft');
-          if (change === 'unchanged') {
-            expect(snapshot.comments.map((c) => c.body)).toEqual([
-              expect.stringContaining('Fix the queue'),
-            ]);
-            expect(next.store.getTask(id).state).toBe('fixing');
+          expect(snapshot.status).toBe(unchanged || publicationSent ? 'published' : 'draft');
+          if (unchanged) {
+            expect(snapshot.comments.map((c) => c.body)).toEqual(
+              partial
+                ? [
+                    expect.stringContaining('Use a transactional write'),
+                    expect.stringContaining('Check the timeout'),
+                  ]
+                : [expect.stringContaining('Fix the queue')],
+            );
+            expect(next.store.jobs(id).filter((job) => job.kind === 'fix')).toHaveLength(1);
+            if (!partial) expect(next.store.getTask(id).state).toBe('fixing');
             if (status === 'incomplete') {
               expect(next.store.getTask(id).partialReview?.runId).toBe(run.id);
               expect(next.store.getTask(id).reviewFinished).toBe(false);
@@ -2980,6 +3168,8 @@ describe('opt-in GitHub merging', () => {
             'pure conflict',
             'conflict unchanged',
             'legacy conflict unchanged',
+            'conflict after save',
+            'conflict confirmed after save',
           ].includes(change)
         ) {
           expect(commit).toHaveBeenCalledTimes(1);
@@ -2993,6 +3183,45 @@ describe('opt-in GitHub merging', () => {
               checks: 'passing',
             });
           });
+          if (change.endsWith('after save')) {
+            await provider.updateSummary(ref, handle, 'Edited after commitFix');
+            const confirmed = change === 'conflict confirmed after save';
+            if (confirmed) await push(next.store.getTask(id), 'd'.repeat(40));
+            push.mockClear();
+            await next.close(true);
+            const saved = (reopened = daddyFixture(true, 1, f.dir));
+            vi.spyOn(saved.engine, 'provider').mockReturnValue(new DemoProvider(saved.store));
+            vi.spyOn(saved.checkouts, 'prepare').mockResolvedValue(f.dir);
+            saved.engine.recoverInterruptedJobs();
+            await saved.engine.submitSavedFix(id, push);
+            expect(push).not.toHaveBeenCalled();
+            const pending = saved.store.getTask(id);
+            expect(pending.pendingAuthorHead).toBe('d'.repeat(40));
+            if (confirmed) {
+              expect(pending.state).toBe('queued');
+              expect(pending.revision?.head).toBe('d'.repeat(40));
+              saved.agentRuntime.run.mockImplementationOnce(async ({ job, task }) => {
+                expect(job.kind).toBe('review');
+                expect(task.revision?.head).toBe('d'.repeat(40));
+                return {
+                  status: 'completed',
+                  checkedHead: task.revision!.head,
+                  summary: 'Independent review',
+                };
+              });
+              await saved.worker.tick();
+              await saved.worker.waitForGroup(f.group.id);
+              expect(saved.agentRuntime.run).toHaveBeenCalledTimes(1);
+              expect(saved.store.jobs(id).at(-1)?.status).toBe('completed');
+              expect(push).not.toHaveBeenCalled();
+            } else {
+              expect(pending).toMatchObject({ state: 'needs_input', resumeState: 'awaiting_push' });
+            }
+            expect(
+              saved.store.events(id).filter((event) => event.type === 'author.fixes_saved'),
+            ).toHaveLength(1);
+            return;
+          }
           await next.engine.submitSavedFix(id, push);
           expect(push).toHaveBeenCalledTimes(1);
           next.agentRuntime.run.mockImplementationOnce(async ({ job, task }) => {
@@ -3009,6 +3238,13 @@ describe('opt-in GitHub merging', () => {
           expect(next.agentRuntime.run).toHaveBeenCalledTimes(1);
           expect(next.store.jobs(id).at(-1)?.status).toBe('completed');
         } else {
+          if (change === 'conflict comment' || change === 'conflict summary') {
+            await resumeRejectedConflict(next);
+            const push = vi.fn();
+            await next.engine.submitSavedFix(id, push);
+            expect(push).not.toHaveBeenCalled();
+            expect(next.agentRuntime.run).not.toHaveBeenCalled();
+          }
           expect(commit).not.toHaveBeenCalled();
           expect(next.store.events(id).filter((e) => e.type === 'author.fixes_saved')).toEqual([]);
           expect(next.store.getTask(id).state).toBe('needs_input');

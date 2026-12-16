@@ -993,6 +993,7 @@ export class Engine {
     pr: PullRequest,
     snapshot: ReviewSnapshot,
     runId: string,
+    publishing = false,
   ) {
     const handle = task.review!;
     if (
@@ -1014,16 +1015,20 @@ export class Engine {
       );
     this.broker.reconcileDraftEdits(task, snapshot);
     const failed = this.store.job(runId);
+    const accepted = task.quotaReviewPublication;
     if (
-      !this.recordedDraft(task, snapshot) ||
+      (accepted &&
+        (accepted.reviewId !== handle.id || accepted.fingerprint !== draftFingerprint(snapshot))) ||
       (failed &&
         (failed.quotaReview || codexQuotaFailure(failed)) &&
-        (!sameRevision(pr, handle.revision) || !this.matchesLatestDraftWrites(task, snapshot)))
+        !sameRevision(pr, handle.revision)) ||
+      !this.matchesLatestDraftWrites(task, snapshot)
     )
       throw new AppError('draft_changed', draftInspectionRequired);
     for (const row of this.store.pendingReviewWrites(task.id, handle.marker)) {
       const key = String(row.id);
-      if (key === handle.marker + ':publish' && !this.broker.outbox.isActive(key)) continue;
+      if (key === handle.marker + ':publish' && (publishing || !this.broker.outbox.isActive(key)))
+        continue;
       // A missing add has no visible comment to release. Never replay it or mark it successful.
       if (
         key.startsWith(handle.marker + ':comment:') &&
@@ -1044,15 +1049,10 @@ export class Engine {
     const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review);
     if (snapshot.status !== 'draft') return false;
     const action = this.prAction(task, pr, { ...evidence, nativeReview: snapshot });
-    if (action.kind === 'repair' && !job.quotaReview && !codexQuotaFailure(job))
-      return this.applyRepair(task, pr, action, { snapshot, finishingRun: true });
-    if (action.kind !== 'publish-findings') return false;
-    const recoveredReview = job.deferredResult && task.ref.provider !== 'demo';
     if (
-      recoveredReview &&
-      ((job.nativeReviewMarker && job.nativeReviewMarker !== task.review.marker) ||
-        !sameRevision(pr, task.review.revision) ||
-        !this.matchesLatestDraftWrites(task, snapshot))
+      (action.kind !== 'publish-findings' &&
+        !(action.kind === 'repair' && !job.quotaReview && !codexQuotaFailure(job))) ||
+      (job.nativeReviewMarker && job.nativeReviewMarker !== task.review.marker)
     )
       return false;
     try {
@@ -1065,6 +1065,8 @@ export class Engine {
         return false;
       throw error;
     }
+    if (action.kind === 'repair')
+      return this.applyRepair(task, pr, action, { snapshot, finishingRun: true });
     task.reviewFinished = false;
     task.partialReview = {
       reviewId: task.review.id,
@@ -1073,8 +1075,7 @@ export class Engine {
       limitation: result.summary,
     };
     task.snapshot = snapshot;
-    if (recoveredReview)
-      task.quotaReviewPublication = this.reviewPublicationEvidence(task, snapshot);
+    task.quotaReviewPublication = this.reviewPublicationEvidence(task, snapshot);
     task.resumeState = 'reviewing';
     this.state(
       task,
@@ -1089,9 +1090,7 @@ export class Engine {
     if (task.review?.id !== partial.reviewId)
       throw new AppError('stale_review', 'The draft review changed before publication.');
     const verify = async (pr: PullRequest, native: ReviewSnapshot) =>
-      task.quotaReviewPublication
-        ? this.verifyDeliveredPublication(task, pr, native)
-        : this.verifyPartialDraft(task, pr, native, partial.runId);
+      this.verifyPartialDraft(task, pr, native, partial.runId, true);
     const snapshot = await this.broker.publish(task, verify);
     const pr = await this.provider(prRef(task)).getPR(prRef(task));
     if (snapshot.status !== 'published')
@@ -1854,19 +1853,7 @@ export class Engine {
   async checkQuotaReview(task: Task, job: Job, pr: PullRequest, observed?: ReviewSnapshot) {
     const expected = job.quotaReview;
     if (!expected) return;
-    if (job.kind === 'fix' && task.fixingMergeConflict) {
-      const feedback = publishedFixFeedback(task, job);
-      const proof = feedback && (await this.readConflictFeedback(task, feedback));
-      if (
-        proof &&
-        proof.handle.id === expected.id &&
-        sameRevision(pr, expected.revision) &&
-        this.quotaTargetMatches(task, job, pr) &&
-        feedbackFingerprint(proof.snapshot) === expected.fingerprint
-      )
-        return;
-      throw new AppError('stale_revision', 'The PR or review changed after Codex quota recovered.');
-    }
+    if (job.kind === 'fix' && task.fixingMergeConflict) return this.checkConflictFix(task, job, pr);
     const handle = task.review;
     if (
       handle?.id === expected.id &&
@@ -2249,13 +2236,20 @@ export class Engine {
     result: AgentResult,
     pr: PullRequest,
     checkpoint: (task: Task) => Promise<string>,
+    feedback?: ReviewSnapshot | null,
   ) {
     const action = this.prAction(task, pr, { report: { kind: 'fix', result } });
-    return (
-      action.kind === 'repair' &&
-      action.preparation === 'checkpoint' &&
-      this.applyRepair(task, pr, action, { checkpoint, finishingRun: true })
-    );
+    if (action.kind !== 'repair' || action.preparation !== 'checkpoint') return false;
+    if (feedback && !(await this.matchesPublishedFixFeedback(task, feedback)))
+      throw new AppError(
+        'stale_revision',
+        'The published review changed before saving the checkpoint.',
+      );
+    return this.applyRepair(task, pr, action, {
+      checkpoint,
+      snapshot: feedback ?? task.feedback,
+      finishingRun: true,
+    });
   }
 
   // The caller holds the task lock. Consume only an already-confirmed receipt
@@ -2480,12 +2474,19 @@ export class Engine {
         result.checkedHead !== task.revision?.head
       )
         return;
-      await this.handOffIncompleteFix(
-        task,
-        result,
-        await this.provider(prRef(task)).getPR(prRef(task)),
-        checkpoint,
-      );
+      const feedback = this.releasedFixFeedback(job);
+      try {
+        await this.handOffIncompleteFix(
+          task,
+          result,
+          await this.provider(prRef(task)).getPR(prRef(task)),
+          checkpoint,
+          feedback,
+        );
+      } catch (error) {
+        if (!(error instanceof AppError) || error.code !== 'stale_revision') throw error;
+        this.state(task, 'needs_input', error.message);
+      }
     });
   }
 
@@ -2807,6 +2808,19 @@ export class Engine {
           task,
           'needs_input',
           'Auto-merge is disabled. The saved conflict resolution is waiting for submission.',
+        );
+        return;
+      }
+      const feedback = this.savedFixFeedback(task, head);
+      if (
+        feedback === null ||
+        (feedback && !(await this.matchesPublishedFixFeedback(task, feedback)))
+      ) {
+        task.resumeState = 'awaiting_push';
+        this.state(
+          task,
+          'needs_input',
+          `Saved fix ${head} is preserved. The published review changed before submission.`,
         );
         return;
       }
@@ -3710,18 +3724,20 @@ export class Engine {
              AND coalesce(json_extract(data,'$.resultRunId'), run_id)=?`,
           )
           .get(task.id, job.deferredResultRunId ?? job.id);
-      if (!saved && job.quotaReview && job.kind !== 'review')
+      const conflictDelivery = job.kind === 'fix' && task.fixingMergeConflict;
+      if (!saved && job.quotaReview && job.kind !== 'review' && !conflictDelivery)
         await this.checkQuotaReview(task, job, await this.provider(prRef(task)).getPR(prRef(task)));
       if (
         !saved &&
-        job.deferredResult &&
         job.kind === 'fix' &&
-        result.status !== 'incomplete' &&
-        !job.quotaReview &&
         !isTicket(task) &&
-        task.ref.provider !== 'demo'
+        task.ref.provider !== 'demo' &&
+        (conflictDelivery ||
+          (!job.quotaReview &&
+            ((job.deferredResult && result.status !== 'incomplete') ||
+              (fixFeedback && saveFix && result.status === 'completed'))))
       )
-        await this.checkDeferredFix(task, job, fixFeedback);
+        await this.checkFixDelivery(task, job, fixFeedback);
       if (
         !saved &&
         saveFix &&
@@ -3992,7 +4008,7 @@ export class Engine {
       if (
         job.kind === 'fix' &&
         saveFix &&
-        (await this.handOffIncompleteFix(task, result, pr, saveFix))
+        (await this.handOffIncompleteFix(task, result, pr, saveFix, fixFeedback))
       )
         return;
       if (
@@ -4856,12 +4872,16 @@ export class Engine {
   }
 
   private releasedFixFeedback(job: Job) {
+    return this.fixFeedbackForRun(job.taskId, job.deferredResultRunId ?? job.id);
+  }
+
+  private fixFeedbackForRun(taskId: string, runId: string) {
     const row = this.store.db
       .prepare(
         `SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot'
          ORDER BY id DESC LIMIT 1`,
       )
-      .get(job.taskId, job.deferredResultRunId ?? job.id);
+      .get(taskId, runId);
     return row && (JSON.parse(String(row.data)) as ReviewSnapshot);
   }
 
@@ -4985,32 +5005,101 @@ export class Engine {
       return { handle, snapshot };
   }
 
-  private async checkDeferredFix(task: Task, job: Job, feedback?: ReviewSnapshot | null) {
+  async checkConflictFix(
+    task: Task,
+    job: Job,
+    pr: PullRequest,
+    feedback = publishedFixFeedback(task, job),
+  ) {
+    const quota = job.quotaReview;
+    if (
+      this.quotaTargetMatches(task, job, pr) ||
+      (!quota && (await this.fixCanContinueOnAdvancedBase(task, pr, job.timeoutRetry)))
+    ) {
+      if (!feedback && !quota) return;
+      const proof = feedback && (await this.readConflictFeedback(task, feedback));
+      if (
+        proof &&
+        (!quota ||
+          (proof.handle.id === quota.id &&
+            sameRevision(pr, quota.revision) &&
+            feedbackFingerprint(proof.snapshot) === quota.fingerprint))
+      )
+        return;
+    }
+    throw new AppError(
+      'stale_revision',
+      quota
+        ? 'The PR or review changed after Codex quota recovered.'
+        : 'The PR or published review changed. Inspect the current evidence before resuming the preserved conflict repair.',
+    );
+  }
+
+  private savedFixFeedback(task: Task, head: string): ReviewSnapshot | null | undefined {
+    const pinned = task.pendingFix?.revision ?? task.revision;
+    if (!pinned || sameRevision(task.ciRepairRevision, pinned)) return;
+    const receipt = this.store.db
+      .prepare(
+        `SELECT data,coalesce(json_extract(data,'$.resultRunId'),run_id) AS run_id
+         FROM events WHERE task_id=? AND type='author.fixes_saved'
+         AND json_extract(data,'$.head')=? AND json_extract(data,'$.revision.head')=?
+         AND json_extract(data,'$.branch')=? AND json_extract(data,'$.targetBranch')=?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, head, pinned.head, task.pr?.branch ?? '', task.pr?.targetBranch ?? '');
+    if (!receipt) return;
+    const saved = JSON.parse(String(receipt.data)) as {
+      revision: Revision;
+      feedbackHead?: string | null;
+      feedbackFingerprint?: string;
+    };
+    if (!saved.feedbackFingerprint || !sameRevision(saved.revision, pinned)) return;
+    const observed = this.fixFeedbackForRun(task.id, String(receipt.run_id));
+    return (
+      [observed, task.feedback].find(
+        (candidate) =>
+          candidate?.status === 'published' &&
+          candidate.revision.head === saved.feedbackHead &&
+          feedbackFingerprint(candidate) === saved.feedbackFingerprint,
+      ) ?? null
+    );
+  }
+
+  private async matchesPublishedFixFeedback(task: Task, expected: ReviewSnapshot) {
+    if (task.fixingMergeConflict) return !!(await this.readConflictFeedback(task, expected));
+    const review = task.review;
+    if (
+      expected.status !== 'published' ||
+      !review ||
+      !sameRevision(expected.revision, review.revision)
+    )
+      return false;
     const provider = this.provider(prRef(task));
-    const pr = await provider.getPR(prRef(task));
+    const observed = await provider.getReview(prRef(task), review);
+    return (
+      observed.status === 'published' &&
+      sameRevision(observed.revision, expected.revision) &&
+      !!publishedFeedbackForFingerprint(task, observed, feedbackFingerprint(expected)) &&
+      !this.broker.hasUnsettledDraftWrites(task, observed)
+    );
+  }
+
+  private async checkFixDelivery(task: Task, job: Job, feedback?: ReviewSnapshot | null) {
+    const pr = await this.provider(prRef(task)).getPR(prRef(task));
+    if (task.fixingMergeConflict)
+      return this.checkConflictFix(
+        task,
+        job,
+        pr,
+        feedback ?? this.releasedFixFeedback(job) ?? publishedFixFeedback(task, job),
+      );
+
     const sameTarget = this.quotaTargetMatches(task, job, pr);
-    if (task.fixingMergeConflict) {
-      const expected = feedback ?? this.releasedFixFeedback(job) ?? publishedFixFeedback(task, job);
-      if (sameTarget && (!expected || (await this.readConflictFeedback(task, expected)))) return;
-    } else if (sameRevision(task.ciRepairRevision, task.revision)) {
+    if (sameRevision(task.ciRepairRevision, task.revision)) {
       if (sameTarget) return;
     } else if (sameTarget || (await this.fixCanContinueOnAdvancedBase(task, pr))) {
       const expected = feedback ?? this.releasedFixFeedback(job);
-      const review = task.review;
-      if (
-        review &&
-        expected?.status === 'published' &&
-        sameRevision(expected.revision, review.revision)
-      ) {
-        const observed = await provider.getReview(prRef(task), review);
-        if (
-          observed.status === 'published' &&
-          sameRevision(observed.revision, expected.revision) &&
-          publishedFeedbackForFingerprint(task, observed, feedbackFingerprint(expected)) &&
-          !this.broker.hasUnsettledDraftWrites(task, observed)
-        )
-          return;
-      }
+      if (expected && (await this.matchesPublishedFixFeedback(task, expected))) return;
     }
     throw new AppError('stale_revision', 'The PR or published review changed before fix delivery.');
   }
