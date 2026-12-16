@@ -41,6 +41,8 @@ For new tasks in the same workspace, repository and source scope, the service se
 
 ## When a fix keeps missing the same criterion
 
+For example, the same retry can lose a saved comment in the worker and later in the publication code. When the published GitHub review omits line numbers, the service looks up the original file, line and diff side in confirmed comment writes. It shows the architect, worker and reviewer where to compare the same criterion across up to three reviewed commits. These locations describe the original versions. The current diff and published feedback determine what to verify.
+
 After two different worker commits still leave the same published criterion broken, the task architect gets a read-only turn on the current PR revision. The architect receives the original plan, the two commit pairs, the worker’s reported checks and the published counterexamples. The task card shows the architecture step in the web panel and Telegram. The architect supplies a revised plan to the assigned worker, who adds the regression test and sends the next revision through independent review. A choice about ownership or order across tasks goes to daddy. Once the architect supplies a plan for that published review and revision, the assigned worker receives it together with all published findings. Re-reading that feedback cannot start another planning turn.
 
 When a dependent task already has a PR, its corrective architect and worker wait for the named prerequisites to finish. The queue shows their task IDs. The scheduler then resumes the saved work with the same slot. If the order would leave a prerequisite without an eligible slot, daddy gets the reason and can change ownership or order.
