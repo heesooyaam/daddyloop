@@ -102,6 +102,7 @@ async function reviewFixture() {
     firstPostAccepted: true,
     secondPostStatus: 200,
     secondPostAccepted: true,
+    loseAddition: false,
     publication: undefined as 'accepted' | 'not accepted' | undefined,
     owner: 12,
     failAccountAfterOriginalComments: false,
@@ -257,6 +258,10 @@ async function reviewFixture() {
           side: input.side,
           start_line: input.startLine,
         });
+        if (options.loseAddition) {
+          options.loseAddition = false;
+          return new Response('Lost addition response', { status: 502 });
+        }
         return Response.json({
           data: {
             addPullRequestReviewThread: {
@@ -11592,6 +11597,180 @@ it.each([
         ]);
         expect(first.run).toHaveBeenCalledOnce();
         expect(next.run).not.toHaveBeenCalled();
+      } finally {
+        await next.worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([
+  ['body', 1, 'remove'],
+  ['body', 1, 'publish'],
+  ['body', 2, 'remove'],
+  ['body', 3, 'edit'],
+  ['private comment', 3, 'publish direct'],
+  ['private comment', 3, 'publish'],
+  ['private summary', 3, 'publish'],
+  ['published', 3, 'remove'],
+  ['published', 'coordinator', 'remove'],
+  ['unchanged', 0, 'publish'],
+  ['unchanged', 0, 'remove'],
+  ['unchanged', 'normal', 'publish'],
+] as const)(
+  'uses observed review evidence across comment addition (%s, %s, %s)',
+  async (change, point, consumer) => {
+    const f = await reviewFixture();
+    const publishes = consumer !== 'remove' && consumer !== 'edit';
+    try {
+      if (point === 'coordinator') {
+        f.enableAutoMerge();
+        const group = f.store.getGroup('auto-merge');
+        f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+        f.store.setSetting('autoMerge.session:' + group.id, false);
+      }
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const review = reviewer(f);
+      const toolsDone = pendingResponse<void>();
+      review.run.mockImplementationOnce(async ({ onTool }) => {
+        try {
+          const add = { ...draftWrites.add_comment, body: 'A' };
+          if (point === 'coordinator' || point === 'normal')
+            await onTool('add_comment', add, 'first');
+          else {
+            f.options.loseAddition = true;
+            await expect(onTool('add_comment', add, 'first')).rejects.toMatchObject({
+              code: 'provider_502',
+            });
+          }
+          f.comments[0].updated_at = '2026-12-15T10:00:01Z';
+          const stale = { ...f.comments[0] };
+          const body = f.reviews[0].body;
+          const observeChange = () => {
+            if (change === 'body') f.comments[0].body = stale.body.replace(/^A/, 'Human **B**');
+            else if (change === 'private comment')
+              f.comments.push({ id: 456, body: 'Human **private**', html_url: f.task.ref.url });
+            else if (change === 'private summary')
+              f.reviews[0].body = 'Human **private**\n\n' + tag(f.posts[0]);
+            else if (change === 'published') f.reviews[0].state = 'COMMENTED';
+          };
+          if (point === 'coordinator') {
+            const group = f.store.getGroup('auto-merge');
+            const daddy = new Daddy(
+              f.engine,
+              new WorkspaceRegistry(f.store, ['/tmp']),
+              new TicketWorkflow(f.engine, review.workspaces),
+              review.worker,
+              { runSession: vi.fn() },
+              () => review.resources,
+              catalogue,
+            );
+            const job = {
+              id: 'coordinator',
+              groupId: group.id,
+              generation: group.generation,
+              trigger: 'user' as const,
+              input: 'Check the review',
+              status: 'running' as const,
+              profile: group.daddy,
+              createdAt: group.createdAt,
+            };
+            const read = () =>
+              daddy.call(
+                job,
+                'read_task',
+                { taskId: f.task.id },
+                'read',
+                new AbortController().signal,
+              );
+            expect(await read()).toMatchObject({ task: { review: { status: 'private_review' } } });
+            observeChange();
+            expect(await read()).toMatchObject({
+              task: { review: { status: 'published', comments: [{ id: '457' }] } },
+            });
+          } else if (point !== 'normal') {
+            const getReview = f.github.getReview.bind(f.github);
+            let reads = 0;
+            const spy = vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
+              if (++reads === point) observeChange();
+              return getReview(...args);
+            });
+            try {
+              expect(await onTool('add_comment', add, 'retry')).toMatchObject({ id: '457' });
+              expect(reads).toBe(3);
+            } finally {
+              spy.mockRestore();
+            }
+          }
+          expect(f.writeAttempts).toEqual(['POST', 'POST']);
+          f.options.directComments = [stale];
+          f.options.directBody = body;
+          f.options.directState = 'PENDING';
+          if (!publishes || change === 'body') {
+            await onTool('read_review', {}, 'replica').catch((error: unknown) =>
+              expect(error).toMatchObject({ code: 'github_read_unavailable' }),
+            );
+          }
+          if (!publishes) {
+            const tool = consumer === 'remove' ? 'remove_comment' : 'edit_comment';
+            const result = onTool(tool, { ...draftWrites[tool], id: '457' }, 'next');
+            if (change === 'unchanged') {
+              await expect(result).resolves.toMatchObject({ removed: '457' });
+              f.options.directComments = undefined;
+            } else {
+              await expect(result).rejects.toMatchObject({
+                code: change === 'published' ? 'github_read_unavailable' : 'draft_changed',
+              });
+            }
+          }
+          toolsDone.resolve();
+        } catch (error) {
+          toolsDone.reject(error as Error);
+        }
+        return {
+          status: publishes ? 'completed' : 'incomplete',
+          checkedHead: f.remote.head,
+          summary: 'Reviewed',
+        };
+      });
+      try {
+        const outcome = toolsDone.promise.catch((error: unknown) => error);
+        await review.worker.tick();
+        const error = await outcome;
+        if (error) throw error;
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(f.task.id).some((job) => job.status === 'running')).toBe(false),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      f.restart();
+      const next = reviewer(f);
+      try {
+        if (consumer === 'publish direct') {
+          await expect(f.engine.publish(f.task.id)).rejects.toMatchObject({
+            code: 'publication_unavailable',
+          });
+        } else if (consumer === 'publish') {
+          for (const job of f.store.activeJobs(f.task.id))
+            f.store.saveJob({ ...job, notBefore: undefined });
+          await next.worker.tick();
+        }
+        if (publishes)
+          expect(f.reviews[0].state).toBe(change === 'unchanged' ? 'COMMENTED' : 'PENDING');
+        expect(f.writeAttempts).toEqual([
+          'POST',
+          'POST',
+          ...(change === 'unchanged' ? ['POST'] : []),
+        ]);
+        if (change === 'body') expect(f.comments[0].body).toContain('Human **B**');
+        if (change === 'private comment') expect(f.comments[1].body).toBe('Human **private**');
+        if (change === 'private summary') expect(f.reviews[0].body).toContain('Human **private**');
       } finally {
         await next.worker.stop();
       }

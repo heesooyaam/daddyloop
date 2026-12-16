@@ -316,9 +316,7 @@ export class Engine {
     let snapshot: ReviewSnapshot | undefined;
     if (handle) {
       try {
-        snapshot = this.broker.hasReviewObservation(task, handle)
-          ? await this.broker.readReviewObservation(task, handle, task.snapshot, provider)
-          : await provider.getReview(prRef(task), handle);
+        snapshot = await this.broker.readObservedReview(task, handle, task.snapshot, provider);
       } catch (error) {
         if (!isDraftStartRetry(error)) throw error;
       }
@@ -608,7 +606,12 @@ export class Engine {
       ) {
         if (retry && (await this.resumeReviewAfterResourcePause(task, pr, clarification)))
           return task;
-        const previous = await provider.getReview(prRef(task), task.review);
+        const previous = await this.broker.readObservedReview(
+          task,
+          task.review,
+          task.snapshot,
+          provider,
+        );
         if (previous.status === 'draft' || previous.status === 'partial')
           throw new AppError(
             'stale_draft',
@@ -2529,7 +2532,7 @@ export class Engine {
     if (bases.at(-1) !== pr.base) bases.push(pr.base);
     for (let i = 1; i < bases.length; i++)
       if (!(await provider.targetAdvanced?.(ref, bases[i - 1], bases[i]))) return false;
-    const draft = await provider.getReview(ref, handle);
+    const draft = await this.broker.readObservedReview(task, handle, task.snapshot, provider);
     if (draft.status !== 'draft' || draft.revision.head !== pr.head) return false;
     this.broker.reconcileDraftEdits(task, draft);
     if (
@@ -2725,7 +2728,7 @@ export class Engine {
         provider = this.provider(ref);
       const [pr, draft] = await Promise.all([
         this.broker.readReviewPR(task, provider),
-        provider.getReview(ref, task.review),
+        this.broker.readObservedReview(task, task.review, task.snapshot, provider),
       ]);
       if (
         !sameOpenTarget(task.pr, pr) ||
@@ -4093,7 +4096,12 @@ export class Engine {
           sameRevision(pr, task.revision) && sameOpenTarget(task.pr, pr) && pr.draft === false;
         if (!(restarted && same) && !(await this.fixCanContinueOnAdvancedBase(task, pr))) return;
         if (restarted) {
-          const native = await provider.getReview(ref, task.review);
+          const native = await this.broker.readObservedReview(
+            task,
+            task.review,
+            task.snapshot,
+            provider,
+          );
           const pending = this.store.db
             .prepare("SELECT 1 FROM operations WHERE task_id=? AND status='pending'")
             .get(task.id);
@@ -4208,7 +4216,7 @@ export class Engine {
       handle.revision.base !== pr.base
     ) {
       const groupGeneration = task.groupId && this.store.getGroup(task.groupId).generation;
-      const draft = await this.provider(prRef(task)).getReview(prRef(task), handle);
+      const draft = await this.broker.readObservedReview(task, handle);
       const reusable =
         draft.status === 'draft' &&
         draft.revision.head === pr.head &&
@@ -4459,9 +4467,7 @@ export class Engine {
     if (sameTarget && pr.head === head && compatibleBase) {
       const old = task.review;
       const snapshot =
-        old && !task.reviewFinished
-          ? await this.provider(prRef(task)).getReview(prRef(task), old)
-          : undefined;
+        old && !task.reviewFinished ? await this.broker.readObservedReview(task, old) : undefined;
       const refused = this.hasRefusedDraft(task) ? task.draftStart : undefined;
       this.store.transaction(() => {
         this.invalidate(task, pr, false);
@@ -4980,7 +4986,7 @@ export class Engine {
       await this.reconcileLocked(task.id);
       return;
     }
-    const native = await this.provider(prRef(task)).getReview(prRef(task), task.review);
+    const native = await this.broker.readObservedReview(task, task.review);
     const confirmed = await this.broker.readReviewPR(task);
     if (!(await this.canContinueReviewPlan(task, confirmed))) {
       await this.reconcileLocked(task.id);
@@ -5833,7 +5839,7 @@ export class Engine {
       if (job.kind === 'chat' && job.deferredResult && pr.state === 'open') {
         const snapshot =
           result.status === 'completed' && job.role === 'reviewer' && task.review
-            ? await this.provider(prRef(task)).getReview(prRef(task), task.review)
+            ? await this.broker.readObservedReview(task, task.review)
             : undefined;
         this.store.transaction(() => {
           this.store.event(

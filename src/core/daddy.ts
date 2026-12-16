@@ -19,7 +19,6 @@ import {
   assertTaskVersion,
   type ExpectedTask,
   now,
-  prRef,
   isTicket,
   sameRevision,
   type DaddyJob,
@@ -1894,7 +1893,7 @@ export class Daddy {
       const task = this.task(group.id, (input as { taskId: string }).taskId);
       const review =
         task.ref.kind !== 'ticket' && task.review
-          ? await this.engine.provider(prRef(task)).getReview(prRef(task), task.review)
+          ? await this.engine.broker.readObservedReview(task, task.review)
           : undefined;
       this.active(job, signal);
       return {
@@ -2302,9 +2301,7 @@ export class Daddy {
                 'review_pending',
                 'Wait for the pinned review before sending more instructions to this worker',
               );
-            const review = await this.engine
-              .provider(prRef(task))
-              .getReview(prRef(task), task.review);
+            const review = await this.engine.broker.readObservedReview(task, task.review);
             this.active(job, signal);
             const latest = this.task(group.id, task.id);
             if (

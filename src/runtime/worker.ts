@@ -921,7 +921,12 @@ export class Worker {
       } else if (revisingPlan) {
         const ref = prRef(task);
         const provider = this.engine.provider(ref);
-        const actual = await provider.getReview(ref, task.review!);
+        const actual = await this.engine.broker.readObservedReview(
+          task,
+          task.review!,
+          task.snapshot,
+          provider,
+        );
         const pr = await this.engine.broker.readReviewPR(task, provider);
         if (abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');

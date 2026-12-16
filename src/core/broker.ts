@@ -326,6 +326,17 @@ export class Broker {
     );
   }
 
+  readObservedReview(
+    task: Task,
+    handle: ReviewHandle,
+    previous = task.snapshot,
+    provider = this.provider(prRef(task)),
+  ) {
+    return this.hasReviewObservation(task, handle)
+      ? this.readReviewObservation(task, handle, previous, provider)
+      : provider.getReview(prRef(task), handle);
+  }
+
   async readCurrentReview(
     task: Task,
     handle: ReviewHandle,
@@ -1412,7 +1423,7 @@ export class Broker {
     // GitHub checks the comment again if its node ID was absent from the draft read.
     const refusedCommentWrite = (error: unknown) =>
       !!original && error instanceof AppError && error.code === 'draft_changed';
-    const refresh = () => provider.getReview(prRef(task), handle);
+    const refresh = () => this.readObservedReview(task, handle, task.snapshot, provider);
     if (tool === 'add_comment') {
       const data = schemas.add_comment.parse(input),
         marker = `${handle.marker}:comment:${data.key}`;
@@ -1483,22 +1494,24 @@ export class Broker {
                 ? { ...added, location: { ...added.location, oldPath: undefined } }
                 : added;
               const evidence = comments.get(written.id);
-              const submitted = reviewFindingDigest({ ...written, body: submittedBody });
-              if (evidence && evidence.comment.body !== written.body) {
-                const superseded = new Set(evidence.superseded);
-                superseded.add(reviewFindingDigest({ ...evidence.comment, body: written.body }));
-                superseded.add(reviewFindingDigest(written));
-                if (evidence.comment.body !== submittedBody) superseded.add(submitted);
-                comments.set(written.id, { ...evidence, superseded: [...superseded] });
-              } else if (!evidence) {
-                comments.set(written.id, {
-                  comment: written,
-                  superseded: written.body === submittedBody ? [] : [submitted],
-                  observedAfter: this.observationSequence(task.id),
-                });
-              }
+              const current = evidence?.comment ?? written;
+              const currentDigest = reviewFindingDigest(current);
+              const receiptDigest = reviewFindingDigest(written);
+              const superseded = new Set(evidence?.superseded);
+              // A recovered receipt can already contain the owner's edit. Keep the
+              // version submitted with the operation even if it was never listed.
+              superseded.add(reviewFindingDigest({ ...written, body: submittedBody }));
+              superseded.add(reviewFindingDigest({ ...current, body: submittedBody }));
+              superseded.add(receiptDigest);
+              superseded.delete(currentDigest);
+              comments.set(written.id, {
+                ...evidence,
+                comment: current,
+                superseded: [...superseded],
+                observedAfter: evidence?.observedAfter ?? this.observationSequence(task.id),
+              });
               this.store.setSetting(commentsKey, [...comments]);
-              if (evidence && evidence.comment.body !== written.body) return;
+              if (currentDigest !== receiptDigest) return;
               confirmCheckedComment(written);
               const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
               if (lastSeen)
