@@ -1609,8 +1609,21 @@ it.each([
   ].map(
     ([order, event, outcome]) => `${order} / queued fix base advances after ${event} / ${outcome}`,
   ),
+  ...[
+    ['session pause', 'before snapshot', 'resume before advance'],
+    ['task pause', 'after snapshot', 'resume after advance'],
+    ['session pause', 'after snapshot', 'resume before advance'],
+    ['task pause', 'after snapshot', 'poll after 503'],
+    ['session pause', 'after snapshot', 'publication edited after resume'],
+    ['task pause', 'working', 'explicit task pause'],
+    ['session pause', 'working', 'worker stop'],
+    ['session pause', 'working', 'resource recovery'],
+  ].map(
+    ([event, stage, recovery]) =>
+      `new conflict during the architect runs / queued fix base advances after ${event} / clean / restart admitted fix ${stage} / ${recovery}`,
+  ),
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
-  const [order, interruption, advancedOutcome] = variant.split(' / ');
+  const [order, interruption, advancedOutcome, stopStage, recoveryEntry] = variant.split(' / ');
   const conflictCleared =
     advancedOutcome === 'unknown then clean' ||
     (advancedOutcome?.startsWith('clean') && advancedOutcome !== 'clean then conflict');
@@ -6208,6 +6221,272 @@ it.each([
     if (finalConflict || newConflict) {
       expect(current().conflictFeedback?.snapshot.comments[0]?.body).toContain('third failure');
       const call = f.agentRuntime.run.mock.calls.length;
+      if (stopStage) {
+        const [original] = f.store.activeJobs(task.id);
+        const working = stopStage.endsWith('working');
+        const resource = recoveryEntry === 'resource recovery';
+        const manualPause = recoveryEntry === 'explicit task pause';
+        const serviceStop = recoveryEntry === 'worker stop';
+        const autoPoll = recoveryEntry === 'poll after 503';
+        const advanceAfterResume = recoveryEntry === 'resume before advance';
+        const changedPublication = recoveryEntry === 'publication edited after resume';
+        const liveFile = join(f.dir, 'state.sqlite');
+        const copyPath = join(f.dir, 'admission.sqlite');
+        const attemptSave = f.store.event.bind(f.store);
+        const event = vi.spyOn(f.store, 'event').mockImplementation((...args) => {
+          const snapshot = args[0] === task.id && args[1] === 'author.feedback_snapshot';
+          if (snapshot && stopStage.endsWith('before snapshot'))
+            f.store.db.prepare('VACUUM INTO ?').run(copyPath);
+          const value = attemptSave(...args);
+          if (snapshot && stopStage.endsWith('after snapshot'))
+            f.store.db.prepare('VACUUM INTO ?').run(copyPath);
+          return value;
+        });
+        let resourceOK = true;
+        let release!: () => void;
+        const blocked = new Promise<void>((resolve) => (release = resolve));
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          if (working) {
+            writeFileSync(join(input.cwd, 'in-progress'), 'Preserved work\n');
+            await blocked;
+          }
+          return {
+            status: 'needs_input',
+            summary: 'Stopped',
+            question: 'Continue?',
+            checkedHead: b,
+          };
+        });
+        if (working) {
+          let stopped: Promise<void> | undefined;
+          const worker = new Worker(
+            f.engine,
+            f.checkouts,
+            f.agentRuntime,
+            f.agentRuntime,
+            () => ({ ...healthy(), ok: resourceOK, reasons: resourceOK ? [] : ['Low memory'] }),
+            Infinity,
+          );
+          try {
+            await worker.tick();
+            await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 1));
+            if (manualPause) {
+              await f.engine.action(task.id, 'pause');
+              await f.daddy.pause(group.id);
+              await f.daddy.settings(group.id, {
+                instructions: { daddy: {}, worker: { prompt: 'Instructions after task pause' } },
+              });
+              await f.daddy.resume(group.id);
+            } else if (serviceStop) {
+              stopped = worker.stop();
+              await vi.waitFor(() => expect(current().state).toBe('needs_input'));
+            } else {
+              resourceOK = false;
+              await worker.tick();
+            }
+          } finally {
+            release();
+            await (stopped ?? worker.stop());
+            event.mockRestore();
+          }
+        } else {
+          try {
+            await runWorkerTurn();
+          } finally {
+            event.mockRestore();
+          }
+        }
+        if (!advanceAfterResume) await advanceCleanTarget('Advance while delivery is interrupted');
+        const recovered = new Store(working ? liveFile : copyPath);
+        recovered.setSetting('demo-pr:' + ref.number, pr);
+        const recoveredProvider = localProvider(recovered);
+        const unavailable = new GitHubRetryError(
+          'github_read_unavailable',
+          'Temporary provider failure',
+          Date.now(),
+          false,
+          503,
+        );
+        const compare = vi.spyOn(recoveredProvider, 'targetAdvanced');
+        if (autoPoll) compare.mockRejectedValueOnce(unavailable);
+        const engine = new Engine(recovered, () => recoveredProvider);
+        const worker = new Worker(engine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy, 0);
+        const coordinator = new Daddy(
+          engine,
+          f.workspaces,
+          f.tickets,
+          worker,
+          f.runtime,
+          healthy,
+          catalogue,
+          f.context,
+        );
+        const turn = async () => {
+          await worker.tick();
+          await worker.waitForGroup(group.id);
+        };
+        try {
+          engine.recoverInterruptedJobs();
+          const initial = recovered.getTask(task.id);
+          expect(initial.state).toBe(manualPause ? 'paused' : 'needs_input');
+          if (resource) {
+            await coordinator.tick();
+            await vi.waitFor(() => {
+              const resumed = recovered.getTask(task.id);
+              expect(resumed.state, resumed.reason).toBe('fixing');
+              expect(resumed.resourcePause).toBeUndefined();
+            });
+          } else if (!autoPoll) {
+            coordinator.chat(group.id, 'Resume the interrupted fix');
+            const job = recovered.daddyJobs(group.id).at(-1)!;
+            const resume = () =>
+              coordinator.call(
+                job,
+                'resume_task',
+                { taskId: task.id },
+                'resume-author',
+                new AbortController().signal,
+              );
+            await resume();
+            await resume();
+          } else {
+            await turn();
+            expect(compare).toHaveBeenCalledOnce();
+            expect(recovered.activeJobs(task.id)).toHaveLength(0);
+            expect(recovered.getTask(task.id).state).toBe('needs_input');
+          }
+          if (advanceAfterResume) {
+            await advanceCleanTarget('Advance after resume queues the fix');
+            recovered.setSetting('demo-pr:' + ref.number, pr);
+          }
+          if (!autoPoll) expect(recovered.activeJobs(task.id)).toHaveLength(1);
+          const resumedCall = f.agentRuntime.run.mock.calls.length;
+          if (changedPublication) {
+            const review = initial.review!;
+            const snapshot = await recoveredProvider.getReview(ref, review);
+            recovered.setSetting('demo-review:' + review.id, {
+              ...snapshot,
+              body: 'Summary edited while the continuation waited',
+            });
+            const saved = recovered.events(task.id).filter((e) => e.type === 'author.fixes_saved');
+            await turn();
+            expect(f.agentRuntime.run).toHaveBeenCalledTimes(resumedCall);
+            expect(recovered.getTask(task.id)).toMatchObject({
+              state: 'queued',
+              feedbackRecheck: { head: b },
+            });
+            expect(
+              recovered.events(task.id).filter((e) => e.type === 'author.fixes_saved'),
+            ).toEqual(saved);
+            await engine.review(task.id);
+            f.agentRuntime.run.mockResolvedValueOnce({
+              status: 'needs_input',
+              summary: 'Observed',
+              checkedHead: b,
+            });
+            await turn();
+            const [reviewer] = f.agentRuntime.run.mock.calls[resumedCall];
+            expect(reviewer.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+            expect(reviewer.prompt).toContain('Summary edited while the continuation waited');
+            return;
+          }
+          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            expect(input.job).toMatchObject({ kind: 'fix', input: original.input });
+            expect(input.job.instructions).toEqual(
+              manualPause ? { prompt: 'Instructions after task pause' } : original.instructions,
+            );
+            expect(taskSession(input).instructions).toContain(
+              manualPause ? 'Instructions after task pause' : original.instructions!.prompt!,
+            );
+            expect(input.cwd).toBe(t.authorWorktree);
+            expect(input.prompt).toContain('Revised plan for the same worker');
+            expect(input.prompt).toContain('third failure');
+            expect(examples(input.prompt)).toMatchObject([
+              { from: base, to: a, workerReport: 'first fix' },
+              { from: merge, to: b, workerReport: 'second fix' },
+            ]);
+            if (working)
+              expect(readFileSync(join(input.cwd, 'in-progress'), 'utf8')).toBe('Preserved work\n');
+            writeFileSync(join(input.cwd, 'feature'), 'Third fix after restart\n');
+            return { status: 'completed', summary: 'Recovered fix', checkedHead: b };
+          });
+          const clock = autoPoll
+            ? vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 32_000)
+            : undefined;
+          try {
+            await turn();
+            if (f.agentRuntime.run.mock.calls.length === resumedCall) await turn();
+          } finally {
+            clock?.mockRestore();
+          }
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(resumedCall + 1);
+          const saved = recovered.getTask(task.id);
+          expect(saved.state, saved.reason).toBe('awaiting_push');
+          const head = saved.pendingAuthorHead!;
+          expect(await git(['show', '-s', '--format=%P', head], saved.authorWorktree!)).toBe(b);
+          const submit = vi.fn(async (savedTask: Task, sha: string) => {
+            await f.checkouts.pushSavedFix(savedTask, sha);
+            if (serviceStop) throw new Error('Connection lost after local push');
+            recovered.setSetting('demo-pr:' + ref.number, { ...pr, head: sha });
+          });
+          await engine.submitSavedFix(task.id, submit);
+          if (serviceStop) {
+            expect(recovered.getTask(task.id).state).toBe('awaiting_push');
+            expect(
+              recovered
+                .events(task.id)
+                .filter((e) => e.type === 'author.fix_confirmed')
+                .some((e) => (e.data as { revision: { head: string } }).revision.head === head),
+            ).toBe(false);
+            const confirmed = new Store(liveFile);
+            try {
+              const engine = new Engine(confirmed, () => localProvider(confirmed));
+              engine.recoverInterruptedJobs();
+              await engine.submitSavedFix(task.id, submit);
+              confirmed.setSetting('demo-pr:' + ref.number, { ...pr, head });
+              await engine.reconcile(task.id);
+            } finally {
+              confirmed.close();
+            }
+          }
+          expect(submit).toHaveBeenCalledOnce();
+          const events = recovered.events(task.id);
+          expect(events.filter((e) => e.type === 'review.architect_requested')).toHaveLength(1);
+          expect(
+            events.filter(
+              (e) =>
+                e.type === 'author.fixes_saved' &&
+                e.runId === f.agentRuntime.run.mock.calls[resumedCall][0].job.id,
+            ),
+          ).toHaveLength(1);
+          expect(
+            events.filter(
+              (e) =>
+                e.type === 'author.fix_confirmed' &&
+                (e.data as { revision: { head: string } }).revision.head === head,
+            ),
+          ).toHaveLength(1);
+          expect(recovered.jobs(task.id).find(({ id }) => id === original.id)?.status).toBe(
+            working ? 'cancelled' : 'failed',
+          );
+          await engine.review(task.id);
+          f.agentRuntime.run.mockResolvedValueOnce({
+            status: 'needs_input',
+            summary: 'Observed',
+            checkedHead: head,
+          });
+          await turn();
+          const reviewer = f.agentRuntime.run.mock.calls[resumedCall + 1][0];
+          expect(reviewer.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+          expect(reviewer.task.revision?.head).toBe(head);
+          expect(reviewer.cwd).not.toBe(t.authorWorktree);
+        } finally {
+          await coordinator.stop();
+          await worker.stop();
+          recovered.close();
+        }
+        return;
+      }
       if (afterQuestion) {
         f.agentRuntime.run.mockResolvedValueOnce({
           status: 'needs_input',

@@ -1919,10 +1919,8 @@ export class Engine {
       task.revision?.head !== pr.head
     )
       return;
-    const publication = this.acceptedConflictPublication(task, pr);
     if (
-      publication &&
-      !sameRevision(publication.snapshot.revision, task.revision) &&
+      this.acceptedConflictPublication(task, pr) &&
       matchesRecoveryPublication(task.snapshot, recovery)
     )
       return recovery;
@@ -2053,7 +2051,7 @@ export class Engine {
     });
   }
 
-  private interruptedWaitingFix(task: Task) {
+  private interruptedFixJob(task: Task) {
     if (
       task.inputRequest ||
       task.resumeState !== 'fixing' ||
@@ -2088,6 +2086,76 @@ export class Engine {
         .get(task.id, job.id, task.reason ?? '', task.id, job.firstAttemptId ?? job.id)
     )
       return job;
+  }
+
+  private admittedCarriedFix(task: Task, job: Job) {
+    if (!this.carriedFixRecovery(task)) return false;
+    // A replacement for an admitted ordinary fix has no merge target to prepare.
+    if (!job.initialConflictBase) return true;
+    const origin = job.firstAttemptId ?? job.id;
+    return !!this.store.db
+      .prepare(
+        `SELECT 1 FROM events WHERE task_id=? AND type='author.feedback_snapshot'
+         AND run_id IN (SELECT id FROM jobs WHERE task_id=?
+           AND (id=? OR json_extract(data,'$.firstAttemptId')=?)) LIMIT 1`,
+      )
+      .get(task.id, task.id, origin, origin);
+  }
+
+  // Both polling and an explicit resume keep the ordinary checkout and its
+  // publication. The worker rechecks the native review before running the model.
+  private async resumeCarriedFix(
+    task: Task,
+    job: Job,
+    manual?: { reason: string; check?: () => void },
+  ) {
+    if (
+      job.deferredResult ||
+      task.conflictCheckpoint ||
+      task.pendingFix ||
+      (task.pendingAuthorHead && task.pendingAuthorHead !== task.revision?.head)
+    )
+      return false;
+    const groupGeneration = task.groupId ? this.store.getGroup(task.groupId).generation : undefined;
+    const ref = prRef(task);
+    const pr = await this.provider(ref).getPR(ref);
+    manual?.check?.();
+    if (
+      !this.carriedFixRecovery(task, pr) ||
+      pr.draft !== false ||
+      (!sameRevision(task.revision, pr) && !(await this.fixCanContinueOnAdvancedBase(task, pr)))
+    )
+      return false;
+    manual?.check?.();
+    const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+    if (
+      (group &&
+        (group.generation !== groupGeneration ||
+          (!manual && group.generation !== job.groupGeneration) ||
+          group.deletedAt ||
+          group.deletion ||
+          group.daddyState === 'paused' ||
+          group.daddyState === 'archived')) ||
+      this.store.db
+        .prepare("SELECT 1 FROM operations WHERE task_id=? AND status='pending'")
+        .get(task.id)
+    )
+      return false;
+    const keepInstructions = task.state !== 'paused';
+    this.store.transaction(() => {
+      this.state(
+        task,
+        'fixing',
+        'Continuing the interrupted fix against confirmed published feedback.',
+      );
+      const resumed = this.store.enqueue(task, 'author', 'fix', job.input);
+      if (keepInstructions) {
+        resumed.instructions = job.instructions;
+        this.store.saveJob(resumed);
+      }
+      if (manual) this.store.event(task.id, 'human.resume', { reason: manual.reason });
+    });
+    return true;
   }
 
   // Called under the task lock, after the router has selected the required preparation.
@@ -2673,6 +2741,11 @@ export class Engine {
       if (!job || job.kind !== 'fix') return;
       const restarted = restartInterrupted(task, job);
       if (!restarted && job.generation !== task.generation) return;
+      const interrupted = restarted ? this.interruptedFixJob(task) : undefined;
+      if (interrupted?.id === job.id && this.admittedCarriedFix(task, interrupted)) {
+        await this.resumeCarriedFix(task, interrupted);
+        return;
+      }
       const staleStart =
         job.status === 'failed' &&
         job.errorCode === 'stale_revision' &&
@@ -2960,7 +3033,7 @@ export class Engine {
       return task;
     }
     const snapshot = await provider.getReview(prRef(task), task.review);
-    if (carried) {
+    if (carried && !sameRevision(carried.revision, task.revision)) {
       if (!matchesRecoveryPublication(snapshot, carried))
         this.recheckChangedFeedback(task, pr, snapshot);
       return task;
@@ -5043,7 +5116,14 @@ export class Engine {
           );
           return task;
         }
-        const interruptedFix = this.interruptedWaitingFix(task);
+        const interruptedFix = this.interruptedFixJob(task);
+        if (interruptedFix && this.admittedCarriedFix(task, interruptedFix)) {
+          if (await this.resumeCarriedFix(task, interruptedFix, { reason, check })) return task;
+          throw new AppError(
+            'stale_revision',
+            'The PR changed during the interrupted fix. Inspect the preserved worker copy.',
+          );
+        }
         if (
           task.resumeState === 'fixing' &&
           (task.fixingMergeConflict ||
