@@ -463,6 +463,14 @@ export interface Job {
   freshContextRetry?: boolean;
   timeoutRetry?: boolean;
   deferredResult?: AgentResult;
+  checkedDraft?: {
+    reviewId: string;
+    marker: string;
+    authorId?: string;
+    revision: Revision;
+    bodyDigest: string;
+    comments: Record<string, string>;
+  };
   errorCode?: string;
   profile?: AgentProfile;
   groupId?: string;

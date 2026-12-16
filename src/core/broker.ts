@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -268,6 +269,60 @@ export class Broker {
     return Number(
       this.store.db.prepare('SELECT max(id) AS seq FROM events WHERE task_id=?').get(taskId)?.seq ??
         0,
+    );
+  }
+
+  checkedDraft(handle: ReviewHandle, snapshot: ReviewSnapshot): Job['checkedDraft'] {
+    if (snapshot.status !== 'draft') return undefined;
+    return {
+      reviewId: handle.id,
+      marker: handle.marker,
+      authorId: snapshot.authorId,
+      revision: snapshot.revision,
+      bodyDigest: reviewCommentDigest(snapshot.body),
+      comments: Object.fromEntries(
+        snapshot.comments.map((comment) => [comment.id, reviewFindingDigest(comment)]),
+      ),
+    };
+  }
+
+  matchesCheckedDraft(task: Task, job: Job, snapshot: ReviewSnapshot) {
+    const handle = task.review!;
+    const checked = job.checkedDraft;
+    return (
+      checked?.reviewId === handle.id &&
+      checked.marker === handle.marker &&
+      snapshot.status === 'draft' &&
+      checked.authorId === snapshot.authorId &&
+      sameRevision(checked.revision, snapshot.revision) &&
+      checked.bodyDigest === reviewCommentDigest(snapshot.body) &&
+      isDeepStrictEqual(
+        Object.values(checked.comments).sort(),
+        snapshot.comments.map(reviewFindingDigest).sort(),
+      ) &&
+      this.matchesDraftObservation(task, handle, snapshot)
+    );
+  }
+
+  private matchesDraftObservation(task: Task, handle: ReviewHandle, draft: ReviewSnapshot) {
+    const key = this.reviewObservationKey(task, handle);
+    const header = this.store.setting<ReviewHeaderEvidence>('review.header:' + key);
+    const comments = new Map(
+      this.store.setting<[string, CommentEvidence][]>('review.comments:' + key),
+    );
+    const observed = this.store.setting<{ encountered?: ReviewComment[] }>(key);
+    const listed = new Set(draft.comments.map((comment) => comment.id));
+    const { removed } = this.deletionEvidence(task.id, handle.marker);
+    return (
+      !header?.terminalState &&
+      (header?.draftBody === undefined || header.draftBody === draft.body) &&
+      [...comments.keys(), ...(observed?.encountered ?? []).map((comment) => comment.id)].every(
+        (id) => removed.has(id) || listed.has(id),
+      ) &&
+      draft.comments.every((comment) => {
+        const known = comments.get(comment.id);
+        return !known || reviewFindingDigest(known.comment) === reviewFindingDigest(comment);
+      })
     );
   }
 
@@ -1022,6 +1077,19 @@ export class Broker {
     const seen = original
       ? (this.store.setting<ReviewSnapshot>(seenKey) ?? task.snapshot)
       : undefined;
+    const updateCheckedDraft = (
+      update: (draft: NonNullable<Job['checkedDraft']>) => Job['checkedDraft'],
+    ) => {
+      const current = job.checkedDraft;
+      if (current?.reviewId === handle.id && current.marker === handle.marker)
+        job.checkedDraft = update(current);
+    };
+    const confirmCheckedComment = (comment: ReviewComment) => {
+      updateCheckedDraft((draft) => ({
+        ...draft,
+        comments: { ...draft.comments, [comment.id]: reviewFindingDigest(comment) },
+      }));
+    };
     const requireSeen = (previous: string | undefined, current: string) => {
       if (original && current !== previous)
         throw new AppError(
@@ -1288,6 +1356,7 @@ export class Broker {
       // A read exposes owner edits but does not authorize replacing the admitted summary.
       if (original && job.role === 'reviewer' && seen)
         this.store.setSetting(seenKey, { ...snapshot, body: seen.body });
+      updateCheckedDraft(() => this.checkedDraft(handle, snapshot));
       return snapshot;
     }
     if (tool === 'record_decision') {
@@ -1392,6 +1461,7 @@ export class Broker {
               startLine: data.startLine,
             }
           : undefined;
+      const submittedBody = data.body + '\n\n' + tag(marker);
       return this.outbox.perform<ReviewComment>(
         task.id,
         marker,
@@ -1408,28 +1478,40 @@ export class Broker {
               const comments = new Map(
                 this.store.setting<[string, CommentEvidence][]>(commentsKey),
               );
-              const evidence = comments.get(added.id);
-              if (evidence && evidence.comment.body !== added.body) {
+              // The mutation knows the native position from its input. REST does not return oldPath.
+              const written = added.location
+                ? { ...added, location: { ...added.location, oldPath: undefined } }
+                : added;
+              const evidence = comments.get(written.id);
+              const submitted = reviewFindingDigest({ ...written, body: submittedBody });
+              if (evidence && evidence.comment.body !== written.body) {
                 const superseded = new Set(evidence.superseded);
-                superseded.add(reviewFindingDigest({ ...evidence.comment, body: added.body }));
-                comments.set(added.id, { ...evidence, superseded: [...superseded] });
-                this.store.setSetting(commentsKey, [...comments]);
-                return;
+                superseded.add(reviewFindingDigest({ ...evidence.comment, body: written.body }));
+                superseded.add(reviewFindingDigest(written));
+                if (evidence.comment.body !== submittedBody) superseded.add(submitted);
+                comments.set(written.id, { ...evidence, superseded: [...superseded] });
+              } else if (!evidence) {
+                comments.set(written.id, {
+                  comment: written,
+                  superseded: written.body === submittedBody ? [] : [submitted],
+                  observedAfter: this.observationSequence(task.id),
+                });
               }
+              this.store.setSetting(commentsKey, [...comments]);
+              if (evidence && evidence.comment.body !== written.body) return;
+              confirmCheckedComment(written);
               const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
               if (lastSeen)
                 this.store.setSetting(seenKey, {
                   ...lastSeen,
                   comments: [
                     ...lastSeen.comments.filter((comment) => comment.id !== added.id),
-                    added,
+                    evidence?.comment ?? written,
                   ],
                 });
             }
           : undefined,
-        original
-          ? { element: marker, after: reviewCommentDigest(data.body + '\n\n' + tag(marker)) }
-          : undefined,
+        original ? { element: marker, after: reviewCommentDigest(submittedBody) } : undefined,
       );
     }
     if (tool === 'edit_comment') {
@@ -1524,6 +1606,7 @@ export class Broker {
                   superseded: [...superseded],
                   observedAfter: this.observationSequence(task.id),
                 });
+                confirmCheckedComment(written);
                 const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
                 if (lastSeen)
                   this.store.setSetting(seenKey, {
@@ -1577,6 +1660,10 @@ export class Broker {
         },
         refusedCommentWrite,
       );
+      updateCheckedDraft(({ comments, ...draft }) => {
+        const { [data.id]: removed, ...remaining } = comments;
+        return { ...draft, comments: remaining };
+      });
       // A confirmed removal through this tool is evidence that the ID may disappear.
       this.store.transaction(() => {
         const observationKey = this.reviewObservationKey(task, handle);
@@ -1665,6 +1752,7 @@ export class Broker {
               superseded: [...superseded],
               observedAfter: this.observationSequence(task.id),
             });
+            updateCheckedDraft((draft) => ({ ...draft, bodyDigest: written }));
             const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
             if (lastSeen) this.store.setSetting(seenKey, { ...lastSeen, body: next });
           }
@@ -1776,29 +1864,13 @@ export class Broker {
     const assertMayPublish = (draft: ReviewSnapshot) => {
       this.assertOpenReview(task);
       if (!original) return;
-      const observation = this.reviewObservationKey(task, handle);
-      const header = this.store.setting<ReviewHeaderEvidence>('review.header:' + observation);
-      const comments = new Map(
-        this.store.setting<[string, CommentEvidence][]>('review.comments:' + observation),
-      );
-      const observed = this.store.setting<{ encountered?: ReviewComment[] }>(observation);
-      const listed = new Set(draft.comments.map((comment) => comment.id));
-      const { removed } = this.deletionEvidence(task.id, handle.marker);
       const latest = this.store.getTask(task.id);
       if (
         latest.generation !== task.generation ||
         latest.review?.id !== handle.id ||
         latest.state !== 'awaiting_publication' ||
         (reviewed?.status === 'draft' && draftFingerprint(reviewed) !== draftFingerprint(draft)) ||
-        header?.terminalState ||
-        (header?.draftBody !== undefined && header.draftBody !== draft.body) ||
-        [...comments.keys(), ...(observed?.encountered ?? []).map((comment) => comment.id)].some(
-          (id) => !removed.has(id) && !listed.has(id),
-        ) ||
-        draft.comments.some((comment) => {
-          const known = comments.get(comment.id);
-          return known && reviewFindingDigest(known.comment) !== reviewFindingDigest(comment);
-        })
+        !this.matchesDraftObservation(task, handle, draft)
       )
         throw new AppError(
           'draft_changed',

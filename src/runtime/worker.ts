@@ -617,10 +617,7 @@ export class Worker {
       } else if (!isTicket(task) && !(job.kind === 'review' && task.reviewAdmission)) {
         this.readingBeforeStart.add(task.id);
         try {
-          startingPR =
-            job.kind === 'review' || job.kind === 'verify_merge'
-              ? await this.engine.broker.readReviewPR(task)
-              : await this.engine.provider(prRef(task)).getPR(prRef(task));
+          startingPR = await this.engine.broker.readReviewPR(task);
         } catch (error) {
           if (!cancelled()) throw error;
           parkInitialRead(task.state);
@@ -835,7 +832,7 @@ export class Worker {
             ? await this.engine.broker.readReviewObservation(task, handle, task.feedback, provider)
             : await this.engine.broker.readCurrentReview(task, handle, task.snapshot, provider));
         if (actual) assertReviewNotDismissed(actual);
-        const freshPR = await provider.getPR(ref);
+        const freshPR = await this.engine.broker.readReviewPR(task, provider);
         if (
           (repairingConflict || original) &&
           handle?.authorId &&
@@ -925,7 +922,7 @@ export class Worker {
         const ref = prRef(task);
         const provider = this.engine.provider(ref);
         const actual = await provider.getReview(ref, task.review!);
-        const pr = await provider.getPR(ref);
+        const pr = await this.engine.broker.readReviewPR(task, provider);
         if (abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');
         if (!(await this.engine.admitReviewWork(job, actual, pr))) {
@@ -1032,7 +1029,9 @@ export class Worker {
             historicalFeedback,
           ).catch(() => undefined);
 
-          const pr = repairingCI ? await this.engine.admitCIFix(job) : await provider.getPR(ref);
+          const pr = repairingCI
+            ? await this.engine.admitCIFix(job)
+            : await this.engine.broker.readReviewPR(task, provider);
           if (!pr) {
             if (job.status !== 'queued') job.status = 'cancelled';
             return;
@@ -1152,6 +1151,15 @@ export class Worker {
         store.saveTask(current);
         this.readingBeforeStart.delete(task.id);
       }
+      if (
+        job.kind === 'review' &&
+        task.review &&
+        this.engine.broker.hasReviewObservation(task, task.review) &&
+        task.snapshot?.status === 'draft'
+      )
+        job.checkedDraft = this.engine.broker.checkedDraft(task.review, task.snapshot);
+      // Keep late tool responses from changing the draft attached to the returned report.
+      const toolJob = job.checkedDraft ? { ...job } : job;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -1263,7 +1271,7 @@ export class Worker {
                 );
               return this.engine.broker.readDecisions(job, task, args);
             }
-            const value = await this.engine.broker.call(job, name, args, callId);
+            const value = await this.engine.broker.call(toolJob, name, args, callId);
             if (unconfirmedTools.length) forgetRetry(name, args);
             return value;
           } catch (error) {
@@ -1275,6 +1283,7 @@ export class Worker {
           }
         },
       });
+      job.checkedDraft = toolJob.checkedDraft && structuredClone(toolJob.checkedDraft);
       // The model may already have retried the exact operation during this turn.
       const pendingRetry = unconfirmedTools.at(-1);
       if (pendingRetry) throw pendingRetry.error;

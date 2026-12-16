@@ -145,7 +145,7 @@ export class Engine {
   ) {
     this.broker = new Broker(
       store,
-      provider,
+      (ref) => this.provider(ref),
       async (task, observed) => {
         const current = store.getTask(task.id);
         if (
@@ -813,7 +813,7 @@ export class Engine {
       const approval = task.reviewLimitResume;
       if (!approval) return true;
       const provider = this.provider(prRef(task));
-      const pr = await provider.getPR(prRef(task));
+      const pr = await this.broker.readReviewPR(task, provider);
       if (!this.matchesReviewLimitRevision(task, pr, approval.revision)) {
         await this.holdMovedReviewLimit(task, pr, provider);
         return false;
@@ -854,12 +854,16 @@ export class Engine {
       const provider = this.provider(prRef(task));
       let pr: PullRequest;
       try {
-        pr = observed ?? (await provider.getPR(prRef(task)));
+        pr = observed ?? (await this.broker.readReviewPR(task, provider));
       } catch (error) {
         if (!sessionAllowsStart()) return;
         throw error;
       }
       if (!sessionAllowsStart()) return;
+      if (pr.state === 'open' && this.hasObservedMerge(task)) {
+        this.parkForCI(task, job);
+        return;
+      }
       const mergedDuringRetry =
         sameRevision(task.ciRepairRevision, task.revision) &&
         pr.state === 'merged' &&
@@ -1530,7 +1534,7 @@ export class Engine {
             task.revision.base !== pr.base &&
             (await provider.targetAdvanced?.(ref, task.revision.base, pr.base))
           ) {
-            const latest = await provider.getPR(ref);
+            const latest = await this.broker.readReviewPR(task, provider);
             await this.retainObservedMerge(task, pr, latest);
             const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
             if (
@@ -1786,7 +1790,12 @@ export class Engine {
     )
       return false;
     const snapshot = await this.broker.readCurrentReview(task, task.review, task.snapshot);
-    if (snapshot.status !== 'draft') return false;
+    if (
+      snapshot.status !== 'draft' ||
+      (this.broker.hasReviewObservation(task, task.review) &&
+        !this.broker.matchesCheckedDraft(task, job, snapshot))
+    )
+      return false;
     const action = this.prAction(task, pr, { ...evidence, nativeReview: snapshot });
     if (action.kind === 'repair')
       return this.applyRepair(task, pr, action, { snapshot, finishingRun: true });
@@ -1801,8 +1810,13 @@ export class Engine {
         return false;
       throw error;
     }
-    task.reviewFinished = false;
     this.broker.assertOpenReview(task);
+    if (
+      this.broker.hasReviewObservation(task, task.review) &&
+      !this.broker.matchesCheckedDraft(task, job, snapshot)
+    )
+      return false;
+    task.reviewFinished = false;
     task.partialReview = {
       reviewId: task.review.id,
       runId: job.id,
@@ -2501,7 +2515,7 @@ export class Engine {
 
     const ref = prRef(task),
       provider = this.provider(ref);
-    const pr = observed ?? (await provider.getPR(ref));
+    const pr = observed ?? (await this.broker.readReviewPR(task, provider));
     if (
       !sameOpenTarget(task.pr, pr) ||
       pr.draft !== false ||
@@ -2524,7 +2538,7 @@ export class Engine {
     )
       return false;
 
-    const currentPR = await provider.getPR(ref);
+    const currentPR = await this.broker.readReviewPR(task, provider);
     const current = this.store.getTask(task.id);
     const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
     if (
@@ -2631,7 +2645,7 @@ export class Engine {
             task,
             producer,
             result,
-            await this.provider(prRef(task)).getPR(prRef(task)),
+            await this.broker.readReviewPR(task),
           ))
         )
           return;
@@ -2675,7 +2689,7 @@ export class Engine {
         task.pendingAuthorHead &&
         task.reason === `Saved fix ${task.pendingAuthorHead} is preserved. ${job.error}`
       ) {
-        const pr = await this.provider(prRef(task)).getPR(prRef(task));
+        const pr = await this.broker.readReviewPR(task);
         if (await this.checkSavedFix(task, pr))
           this.state(task, 'awaiting_push', 'Author saved the fixes; sending them to the PR');
         return;
@@ -2710,7 +2724,7 @@ export class Engine {
       const ref = prRef(task),
         provider = this.provider(ref);
       const [pr, draft] = await Promise.all([
-        provider.getPR(ref),
+        this.broker.readReviewPR(task, provider),
         provider.getReview(ref, task.review),
       ]);
       if (
@@ -2859,7 +2873,7 @@ export class Engine {
       !(await this.publicationRevisionApplies(task, native.revision, observed))
     )
       throw new AppError('draft_changed', draftInspectionRequired);
-    const pr = await provider.getPR(ref);
+    const pr = await this.broker.readReviewPR(task, provider);
     await this.retainObservedMerge(task, observed, pr);
     const merged =
       allowMerge && observed.state === 'open' && pr.state === 'merged' && !!pr.mergeCommit;
@@ -2993,7 +3007,7 @@ export class Engine {
   }
 
   private async recheckReviewPR(task: Task, observed: PullRequest) {
-    const latest = await this.provider(prRef(task)).getPR(prRef(task));
+    const latest = await this.broker.readReviewPR(task);
     await this.retainObservedMerge(task, observed, latest);
     if (
       !sameReviewTarget(observed, latest) ||
@@ -3588,7 +3602,7 @@ export class Engine {
     if (evidence === 'refused' || unsent) {
       if (!(await this.publicationRevisionApplies(task, intent.revision, pr)))
         throw new AppError('draft_changed', draftInspectionRequired);
-      const latest = await this.provider(prRef(task)).getPR(prRef(task));
+      const latest = await this.broker.readReviewPR(task);
       await this.retainObservedMerge(task, pr, latest);
       if (
         !sameReviewTarget(pr, latest) ||
@@ -3949,7 +3963,7 @@ export class Engine {
     const ref = prRef(task),
       provider = this.provider(ref);
     if ((await provider.targetAdvanced?.(ref, saved, pr.head)) !== true) return;
-    const fresh = await provider.getPR(ref);
+    const fresh = await this.broker.readReviewPR(task, provider);
     if (!sameOpenTarget(pr, fresh) || !sameRevision(pr, fresh)) return fresh;
     this.store.transaction(() => {
       delete task.pendingAuthorHead;
@@ -4043,7 +4057,7 @@ export class Engine {
           group.daddyState === 'archived'
         )
           return;
-        const pr = await this.provider(prRef(task)).getPR(prRef(task));
+        const pr = await this.broker.readReviewPR(task);
         if (
           !sameOpenTarget(task.pr, pr) ||
           (!sameRevision(pr, task.revision) && !(await this.fixCanContinueOnAdvancedBase(task, pr)))
@@ -4072,7 +4086,7 @@ export class Engine {
           return;
         const ref = prRef(task),
           provider = this.provider(ref);
-        const pr = await provider.getPR(ref);
+        const pr = await this.broker.readReviewPR(task, provider);
         await this.retireIncludedFix(task, pr);
         if (task.pendingAuthorHead && task.pendingAuthorHead !== task.revision?.head) return;
         const same =
@@ -4122,7 +4136,7 @@ export class Engine {
       await this.handOffIncompleteFix(
         task,
         result,
-        await this.provider(prRef(task)).getPR(prRef(task)),
+        await this.broker.readReviewPR(task),
         checkpoint,
       );
     });
@@ -4246,7 +4260,7 @@ export class Engine {
       (task.mergeVerificationActive && task.previousPublishedReview)
     ) {
       if (task.state === 'awaiting_checks' || task.state === 'awaiting_plan_approval') {
-        const pr = await this.provider(prRef(task)).getPR(prRef(task));
+        const pr = await this.broker.readReviewPR(task);
         if (await this.confirmHeldMerge(task, pr)) await this.finish(task);
       }
       return task;
@@ -4254,7 +4268,7 @@ export class Engine {
     if (task.draftStart || task.reviewAdmission) return task;
     if (task.state === 'awaiting_publication' && task.partialReview) return task;
     const provider = this.provider(prRef(task)),
-      pr = await provider.getPR(prRef(task));
+      pr = await this.broker.readReviewPR(task, provider);
     task = this.store.getTask(id);
     if (await this.conflictingObservedMerge(task, pr)) return task;
     await this.retireIncludedFix(task, pr);
@@ -4524,7 +4538,7 @@ export class Engine {
       )
         return;
       const provider = this.provider(prRef(task));
-      if (!(await this.checkSavedFix(task, await provider.getPR(prRef(task))))) return;
+      if (!(await this.checkSavedFix(task, await this.broker.readReviewPR(task, provider)))) return;
       if (task.fixingMergeConflict && !autoMergeEnabled(this.store, task)) {
         task.resumeState = 'awaiting_push';
         this.state(
@@ -4550,7 +4564,7 @@ export class Engine {
       } catch (error) {
         this.store.event(id, 'author.submission_uncertain', { head, error: redact(String(error)) });
       }
-      await this.checkSavedFix(task, await provider.getPR(prRef(task)));
+      await this.checkSavedFix(task, await this.broker.readReviewPR(task, provider));
     });
   }
 
@@ -4604,7 +4618,7 @@ export class Engine {
       this.currentReviewStart(task, true) &&
       (!task.groupId || this.store.getGroup(task.groupId).generation === groupGeneration);
     try {
-      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      const pr = await this.broker.readReviewPR(task);
       const conflicts = await this.conflictingObservedMerge(task, pr);
       if (!current()) return this.store.getTask(task.id);
       if (conflicts)
@@ -4862,7 +4876,7 @@ export class Engine {
       if (job.kind === 'plan' && task.reviewLimitResume) {
         const ref = prRef(task),
           provider = this.provider(ref);
-        const live = await provider.getPR(ref);
+        const live = await this.broker.readReviewPR(task, provider);
         if (!this.matchesReviewLimitRevision(task, live, task.reviewLimitResume.revision)) {
           await this.holdMovedReviewLimit(task, live, provider);
           return false;
@@ -4967,7 +4981,7 @@ export class Engine {
       return;
     }
     const native = await this.provider(prRef(task)).getReview(prRef(task), task.review);
-    const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
+    const confirmed = await this.broker.readReviewPR(task);
     if (!(await this.canContinueReviewPlan(task, confirmed))) {
       await this.reconcileLocked(task.id);
       return;
@@ -5684,11 +5698,12 @@ export class Engine {
         });
         return;
       }
-      const pr =
-        job.kind === 'review'
-          ? await this.broker.readReviewPR(task, this.provider(prRef(task)))
-          : await this.provider(prRef(task)).getPR(prRef(task));
-      if (job.kind === 'review' && pr.state === 'open' && this.hasObservedMerge(task)) {
+      const pr = await this.broker.readReviewPR(task);
+      if (
+        (job.kind === 'review' || (job.kind === 'fix' && task.ciRepairRevision)) &&
+        pr.state === 'open' &&
+        this.hasObservedMerge(task)
+      ) {
         this.state(
           task,
           'needs_input',
@@ -5889,6 +5904,15 @@ export class Engine {
         if (!(await this.confirmOpenReviewSources(task, pr))) return;
         const snapshot = await this.broker.readCurrentReview(task, task.review!, task.snapshot);
         this.broker.assertOpenReview(task);
+        const lesson = await attestReviewLesson(this.store, task, job, snapshot);
+        this.broker.assertOpenReview(task);
+        const tracked = this.broker.hasReviewObservation(task, task.review!);
+        if (tracked && !this.broker.matchesCheckedDraft(task, job, snapshot)) {
+          task.snapshot = snapshot;
+          task.resumeState = 'reviewing';
+          this.state(task, 'needs_input', draftInspectionRequired);
+          return;
+        }
         const verified = new Set(result.verifiedCommentIds ?? []);
         if (
           !snapshot.comments.length &&
@@ -5939,9 +5963,9 @@ export class Engine {
           }
           task.draftRecheck = undefined;
         }
-        task.reviewLessonProof = await attestReviewLesson(this.store, task, job, snapshot);
+        task.reviewLessonProof = lesson;
         task.reviewFinished = true;
-        if (this.broker.hasReviewObservation(task, task.review!)) task.reviewedDraft = snapshot;
+        if (tracked) task.reviewedDraft = snapshot;
         delete task.openReviewQuestion;
         for (const id of verified) {
           const comment = [
@@ -6115,7 +6139,7 @@ export class Engine {
             )
               throw new AppError('stale_task', 'The session changed while resuming the review.');
           };
-          const pr = await provider.getPR(ref);
+          const pr = await this.broker.readReviewPR(task, provider);
           recheck();
           if (!this.matchesReviewLimitRevision(task, pr, revision)) {
             await this.holdMovedReviewLimit(task, pr, provider, recheck);
@@ -6167,7 +6191,11 @@ export class Engine {
           );
         if (task.reviewLimitResume && task.reason === draftInspectionRequired) {
           const provider = this.provider(prRef(task));
-          return this.holdMovedReviewLimit(task, await provider.getPR(prRef(task)), provider);
+          return this.holdMovedReviewLimit(
+            task,
+            await this.broker.readReviewPR(task, provider),
+            provider,
+          );
         }
         if (task.state !== 'paused' && task.state !== 'needs_input')
           throw new AppError('cannot_resume', 'This task is not paused or waiting for input');
@@ -6205,13 +6233,7 @@ export class Engine {
           return task;
         }
         if (task.pendingFix && task.pendingAuthorHead) {
-          if (
-            await this.checkSavedFix(
-              task,
-              await this.provider(prRef(task)).getPR(prRef(task)),
-              true,
-            )
-          ) {
+          if (await this.checkSavedFix(task, await this.broker.readReviewPR(task), true)) {
             task.pendingFix.attempted = false;
             this.state(task, 'awaiting_push', 'Resuming submission of the saved fix');
           }
@@ -6262,7 +6284,7 @@ export class Engine {
           return task;
         }
         if (task.resumeState === 'fixing' && task.fixingMergeConflict) {
-          const pr = await this.provider(prRef(task)).getPR(prRef(task));
+          const pr = await this.broker.readReviewPR(task);
           const action = this.prAction(task, pr, { resumeRepair: true });
           if (action.kind !== 'repair')
             throw new AppError(
@@ -6310,7 +6332,7 @@ export class Engine {
       } else if (action === 'approve-plan') {
         if (task.state !== 'awaiting_plan_approval' || task.kind !== 'plan')
           throw new AppError('plan_not_ready', 'This plan is not ready for approval');
-        const current = await this.provider(prRef(task)).getPR(prRef(task));
+        const current = await this.broker.readReviewPR(task);
         const conflicts = await this.conflictingObservedMerge(task, current);
         if (
           conflicts ||
@@ -6361,7 +6383,7 @@ export class Engine {
             'A waiver requires a reason and a task waiting for CI checks',
             400,
           );
-        const current = await this.provider(prRef(task)).getPR(prRef(task));
+        const current = await this.broker.readReviewPR(task);
         if (
           !sameRevision(current, task.revision) ||
           (task.verifiedMerge &&
@@ -6807,7 +6829,7 @@ export class Engine {
       if (typeof row?.revision !== 'string') return;
       const pinned = JSON.parse(row.revision) as Revision;
       const provider = this.provider(prRef(task)),
-        pr = await provider.getPR(prRef(task));
+        pr = await this.broker.readReviewPR(task, provider);
       if (
         !sameOpenTarget(task.pr, pr) ||
         pr.draft !== false ||

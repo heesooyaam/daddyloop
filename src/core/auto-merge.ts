@@ -208,7 +208,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
       };
       try {
         const provider = engine.provider(ref);
-        const pr = await provider.getPR(ref);
+        const pr = await engine.broker.readReviewPR(task, provider);
         if (await engine.conflictingObservedMerge(task, pr)) return;
         await engine.retireIncludedFix(task, pr);
         const acceptMerge = async (merged: typeof pr) => {
@@ -275,7 +275,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         if (!provider.prepareMerge)
           return record('waiting', 'Auto-merge is unavailable for this provider');
         const send = await provider.prepareMerge(ref);
-        const fresh = await provider.getPR(ref);
+        const fresh = await engine.broker.readReviewPR(task, provider);
         if (await engine.conflictingObservedMerge(task, fresh)) return;
         if (fresh.state === 'merged') return await acceptMerge(fresh);
         const review = await engine.broker.readCurrentReview(
@@ -298,7 +298,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             return send(revision.head);
           },
           async () => {
-            const remote = await provider.getPR(ref);
+            const remote = await engine.broker.readReviewPR(task, provider);
             return remote.state === 'merged' && remote.head === revision.head && remote.mergeCommit
               ? { found: true, value: remote.mergeCommit }
               : { found: false };
