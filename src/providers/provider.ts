@@ -57,12 +57,12 @@ export interface ReviewProvider {
     publications?: readonly PublishedReviewRead[],
   ): Promise<ReviewHandle>;
   getReview(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions): Promise<ReviewSnapshot>;
-  discardSupersededDraft?(
+  prepareDiscardSupersededDraft?(
     ref: PRRef,
     review: ReviewHandle,
     snapshot: ReviewSnapshot,
     options?: ReviewReadOptions,
-  ): Promise<void>;
+  ): Promise<() => Promise<void>>;
   createComment(
     ref: PRRef,
     review: ReviewHandle,

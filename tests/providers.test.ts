@@ -1260,7 +1260,7 @@ async function publicationFixture(provider: string) {
   vi.spyOn(f.provider, 'deleteComment').mockImplementation(native.deleteComment.bind(native));
   if (native instanceof GitHubProvider)
     Object.assign(f.provider, {
-      discardSupersededDraft: native.discardSupersededDraft.bind(native),
+      prepareDiscardSupersededDraft: native.prepareDiscardSupersededDraft.bind(native),
     });
   vi.spyOn(workspaces, 'assertReviewerReady').mockResolvedValue();
   vi.spyOn(workspaces, 'prepare').mockResolvedValue('/tmp');
@@ -3030,6 +3030,7 @@ it.each(['initial', 'prepare', 'findings'] as const)(
     const worker = f.worker(run);
     try {
       Object.assign(f.provider, { targetAdvanced: vi.fn(async () => true) });
+      f.nativeState.emptyReview = true;
       const current = store.getTask(task.id);
       // A prepared, empty native draft can be carried to the new comparison base.
       current.state = 'needs_input';
@@ -3054,7 +3055,6 @@ it.each(['initial', 'prepare', 'findings'] as const)(
           return {
             ...snapshot,
             body: 'Review in progress.\n\n' + tag(handle.marker),
-            comments: [],
           };
         },
       );

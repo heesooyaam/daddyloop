@@ -439,21 +439,25 @@ export class GitHubProvider implements ReviewProvider {
     if (commentResult.status === 'rejected') throw commentResult.reason;
     return [reviewResult.value, commentResult.value] as const;
   }
-  async discardSupersededDraft(
+  async prepareDiscardSupersededDraft(
     ref: PRRef,
     review: ReviewHandle,
     snapshot: ReviewSnapshot,
     options?: ReviewReadOptions,
   ) {
     const url = `${path(ref)}/reviews/${review.id}`;
-    const [[value, comments], user] = await Promise.all([
-      this.reviewDetails(ref, review, options).catch((error: unknown) => {
-        if (reviewReadUnavailable(error))
-          throw new AppError('draft_read_unavailable', 'Could not confirm the old GitHub draft.');
-        throw error;
-      }),
+    const [reviewResult, userResult] = await Promise.allSettled([
+      this.reviewDetails(ref, review, options),
       this.http.request<{ id: number }>('GET', '/user'),
     ]);
+    // Keep a retry deadline even when the other read failed with a 404.
+    for (const result of [reviewResult, userResult])
+      if (result.status === 'rejected' && !reviewReadUnavailable(result.reason))
+        throw result.reason;
+    if (reviewResult.status === 'rejected' || userResult.status === 'rejected')
+      throw new AppError('draft_read_unavailable', 'Could not confirm the old GitHub draft.');
+    const [value, comments] = reviewResult.value;
+    const user = userResult.value;
     if (
       value.state !== 'PENDING' ||
       String(user.id) !== review.authorId ||
@@ -467,7 +471,7 @@ export class GitHubProvider implements ReviewProvider {
         'draft_changed',
         'The old draft changed. Inspect it before replacing the review.',
       );
-    await this.http.request('DELETE', url);
+    return () => this.http.request<void>('DELETE', url);
   }
   private async mutation<T>(query: string, input: object): Promise<T> {
     const base = this.http.baseUrl.replace(/\/api\/v3$/, '/api');

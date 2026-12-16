@@ -2077,7 +2077,7 @@ it.each(
           });
         }
         vi.spyOn(f.engine, 'provider').mockReturnValue(
-          Object.assign(native, { discardSupersededDraft: discard }),
+          Object.assign(native, { prepareDiscardSupersededDraft: async () => discard }),
         );
         const changeProvider = () => {
           f.store.setSetting(

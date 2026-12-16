@@ -1221,7 +1221,7 @@ export class Engine {
       !handle.authorId ||
       source.comments.length ||
       !this.knownDraftSummary(task.id, handle, body) ||
-      !provider.discardSupersededDraft ||
+      !provider.prepareDiscardSupersededDraft ||
       (archived && archived.body !== body)
     ) {
       this.state(task, 'needs_input', inspectionReason);
@@ -1241,22 +1241,27 @@ export class Engine {
         task.id,
         key,
         { review: handle.id, head: source.revision.head, body },
-        async () => {
-          await provider.discardSupersededDraft!(
-            ref,
-            handle,
-            source,
-            this.broker.reviewReadOptions(task, handle),
-          );
-          return { deleted: true };
+        {
+          prepare: async () => {
+            const discard = await provider.prepareDiscardSupersededDraft!(
+              ref,
+              handle,
+              source,
+              this.broker.reviewReadOptions(task, handle),
+            );
+            return async () => {
+              if (this.broker.draftContradictsEvidence(task, handle, []))
+                throw new AppError('draft_read_unavailable', draftInspectionRequired);
+              await discard();
+              return { deleted: true };
+            };
+          },
         },
         async () => ({
           found: (await this.broker.observeReview(task, handle, provider)).status === 'missing',
           value: { deleted: false },
         }),
-        (error) =>
-          error instanceof AppError &&
-          ['draft_changed', 'draft_read_unavailable'].includes(error.code),
+        (error) => error instanceof AppError && error.code === 'draft_read_unavailable',
       );
     } catch (error) {
       if (!(error instanceof AppError) || error.code !== 'draft_read_unavailable') throw error;
@@ -1359,6 +1364,15 @@ export class Engine {
     retry: Pick<Job, 'freshContextRetry' | 'timeoutRetry'> = task.reviewAfterChecks ?? {},
   ) {
     const handle = task.review!;
+    if (this.broker.draftContradictsEvidence(task, handle, draft.comments)) {
+      const previous = task.snapshot;
+      this.invalidate(task, pr);
+      task.review = handle;
+      task.snapshot = previous;
+      task.resumeState = 'reviewing';
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return;
+    }
     const hasWork = this.draftHasWork(handle, draft);
     const recheck =
       !sameRevision(handle.revision, pr) && hasWork

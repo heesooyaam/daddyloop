@@ -842,6 +842,13 @@ export class Broker {
     return this.expectedDraftNotes(task, handle, drafts).size > 0;
   }
 
+  draftContradictsEvidence(task: Task, handle: ReviewHandle, comments: readonly ReviewComment[]) {
+    const recorded = this.recordedFindings(task, handle);
+    if (recorded.publicationConfirmed || recorded.known.length) return true;
+    const ids = new Set(comments.map(({ id }) => id));
+    return [...this.expectedDraftNotes(task, handle).keys()].some((id) => !ids.has(id));
+  }
+
   reviewBlocksReplacement(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
     if (snapshot.status === 'draft') return true;
     if (snapshot.status === 'published') return false;
@@ -1192,7 +1199,17 @@ export class Broker {
       publishedMarkers: markers,
       confirmed,
     } of this.observedPublications(task)) {
-      if (observed.id !== handle.id || !sameRevision(observed.revision, handle.revision)) continue;
+      if (observed.id !== handle.id) continue;
+      // GitHub attaches the native review to the commit, not to our comparison
+      // base. Its findings survive a carry of the same handle to a new base.
+      const sameNativeReview =
+        task.ref.provider === 'github' &&
+        !!handle.marker &&
+        observed.marker === handle.marker &&
+        !!handle.authorId &&
+        observed.authorId === handle.authorId &&
+        observed.revision.head === handle.revision.head;
+      if (!sameNativeReview && !sameRevision(observed.revision, handle.revision)) continue;
       for (const id of ids) known.add(id);
       publicationConfirmed ||= confirmed === true;
       for (const [marker, id] of markers ?? [])
@@ -1305,14 +1322,15 @@ export class Broker {
       },
       observePrevious,
     );
+    const recorded = this.recordedFindings(task, handle);
     const ids = new Set(native.comments.map((comment) => comment.id));
     if (
       native.status !== 'published' ||
       !sameRevision(native.revision, handle.revision) ||
       this.hasUnmatchedReviewLink(task, native, handle.id) ||
-      ids.size < minimumCount ||
-      known.some((id) => !ids.has(id)) ||
-      !this.publicationAccountsForDraft(task, handle, native, expected)
+      ids.size < Math.max(minimumCount, recorded.minimumCount) ||
+      [...known, ...recorded.known].some((id) => !ids.has(id)) ||
+      !this.publicationAccountsForDraft(task, handle, native, this.expectedDraftNotes(task, handle))
     )
       throw new AppError(
         'feedback_unconfirmed',
@@ -1369,7 +1387,7 @@ export class Broker {
         sameRevision(snapshot.revision, handle.revision) &&
         (snapshot.status === 'draft' || snapshot.status === 'published'),
     );
-    const confirmedPublication =
+    const snapshotPublished =
       snapshots.some((snapshot) => snapshot.status === 'published') ||
       this.publications(task).some(
         (publication) =>
@@ -1378,20 +1396,20 @@ export class Broker {
           (publication.snapshot?.status === 'published' ||
             (!publication.snapshot && publication.comments)),
       );
-    const recorded = this.recordedFindings(task, handle);
-    const nativeIds = new Set([...confirmedPublishedIds, ...recorded.known]);
+    const nativeIds = new Set([
+      ...confirmedPublishedIds,
+      ...this.recordedFindings(task, handle).known,
+    ]);
     for (const snapshot of snapshots)
       if (snapshot.status === 'published')
         for (const { id } of snapshot.comments) nativeIds.add(id);
     // Publications can supersede an earlier draft snapshot, but receipts are
     // independent evidence. A published summary alone cannot discharge them.
-    const draftNotes = this.expectedDraftNotes(
-      task,
-      handle,
-      confirmedPublication ? [] : snapshots.filter(({ status }) => status === 'draft'),
-    );
+    const drafts = snapshotPublished ? [] : snapshots.filter(({ status }) => status === 'draft');
     const requestedIds =
-      ref.provider === 'arcadia' ? [...nativeIds, ...draftNotes.keys()] : [...nativeIds];
+      ref.provider === 'arcadia'
+        ? [...nativeIds, ...this.expectedDraftNotes(task, handle, drafts).keys()]
+        : [...nativeIds];
     // A known published ID does not prove that the entire draft was published.
     const native = await this.observeReview(
       task,
@@ -1402,6 +1420,11 @@ export class Broker {
       },
       observePrevious,
     );
+    // A concurrent read may have recorded publication or additional IDs
+    // while these responses were in flight.
+    const recorded = this.recordedFindings(task, handle);
+    for (const id of recorded.known) nativeIds.add(id);
+    const draftNotes = this.expectedDraftNotes(task, handle, drafts);
     const hold = () => {
       throw new AppError(
         'feedback_unconfirmed',
@@ -1421,7 +1444,7 @@ export class Broker {
     const ids = new Set(native.comments.map((comment) => comment.id));
     if (native.status === 'draft') {
       if (
-        confirmedPublication ||
+        snapshotPublished ||
         recorded.publicationConfirmed ||
         nativeIds.size ||
         [...draftNotes.keys()].some((id) => !ids.has(id))
