@@ -1626,14 +1626,22 @@ it.each([
     ['session pause', 'after snapshot', 'resume on same base', 'current add'],
     ['session pause', 'after snapshot', 'publication edited after resume', 'old add'],
     ['session pause', 'working', 'resource recovery', 'old add'],
+    ['session pause', 'before snapshot', 'resume on same base', 'old edit'],
+    ['session pause', 'after snapshot', 'resume on same base', 'old edit and add'],
+    ['session pause', 'working', 'worker stop', 'second external edit landed'],
+    ['session pause', 'working', 'explicit task pause', 'old remove'],
+    ['session pause', 'working', 'resource recovery', 'old partial add'],
+    ['task pause', 'after snapshot', 'poll after 503', 'old poll publication'],
+    ['session pause', 'after snapshot', 'resume on same base', 'old retry publication'],
   ].map(
     ([event, stage, recovery, write]) =>
       `new conflict during the architect runs / queued fix base advances after ${event} / clean / restart admitted fix ${stage} / ${recovery}` +
       (write ? ' / review write ' + write : ''),
   ),
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
-  const [order, interruption, advancedOutcome, stopStage, recoveryEntry, reviewWrite] =
+  const [order, interruption, advancedOutcome, stopStage, recoveryEntry, writeCase] =
     variant.split(' / ');
+  const reviewWrite = writeCase?.slice('review write '.length);
   const conflictCleared =
     advancedOutcome === 'unknown then clean' ||
     (advancedOutcome?.startsWith('clean') && advancedOutcome !== 'clean then conflict');
@@ -1746,11 +1754,31 @@ it.each([
       await f.engine.review(task.id);
       if (
         reviewWrite &&
-        finding === (reviewWrite.endsWith('current add') ? 'third failure' : 'first failure')
+        finding ===
+          (reviewWrite.startsWith('current')
+            ? 'third failure'
+            : reviewWrite.startsWith('second')
+              ? 'second failure'
+              : 'first failure')
       ) {
         await setReviewOwner();
+        const publishRetry = reviewWrite.endsWith('publication');
+        const submitReview = DemoProvider.prototype.publish;
+        const publish = publishRetry
+          ? vi.spyOn(DemoProvider.prototype, 'publish').mockImplementationOnce(async function (
+              this: DemoProvider,
+              ...args
+            ) {
+              await submitReview.call(this, ...args);
+              await reviewHttp.request('POST', '/reviews/first/events');
+            })
+          : undefined;
         f.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
           const broker = f.engine.broker;
+          const addFinding = (body: string, key = 'criterion') =>
+            broker.call(job, 'add_comment', { key, body, path: 'feature', line: 1 });
+          const edit = reviewWrite.includes('edit');
+          const remove = reviewWrite.endsWith('remove');
           if (reviewWrite.endsWith('summary')) {
             vi.spyOn(DemoProvider.prototype, 'updateSummary').mockImplementationOnce(async () => {
               await reviewHttp.request('PATCH', '/reviews/first');
@@ -1763,6 +1791,8 @@ it.each([
             await broker.call(job, 'set_summary', { body: finding });
           } else {
             await broker.call(job, 'set_summary', { body: finding });
+          }
+          if (reviewWrite.endsWith('add')) {
             const add = DemoProvider.prototype.createComment;
             vi.spyOn(DemoProvider.prototype, 'createComment').mockImplementationOnce(
               async function (this: DemoProvider, ...args) {
@@ -1784,23 +1814,79 @@ it.each([
               });
             }
           }
-          await broker.call(job, 'add_comment', {
-            key: 'criterion',
-            body: finding,
-            path: 'feature',
-            line: 1,
-          });
-          return { status: 'completed', checkedHead: pr.head, summary: 'Full review' };
+          if (edit) {
+            const note = (await addFinding('Earlier finding')) as { id: string };
+            const updateComment = DemoProvider.prototype.updateComment;
+            vi.spyOn(DemoProvider.prototype, 'updateComment').mockImplementationOnce(
+              async function (this: DemoProvider, ...args) {
+                if (reviewWrite.endsWith('landed')) await updateComment.call(this, ...args);
+                await reviewHttp.request('PATCH', '/reviews/comments');
+                throw new Error('Expected HTTP 502');
+              },
+            );
+            await expect(
+              broker.call(job, 'edit_comment', { id: note.id, body: 'Intermediate wording' }),
+            ).rejects.toMatchObject({ code: 'provider_502' });
+            await broker.call(job, 'edit_comment', { id: note.id, body: finding });
+          } else if (remove) {
+            const note = (await addFinding('Earlier finding', 'duplicate')) as { id: string };
+            vi.spyOn(DemoProvider.prototype, 'deleteComment').mockImplementationOnce(async () => {
+              await reviewHttp.request('DELETE', '/reviews/comments');
+            });
+            const deletion = { id: note.id, outcome: 'withdrawn', reason: 'Duplicate finding' };
+            await expect(broker.call(job, 'remove_comment', deletion)).rejects.toMatchObject({
+              code: 'provider_502',
+            });
+            await broker.call(job, 'remove_comment', {
+              ...deletion,
+              reason: 'Covered by criterion',
+            });
+          }
+          if (!edit) await addFinding(finding);
+          return {
+            status: reviewWrite.includes('partial') ? 'incomplete' : 'completed',
+            checkedHead: pr.head,
+            summary: 'Review with findings',
+          };
         });
         await runWorkerTurn();
         const finished = current();
         if (finished.snapshot?.status !== 'published') {
           expect(finished.state, finished.reason).toBe('awaiting_publication');
-          await f.engine.publish(task.id);
+          if (reviewWrite.includes('external')) {
+            await submitReview.call(provider, ref, finished.review!);
+            await f.engine.reconcile(task.id);
+          } else {
+            await f.engine.publish(task.id);
+          }
+        }
+        if (publishRetry) {
+          expect(current().state).toBe('awaiting_publication');
+          const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 32_000);
+          try {
+            if (reviewWrite.includes('poll publication')) await f.engine.reconcile(task.id);
+            else await f.engine.publish(task.id);
+          } finally {
+            clock.mockRestore();
+          }
+          expect(publish).toHaveBeenCalledOnce();
+          publish?.mockRestore();
         }
         expect(current().snapshot?.status).toBe('published');
-        expect(current().snapshot?.comments).toHaveLength(1);
-        expect(operationRows(f.store)).toHaveLength(reviewWrite.endsWith('confirmed add') ? 0 : 1);
+        expect(current().snapshot?.comments).toEqual([
+          expect.objectContaining({ body: expect.stringContaining(finding) }),
+        ]);
+        if (reviewWrite.includes('partial'))
+          expect(
+            f.store.events(task.id).some((event) => event.type === 'review.findings_published'),
+          ).toBe(true);
+        expect(operationRows(f.store)).toHaveLength(
+          /confirmed add|retry publication/.test(reviewWrite)
+            ? 0
+            : reviewWrite.endsWith('and add')
+              ? 2
+              : 1,
+        );
         return;
       }
       const job = f.store.claim()!;
@@ -6496,8 +6582,18 @@ it.each([
             expect(input.prompt).toContain('Revised plan for the same worker');
             expect(input.prompt).toContain('third failure');
             expect(examples(input.prompt)).toMatchObject([
-              { from: base, to: a, workerReport: 'first fix' },
-              { from: merge, to: b, workerReport: 'second fix' },
+              {
+                from: base,
+                to: a,
+                workerReport: 'first fix',
+                findings: [{ body: expect.stringContaining('first failure') }],
+              },
+              {
+                from: merge,
+                to: b,
+                workerReport: 'second fix',
+                findings: [{ body: expect.stringContaining('second failure') }],
+              },
             ]);
             if (working)
               expect(readFileSync(join(input.cwd, 'in-progress'), 'utf8')).toBe('Preserved work\n');
@@ -6576,7 +6672,8 @@ it.each([
           expect(reviewer.cwd).not.toBe(t.authorWorktree);
           if (reviewWrite) expect(operationRows(recovered)).toEqual(operations);
         } finally {
-          if (reviewWrite) expect(failedWrites).toHaveBeenCalledOnce();
+          if (reviewWrite)
+            expect(failedWrites).toHaveBeenCalledTimes(reviewWrite.endsWith('and add') ? 2 : 1);
           await coordinator.stop();
           await worker.stop();
           recovered.close();

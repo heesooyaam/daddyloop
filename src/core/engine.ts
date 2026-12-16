@@ -47,7 +47,7 @@ import { saveWorkerSlots, workerSlots } from './worker-pool.js';
 import { GitHubRetryError, legacyQuotaRead } from '../providers/github-quota.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
-import { Broker } from './broker.js';
+import { Broker, isReviewWrite } from './broker.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -2104,37 +2104,42 @@ export class Engine {
 
   private hasPendingFixOperations(task: Task, review: ReviewHandle) {
     const pending = this.store.db
-      .prepare("SELECT id FROM operations WHERE task_id=? AND status='pending'")
+      .prepare("SELECT id,request FROM operations WHERE task_id=? AND status='pending'")
       .all(task.id);
     if (!pending.length) return false;
-    // A confirmed publication closes that draft. Keep its unresolved writes
-    // for audit, even when they no longer affect the current assignment.
-    const historicDraftWrite = this.store.db.prepare(
-      `SELECT 1 FROM operations creation
-       JOIN events started ON started.task_id=creation.task_id
-         AND started.type='operation.started' AND json_extract(started.data,'$.operationId')=$id
-       JOIN events published ON published.task_id=creation.task_id AND published.id>started.id
-         AND published.type='review.published'
+    // Publication seals a draft but does not settle the outcome of each earlier
+    // write. Keep those receipts pending without blocking work on another review.
+    const closedDrafts = this.store.db.prepare(
+      `SELECT creation.result FROM operations creation
+       JOIN events published ON published.task_id=creation.task_id
+         AND published.type IN ('review.published','review.findings_published')
          AND json_extract(published.data,'$.reviewId')=json_extract(creation.result,'$.id')
-         AND json_extract(published.data,'$.snapshot.status')='published'
-         AND json_extract(published.data,'$.snapshot.revision.head')=json_extract(creation.result,'$.revision.head')
        WHERE creation.task_id=$task AND creation.status='done'
          AND json_extract(creation.result,'$.marker')=creation.id
          AND json_extract(creation.result,'$.id')<>$review AND creation.id<>$marker
-         AND ($id GLOB creation.id || ':comment:*' OR $id GLOB creation.id || ':*:set_summary:*')
-       LIMIT 1`,
+         AND substr($id,1,length(creation.id)+1)=creation.id || ':'
+         AND published.id>(
+           SELECT MAX(id) FROM events
+           WHERE task_id=$task AND type='operation.started'
+             AND json_extract(data,'$.operationId')=$id
+         )
+         AND json_extract(creation.result,'$.revision.head')=CASE
+           WHEN json_extract(published.data,'$.snapshot.status')='published'
+             THEN json_extract(published.data,'$.snapshot.revision.head')
+           -- Older findings publication events recorded the native ID and revision.
+           -- They establish closure without attesting to the comments or coverage.
+           WHEN published.type='review.findings_published'
+             AND json_type(published.data,'$.snapshot') IS NULL
+             THEN json_extract(published.data,'$.revision.head')
+         END
+       `,
     );
-    return pending.some(({ id }) => {
+    return pending.some(({ id, request }) => {
       const key = String(id);
-      return (
-        this.broker.outbox.isActive(key) ||
-        !historicDraftWrite.get({
-          id: key,
-          task: task.id,
-          review: review.id,
-          marker: review.marker,
-        })
-      );
+      if (this.broker.outbox.isActive(key)) return true;
+      return !closedDrafts
+        .all({ id: key, task: task.id, review: review.id, marker: review.marker })
+        .some(({ result }) => isReviewWrite(JSON.parse(String(result)), key, String(request)));
     });
   }
 
