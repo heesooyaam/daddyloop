@@ -6049,6 +6049,188 @@ it.each(['before', 'stale before', 'after', 'at operation.completed'] as const)(
   },
 );
 
+const summaryHandoffCases = (['before', 'across', 'after'] as const).flatMap((order) =>
+  ([false, true] as const).flatMap((ownerEdit) =>
+    (['set_summary', 'worker publication', 'direct publication'] as const).map((consumer) => ({
+      order,
+      ownerEdit,
+      consumer,
+    })),
+  ),
+);
+it.each(summaryHandoffCases)(
+  'preserves a summary observation across a receipt ($order, owner edit=$ownerEdit, $consumer)',
+  async ({ order, ownerEdit, consumer }) => {
+    const f = await reviewFixture();
+    try {
+      f.enableAutoMerge();
+      const group = f.store.getGroup('auto-merge');
+      f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+      f.store.setSetting('autoMerge.session:' + group.id, false);
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+      const review = reviewer(f);
+      const daddy = new Daddy(
+        f.engine,
+        new WorkspaceRegistry(f.store, ['/tmp']),
+        new TicketWorkflow(f.engine, review.workspaces),
+        review.worker,
+        { runSession: vi.fn() },
+        () => review.resources,
+        catalogue,
+      );
+      const sent = pendingResponse<void>();
+      const receipt = pendingResponse<void>();
+      const received = pendingResponse<void>();
+      const response = pendingResponse<void>();
+      const finished = pendingResponse<void>();
+      const update = f.github.updateSummary.bind(f.github);
+      vi.spyOn(f.github, 'updateSummary').mockImplementationOnce(async (...args) => {
+        await update(...args);
+        sent.resolve();
+        await receipt.promise;
+      });
+      const coordinator = {
+        id: 'coordinator',
+        groupId: group.id,
+        generation: group.generation,
+        trigger: 'user' as const,
+        input: 'Check the review',
+        status: 'running' as const,
+        profile: group.daddy,
+        createdAt: group.createdAt,
+      };
+      review.run.mockImplementationOnce(async ({ onTool }) => {
+        const write = onTool('set_summary', { body: 'A' });
+        try {
+          await Promise.race([sent.promise, write]);
+          const textA = f.reviews[0].body;
+          if (ownerEdit) f.reviews[0].body = textA.replace(/^A/, 'Human **B**');
+          if (order === 'after') {
+            receipt.resolve();
+            await write;
+          }
+          const get = f.github.http.request.bind(f.github.http);
+          let blocked = false;
+          const spy = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
+            const result = await get(...args);
+            if (!blocked && args[0] === 'GET' && args[1].endsWith('/reviews/123')) {
+              blocked = true;
+              received.resolve();
+              await response.promise;
+            }
+            return result;
+          });
+          const read = daddy
+            .call(
+              coordinator,
+              'read_task',
+              { taskId: f.task.id },
+              'read',
+              new AbortController().signal,
+            )
+            .catch((error: unknown) => error);
+          try {
+            await Promise.race([
+              received.promise,
+              read.then(() => {
+                throw new Error('Coordinator did not read the draft header');
+              }),
+            ]);
+            if (order === 'across') {
+              receipt.resolve();
+              await write;
+            }
+            response.resolve();
+            const result = await read;
+            expect(JSON.stringify(result)).not.toContain('Human **B**');
+            // A concurrent reconciliation may require a fresh read but must record the header.
+            if (result instanceof Error)
+              expect(result).toMatchObject({ code: 'github_read_unavailable' });
+            else expect(result).toMatchObject({ task: { review: { status: 'private_review' } } });
+          } finally {
+            response.resolve();
+            await read;
+            spy.mockRestore();
+          }
+          receipt.resolve();
+          await write;
+          if (ownerEdit) f.options.directBody = textA;
+          if (consumer === 'set_summary') {
+            const second = onTool('set_summary', { body: 'C' }, 'second');
+            if (ownerEdit)
+              await second.catch((error: unknown) =>
+                expect(error).toMatchObject({
+                  code: 'github_read_unavailable',
+                }),
+              );
+            else await second;
+          }
+          finished.resolve();
+        } catch (error) {
+          finished.reject(error as Error);
+        } finally {
+          receipt.resolve();
+        }
+        return {
+          status: consumer === 'set_summary' ? 'incomplete' : 'completed',
+          checkedHead: f.remote.head,
+          summary: 'Reviewed',
+        };
+      });
+      const result = finished.promise.catch((error: unknown) => error);
+      try {
+        await review.worker.tick();
+        const error = await result;
+        if (error) throw error;
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(f.task.id).some((job) => job.status === 'running')).toBe(false),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      f.restart();
+      if (consumer !== 'set_summary') {
+        const next = reviewer(f);
+        const due = () => {
+          for (const queued of f.store.activeJobs(f.task.id))
+            if (queued.status === 'queued')
+              f.store.saveJob({ ...queued, notBefore: new Date(0).toISOString() });
+        };
+        try {
+          if (consumer === 'direct publication')
+            await f.engine
+              .publish(f.task.id)
+              .catch((error: unknown) =>
+                expect(error).toMatchObject({ code: 'publication_unavailable' }),
+              );
+          else {
+            due();
+            await next.worker.tick();
+          }
+          due();
+          await next.worker.tick();
+        } finally {
+          await next.worker.stop();
+        }
+        expect(f.reviews[0].state).toBe(ownerEdit ? 'PENDING' : 'COMMENTED');
+      }
+      expect(f.posts).toHaveLength(1);
+      expect(f.store.getTask(f.task.id).review?.id).toBe('123');
+      expect(f.writeAttempts).toEqual([
+        'POST',
+        'PUT',
+        ...(ownerEdit ? [] : [consumer === 'set_summary' ? 'PUT' : 'POST']),
+      ]);
+      if (ownerEdit) expect(f.reviews[0].body).toContain('Human **B**');
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it.each(['visible', 'missing after retry read'] as const)(
   'preserves an observed draft finding before retiring a draft for failing CI (%s)',
   async (visibility) => {

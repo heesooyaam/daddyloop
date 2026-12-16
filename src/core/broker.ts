@@ -88,6 +88,7 @@ type ReviewObservation = {
 
 type ReviewHeaderEvidence = {
   draftBody?: string;
+  draftBodyFromReceipt?: boolean;
   observedAfter?: number;
   publishedBody?: string;
   supersededPublished?: string[];
@@ -628,13 +629,18 @@ export class Broker {
         if (
           header.body !== lastBody &&
           !supersededPendingWrite('summary', header.body, lastBody) &&
-          (current.draftBody === initialHeader?.draftBody || current.draftBody === undefined) &&
+          // A receipt confirms the submitted text was accepted. It does not order
+          // a different remote version seen by a GET that was already in flight.
+          (current.draftBody === initialHeader?.draftBody ||
+            current.draftBody === undefined ||
+            current.draftBodyFromReceipt) &&
           (!old.has(reviewCommentDigest(header.body)) || header.body === replaySummary) &&
           !(lastBody !== undefined && lastBody !== placeholder && header.body === placeholder)
         ) {
           if (lastBody !== undefined) old.add(reviewCommentDigest(lastBody));
           old.delete(reviewCommentDigest(header.body));
           current.draftBody = header.body;
+          delete current.draftBodyFromReceipt;
           current.observedAfter = this.observationSequence(task.id);
           current.superseded = [...old];
         } else current.draftBody = lastBody;
@@ -981,6 +987,7 @@ export class Broker {
           superseded.add(reviewCommentDigest(previous));
           evidence.observedAfter = this.observationSequence(task.id);
         }
+        if (evidence.draftBody !== handle.observedBody) delete evidence.draftBodyFromReceipt;
         evidence.superseded = [...superseded];
         evidence.draftBody = handle.observedBody;
       }
@@ -1893,6 +1900,7 @@ export class Broker {
             this.store.setSetting(headerKey, {
               ...current,
               draftBody: next,
+              draftBodyFromReceipt: true,
               superseded: [...superseded],
               observedAfter: this.observationSequence(task.id),
             });
