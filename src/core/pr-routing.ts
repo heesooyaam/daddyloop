@@ -73,6 +73,7 @@ export type PrAction =
         | 'publish-findings'
         | 'publish-review'
         | 'fix-findings'
+        | 'fix-published'
         | 'confirm-merge'
         | 'confirm-fix'
         | 'check-review-ci'
@@ -119,56 +120,66 @@ export function nextPrAction(
   }
   const pinned = task.revision;
   const sameHead = pinned?.head === pr.head;
-  const unstartedAdvance =
+  const unchanged = sameRevision(pinned, pr);
+  const unstarted =
     facts.unstartedConflict &&
     enabled &&
     pr.draft === false &&
     sameHead &&
-    pinned.base !== pr.base &&
     task.pr?.targetCloneUrl === pr.targetCloneUrl &&
     !task.inputRequest &&
     !needsFeedbackRecheck(task, pr);
-  if (resumeRepair && task.fixingMergeConflict && task.resumeState === 'fixing' && !jobs.length) {
-    if (!enabled) return wait('Enable auto-merge before resuming conflict resolution.');
-    if (unstartedAdvance && pr.mergeable != null && pr.mergeConflict === true)
-      return { kind: 'repair', preparation: 'preserve-checkpoint' };
-    return sameRevision(task.revision, pr) && pr.draft === false
-      ? { kind: 'repair', preparation: 'resume' }
-      : { kind: 'inspect-repair' };
+  const conflict =
+    !needsFeedbackRecheck(task, pr) && enabled && pr.draft === false && pr.mergeConflict === true;
+  const waitingFix = (): PrAction => {
+    if (pr.mergeable == null) return { kind: 'wait-mergeability' };
+    return conflict
+      ? { kind: 'repair', preparation: 'preserve-checkpoint' }
+      : { kind: 'fix-published' };
+  };
+  if (resumeRepair && task.resumeState === 'fixing' && !jobs.length) {
+    if (unstarted && facts.retainedReviewIsAcceptedPublication) return waitingFix();
+    if (task.fixingMergeConflict) {
+      if (!enabled) return wait('Enable auto-merge before resuming conflict resolution.');
+      return unchanged && pr.draft === false
+        ? { kind: 'repair', preparation: 'resume' }
+        : { kind: 'inspect-repair' };
+    }
   }
   if (task.state === 'paused') return wait('Paused');
-  const unchanged = sameRevision(pinned, pr);
   if (
     (task.pendingFix && (task.pendingAuthorHead !== pr.head || !unchanged)) ||
     (task.state === 'awaiting_push' &&
       task.pendingAuthorHead &&
       task.pendingAuthorHead !== pinned?.head)
-  )
+  ) {
     return { kind: 'confirm-fix' };
-  const conflict =
-    !needsFeedbackRecheck(task, pr) && enabled && pr.draft === false && pr.mergeConflict === true;
+  }
+  const [first] = jobs;
+  if (
+    unstarted &&
+    (unchanged || pinned.base !== pr.base) &&
+    (!unchanged || !!task.fixingMergeConflict !== conflict || pr.mergeable == null) &&
+    (facts.retainedReviewIsAcceptedPublication ||
+      (!unchanged &&
+        task.fixingMergeConflict &&
+        !task.review &&
+        (pr.mergeConflict === true || pr.mergeable == null))) &&
+    task.state === 'fixing' &&
+    jobs.length === 1 &&
+    first.id === facts.admittingRepairId &&
+    first.generation === task.generation &&
+    first.role === 'author' &&
+    first.kind === 'fix' &&
+    first.status === 'running'
+  )
+    return waitingFix();
   const recovered = staleConflictPreparation(task);
   if (
     task.fixingMergeConflict &&
     (task.state === 'fixing' || (task.state === 'needs_input' && task.resumeState === 'fixing'))
   ) {
     if (!sameHead) return { kind: 'inspect-repair' };
-    const [first] = jobs;
-    if (
-      unstartedAdvance &&
-      (pr.mergeConflict === true || pr.mergeable == null) &&
-      task.state === 'fixing' &&
-      (!task.review || facts.retainedReviewIsAcceptedPublication) &&
-      jobs.length === 1 &&
-      first.id === facts.admittingRepairId &&
-      first.generation === task.generation &&
-      first.role === 'author' &&
-      first.kind === 'fix' &&
-      first.status === 'running'
-    )
-      return pr.mergeable == null
-        ? { kind: 'wait-mergeability' }
-        : { kind: 'repair', preparation: 'preserve-checkpoint' };
     if (
       recovered &&
       enabled &&

@@ -7,7 +7,7 @@ import { sameOpenTarget, staleConflictPreparation } from '../core/pr-routing.js'
 import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
 import { autoMergeEnabled, pollAutoMerge } from '../core/auto-merge.js';
 import { confirmedSupersededDraft, type Engine } from '../core/engine.js';
-import type { Job, ResourceStatus, Task } from '../core/types.js';
+import type { Job, PullRequest, ResourceStatus, Task } from '../core/types.js';
 import { AppError, now, sameRevision, sameAgentProfile, prRef, isTicket } from '../core/types.js';
 import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime } from './agent.js';
@@ -593,7 +593,7 @@ export class Worker {
         return;
       }
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
-      let startingPR;
+      let startingPR: PullRequest | undefined;
       if (repairingCI) {
         startingPR = await this.engine.admitCIFix(job);
         if (!startingPR || abort.signal.aborted) {
@@ -624,10 +624,11 @@ export class Worker {
         task.pendingAuthorHead !== startingPR.head &&
         !task.pendingFix
       ) {
+        const observedPR = startingPR;
         task = await this.engine.lock(task.id, async () => {
           const latest = store.getTask(job.taskId);
           if (latest.generation === job.generation && latest.state !== 'paused')
-            await this.engine.retireIncludedFix(latest, startingPR);
+            await this.engine.retireIncludedFix(latest, observedPR);
           return latest;
         });
         if (task.generation !== job.generation || task.state === 'paused') {
@@ -672,6 +673,19 @@ export class Worker {
         job.status = 'cancelled';
         return;
       }
+      const transferWaitingFix = async (pr: PullRequest) => {
+        if (job.kind !== 'fix' || !job.initialConflictBase) return false;
+        const refresh = await this.engine.refreshWaitingConflict(job, pr);
+        if (!refresh) return false;
+        job.status = refresh === 'wait' ? 'queued' : 'cancelled';
+        if (refresh === 'wait') job.notBefore = new Date(Date.now() + 5000).toISOString();
+        return true;
+      };
+      if (startingPR && (await transferWaitingFix(startingPR))) return;
+      if (abort.signal.aborted) {
+        job.status = 'cancelled';
+        return;
+      }
       if (
         startingPR &&
         !revisingPlan &&
@@ -689,14 +703,6 @@ export class Worker {
           const updated = await this.engine.reconcile(task.id);
           if (updated.generation !== job.generation) {
             job.status = 'cancelled';
-            return;
-          }
-        }
-        if (job.kind === 'fix' && task.fixingMergeConflict) {
-          const refresh = await this.engine.refreshWaitingConflict(job, startingPR);
-          if (refresh) {
-            job.status = refresh === 'wait' ? 'queued' : 'cancelled';
-            if (refresh === 'wait') job.notBefore = new Date(Date.now() + 5000).toISOString();
             return;
           }
         }
@@ -802,6 +808,21 @@ export class Worker {
         job.kind === 'fix' && oldConflictPins.length
           ? await this.workspaces.preservedConflictCopies(task, oldConflictPins, abort.signal)
           : [];
+      if (job.kind === 'fix' && job.initialConflictBase && task.reviewRecovery?.plan) {
+        const ref = prRef(task);
+        const live = await this.engine.provider(ref).getPR(ref);
+        if (await transferWaitingFix(live)) return;
+        if (
+          !sameOpenTarget(startingPR, live) ||
+          !sameRevision(startingPR, live) ||
+          startingPR?.targetCloneUrl !== live.targetCloneUrl
+        )
+          throw new AppError(
+            'stale_revision',
+            'The PR changed before the queued job started. Reconcile and review the new revision.',
+          );
+        startingPR = live;
+      }
       let preservedCopy: string | undefined;
       if (repairingConflict) {
         if (!(await this.engine.admitConflictWork(job, startingPR!))) {
@@ -824,7 +845,7 @@ export class Worker {
           throw new AppError('run_cancelled', 'Task changed while the merge was being prepared');
       } else if ((job.kind === 'fix' && !repairingCI) || revisingPlan) {
         const actual = await this.engine.provider(prRef(task)).getReview(prRef(task), task.review!);
-        if (actual.status !== 'published')
+        if (actual.status !== 'published' && !job.initialConflictBase)
           throw new Error(
             'The published review changed before the author started; feedback was not released.',
           );
@@ -1143,6 +1164,7 @@ export class Worker {
         id,
         'The service stopped during this run. Inspect the saved work and resume or retry.',
         'service.interrupted',
+        job,
       );
       abort.abort();
     }

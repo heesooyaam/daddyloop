@@ -931,20 +931,22 @@ function releasedFeedback(
   allowPublicationFallback = true,
   beforeEvent = Number.MAX_SAFE_INTEGER,
 ) {
-  const run = attempt.feedbackRevision
-    ? store.db
-        .prepare(
-          `SELECT json_extract(data,'$.snapshot') AS data FROM events
-          WHERE task_id=? AND run_id=? AND type='author.conflict_feedback'
-          AND json_extract(data,'$.reviewId')=? AND id<? ORDER BY id DESC LIMIT 1`,
+  const run = store.db
+    .prepare(
+      `SELECT CASE type WHEN 'author.conflict_feedback' THEN json_extract(data,'$.snapshot')
+        ELSE data END AS data FROM events
+      WHERE task_id=? AND run_id=? AND id<? AND (
+        type='author.feedback_snapshot' OR (
+          type='author.conflict_feedback' AND json_extract(data,'$.reviewId')=?
         )
-        .get(taskId, attempt.runId, attempt.reviewId ?? '', beforeEvent)
-    : store.db
-        .prepare(
-          `SELECT data FROM events
-          WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' AND id<? ORDER BY id DESC LIMIT 1`,
-        )
-        .get(taskId, attempt.runId, beforeEvent);
+      ) ORDER BY id DESC LIMIT 1`,
+    )
+    .get(
+      taskId,
+      attempt.runId,
+      beforeEvent,
+      attempt.feedbackRevision ? (attempt.reviewId ?? '') : '',
+    );
   let row = run;
   if (!row && allowPublicationFallback && !attempt.feedbackRevision && attempt.reviewId)
     row = store.db
