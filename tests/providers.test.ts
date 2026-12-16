@@ -4092,3 +4092,63 @@ it.each([false, true])(
     }
   },
 );
+
+it.each([
+  ['github', 'manual', 1],
+  ['github', 'manual', 2],
+  ['gitlab', 'automatic', 2],
+  ['arcadia', 'automatic', 2],
+] as const)(
+  'hands the author current %s feedback after %s publication (PR read %d)',
+  async (provider, publication, timing) => {
+    const f = await publicationFixture(provider);
+    const { task, store, engine, expected, nativeState } = f;
+    const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
+      expect(input.task.feedback?.comments[1]).toMatchObject(expected[1]);
+      expect(input.prompt).toContain('Updated inline');
+      expect(await input.onTool('read_review', {})).toMatchObject({
+        status: 'published',
+        comments: [expect.anything(), expect.objectContaining(expected[1])],
+      });
+      return {
+        status: 'needs_input' as const,
+        summary: 'Author received the latest text',
+        checkedHead: task.revision!.head,
+      };
+    });
+    const worker = f.worker(run);
+    try {
+      if (publication === 'manual') {
+        f.markPublished();
+        await engine.reconcile(task.id);
+      } else await engine.publish(task.id);
+      expect(store.getTask(task.id).state).toBe('fixing');
+      const read = f.provider.getPR.bind(f.provider);
+      let reads = 0;
+      vi.spyOn(f.provider, 'getPR').mockImplementation(async (ref) => {
+        const pr = await read(ref);
+        if (++reads === timing) {
+          nativeState.edited = true;
+          nativeState.editOnly = 2;
+          const observed = await engine.broker.observeReview(
+            store.getTask(task.id),
+            task.review!,
+            f.provider,
+          );
+          expect(observed.comments[1]).toMatchObject(expected[1]);
+        }
+        return pr;
+      });
+      await worker.tick();
+      await vi.waitFor(() =>
+        expect(store.getTask(task.id).reason).toBe('Author received the latest text'),
+      );
+      expect(run).toHaveBeenCalledOnce();
+      expect(store.getTask(task.id).feedback?.comments[1]).toMatchObject(expected[1]);
+      expect(nativeState.sends).toBe(publication === 'manual' ? 0 : provider === 'arcadia' ? 1 : 3);
+    } finally {
+      await worker.stop();
+      store.close();
+    }
+  },
+);

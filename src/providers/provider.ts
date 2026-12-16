@@ -30,6 +30,7 @@ export interface PublishedReviewRead {
 }
 
 export interface ReviewPublishOptions extends ReviewReadOptions {
+  beforePublish?: () => void;
   /** Report a failure known to precede every publication write. */
   onPublishPreflightFailure?: (error: unknown) => void;
 }

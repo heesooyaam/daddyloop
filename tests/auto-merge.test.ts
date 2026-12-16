@@ -3939,3 +3939,378 @@ it.each([
     }
   },
 );
+
+it.each([
+  ['early', 'add'],
+  ['last', 'add'],
+  ['last', 'edit'],
+  ['last', 'overlap'],
+  ['last', 'move'],
+  ['last', 'missing'],
+  ['last', 'unchanged'],
+] as const)(
+  'keeps published finding versions current through the final PR read (%s, %s)',
+  async (timing, change) => {
+    const f = await setup(daddyFixture(true));
+    const { id } = f.task;
+    const head = 'f'.repeat(40);
+    const base = 'd'.repeat(40);
+    const nativeHandle = mockNativeReview(f, head);
+    const initial = {
+      id: 56,
+      body: 'Owner wording',
+      path: 'a.ts',
+      line: 4,
+      html_url: f.task.ref.url + '#discussion_r56',
+    };
+    let published = false;
+    let rows: (typeof initial)[] = [];
+    const oldList = deferred<void>();
+    const finishOldList = deferred<void>();
+    let delayList = false;
+    const native = new GitHubProvider('github.com', 'fixture', async (url) => {
+      if (new URL(String(url)).pathname.endsWith('/comments')) {
+        const snapshot = rows;
+        if (delayList) {
+          delayList = false;
+          oldList.resolve();
+          await finishOldList.promise;
+        }
+        return Response.json(snapshot);
+      }
+      return Response.json({
+        id: 10,
+        user: { id: 7 },
+        commit_id: head,
+        state: published ? 'COMMENTED' : 'PENDING',
+        body: 'Review in progress.\n\n<!-- ' + nativeHandle.marker + ' -->',
+        html_url: f.task.ref.url + '#pullrequestreview-10',
+      });
+    });
+    nativeHandle.use(native);
+    let worker: Worker | undefined;
+    let reopened: Store | undefined;
+    let restarted: Store | undefined;
+    try {
+      const { firstFinding, push } = await submitRevisionWithFinding(f, head);
+      await f.engine.review(id);
+      f.setRemote({ base, start: base });
+      await f.engine.reconcile(id);
+      expect(f.store.getTask(id).review).toMatchObject({ id: '10', revision: { base } });
+
+      reopened = new Store(join(f.dir, 'state.sqlite'));
+      const engine = new Engine(reopened, () => f.provider);
+      engine.recoverInterruptedJobs();
+      published = true;
+      if (change !== 'add') rows = [initial];
+      f.setRemote({ state: 'merged', mergeCommit: 'external', checks: 'passing' });
+      await engine.reconcile(id);
+      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      let agentReturned = false;
+      let readsAfterReport = 0;
+      let observed: unknown;
+      let verified = change === 'add' ? [firstFinding.id] : [firstFinding.id, '56'];
+      const run = f.agentRuntime.run.mockImplementation(async () => {
+        agentReturned = true;
+        return {
+          status: 'completed',
+          summary: 'Checked findings',
+          checkedHead: head,
+          verifiedCommentIds: verified,
+        };
+      });
+      const readPR = f.getPR.getMockImplementation()!;
+      const changed = {
+        ...initial,
+        ...(change === 'edit' || change === 'overlap'
+          ? { body: 'Updated wording' }
+          : change === 'move'
+            ? { line: 7 }
+            : {}),
+      };
+      f.getPR.mockImplementation(async (...args) => {
+        const pr = await readPR(...args);
+        if (agentReturned && ++readsAfterReport === (timing === 'early' ? 1 : 2)) {
+          let stale: Promise<unknown> | undefined;
+          if (change === 'overlap') {
+            delayList = true;
+            const task = f.store.getTask(id);
+            stale = f.engine.broker
+              .observeReview(task, task.review!, f.provider)
+              .catch((error: unknown) => error);
+            await oldList.promise;
+          }
+          rows = change === 'missing' ? [] : [changed];
+          try {
+            observed = await readTaskReview(f);
+          } finally {
+            finishOldList.resolve();
+            await stale;
+          }
+        }
+        return pr;
+      });
+      worker = new Worker(engine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy, Infinity);
+      await engine.action(id, 'verify-merge');
+      await worker.tick();
+      await worker.waitForGroup(f.group.id);
+      expect(observed).toBeDefined();
+      if (change !== 'missing')
+        expect(observed).toMatchObject({
+          task: {
+            review: {
+              comments: [{ id: '56', body: changed.body, location: { line: changed.line } }],
+            },
+          },
+        });
+      expect(run).toHaveBeenCalledOnce();
+      await worker.stop();
+      reopened.close();
+      reopened = undefined;
+      restarted = new Store(join(f.dir, 'state.sqlite'));
+      const resumed = new Engine(restarted, () => f.provider);
+      await resumed.reconcile(id);
+      if (change === 'unchanged') {
+        expect(restarted.getTask(id).state).toBe('complete');
+      } else {
+        expect(restarted.getTask(id).state).not.toBe('complete');
+        rows = [changed];
+        verified = [firstFinding.id, '56'];
+        await resumed.action(id, 'verify-merge');
+        worker = new Worker(
+          resumed,
+          f.checkouts,
+          f.agentRuntime,
+          f.agentRuntime,
+          healthy,
+          Infinity,
+        );
+        await worker.tick();
+        await worker.waitForGroup(f.group.id);
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(run.mock.calls[1][0].prompt).toContain(changed.body);
+        expect(restarted.getTask(id)).toMatchObject({
+          state: 'complete',
+          verifiedMerge: { reviewFindingIds: { '10': ['56'] } },
+        });
+      }
+      expect(push).toHaveBeenCalledExactlyOnceWith(expect.anything(), head);
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      await worker?.stop();
+      reopened?.close();
+      restarted?.close();
+      nativeHandle.restore();
+      await f.close();
+    }
+  },
+);
+
+it.each(['early', 'last', 'in flight', 'lost response', 'unchanged'] as const)(
+  'checks the latest findings at the GitHub merge request (%s)',
+  async (timing) => {
+    const f = await setup(daddyFixture(true));
+    const { id } = f.task;
+    const task = f.store.getTask(id);
+    const key = 'demo-review:' + task.review!.id;
+    const inject = async () => {
+      const before = f.store.setting<import('../src/core/types.js').ReviewSnapshot>(key)!;
+      f.store.setSetting(key, {
+        ...before,
+        comments: [{ id: '56', body: 'Owner wording', url: task.ref.url + '#discussion_r56' }],
+      });
+      expect(JSON.stringify(await readTaskReview(f))).toContain('Owner wording');
+    };
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      const readPR = f.getPR.getMockImplementation()!;
+      let reads = 0;
+      f.getPR.mockImplementation(async (...args) => {
+        const pr = await readPR(...args);
+        if (++reads === (timing === 'early' ? 1 : timing === 'last' ? 3 : 0)) await inject();
+        return pr;
+      });
+      if (timing === 'in flight' || timing === 'lost response') {
+        const send = f.send.getMockImplementation()!;
+        f.send.mockImplementation(async (head) => {
+          await inject();
+          const commit = await send(head);
+          if (timing === 'lost response') throw new Error('Merge response lost');
+          return commit;
+        });
+      }
+      await f.poll();
+      const sent = ['in flight', 'lost response', 'unchanged'].includes(timing) ? 1 : 0;
+      expect(f.send).toHaveBeenCalledTimes(sent);
+      if (timing === 'unchanged') expect(f.store.getTask(id).state).toBe('complete');
+      else expect(f.store.getTask(id).state).not.toBe('complete');
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        const saved = reopened.setting<Record<string, unknown>>('autoMerge.result:' + id)!;
+        reopened.setSetting('autoMerge.result:' + id, { ...saved, checkedAt: Date.now() - 61_000 });
+        const resumed = new Engine(reopened, () => f.provider);
+        await pollAutoMerge(resumed, () => false);
+        expect(f.send).toHaveBeenCalledTimes(sent);
+        if (timing !== 'unchanged') expect(reopened.getTask(id).state).not.toBe('complete');
+        if (timing === 'in flight' || timing === 'lost response')
+          expect(
+            reopened.db
+              .prepare("select status from operations where task_id=? and id glob 'auto-merge:*'")
+              .get(id),
+          ).toMatchObject({ status: 'done' });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each(['reconcile', 'auto-merge'] as const)(
+  'rechecks findings on an externally merged PR during the final %s read',
+  async (entry) => {
+    const f = await setup(daddyFixture(true));
+    const { id } = f.task;
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      f.engine.finishReviewedTask(f.store.getTask(id));
+      f.setRemote({ state: 'merged', mergeCommit: 'external' });
+      const reviewKey = 'demo-review:' + f.store.getTask(id).review!.id;
+      const getPR = f.getPR.getMockImplementation()!;
+      let reads = 0;
+      let observed: unknown;
+      f.getPR.mockImplementation(async (...args) => {
+        const pr = await getPR(...args);
+        if (++reads === 2) {
+          const previous =
+            f.store.setting<import('../src/core/types.js').ReviewSnapshot>(reviewKey)!;
+          f.store.setSetting(reviewKey, {
+            ...previous,
+            comments: [
+              { id: '56', body: 'Owner wording', url: f.task.ref.url + '#discussion_r56' },
+            ],
+          });
+          observed = await readTaskReview(f);
+        }
+        return pr;
+      });
+      if (entry === 'reconcile') await f.engine.reconcile(id);
+      else await f.poll();
+      expect(JSON.stringify(observed)).toContain('Owner wording');
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        expect(reopened.getTask(id).state).not.toBe('complete');
+        const resumed = new Engine(reopened, () => f.provider);
+        await resumed.reconcile(id);
+        expect(reopened.getTask(id).state).not.toBe('complete');
+        expect(f.send).not.toHaveBeenCalled();
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  'checks earlier finding versions before native publication (edit=%s)',
+  async (edit) => {
+    const f = await setup(daddyFixture(true));
+    const { id } = f.task;
+    const publish = vi.spyOn(DemoProvider.prototype, 'publish');
+    const nativeGetPR = DemoProvider.prototype.getPR;
+    const readNativePR = vi.spyOn(DemoProvider.prototype, 'getPR');
+    try {
+      const head = 'f'.repeat(40);
+      const { firstFinding } = await submitRevisionWithFinding(f, head);
+      await f.engine.review(id);
+      const completeReview = async () => {
+        const job = f.store.claim()!;
+        await f.engine.refreshFindingEvidence(f.store.getTask(id), job);
+        await f.engine.completeJob(job, {
+          status: 'completed',
+          summary: 'Checked findings',
+          checkedHead: head,
+          verifiedCommentIds: [firstFinding.id],
+        });
+        f.store.saveJob({ ...job, status: 'completed' });
+        expect(f.store.getTask(id).state).toBe('awaiting_publication');
+      };
+      await completeReview();
+      const task = f.store.getTask(id);
+      const previous = task.feedbackReview!;
+      const key = 'demo-review:' + previous.id;
+      publish.mockClear();
+      let interrupted = false;
+      readNativePR.mockImplementation(async function (this: DemoProvider, ref) {
+        const pr = await nativeGetPR.call(this, ref);
+        if (edit && !interrupted) {
+          interrupted = true;
+          const review = f.store.setting<import('../src/core/types.js').ReviewSnapshot>(key)!;
+          f.store.setSetting(key, {
+            ...review,
+            comments: review.comments.map((comment) => ({ ...comment, body: 'Updated wording' })),
+          });
+          await f.engine.broker.observeReview(task, previous, f.provider);
+        }
+        return pr;
+      });
+      await f.engine.publish(id);
+      if (edit) {
+        expect(f.store.getTask(id).state).toBe('needs_input');
+        expect(publish).not.toHaveBeenCalled();
+        await f.engine.review(id, true);
+        await completeReview();
+        await f.engine.publish(id);
+      }
+      expect(f.store.getTask(id).state, f.store.getTask(id).reason).toBe('complete');
+      expect(publish).toHaveBeenCalledOnce();
+    } finally {
+      readNativePR.mockRestore();
+      publish.mockRestore();
+      await f.close();
+    }
+  },
+);
+
+it('refreshes newly published feedback when the owner edits during reconciliation', async () => {
+  const f = await setup(daddyFixture(true));
+  const { id } = f.task;
+  try {
+    await f.engine.review(id, true);
+    const job = f.store.claim()!;
+    await f.engine.completeJob(job, {
+      status: 'completed',
+      summary: 'Checked',
+      checkedHead: f.task.revision!.head,
+    });
+    f.store.saveJob({ ...job, status: 'completed' });
+    const task = f.store.getTask(id);
+    const readPR = f.getPR.getMockImplementation()!;
+    let updated = false;
+    f.getPR.mockImplementation(async (...args) => {
+      const pr = await readPR(...args);
+      if (!updated) {
+        updated = true;
+        const key = 'demo-review:' + task.review!.id;
+        const review = f.store.setting<import('../src/core/types.js').ReviewSnapshot>(key)!;
+        expect(review.status).toBe('published');
+        f.store.setSetting(key, {
+          ...review,
+          comments: [{ id: '56', body: 'Owner wording', url: task.ref.url + '#discussion_r56' }],
+        });
+        expect(JSON.stringify(await readTaskReview(f))).toContain('Owner wording');
+      }
+      return pr;
+    });
+    await f.engine.publish(id);
+    expect(f.store.getTask(id)).toMatchObject({
+      state: 'fixing',
+      feedback: { comments: [{ id: '56', body: 'Owner wording' }] },
+    });
+  } finally {
+    await f.close();
+  }
+});

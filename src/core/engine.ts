@@ -2346,7 +2346,9 @@ export class Engine {
   async recheckReviewedMerge(
     task: Task,
     observed: PullRequest,
-  ): Promise<{ pr: PullRequest; reason?: string } | { pr?: undefined; reason: string }> {
+  ): Promise<
+    { pr: PullRequest; reason?: string; checkpoint: number } | { pr?: undefined; reason: string }
+  > {
     if (
       observed.state !== 'merged' ||
       !observed.mergeCommit ||
@@ -2355,13 +2357,18 @@ export class Engine {
       (task.pr?.state === 'merged' && task.pr.mergeCommit !== observed.mergeCommit)
     )
       return { reason: 'GitHub has not confirmed a merge of the reviewed revision and target' };
-    const reason = sameRevision(task.revision, observed)
-      ? await this.reviewedMergeBlocker(task, observed)
-      : 'The merged comparison base changed. Verify the merged result.';
-    const pr = await this.provider(prRef(task)).getPR(prRef(task));
-    if (!sameMergedRevision(observed, pr))
-      return { reason: 'The merged revision or target changed during verification' };
-    return { pr, reason };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const checkpoint = this.broker.findingCheckpoint(task.id);
+      const reason = sameRevision(task.revision, observed)
+        ? await this.reviewedMergeBlocker(task, observed)
+        : 'The merged comparison base changed. Verify the merged result.';
+      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      if (!sameMergedRevision(observed, pr))
+        return { reason: 'The merged revision or target changed during verification' };
+      if (reason || checkpoint === this.broker.findingCheckpoint(task.id))
+        return { pr, reason, checkpoint };
+    }
+    return { reason: 'Published findings changed. Verify the merged result again.' };
   }
 
   private async reviewedMergeBlocker(task: Task, observed: PullRequest) {
@@ -2407,9 +2414,12 @@ export class Engine {
       return task;
     if (task.state === 'awaiting_publication' && task.partialReview) return task;
     const provider = this.provider(prRef(task));
+    const publicationCheckpoint = publication && this.broker.findingCheckpoint(id);
     let pr = await provider.getPR(prRef(task));
     task = this.store.getTask(id);
     pr = (await this.retireIncludedFix(task, pr)) ?? pr;
+    if (publication && publicationCheckpoint !== this.broker.findingCheckpoint(id))
+      publication = undefined;
     if (
       task.reviewLimitResume &&
       (task.reason === draftInspectionRequired ||
@@ -2429,9 +2439,13 @@ export class Engine {
       if (task.state === 'awaiting_merge') {
         const confirmed = await this.recheckReviewedMerge(task, pr);
         if (!confirmed.pr) this.state(task, 'needs_input', confirmed.reason);
-        else if (confirmed.reason) {
+        else if (confirmed.reason || confirmed.checkpoint !== this.broker.findingCheckpoint(id)) {
           task.pr = confirmed.pr;
-          this.state(task, 'needs_input', confirmed.reason);
+          this.state(
+            task,
+            'needs_input',
+            confirmed.reason ?? 'Published findings changed. Verify the merged result again.',
+          );
         } else if (confirmed.pr.checks !== 'passing') this.waitOnMergedRevision(task, confirmed.pr);
         else {
           task.pr = confirmed.pr;
@@ -2874,11 +2888,25 @@ export class Engine {
     const before = job.findingVersions ?? this.findingVersions([task.feedback]);
     const beforeMerge = job.mergeFindingVersions ?? this.findingVersions([task.snapshot]);
     const current = { ...job };
-    const evidence = await this.refreshFindingEvidence(task, current).catch((error: unknown) => {
-      if (error instanceof AppError && error.code === 'published_findings_changed') return;
-      throw error;
-    });
+    let evidence: ReviewSnapshot[] | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const checkpoint = this.broker.findingCheckpoint(task.id);
+      evidence = await this.refreshFindingEvidence(task, current).catch((error: unknown) => {
+        if (error instanceof AppError && error.code === 'published_findings_changed')
+          return undefined;
+        throw error;
+      });
+      if (!evidence || checkpoint === this.broker.findingCheckpoint(task.id)) break;
+      evidence = undefined;
+    }
     if (!evidence) return;
+    const observed = new Set(current.publishedFindingReviews?.map((handle) => handle.id));
+    if (
+      this.broker
+        .earlierPublications(task)
+        .some(({ reviewId }) => !reviewId || !observed.has(reviewId))
+    )
+      return;
     const matches = (before: Record<string, string>, after: Record<string, string> = {}) =>
       Object.entries(after).every(([id, version]) => before[id] === version) &&
       Object.keys(before).length === Object.keys(after).length;
@@ -2981,21 +3009,50 @@ export class Engine {
       this.state(task, gate.state, gate.reason);
       return;
     }
-    if (!(await this.checkMergedFindings(task))) return;
     if (task.verifiedMerge) {
-      const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
-      if (!task.pr || !sameMergedRevision(task.pr, confirmed)) {
-        delete task.verifiedMerge;
-        this.state(task, 'needs_input', 'The merged revision changed during verification');
-        return;
+      for (let attempt = 0; ; attempt++) {
+        const checkpoint = this.broker.findingCheckpoint(task.id);
+        if (!(await this.checkMergedFindings(task))) return;
+        const checked = this.broker.findingCheckpoint(task.id);
+        const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
+        if (!task.pr || !sameMergedRevision(task.pr, confirmed)) {
+          delete task.verifiedMerge;
+          this.state(task, 'needs_input', 'The merged revision changed during verification');
+          return;
+        }
+        task.pr = confirmed;
+        const updatedGate = completionGate(task);
+        if (updatedGate) {
+          this.state(task, updatedGate.state, updatedGate.reason);
+          return;
+        }
+        const current = this.broker.findingCheckpoint(task.id);
+        if (checkpoint === current) break;
+        if (attempt === 1 || checked !== current) {
+          delete task.verifiedMerge;
+          this.state(
+            task,
+            'needs_input',
+            'Published findings changed. Verify the merged result again.',
+          );
+          return;
+        }
       }
-      task.pr = confirmed;
-      const updatedGate = completionGate(task);
-      if (updatedGate) {
-        this.state(task, updatedGate.state, updatedGate.reason);
-        return;
+    } else {
+      for (let attempt = 0; ; attempt++) {
+        const checkpoint = this.broker.findingCheckpoint(task.id);
+        if (!(await this.confirmCompletedReview(task))) return;
+        if (checkpoint === this.broker.findingCheckpoint(task.id)) break;
+        if (attempt === 1) {
+          this.state(
+            task,
+            'needs_input',
+            'Published findings changed. Retry review before completing.',
+          );
+          return;
+        }
       }
-    } else if (!(await this.confirmCompletedReview(task))) return;
+    }
     if (task.kind === 'plan') task.approvedAt = now();
     this.finishReviewedTask(
       task,
@@ -3657,7 +3714,13 @@ export class Engine {
       if (task.publicationRetry && task.publicationRetry.retryAt > Date.now()) return task;
       try {
         if (task.partialReview) return await this.releaseReviewFindings(task);
+        let checkpoint = this.broker.findingCheckpoint(id);
         if (!(await this.confirmCompletedReview(task))) return task;
+        if (checkpoint !== this.broker.findingCheckpoint(id)) {
+          checkpoint = this.broker.findingCheckpoint(id);
+          if (!(await this.confirmCompletedReview(task))) return task;
+          this.broker.assertFindingCheckpoint(id, checkpoint);
+        }
         const review = this.completedReviewJob(task);
         const publication = await this.broker.publish(
           task,
@@ -3677,6 +3740,7 @@ export class Engine {
                 'Published findings changed. Retry review before publishing.',
               );
           },
+          checkpoint,
         );
         return await this.reconcileLocked(id, publication);
       } catch (error) {
@@ -4390,14 +4454,30 @@ export class Engine {
           this.state(task, 'needs_input', 'The PR target changed during review.');
           return;
         }
-        const snapshot = await this.broker.readCurrentReview(task).catch((error: unknown) => {
-          if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
-          this.state(task, 'needs_input', error.message);
-          return undefined;
-        });
+        const readSnapshot = () =>
+          this.broker.readCurrentReview(task).catch((error: unknown) => {
+            if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
+            this.state(task, 'needs_input', error.message);
+            return undefined;
+          });
+        let snapshot = await readSnapshot();
         if (!snapshot) return;
+        const observed = this.broker.findingCheckpoint(task.id);
         const verified = new Set(result.verifiedCommentIds ?? []);
         const evidence = await this.currentFindingEvidence(task, job, true);
+        const checkpoint = this.broker.findingCheckpoint(task.id);
+        if (evidence && checkpoint !== observed) {
+          snapshot = await readSnapshot();
+          if (!snapshot) return;
+          if (checkpoint !== this.broker.findingCheckpoint(task.id)) {
+            this.state(
+              task,
+              'needs_input',
+              'Published findings changed. Retry review before publishing.',
+            );
+            return;
+          }
+        }
         if (
           !evidence ||
           (!snapshot.comments.length && this.hasUnverifiedFindings(task, verified, evidence))
@@ -4445,6 +4525,14 @@ export class Engine {
           task.draftRecheck = undefined;
         }
         task.reviewLessonProof = await attestReviewLesson(this.store, task, job, snapshot);
+        if (checkpoint !== this.broker.findingCheckpoint(task.id)) {
+          this.state(
+            task,
+            'needs_input',
+            'Published findings changed. Retry review before publishing.',
+          );
+          return;
+        }
         task.reviewFinished = true;
         task.completedReview = {
           runId: job.id,

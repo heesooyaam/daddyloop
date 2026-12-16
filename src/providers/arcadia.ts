@@ -13,6 +13,7 @@ import {
   type PublishedReviewRead,
   type ReviewProvider,
   type ReviewReadOptions,
+  type ReviewPublishOptions,
   findingMarker,
   tag,
   assertDraft,
@@ -393,7 +394,7 @@ export class ArcadiaProvider implements ReviewProvider {
       true,
     );
   }
-  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
+  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewPublishOptions) {
     const snapshot = await this.getReview(ref, review, options);
     if (
       snapshot.status === 'partial' &&
@@ -412,6 +413,7 @@ export class ArcadiaProvider implements ReviewProvider {
       const item = this.id(note.id);
       (item.kind === 'pr' ? general : inline).push(item.id);
     }
+    options?.beforePublish?.();
     await this.bridge.api(
       [
         'draft-comment',

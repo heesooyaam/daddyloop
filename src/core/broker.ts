@@ -15,7 +15,7 @@ import {
   type PullRequest,
 } from './types.js';
 import type { Store } from './store.js';
-import { readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
+import { findingVersion, readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
 import { sameOpenTarget } from './pr-routing.js';
 import {
@@ -125,6 +125,100 @@ export class Broker {
     private provider: (ref: PRRef) => ReviewProvider,
   ) {
     this.outbox = new Outbox(store);
+  }
+
+  findingCheckpoint(taskId: string): number {
+    return this.store.db
+      .prepare(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM events WHERE task_id=? AND type IN (
+        'review.findings_observed', 'review.finding_versions_observed'
+      )`,
+      )
+      .get(taskId)!.id as number;
+  }
+
+  assertFindingCheckpoint(taskId: string, checkpoint: number) {
+    if (this.findingCheckpoint(taskId) !== checkpoint)
+      throw new AppError(
+        'feedback_unconfirmed',
+        'Published findings changed while checking the PR. Read the updated review before continuing.',
+      );
+  }
+
+  private trackPublishedVersions(task: Task, handle: ReviewHandle) {
+    const ref = prRef(task);
+    // GitHub preserves native review identity when the comparison base moves.
+    const comparison =
+      ref.provider === 'github' && handle.authorId && handle.marker
+        ? [handle.revision.head]
+        : [
+            handle.revision.head,
+            handle.revision.base,
+            handle.revision.start,
+            handle.revision.revisionId,
+          ];
+    const key =
+      'review.finding_versions:' +
+      JSON.stringify([
+        task.id,
+        ref.provider,
+        ref.host,
+        ref.repo,
+        ref.number,
+        handle.id,
+        handle.authorId,
+        handle.marker,
+        ...comparison,
+      ]);
+    type Versions = Record<string, string | null>;
+    const read = () => this.store.setting<Versions>(key) ?? {};
+    const seen = new Map(Object.entries(read()));
+    let conflicted = false;
+    return (comments: readonly ReviewComment[], body?: string) => {
+      const current = new Map(Object.entries(read()));
+      const byId = new Map<string, Set<string>>();
+      for (const comment of comments) {
+        const versions = byId.get(comment.id) ?? new Set<string>();
+        versions.add(findingVersion(comment));
+        byId.set(comment.id, versions);
+      }
+      const observed = [...byId].map(([id, versions]) => [
+        'comment:' + id,
+        JSON.stringify([...versions].sort()),
+      ]);
+      if (body !== undefined) {
+        const ids = comments.map(({ id }) => id).sort();
+        observed.push([
+          'review',
+          createHash('sha256')
+            .update(JSON.stringify([body, ids]))
+            .digest('hex'),
+        ]);
+      }
+      let changed = false;
+      for (const [id, version] of observed) {
+        const existing = current.get(id);
+        if (existing === version) {
+          seen.set(id, version);
+          continue;
+        }
+        // A different observation completed while this request was in flight.
+        // Neither response establishes which version GitHub currently serves.
+        const next = seen.get(id) === existing ? version : null;
+        conflicted ||= next === null;
+        if (existing !== next) {
+          current.set(id, next);
+          changed = true;
+        }
+        if (next !== null) seen.set(id, next);
+      }
+      if (changed)
+        this.store.transaction(() => {
+          this.store.setSetting(key, Object.fromEntries(current));
+          this.store.event(task.id, 'review.finding_versions_observed', { reviewId: handle.id });
+        });
+      return !conflicted;
+    };
   }
   private previousPublications(
     task: Task,
@@ -901,6 +995,7 @@ export class Broker {
     options: ReviewReadOptions = {},
     includePrevious = true,
     observePrevious?: PublishedFindingObserver,
+    trackVersions = this.trackPublishedVersions(task, handle),
   ): ReviewReadOptions {
     const recorded = this.recordedFindings(task, handle);
     const expectedDraftIds = options.expectedDraftIds ?? [
@@ -964,6 +1059,7 @@ export class Broker {
           },
           matchMarkers,
         );
+        trackVersions(comments);
         options.onPublishedFindings?.(comments, matchMarkers);
       },
     };
@@ -990,12 +1086,23 @@ export class Broker {
     options: ReviewReadOptions = {},
     observePrevious?: PublishedFindingObserver,
   ) {
+    const trackVersions = this.trackPublishedVersions(task, handle);
     const snapshot = await provider.getReview(
       prRef(task),
       handle,
-      this.reviewReadOptions(task, handle, options, true, observePrevious),
+      this.reviewReadOptions(task, handle, options, true, observePrevious, trackVersions),
     );
     this.rememberPublishedFindings(task, handle, snapshot);
+    if (
+      snapshot.status === 'published' &&
+      sameRevision(snapshot.revision, handle.revision) &&
+      !this.hasUnmatchedReviewLink(task, snapshot, handle.id) &&
+      !trackVersions(snapshot.comments, snapshot.body)
+    )
+      throw new AppError(
+        'feedback_unconfirmed',
+        'Concurrent reads returned different published findings. Read the review again.',
+      );
     // A confirmed DELETE can be replayed after a restart. A pending DELETE
     // followed by a transport 404 cannot establish what happened.
     if (
@@ -1066,9 +1173,17 @@ export class Broker {
       )
         candidates.set(marker, [...(candidates.get(marker) ?? []), comment.id]);
     }
+    const receivedMarkers = new Set(
+      [...this.observedPublications(task)]
+        .filter(({ handle: observed }) => this.sameReviewObservation(task, observed, handle))
+        .flatMap(({ publishedMarkers }) =>
+          (publishedMarkers ?? []).map((pair) => JSON.stringify(pair)),
+        ),
+    );
     const publishedMarkers = [...candidates]
       .filter(([, matches]) => matches.length === 1)
-      .map(([marker, matches]) => [marker, matches[0]]);
+      .map(([marker, matches]) => [marker, matches[0]])
+      .filter((pair) => !receivedMarkers.has(JSON.stringify(pair)));
     const confirmed = snapshot.status === 'published' && !recorded.publicationConfirmed;
     if (ids.length || publishedMarkers.length || confirmed)
       this.store.event(task.id, 'review.findings_observed', {
@@ -1077,6 +1192,20 @@ export class Broker {
         publishedMarkers,
         confirmed,
       });
+  }
+
+  private sameReviewObservation(task: Task, observed: ReviewHandle, handle: ReviewHandle) {
+    if (observed.id !== handle.id) return false;
+    // GitHub attaches a native review to the commit even when the base moves.
+    return (
+      sameRevision(observed.revision, handle.revision) ||
+      (task.ref.provider === 'github' &&
+        !!handle.marker &&
+        observed.marker === handle.marker &&
+        !!handle.authorId &&
+        observed.authorId === handle.authorId &&
+        observed.revision.head === handle.revision.head)
+    );
   }
 
   private *observedPublications(task: Task) {
@@ -1199,17 +1328,7 @@ export class Broker {
       publishedMarkers: markers,
       confirmed,
     } of this.observedPublications(task)) {
-      if (observed.id !== handle.id) continue;
-      // GitHub attaches the native review to the commit, not to our comparison
-      // base. Its findings survive a carry of the same handle to a new base.
-      const sameNativeReview =
-        task.ref.provider === 'github' &&
-        !!handle.marker &&
-        observed.marker === handle.marker &&
-        !!handle.authorId &&
-        observed.authorId === handle.authorId &&
-        observed.revision.head === handle.revision.head;
-      if (!sameNativeReview && !sameRevision(observed.revision, handle.revision)) continue;
+      if (!this.sameReviewObservation(task, observed, handle)) continue;
       for (const id of ids) known.add(id);
       publicationConfirmed ||= confirmed === true;
       for (const [marker, id] of markers ?? [])
@@ -1467,6 +1586,7 @@ export class Broker {
     task: Task,
     verifyFindings?: (pr: PullRequest, snapshot: ReviewSnapshot) => Promise<void>,
     observePrevious?: PublishedFindingObserver,
+    checkpoint?: number,
   ): Promise<ReviewSnapshot> {
     const provider = this.provider(prRef(task));
     if (!task.review) throw new AppError('review_missing', 'No review to publish');
@@ -1507,7 +1627,17 @@ export class Broker {
     assertDraft(draft);
     const baselineKey = publishContentKey(handle);
     let preflightRefusal: unknown;
+    const beforePublish = () => {
+      if (checkpoint === undefined) return;
+      try {
+        this.assertFindingCheckpoint(task.id, checkpoint);
+      } catch (error) {
+        preflightRefusal = error;
+        throw error;
+      }
+    };
     const send = async () => {
+      beforePublish();
       await provider.publish(ref, handle, {
         ...this.reviewReadOptions(
           task,
@@ -1526,6 +1656,7 @@ export class Broker {
             }
           },
         ),
+        beforePublish,
         onPublishPreflightFailure: (error) => {
           preflightRefusal = error;
         },

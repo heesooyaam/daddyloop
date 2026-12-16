@@ -11,7 +11,12 @@ import type {
   Location,
 } from '../core/types.js';
 import { AppError } from '../core/types.js';
-import { type ReviewReadOptions, type ReviewProvider, tag } from './provider.js';
+import {
+  type ReviewReadOptions,
+  type ReviewPublishOptions,
+  type ReviewProvider,
+  tag,
+} from './provider.js';
 import { ProviderHttp, type Fetch } from './http.js';
 
 function githubPullRequestUrl(ref: PRRef, value: string | undefined) {
@@ -597,7 +602,8 @@ export class GitHubProvider implements ReviewProvider {
       body: `${body}\n\n${tag(review.marker)}`,
     });
   }
-  async publish(ref: PRRef, review: ReviewHandle) {
+  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewPublishOptions) {
+    options?.beforePublish?.();
     await this.http.request('POST', `${path(ref)}/reviews/${review.id}/events`, {
       event: 'COMMENT',
     });

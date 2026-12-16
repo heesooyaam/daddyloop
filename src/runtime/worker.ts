@@ -874,13 +874,6 @@ export class Worker {
       }
 
       let publishedReviews: ReviewSnapshot[] | undefined;
-      if (!isTicket(task) && (job.kind === 'review' || job.kind === 'verify_merge')) {
-        publishedReviews = await this.engine.refreshFindingEvidence(task, job);
-        if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted)
-          throw new AppError('run_cancelled', 'The task changed while findings were being read.');
-        store.saveTask(task);
-        store.saveJob(job);
-      }
       const repairHasFeedback = job.kind === 'fix' && this.engine.broker.hasRepairFeedback(task);
       const needsFixFeedback =
         job.kind === 'fix' && (!(repairingConflict || repairingCI) || repairHasFeedback);
@@ -898,6 +891,26 @@ export class Worker {
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');
         return actual;
       };
+      const readDispatchEvidence = async () => {
+        if (!isTicket(task) && (job.kind === 'review' || job.kind === 'verify_merge')) {
+          delete job.publishedFindingReviews;
+          publishedReviews = await this.engine.refreshFindingEvidence(task, job);
+          if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted)
+            throw new AppError('run_cancelled', 'The task changed while findings were being read.');
+          store.saveTask(task);
+          store.saveJob(job);
+        }
+        if (needsFixFeedback || revisingPlan) {
+          const { snapshot, handle } = await readFeedback();
+          if (!(await this.engine.admitReviewWork(job, snapshot, startingPR!, handle))) {
+            job.status = 'cancelled';
+            return false;
+          }
+          task = store.getTask(job.taskId);
+        }
+        return true;
+      };
+      let findingCheckpoint = this.engine.broker.findingCheckpoint(task.id);
       if (repairingConflict && repairHasFeedback) {
         const { snapshot, handle } = await readFeedback();
         this.engine.setFeedback(task, snapshot, handle);
@@ -906,14 +919,7 @@ export class Worker {
       const preservedCopy = repairingConflict
         ? await this.workspaces.prepareConflict(task, abort.signal)
         : undefined;
-      if (needsFixFeedback || revisingPlan) {
-        const { snapshot, handle } = await readFeedback();
-        if (!(await this.engine.admitReviewWork(job, snapshot, startingPR!, handle))) {
-          job.status = 'cancelled';
-          return;
-        }
-        task = store.getTask(job.taskId);
-      }
+      if (!(await readDispatchEvidence())) return;
       let agentCwd = cwd;
       if (task.scope && !demo) {
         agentCwd = realpathSync(join(cwd, workspaceScope(task.scope)));
@@ -945,103 +951,116 @@ export class Worker {
             : isTicket(task)
               ? dynamicTools
               : [...dynamicTools, reviewDecisionTool];
-      if (publishedReviews?.length) tools.push(publishedReviewTool);
       let unconfirmedTools: { name: string; args: unknown; error: GitHubRetryError }[] = [];
       const forgetRetry = (name: string, args: unknown) => {
         unconfirmedTools = unconfirmedTools.filter(
           (tool) => tool.name !== name || !isDeepStrictEqual(tool.args, args),
         );
       };
-      let checkedFixPR: PullRequest | undefined;
-      if (
-        startingPR &&
-        !demo &&
-        (job.kind === 'fix' || job.kind === 'review' || job.kind === 'verify_merge')
-      ) {
-        let current = await readPR();
-        if (!current) return;
-        if (job.kind === 'verify_merge') {
-          if (
-            current.state !== 'merged' ||
-            !samePullRequestTarget(task.pr, current) ||
-            current.mergeCommit !== startingPR.mergeCommit ||
-            !sameRevision(startingPR, current)
-          )
-            throw new AppError(
-              'merge_unconfirmed',
-              'The merged revision changed before verification',
-            );
-        } else if (job.kind === 'review') {
-          if (task.reviewLimitResume && (await this.engine.deferQueuedReview(job, current))) {
-            job.status = 'cancelled';
-            return;
-          }
-          if (
-            sameOpenTarget(task.pr, current) &&
-            !sameRevision(startingPR, current) &&
-            task.ref.provider === 'github' &&
-            current.head === task.revision?.head
-          ) {
-            const updated = await this.engine.reconcile(task.id);
-            if (updated.generation !== job.generation || updated.state !== 'reviewing') {
-              job.status = 'cancelled';
-              return;
-            }
-          }
-          if (!sameOpenTarget(task.pr, current) || !sameRevision(startingPR, current))
-            throw new AppError('stale_revision', 'The PR target changed before review started.');
-          if (!task.reviewLimitResume && (await this.engine.deferQueuedReview(job, current))) {
-            job.status = 'cancelled';
-            return;
-          }
-        } else if (repairingCI && task.reviewLimitResume) {
-          checkedFixPR = current;
-        } else {
-          const samePreparedRevision = sameRevision(startingPR, current);
-          const advanced =
-            !samePreparedRevision && !repairingConflict
-              ? await confirmAdvancedFix(current)
-              : undefined;
-          if (advanced) current = advanced;
-          if (
-            !sameOpenTarget(task.pr, current) ||
-            ((repairingConflict || !sameRevision(task.revision, current)) &&
-              current.draft !== false) ||
-            (!samePreparedRevision && !advanced)
-          )
-            throw new AppError(
-              'repair_target_changed',
-              'The PR destination, revision or open state changed before the queued fix started. The author copy was preserved.',
-            );
-          if (repairingCI) checkedFixPR = current;
-        }
-        if (job.kind === 'review' || job.kind === 'verify_merge')
-          await this.workspaces.assertReviewerReady(task, cwd, abort.signal);
-        if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted)
-          throw new AppError('run_cancelled', 'Task changed before the agent started');
-      }
-      const admissionPR = checkedFixPR ?? startingPR;
-      if (repairingCI && admissionPR) {
+      const checkBeforeDispatch = async () => {
+        let checkedFixPR: PullRequest | undefined;
         if (
-          !(await this.engine.admitCIFix(
-            job,
-            admissionPR,
-            !sameRevision(task.revision, admissionPR),
-          )) ||
-          abort.signal.aborted
+          startingPR &&
+          !demo &&
+          (job.kind === 'fix' || job.kind === 'review' || job.kind === 'verify_merge')
         ) {
-          if (job.status !== 'queued') job.status = 'cancelled';
-          return;
+          let current = await readPR();
+          if (!current) return false;
+          if (job.kind === 'verify_merge') {
+            if (
+              current.state !== 'merged' ||
+              !samePullRequestTarget(task.pr, current) ||
+              current.mergeCommit !== startingPR.mergeCommit ||
+              !sameRevision(startingPR, current)
+            )
+              throw new AppError(
+                'merge_unconfirmed',
+                'The merged revision changed before verification',
+              );
+          } else if (job.kind === 'review') {
+            if (task.reviewLimitResume && (await this.engine.deferQueuedReview(job, current))) {
+              job.status = 'cancelled';
+              return false;
+            }
+            if (
+              sameOpenTarget(task.pr, current) &&
+              !sameRevision(startingPR, current) &&
+              task.ref.provider === 'github' &&
+              current.head === task.revision?.head
+            ) {
+              const updated = await this.engine.reconcile(task.id);
+              if (updated.generation !== job.generation || updated.state !== 'reviewing') {
+                job.status = 'cancelled';
+                return false;
+              }
+            }
+            if (!sameOpenTarget(task.pr, current) || !sameRevision(startingPR, current))
+              throw new AppError('stale_revision', 'The PR target changed before review started.');
+            if (!task.reviewLimitResume && (await this.engine.deferQueuedReview(job, current))) {
+              job.status = 'cancelled';
+              return false;
+            }
+          } else if (repairingCI && task.reviewLimitResume) {
+            checkedFixPR = current;
+          } else {
+            const samePreparedRevision = sameRevision(startingPR, current);
+            const advanced =
+              !samePreparedRevision && !repairingConflict
+                ? await confirmAdvancedFix(current)
+                : undefined;
+            if (advanced) current = advanced;
+            if (
+              !sameOpenTarget(task.pr, current) ||
+              ((repairingConflict || !sameRevision(task.revision, current)) &&
+                current.draft !== false) ||
+              (!samePreparedRevision && !advanced)
+            )
+              throw new AppError(
+                'repair_target_changed',
+                'The PR destination, revision or open state changed before the queued fix started. The author copy was preserved.',
+              );
+            if (repairingCI) checkedFixPR = current;
+          }
+          if (job.kind === 'review' || job.kind === 'verify_merge')
+            await this.workspaces.assertReviewerReady(task, cwd, abort.signal);
+          if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted)
+            throw new AppError('run_cancelled', 'Task changed before the agent started');
         }
-        task = store.getTask(job.taskId);
-      }
-      if (job.kind === 'review' && task.reviewLimitResume) {
-        if (!(await this.engine.admitConfirmedReview(job)) || abort.signal.aborted) {
-          job.status = 'cancelled';
-          return;
+        const admissionPR = checkedFixPR ?? startingPR;
+        if (repairingCI && admissionPR) {
+          if (
+            !(await this.engine.admitCIFix(
+              job,
+              admissionPR,
+              !sameRevision(task.revision, admissionPR),
+            )) ||
+            abort.signal.aborted
+          ) {
+            if (job.status !== 'queued') job.status = 'cancelled';
+            return false;
+          }
+          task = store.getTask(job.taskId);
         }
-        task = store.getTask(job.taskId);
+        if (job.kind === 'review' && task.reviewLimitResume) {
+          if (!(await this.engine.admitConfirmedReview(job)) || abort.signal.aborted) {
+            job.status = 'cancelled';
+            return false;
+          }
+          task = store.getTask(job.taskId);
+        }
+        return true;
+      };
+      if (!(await checkBeforeDispatch())) return;
+      for (
+        let attempt = 0;
+        this.engine.broker.findingCheckpoint(task.id) !== findingCheckpoint;
+        attempt++
+      ) {
+        if (attempt === 2) this.engine.broker.assertFindingCheckpoint(task.id, findingCheckpoint);
+        findingCheckpoint = this.engine.broker.findingCheckpoint(task.id);
+        if (!(await readDispatchEvidence()) || !(await checkBeforeDispatch())) return;
       }
+      if (publishedReviews?.length) tools.push(publishedReviewTool);
       if (job.preparingCIFix) {
         if (this.stopped) {
           if (!(await this.engine.preserveUnstartedCIFix(job))) job.status = 'cancelled';

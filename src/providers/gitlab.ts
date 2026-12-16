@@ -363,6 +363,7 @@ export class GitLabProvider implements ReviewProvider {
       options?.onPublishPreflightFailure?.(error);
       throw error;
     });
+    options?.beforePublish?.();
     // Publish only this review's notes, with the summary last as its completion marker.
     // Never call bulk_publish: it also publishes drafts outside our control.
     for (const note of notes)
