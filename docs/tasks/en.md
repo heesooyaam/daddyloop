@@ -26,6 +26,10 @@ The worker adds or extends a repository test for each behavior-changing issue an
 
 On the first review, the reviewer checks all promised outcomes and affected entry points and reports confirmed blockers together. On later reviews, the reviewer independently runs the relevant tests on the pinned revision and checks that they detect the pre-fix behavior. A missing or ineffective regression test is a blocking review finding for the worker. Plans, research reports and documentation use their own acceptance checks.
 
+If behavior depends on several conditions, the architect identifies them during planning. For example, a merge conflict can remain or disappear while a task is paused. The worker tests both outcomes with and without a pause and checks who receives the work. The reviewer independently looks for a reachable combination the worker missed. Keep a regression case for each confirmed failure. Extra exploratory combinations can stay in a temporary fixture.
+
+For deferred work, the worker and reviewer also check the next eligible retry. For example, a service can reject a changed review at first and then publish it on the next poll. Advance the test clock to the retry and count actual writes.
+
 ## Lessons from verified fixes
 
 When a solved failure teaches something its test alone cannot explain, the reviewer can write a short cause and regression check in the final summary and annotate that paragraph with a daddyloop marker naming the criterion, source file and test file. The service validates the reviewer's confirmed write and the pinned checkout. A lesson becomes available after publication of the matching clean review, the required checks and completion of the source task.
