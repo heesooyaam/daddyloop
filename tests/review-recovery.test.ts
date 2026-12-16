@@ -14,6 +14,7 @@ import { GitHubRetryError } from '../src/providers/github-quota.js';
 import { taskSession } from '../src/runtime/agent.js';
 import { Store } from '../src/core/store.js';
 import { Engine } from '../src/core/engine.js';
+import { Daddy } from '../src/core/daddy.js';
 import { activityStatus } from '../src/core/task-activity.js';
 import { taskCard } from '../src/integrations/telegram-tasks.js';
 import { taskRequestKey } from '../src/integrations/telegram-reminders.js';
@@ -32,7 +33,7 @@ import {
 } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
 import { Worker } from '../src/runtime/worker.js';
-import { healthy } from './planning-fixture.js';
+import { catalogue, healthy } from './planning-fixture.js';
 import { GitHubQuotaError } from '../src/providers/github-quota.js';
 
 async function scenario() {
@@ -1589,14 +1590,37 @@ it.each([
     ['conflict at third publication', 'stop in ancestry', 'conflict'],
     ['new conflict before the architect runs', 'restart in read', 'clean'],
     ['conflict with base advancing at publication', 'restart in ancestry', 'conflict'],
+    ['new conflict during the architect runs', 'session pause', 'clean with answer'],
+    ['conflict at third publication', 'task pause', 'clean with poll'],
+    [
+      'new conflict before the architect runs',
+      'task pause',
+      'clean with answer after another poll',
+    ],
+    ['conflict with base advancing at publication', 'session pause', 'clean with edited answer'],
+    [
+      'new conflict during the architect runs',
+      'session pause',
+      'clean with withdrawn feedback after answer',
+    ],
+    ['new conflict during the architect runs', 'resource pause', 'conflict'],
+    ['conflict at third publication', 'resource pause', 'clean'],
+    ['conflict with base advancing at publication', 'started resource pause', 'conflict'],
   ].map(
     ([order, event, outcome]) => `${order} / queued fix base advances after ${event} / ${outcome}`,
   ),
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
   const [order, interruption, advancedOutcome] = variant.split(' / ');
-  const conflictCleared = ['clean', 'unknown then clean', 'clean with edited summary'].includes(
-    advancedOutcome,
-  );
+  const conflictCleared =
+    advancedOutcome === 'unknown then clean' ||
+    (advancedOutcome?.startsWith('clean') && advancedOutcome !== 'clean then conflict');
+  const answerAfterPoll = advancedOutcome === 'clean with answer after another poll';
+  const withdrawnAfterAnswer = advancedOutcome === 'clean with withdrawn feedback after answer';
+  const afterQuestion =
+    answerAfterPoll ||
+    withdrawnAfterAnswer ||
+    ['clean with answer', 'clean with edited answer'].includes(advancedOutcome);
+  const pollDuringFix = advancedOutcome === 'clean with poll' || answerAfterPoll;
   const conflictReturns = advancedOutcome === 'clean then conflict';
   const conflictClearsLate = advancedOutcome === 'conflict then clean';
   const ordinaryFix = conflictCleared || conflictClearsLate;
@@ -1657,6 +1681,13 @@ it.each([
       f.store.setSetting('demo-pr:' + ref.number, pr);
     };
     update({});
+    const advanceCleanTarget = async (label: string) => {
+      writeFileSync(join(source, 'README'), label + '\n');
+      await command('add', 'README');
+      await command('commit', '-m', label);
+      const nextBase = await command('rev-parse', 'HEAD');
+      update({ base: nextBase, start: nextBase });
+    };
     const task = await f.engine.create({
       ref,
       repoPath: source,
@@ -1751,6 +1782,13 @@ it.each([
       sessionPause;
     const savedLegacy = variant.startsWith('saved legacy merge') || confirmedBeforeUpgrade;
     const fix = async (value: string, delayed = false, feedback?: string) => {
+      const poller =
+        value === 'third fix' && pollDuringFix
+          ? new Worker(f.engine, f.checkouts, f.agentRuntime, f.agentRuntime, healthy, 0)
+          : undefined;
+      const savedCount = f.store
+        .events(task.id)
+        .filter((e) => e.type === 'author.fixes_saved').length;
       f.agentRuntime.run.mockImplementationOnce(async (input) => {
         expect(input.job.kind).toBe('fix');
         if (input.task.fixingMergeConflict) {
@@ -1771,10 +1809,24 @@ it.each([
           join(input.cwd, 'feature'),
           (pureAfterNoOp && value === 'merge resolution' ? 'upstream' : value) + '\n',
         );
+        if (poller) {
+          await advanceCleanTarget('Advance the clean target while the worker is editing');
+          await poller.tick();
+        }
         return { status: 'completed', summary: value, checkedHead: pr.head };
       });
-      await runWorkerTurn();
+      if (poller) {
+        try {
+          await poller.tick();
+          await poller.waitForGroup(group.id);
+        } finally {
+          await poller.stop();
+        }
+      } else await runWorkerTurn();
       expect(current().state, current().reason).toBe('awaiting_push');
+      expect(f.store.events(task.id).filter((e) => e.type === 'author.fixes_saved')).toHaveLength(
+        savedCount + 1,
+      );
       const saved = current().pendingAuthorHead!;
       if (savedLegacy && value === 'merge resolution') {
         // Persist the pre-upgrade save format before submission or confirmation.
@@ -3217,6 +3269,8 @@ it.each([
       ?.replace(/ with edited review$/, '')
       .match(/^queued fix base advances after (.+)$/)?.[1];
     const taskPause = queueEvent === 'task pause' || queueEvent === 'started task pause';
+    const startedResourcePause = queueEvent === 'started resource pause';
+    const startedRepair = queueEvent === 'started task pause' || startedResourcePause;
     const advanceQueuedFix =
       !!queueEvent ||
       interruption === 'restart after queued fix base advances' ||
@@ -3395,10 +3449,12 @@ it.each([
       expect(queued.instructions).toMatchObject({
         prompt: 'Instructions for this queued fix',
       });
-      if (queueEvent === 'started task pause') {
+      if (startedRepair) {
         const job = f.store.claim()!;
         expect(await f.engine.admitConflictWork(job, pr)).toBe(true);
         await f.checkouts.prepareConflict(current());
+        if (startedResourcePause)
+          await f.engine.interruptTask(task.id, 'Low memory', 'resource.pause', job);
       }
       if (taskPause) await f.engine.action(task.id, 'pause');
       if (queueEvent === 'session pause') await f.daddy.pause(group.id);
@@ -3476,6 +3532,81 @@ it.each([
         });
         await stoppingWorker.tick();
         await stopped;
+      }
+      if (queueEvent === 'resource pause') {
+        let resourcesOK = true;
+        const worker = new Worker(
+          f.engine,
+          f.checkouts,
+          f.agentRuntime,
+          f.agentRuntime,
+          () => ({ ...healthy(), ok: resourcesOK, reasons: resourcesOK ? [] : ['Low memory'] }),
+          Infinity,
+        );
+        let release!: () => void;
+        const pending = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const read = DemoProvider.prototype.getPR;
+        const firstRead = vi
+          .spyOn(DemoProvider.prototype, 'getPR')
+          .mockImplementationOnce(async function (this: DemoProvider, ...args) {
+            await pending;
+            return read.apply(this, args);
+          });
+        const stoppedBeforeEvent = new Error('Stopped before recording the resource pause event');
+        const record = f.store.event.bind(f.store);
+        const pauseEvent = conflictCleared
+          ? vi.spyOn(f.store, 'event').mockImplementation((...args) => {
+              if (args[1] === 'resource.pause') throw stoppedBeforeEvent;
+              return record(...args);
+            })
+          : undefined;
+        try {
+          await worker.tick();
+          await vi.waitFor(() => expect(firstRead).toHaveBeenCalledOnce());
+          resourcesOK = false;
+          if (pauseEvent) await expect(worker.tick()).rejects.toBe(stoppedBeforeEvent);
+          else await worker.tick();
+          expect(f.store.events(task.id).some((event) => event.type === 'resource.pause')).toBe(
+            !pauseEvent,
+          );
+          expect(current()).toMatchObject({ state: 'needs_input', resourcePause: {} });
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
+          expect(f.store.jobs(task.id).find(({ id }) => id === queued.id)?.status).toBe(
+            'cancelled',
+          );
+        } finally {
+          release();
+          await worker.waitForGroup(group.id);
+          await worker.stop();
+          firstRead.mockRestore();
+          pauseEvent?.mockRestore();
+        }
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        const resumed = new Engine(reopened, () => localProvider(reopened));
+        const coordinator = new Daddy(
+          resumed,
+          f.workspaces,
+          f.tickets,
+          f.worker,
+          f.runtime,
+          healthy,
+          catalogue,
+          f.context,
+        );
+        try {
+          resumed.recoverInterruptedJobs();
+          // The coordinator observes healthy resources and resumes without a user command.
+          await coordinator.tick();
+          await vi.waitFor(() => {
+            expect(current().state, current().reason).toBe('fixing');
+            expect(current().resourcePause).toBeUndefined();
+          });
+        } finally {
+          await coordinator.stop();
+          reopened.close();
+        }
       }
       const interrupted =
         queueEvent === 'stop in ancestry' || queueEvent?.startsWith('restart in ');
@@ -3583,7 +3714,12 @@ it.each([
         }
         return;
       }
-      if (queueEvent && !taskPause && queueEvent !== 'session pause') {
+      if (
+        queueEvent &&
+        !taskPause &&
+        !startedResourcePause &&
+        !['session pause', 'resource pause'].includes(queueEvent)
+      ) {
         const [parked] = f.store.activeJobs(task.id);
         expect(parked).toMatchObject({ id: queued.id, status: 'queued' });
         if (queueEvent === 'unknown mergeability')
@@ -3594,11 +3730,12 @@ it.each([
       try {
         const resumed = new Engine(reopened, () => localProvider(reopened));
         resumed.recoverInterruptedJobs();
-        if (queueEvent === 'started task pause') {
+        if (startedRepair) {
           await expect(resumed.action(task.id, 'resume')).rejects.toMatchObject({
             code: 'stale_revision',
           });
-          expect(current().state).toBe('paused');
+          expect(current().state).toBe(startedResourcePause ? 'needs_input' : 'paused');
+          expect(await f.checkouts.pendingConflictBase(current())).toBe(queued.initialConflictBase);
           expect(f.store.activeJobs(task.id)).toHaveLength(0);
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls);
           return;
@@ -3611,7 +3748,7 @@ it.each([
             revision: current().revision,
           });
         if (queueEvent === 'session pause') await f.daddy.resume(group.id);
-        if (!taskPause || unknownOnResume) {
+        if ((!taskPause || unknownOnResume) && queueEvent !== 'resource pause') {
           const worker = new Worker(
             resumed,
             f.checkouts,
@@ -6071,7 +6208,100 @@ it.each([
     if (finalConflict || newConflict) {
       expect(current().conflictFeedback?.snapshot.comments[0]?.body).toContain('third failure');
       const call = f.agentRuntime.run.mock.calls.length;
+      if (afterQuestion) {
+        f.agentRuntime.run.mockResolvedValueOnce({
+          status: 'needs_input',
+          checkedHead: b,
+          question: 'Which queue?',
+          summary: 'Waiting for an answer',
+        });
+        await runWorkerTurn();
+        expect(current()).toMatchObject({ state: 'needs_input', reason: 'Which queue?' });
+        if (answerAfterPoll) {
+          const reopened = new Store(join(f.dir, 'state.sqlite'));
+          try {
+            const provider = localProvider(reopened);
+            const unavailable = new GitHubRetryError(
+              'github_read_unavailable',
+              'Temporary provider failure',
+              Date.now(),
+              false,
+              503,
+            );
+            const compare = vi.fn(provider.targetAdvanced).mockRejectedValueOnce(unavailable);
+            const resumed = new Engine(reopened, () =>
+              Object.assign(provider, { targetAdvanced: compare }),
+            );
+            resumed.recoverInterruptedJobs();
+            await advanceCleanTarget('Advance the clean target before answering');
+            await expect(resumed.reconcile(task.id)).rejects.toBe(unavailable);
+            expect(current()).toMatchObject({ state: 'needs_input', reason: 'Which queue?' });
+            await resumed.reconcile(task.id);
+            expect(compare).toHaveBeenCalledTimes(2);
+            expect(current()).toMatchObject({ state: 'needs_input', reason: 'Which queue?' });
+            await resumed.chat(task.id, 'author', 'Use queue A');
+          } finally {
+            reopened.close();
+          }
+        } else {
+          f.daddy.chat(group.id, 'Use queue A');
+          const coordinator = f.store.daddyJobs(group.id).at(-1)!;
+          const answer = () =>
+            f.daddy.call(
+              coordinator,
+              'message_worker',
+              { taskId: task.id, instruction: 'Use queue A' },
+              'answer-worker',
+              new AbortController().signal,
+            );
+          await answer();
+          await answer();
+        }
+        expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', input: 'Use queue A' }]);
+        if (advancedOutcome === 'clean with edited answer' || withdrawnAfterAnswer) {
+          if (withdrawnAfterAnswer) {
+            const handle = current().review!;
+            const snapshot = await provider.getReview(ref, handle);
+            f.store.setSetting('demo-review:' + handle.id, { ...snapshot, status: 'missing' });
+          } else await editAcceptedPublication();
+          await runWorkerTurn();
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 1);
+          expect(current()).toMatchObject({ state: 'queued', feedbackRecheck: { head: b } });
+          await f.engine.review(task.id);
+          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+            expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
+            expect(input.task.revision?.head).toBe(b);
+            if (!withdrawnAfterAnswer)
+              expect(input.prompt).toContain('Edited after the plan was accepted');
+            return { status: 'needs_input', summary: 'Observed changed review', checkedHead: b };
+          });
+          await runWorkerTurn();
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 2);
+          return;
+        }
+      }
       third = await fix('third fix', false, 'third failure');
+      if (afterQuestion || pollDuringFix || queueEvent === 'resource pause') {
+        const receipts = f.store
+          .events(task.id)
+          .filter(
+            (event) =>
+              event.type === 'author.fix_confirmed' &&
+              (event.data as { revision: { head: string } }).revision.head === third,
+          );
+        expect(receipts).toHaveLength(1);
+      }
+      if (afterQuestion) {
+        const [answer] = f.agentRuntime.run.mock.calls[call + 1];
+        expect(answer.cwd).toBe(t.authorWorktree);
+        expect(answer.prompt).toContain('third failure');
+        expect(answer.job.input).toBe('Use queue A');
+        expect(answer.prompt).toContain('Which queue?');
+        expect(answer.prompt).toContain('Revised plan for the same worker');
+        expect(examples(answer.prompt)).toEqual(
+          examples(f.agentRuntime.run.mock.calls[call][0].prompt),
+        );
+      }
       expect(await git(['show', '-s', '--format=%P', third], remotePath)).toBe(
         ordinaryFix ? b : b + ' ' + lastBase,
       );

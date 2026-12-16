@@ -104,6 +104,17 @@ const oldPublishedReviewLimit =
 const noFixChanges =
   'Author made no code changes; independent verification of the decisions is next';
 
+function matchesRecoveryPublication(
+  snapshot: ReviewSnapshot | undefined,
+  recovery: ReviewRecovery,
+) {
+  return (
+    snapshot?.status === 'published' &&
+    sameRevision(snapshot.revision, recovery.revision) &&
+    feedbackFingerprint(snapshot) === recovery.fingerprint
+  );
+}
+
 function confirmationDeadline() {
   // Allow several scheduler polls for the host's PR API to catch up with Git.
   return new Date(Date.now() + 120_000).toISOString();
@@ -1888,11 +1899,46 @@ export class Engine {
       reviewRecovery.branch === pr.branch &&
       reviewRecovery.targetBranch === pr.targetBranch &&
       reviewRecovery.revision.head === pr.head &&
-      conflictFeedback.snapshot.status === 'published' &&
-      sameRevision(conflictFeedback.snapshot.revision, reviewRecovery.revision) &&
-      feedbackFingerprint(conflictFeedback.snapshot) === reviewRecovery.fingerprint
+      matchesRecoveryPublication(conflictFeedback.snapshot, reviewRecovery)
     )
       return conflictFeedback;
+  }
+
+  // A plan switched to an ordinary fix still uses the publication it was assigned.
+  private carriedFixRecovery(task: Task, pr = task.pr) {
+    const recovery = task.reviewRecovery;
+    if (
+      !recovery ||
+      !pr ||
+      task.fixingMergeConflict ||
+      !task.review ||
+      !task.reviewFinished ||
+      task.partialReview ||
+      !sameOpenTarget(task.pr, pr) ||
+      task.pr?.targetCloneUrl !== pr.targetCloneUrl ||
+      task.revision?.head !== pr.head
+    )
+      return;
+    const publication = this.acceptedConflictPublication(task, pr);
+    if (
+      publication &&
+      !sameRevision(publication.snapshot.revision, task.revision) &&
+      matchesRecoveryPublication(task.snapshot, recovery)
+    )
+      return recovery;
+  }
+
+  workerPublicationRevision(task: Task, pr = task.pr) {
+    return this.carriedFixRecovery(task, pr)?.revision ?? task.revision;
+  }
+
+  private hasPublishedFixFeedback(task: Task, pr = task.pr) {
+    return (
+      hasReleasedReview(task) &&
+      task.snapshot?.status === 'published' &&
+      sameRevision(task.snapshot.revision, task.review?.revision) &&
+      sameRevision(task.snapshot.revision, this.workerPublicationRevision(task, pr))
+    );
   }
 
   private isUnstartedConflict(task: Task, job: Job) {
@@ -2026,8 +2072,11 @@ export class Engine {
     if (!job) return;
     if (task.state === 'paused') return job.status === 'cancelled' ? job : undefined;
     if (job.status === 'failed' && job.errorCode === 'server_restarted') return job;
+    if (job.status !== 'cancelled') return;
+    // The resource monitor trusts the pause saved with this generation, even if
+    // the service stopped before appending the audit event.
+    if (this.matchesResourcePause(task)) return job;
     if (
-      job.status === 'cancelled' &&
       this.store.db
         .prepare(
           `SELECT 1 FROM events WHERE task_id=? AND type='service.interrupted'
@@ -2263,10 +2312,7 @@ export class Engine {
         return false;
     } else if (
       !sameRevision(task.ciRepairRevision, pinned) &&
-      (!hasReleasedReview(task) ||
-        task.snapshot?.status !== 'published' ||
-        !sameRevision(task.snapshot.revision, pinned) ||
-        !sameRevision(task.review?.revision, pinned))
+      !this.hasPublishedFixFeedback(task, pr)
     )
       return false;
     return this.targetAdvancedForFix(task, pr);
@@ -2873,14 +2919,24 @@ export class Engine {
       }
       return task;
     }
-    if (
-      (action.kind === 'check-fix-base' &&
-        ((this.acceptedConflictPublication(task, pr) &&
-          this.store.activeJobs(task.id).some((job) => this.isUnstartedConflict(task, job)) &&
-          (await this.targetAdvancedForFix(task, pr))) ||
-          (await this.fixCanContinueOnAdvancedBase(task, pr)))) ||
-      (action.kind === 'check-plan-base' && (await this.canContinueReviewPlan(task, pr)))
-    )
+    const checkFixBase =
+      action.kind === 'check-fix-base' ||
+      (action.kind === 'refresh' &&
+        task.state === 'needs_input' &&
+        task.resumeState === 'fixing' &&
+        task.inputRequest?.role === 'author' &&
+        task.inputRequest.generation === task.generation &&
+        !!this.carriedFixRecovery(task, pr));
+    if (checkFixBase) {
+      const unstartedPlan =
+        this.acceptedConflictPublication(task, pr) &&
+        this.store.activeJobs(task.id).some((job) => this.isUnstartedConflict(task, job));
+      const canContinue = unstartedPlan
+        ? await this.targetAdvancedForFix(task, pr)
+        : await this.fixCanContinueOnAdvancedBase(task, pr);
+      if (canContinue) return task;
+    }
+    if (action.kind === 'check-plan-base' && (await this.canContinueReviewPlan(task, pr)))
       return task;
     if (
       action.kind === 'refresh' ||
@@ -2896,6 +2952,7 @@ export class Engine {
       await this.changeReviewRevision(task, pr);
       return task;
     }
+    const carried = this.carriedFixRecovery(task, pr);
     task.pr = pr;
     if (this.store.busy(id)) return task;
     if (!task.review) {
@@ -2903,6 +2960,11 @@ export class Engine {
       return task;
     }
     const snapshot = await provider.getReview(prRef(task), task.review);
+    if (carried) {
+      if (!matchesRecoveryPublication(snapshot, carried))
+        this.recheckChangedFeedback(task, pr, snapshot);
+      return task;
+    }
     if (task.snapshot && JSON.stringify(task.snapshot) !== JSON.stringify(snapshot))
       this.store.event(id, 'review.changed', {
         previous: task.snapshot,
@@ -3286,9 +3348,7 @@ export class Engine {
         (recovery &&
           task.review?.id === recovery.reviewId &&
           sameRevision(task.review.revision, recovery.revision) &&
-          (snapshot.status !== 'published' ||
-            !sameRevision(snapshot.revision, recovery.revision) ||
-            feedbackFingerprint(snapshot) !== recovery.fingerprint))
+          !matchesRecoveryPublication(snapshot, recovery))
       ) {
         this.recheckChangedFeedback(task, pr, snapshot);
         return false;
@@ -3443,8 +3503,7 @@ export class Engine {
           feedbackFingerprint(native, prepared) !==
             feedbackFingerprint(feedback.snapshot, prepared) ||
           (recovery?.reviewId === binding.review.id &&
-            (!sameRevision(native.revision, recovery.revision) ||
-              feedbackFingerprint(native) !== recovery.fingerprint)));
+            !matchesRecoveryPublication(native, recovery)));
       let current = pr;
       if (prepared) {
         current = await provider.getPR(prRef(task));
@@ -4290,9 +4349,7 @@ export class Engine {
           !task.fixingMergeConflict &&
           task.inputRequest?.role === 'author' &&
           task.inputRequest.generation === task.generation &&
-          hasReleasedReview(task) &&
-          sameRevision(task.revision, task.snapshot?.revision) &&
-          task.snapshot?.status === 'published'
+          this.hasPublishedFixFeedback(task)
         ) {
           this.queueAnsweredFix(task, text, actionId);
         } else this.store.enqueue(task, role, 'chat', text, actionId);

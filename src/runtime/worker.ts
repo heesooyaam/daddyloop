@@ -845,10 +845,6 @@ export class Worker {
           throw new AppError('run_cancelled', 'Task changed while the merge was being prepared');
       } else if ((job.kind === 'fix' && !repairingCI) || revisingPlan) {
         const actual = await this.engine.provider(prRef(task)).getReview(prRef(task), task.review!);
-        if (actual.status !== 'published' && !job.initialConflictBase)
-          throw new Error(
-            'The published review changed before the author started; feedback was not released.',
-          );
         task = store.getTask(job.taskId);
         if (task.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');
