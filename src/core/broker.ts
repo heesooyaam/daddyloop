@@ -83,6 +83,24 @@ export const draftFingerprint = (s: ReviewSnapshot) =>
     )
     .digest('hex');
 
+// GitLab publishes draft notes as new notes. Their exact per-review markers survive.
+export function markedDraftFingerprint(snapshot: ReviewSnapshot, marker: string) {
+  if (!snapshot.authorId || !snapshot.body.endsWith(tag(marker))) return;
+  const comments = new Map<string, ReviewSnapshot['comments'][number]>();
+  const prefix = '<!-- ' + marker + ':comment:';
+  for (const comment of snapshot.comments) {
+    const start = comment.body.lastIndexOf(prefix);
+    if (start < 0 || !comment.body.endsWith(' -->')) return;
+    const key = comment.body.slice(start + prefix.length, -4);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key) || comments.has(key)) return;
+    comments.set(key, comment);
+  }
+  return draftFingerprint({
+    ...snapshot,
+    comments: [...comments].map(([key, comment]) => ({ ...comment, id: key })),
+  });
+}
+
 export const publishContentKey = ({ marker, revision }: ReviewHandle) =>
   'review.publish-content:' + marker + ':publish:' + revision.head + ':' + revision.base;
 
@@ -443,25 +461,58 @@ export class Broker {
     );
     return { summaryUpdated: true };
   }
-  hasUnsettledDraftWrites(task: Task, draft: ReviewSnapshot, publishing = false) {
-    const marker = task.review!.marker,
-      publish = marker + ':publish';
+  hasUnsettledDraftWrites(
+    task: Task,
+    draft: ReviewSnapshot,
+    { publishing = false, confirmedContent = false } = {},
+  ) {
+    const handle = task.review!;
     const reviewed =
-      task.reviewFinished &&
-      task.snapshot?.status === 'draft' &&
-      task.review?.authorId &&
-      task.review.authorId === draft.authorId &&
-      draftFingerprint(task.snapshot) === draftFingerprint(draft);
+      !!handle.authorId &&
+      handle.authorId === draft.authorId &&
+      (confirmedContent ||
+        (task.reviewFinished === true &&
+          task.snapshot?.status === 'draft' &&
+          draftFingerprint(task.snapshot) === draftFingerprint(draft)));
+    return this.hasUnsettledReviewWrites(task, handle, draft, reviewed, publishing);
+  }
+
+  // The caller has already matched this publication to its accepted review evidence.
+  hasUnsettledPublishedWrites(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
+    const reviewed =
+      publication.status === 'published' &&
+      !!handle.authorId &&
+      handle.authorId === publication.authorId;
+    return this.hasUnsettledReviewWrites(task, handle, publication, reviewed, false);
+  }
+
+  private hasUnsettledReviewWrites(
+    task: Task,
+    handle: ReviewHandle,
+    draft: ReviewSnapshot,
+    reviewed: boolean,
+    publishing: boolean,
+  ) {
+    const { marker } = handle;
+    const publish = marker + ':publish';
     // An absent add is never replayed. A later confirmed summary can supersede an
     // earlier uncertain edit. Keep both operation receipts for the audit trail.
     return this.store.pendingReviewWrites(task.id, marker).some((row) => {
       const id = String(row.id);
-      if (id === publish && draft.status === 'draft')
+      if (id === publish && (publishing || draft.status === 'draft'))
         return !publishing && this.outbox.isActive(id);
       if (this.outbox.isActive(id)) return true;
       if (!reviewed) return true;
       if (id.startsWith(marker + ':comment:'))
         return draft.comments.some((c) => c.body.includes(tag(id)));
+      // A matched published snapshot seals an inactive draft mutation. Its
+      // receipt still records the uncertain outcome of that individual call.
+      if (
+        draft.status === 'published' &&
+        /^[^:]+:(edit_comment|remove_comment):/.test(id.slice(marker.length + 1)) &&
+        isReviewWrite(handle, id, String(row.request))
+      )
+        return false;
       const suffix = '\n\n' + tag(marker);
       if (
         !String(id)
@@ -487,6 +538,47 @@ export class Broker {
         .get(task.id, marker + ':*:set_summary:*', digest, task.id, id);
     });
   }
+
+  private verifyPublishedWrite(
+    task: Task,
+    handle: ReviewHandle,
+    publication: ReviewSnapshot,
+    pending: boolean,
+  ) {
+    const fingerprint = this.store.setting<string>(publishContentKey(handle));
+    if (
+      task.ref.provider === 'github' &&
+      (pending || fingerprint !== undefined) &&
+      ((pending && !handle.authorId) ||
+        handle.authorId !== publication.authorId ||
+        !sameRevision(handle.revision, publication.revision) ||
+        fingerprint !== draftFingerprint(publication))
+    )
+      throw new AppError(
+        'draft_changed',
+        'The review changed before publication could be confirmed. Its contents have been preserved.',
+      );
+  }
+
+  async confirmPublishedWrite(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
+    const key = handle.marker + ':publish';
+    const pending = this.store
+      .pendingReviewWrites(task.id, handle.marker)
+      .some((row) => row.id === key);
+    // The receipt settles the write. Releasing its content still requires a matching observation.
+    this.verifyPublishedWrite(task, handle, publication, pending);
+    if (!pending) return;
+    await this.outbox.perform(
+      task.id,
+      key,
+      { review: handle.id },
+      async () => {
+        throw new AppError('publication_unconfirmed', 'The recorded publication is missing.');
+      },
+      async () => ({ found: true, value: null }),
+    );
+  }
+
   async publish(
     task: Task,
     verifyFindings?: (pr: PullRequest, snapshot: ReviewSnapshot) => Promise<void>,
@@ -513,18 +605,7 @@ export class Broker {
     };
     const draft = await read();
     if (draft.status === 'published') {
-      if (
-        this.store.db
-          .prepare("SELECT 1 FROM operations WHERE id=? AND task_id=? AND status='pending'")
-          .get(key, task.id)
-      )
-        await this.outbox.perform(
-          task.id,
-          key,
-          { review: handle.id },
-          async () => null,
-          async () => ({ found: true, value: null }),
-        );
+      await this.confirmPublishedWrite(task, handle, draft);
       return draft;
     }
     assertDraft(draft);
@@ -543,7 +624,10 @@ export class Broker {
       },
       async () => {
         const current = await read();
-        if (current.status === 'published') return { found: true, value: null };
+        if (current.status === 'published') {
+          this.verifyPublishedWrite(task, handle, current, true);
+          return { found: true, value: null };
+        }
         if (ref.provider !== 'github') return { found: false };
         assertDraft(current);
         const latest = this.store.getTask(task.id),
@@ -567,7 +651,7 @@ export class Broker {
           current.revision.head !== handle.revision.head ||
           !expected ||
           expected !== draftFingerprint(current) ||
-          this.hasUnsettledDraftWrites(task, current, true)
+          this.hasUnsettledDraftWrites(task, current, { publishing: true })
         )
           throw new AppError(
             'draft_changed',
@@ -578,6 +662,8 @@ export class Broker {
         return { found: true, value: await send() };
       },
     );
-    return provider.getReview(prRef(task), task.review);
+    const published = await provider.getReview(ref, handle);
+    if (published.status === 'published') this.verifyPublishedWrite(task, handle, published, false);
+    return published;
   }
 }

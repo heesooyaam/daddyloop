@@ -82,6 +82,7 @@ export interface TicketSource {
 export type PRTask = Task & { ref: PRRef };
 export type AutoMergeMode = 'inherit' | 'on' | 'off';
 export interface ReviewGroup {
+  quotaResumeRunId?: string;
   titleSource?: 'placeholder' | 'goal' | 'manual';
   resourceWait?: { reasons: string[]; since: string; state: 'waiting' | 'repairing' | 'blocked' };
   instructions?: import('./instructions.js').SessionInstructions;
@@ -142,6 +143,9 @@ export interface Workspace {
   updatedAt: string;
 }
 export interface DaddyJob {
+  errorCode?: string;
+  quotaStoppedAt?: string;
+  acceptedDuringQuotaWait?: true;
   replyTo?: TelegramReply;
   firstAttemptId?: string;
   instructions?: import('./instructions.js').AgentInstructions;
@@ -272,8 +276,19 @@ export interface Task {
   round: number;
   noProgress: number;
   reviewRoundLimit?: number;
+  reviewAfterChecks?: Pick<
+    Job,
+    | 'input'
+    | 'freshContextRetry'
+    | 'timeoutRetry'
+    | 'quotaReview'
+    | 'quotaStoppedAt'
+    | 'firstAttemptId'
+  >;
+  quotaResumeRunId?: string;
+  quotaPause?: { state: State; reason: string; resumeState?: State; jobId: string };
+  quotaReviewPublication?: { reviewId: string; fingerprint: string; markedFingerprint?: string };
   reviewLimitResume?: { revision: Revision; previousRound: number };
-  reviewAfterChecks?: Pick<Job, 'input' | 'freshContextRetry' | 'timeoutRetry'>;
   /** Previously saved jobs held at CI admission. */
   reviewChecksJob?: string;
   ciRepairRevision?: Revision;
@@ -440,10 +455,14 @@ export interface Job {
   generation: number;
   role: Role;
   kind: 'review' | 'fix' | 'chat' | 'plan' | 'implement' | 'verify_merge';
+  quotaReview?: { id: string; revision: Revision; fingerprint: string };
+  quotaStoppedAt?: string;
   nativeReviewMarker?: string;
   freshContextRetry?: boolean;
   timeoutRetry?: boolean;
   deferredResult?: AgentResult;
+  deferredResultRunId?: string;
+  deferredFixFeedback?: ReviewSnapshot | null;
   errorCode?: string;
   profile?: AgentProfile;
   groupId?: string;

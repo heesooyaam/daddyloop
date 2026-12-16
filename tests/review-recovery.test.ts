@@ -4,7 +4,6 @@ import { expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { git } from '../src/runtime/git.js';
 import { join, resolve } from 'node:path';
-import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import type { SessionInput } from '../src/runtime/agent.js';
 import { redact } from '../src/core/security.js';
 import { daddyFixture } from './daddy-fixture.js';
@@ -33,21 +32,48 @@ import {
   reviewTarget,
 } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
+import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
+import { CodexQuota, quotaWaitReason } from '../src/core/agent-quota.js';
 import { Worker } from '../src/runtime/worker.js';
 import { catalogue, healthy } from './planning-fixture.js';
 import { GitHubQuotaError } from '../src/providers/github-quota.js';
 
-async function scenario() {
-  const f = daddyFixture(true);
+async function scenario(native?: {
+  provider: 'gitlab' | 'arcadia' | 'github';
+  draft?: boolean;
+  authorId: string;
+  legacy: boolean;
+}) {
+  let remote: DemoProvider;
+  const f = daddyFixture(true, 1, undefined, () => remote);
+  remote = new DemoProvider(f.store);
+  if (native) {
+    const createReview = remote.createReview.bind(remote);
+    vi.spyOn(remote, 'createReview').mockImplementation(async (...args) => ({
+      ...(await createReview(...args)),
+      authorId: native.authorId,
+    }));
+    const getReview = remote.getReview.bind(remote);
+    vi.spyOn(remote, 'getReview').mockImplementation(async (...args) => {
+      const loaded = await getReview(...args);
+      return native.legacy ? loaded : { ...loaded, authorId: native.authorId };
+    });
+  }
+  const ref = {
+    provider: native?.provider ?? 'fixture',
+    host: 'fixture.local',
+    repo: 'test/repo',
+    number: 147,
+    url: 'https://fixture.local/test/repo/pull/147',
+  };
+  if (native?.provider === 'github')
+    f.store.setSetting(`demo-pr:${ref.number}`, {
+      ...(await remote.getPR(ref)),
+      draft: native.draft,
+    });
   const group = f.daddy.create({ workspaceId: f.workspace.id });
   const task = await f.engine.create({
-    ref: {
-      provider: 'fixture',
-      host: 'fixture.local',
-      repo: 'test/repo',
-      number: 147,
-      url: 'https://fixture.local/test/repo/pull/147',
-    },
+    ref,
     repoPath: f.dir,
     groupId: group.id,
     requirements: 'Deliver the original text through src/queue.ts to the reviewer.',
@@ -61,7 +87,6 @@ async function scenario() {
   f.store.saveTask(peer);
   const architect = { engine: 'codex', model: 'architect-test' };
   await f.daddy.taskArchitect(group.id, task.id, architect);
-  const remote = new DemoProvider(f.store);
   const prepared = vi.spyOn(f.checkouts, 'prepare').mockImplementation(async (t, role) => {
     if (role === 'reviewer') t.reviewerWorktree = f.dir;
     else t.authorWorktree = f.dir;
@@ -71,7 +96,7 @@ async function scenario() {
   const finish = (job: Job) =>
     f.store.saveJob({ ...job, status: 'completed', finishedAt: new Date().toISOString() });
   const current = () => f.store.getTask(task.id);
-  const review = async (key: string | string[] | undefined, text = '') => {
+  const review = async (key: string | string[] | undefined, text = '', waitForCI = false) => {
     await f.engine.review(task.id);
     const t = current(),
       job = claimed();
@@ -92,13 +117,15 @@ async function scenario() {
       verifiedCommentIds: key ? [] : t.feedback?.comments.map((c) => c.id),
     });
     finish(job);
+    if (waitForCI) f.store.setSetting(`demo-pr:${ref.number}`, { ...t.pr, checks: 'missing' });
     await f.engine.publish(task.id);
   };
   const fix = async (text: string) => {
     const t = current(),
       job = claimed();
     expect(job.kind).toBe('fix');
-    expect(await f.engine.admitReviewWork(job, t.snapshot!, t.pr!)).toBe(true);
+    const feedback = await remote.getReview(prRef(t), t.review!);
+    expect(await f.engine.admitReviewWork(job, feedback, t.pr!)).toBe(true);
     await f.engine.completeJob(
       job,
       { status: 'completed', checkedHead: t.revision!.head, summary: text },
@@ -229,6 +256,261 @@ it('replans two confirmed corrections with the task architect and returns the pl
   }
 });
 
+const recoveryStages = [
+  { stage: 'plan', quotaFailure: false, legacy: true, change: 'none' },
+  { stage: 'plan', quotaFailure: true, legacy: true, change: 'none' },
+  { stage: 'fix', quotaFailure: false, legacy: true, change: 'none' },
+  { stage: 'fix', quotaFailure: true, legacy: true, change: 'none' },
+  { stage: 'fix', quotaFailure: true, legacy: true, change: 'summary' },
+  { stage: 'fix', quotaFailure: true, legacy: false, change: 'none' },
+  { stage: 'plan', quotaFailure: true, legacy: false, change: 'summary' },
+  { stage: 'plan', quotaFailure: true, legacy: true, change: 'owner' },
+  { stage: 'plan', quotaFailure: false, legacy: true, change: 'during plan' },
+] as const;
+
+const githubQuotaStages = (['plan', 'chat'] as const).flatMap((stage) =>
+  [
+    { draft: true, quotaFailure: false, change: 'none' },
+    ...[false, true].flatMap((draft) =>
+      ['none', 'head'].map((change) => ({ draft, quotaFailure: true, change })),
+    ),
+    { draft: true, quotaFailure: true, change: 'head after queue' },
+    ...(stage === 'plan' ? [{ draft: true, quotaFailure: true, change: 'summary' }] : []),
+  ].map((condition) => ({ provider: 'github' as const, stage, legacy: false, ...condition })),
+);
+
+it.each([
+  ...(['gitlab', 'arcadia'] as const).flatMap((provider) =>
+    recoveryStages.map((stage) => ({ provider, draft: undefined, ...stage })),
+  ),
+  ...githubQuotaStages,
+])(
+  'preserves native architecture work across restart ($provider $stage quota=$quotaFailure legacy=$legacy change=$change draft=$draft)',
+  async ({ provider, stage, quotaFailure, legacy, change, draft }) => {
+    const staleBeforeRun = ['summary', 'owner', 'head'].includes(change);
+    const authorId = provider === 'gitlab' ? '12' : 'tester';
+    const { f, group, remote, task, peer, claimed, finish, current, reachArchitect, review } =
+      await scenario({
+        provider,
+        draft,
+        authorId,
+        legacy,
+      });
+    let closed = false;
+    let restarted: ReturnType<typeof daddyFixture> | undefined;
+    try {
+      f.store.saveTask({ ...peer, state: 'paused' });
+      const instruction = 'Check the implementation';
+      if (stage === 'chat') {
+        await review(undefined, 'Reviewed', true);
+        expect(current().state).toBe('awaiting_checks');
+        f.runtime.runSession.mockImplementationOnce(async ({ onTool }) => {
+          await onTool('message_worker', { taskId: task.id, instruction }, 'inspect');
+          return { status: 'completed', checkedHead: '', summary: 'Sent' };
+        });
+        f.daddy.chat(group.id, instruction, 'inspect-chat');
+        await vi.waitFor(() => {
+          f.daddy.tick();
+          expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'chat', input: instruction }]);
+        });
+      } else {
+        await reachArchitect();
+      }
+      const plan = 'Exercise the final queue consumer on the pinned revision.';
+      if (stage === 'fix') {
+        const job = claimed();
+        expect(job.kind).toBe('plan');
+        await f.engine.completeJob(job, {
+          status: 'completed',
+          checkedHead: current().revision!.head,
+          summary: plan,
+        });
+        finish(job);
+        expect(current().reviewRecovery?.plan).toBe(plan);
+      }
+      const [assigned] = f.store.activeJobs(task.id);
+      expect(assigned.kind).toBe(stage);
+      expect(current().feedback?.authorId).toBe(legacy ? undefined : authorId);
+      if (quotaFailure) {
+        if (provider === 'github') {
+          const denied = new CodexRuntime({
+            executable: process.execPath,
+            args: [resolve('tests/fixtures/fake-codex.mjs'), 'usage-limit'],
+            timeoutMs: 5000,
+          });
+          f.agentRuntime.run.mockImplementationOnce((input) => denied.run({ ...input, tools: [] }));
+        } else {
+          f.agentRuntime.run.mockRejectedValueOnce(
+            new AppError(
+              'incomplete_turn',
+              'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+            ),
+          );
+        }
+        await f.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.job(assigned.id)).toMatchObject({
+            status: 'failed',
+            errorCode: provider === 'github' ? 'agent_quota_exhausted' : 'incomplete_turn',
+          }),
+        );
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+        expect(current()).toMatchObject({ state: 'needs_input', reason: quotaWaitReason });
+      }
+      if (change === 'summary') {
+        const t = current();
+        await remote.updateSummary(prRef(t), t.review!, 'Edited on the same revision');
+      }
+      const pinned = current();
+      if (change === 'head') await remote.advance(prRef(pinned));
+      await f.close(true);
+      closed = true;
+
+      let providerOnRestart: DemoProvider;
+      restarted = daddyFixture(true, 1, f.dir, () => providerOnRestart);
+      providerOnRestart = new DemoProvider(restarted.store);
+      const getReview = providerOnRestart.getReview.bind(providerOnRestart);
+      vi.spyOn(providerOnRestart, 'getReview').mockImplementation(async (...args) => ({
+        ...(await getReview(...args)),
+        authorId: change === 'owner' ? 'different owner' : authorId,
+      }));
+      const quota = new CodexQuota(restarted.store, {
+        read: async () => ({
+          engine: 'codex',
+          name: 'Codex',
+          source: 'fixture',
+          available: true,
+          stale: false,
+          ordinaryUsageAllowed: true,
+          retrievedAt: new Date().toISOString(),
+          buckets: [],
+          resets: { availableCount: null, canUse: false, credits: [] },
+        }),
+      });
+      restarted.engine.codexQuota = quota;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 61_000);
+      vi.spyOn(restarted.checkouts, 'prepare').mockResolvedValue(f.dir);
+      const commit = vi.spyOn(restarted.checkouts, 'commitFix').mockResolvedValue('f'.repeat(40));
+      restarted.engine.recoverInterruptedJobs();
+      const observe = vi.fn(async () => ({
+        status: 'completed' as const,
+        checkedHead: pinned.revision!.head,
+        summary: plan,
+      }));
+      const independentReview = vi.fn();
+      restarted.agentRuntime.run.mockImplementation(async (input) => {
+        if (change === 'during plan' && input.job.kind === 'review') {
+          independentReview(input.task.revision?.head);
+          return {
+            status: 'needs_input',
+            checkedHead: pinned.revision!.head,
+            question: 'Does the new summary cover the same queue?',
+            summary: 'The finding still needs verification',
+          };
+        }
+        expect(input.job.kind).toBe(stage);
+        expect(input.job.input).toBe(assigned.input);
+        if (stage === 'fix') expect(input.prompt).toContain(plan);
+        if (change === 'during plan')
+          await providerOnRestart.updateSummary(
+            prRef(pinned),
+            pinned.review!,
+            'Edited during planning',
+          );
+        return observe();
+      });
+      const instance = restarted;
+      if (change === 'head after queue') {
+        const stoppedAt = instance.store.job(assigned.id)!.finishedAt!;
+        await vi.waitFor(() => expect(quota.waiting(assigned.profile, stoppedAt)).toBe(false));
+        await instance.engine.recoverQuotaJob(task.id);
+        expect(instance.store.activeJobs(task.id)).toMatchObject([
+          { kind: stage, firstAttemptId: assigned.id, status: 'queued' },
+        ]);
+        await providerOnRestart.advance(prRef(pinned));
+        for (let poll = 0; poll < 2; poll++) {
+          vi.setSystemTime(Date.now() + 65_000);
+          await instance.worker.tick();
+          await instance.worker.waitForGroup(group.id);
+        }
+        expect(instance.agentRuntime.run).not.toHaveBeenCalled();
+        expect(commit).not.toHaveBeenCalled();
+        expect(instance.store.job(assigned.id)?.status).toBe('failed');
+        expect(
+          instance.store.events(task.id).filter((event) => event.type === 'job.quota_resumed'),
+        ).toHaveLength(1);
+        return;
+      }
+      if (!quotaFailure) await instance.worker.tick();
+      await vi.waitFor(async () => {
+        if (quotaFailure) await instance.worker.tick();
+        if (staleBeforeRun) {
+          expect(instance.store.getTask(task.id).state).toBe('needs_input');
+          if (provider === 'github')
+            expect(instance.store.getTask(task.id).reason).toContain('changed while waiting');
+        } else {
+          expect(
+            instance.store
+              .jobs(task.id)
+              .some(
+                (job) =>
+                  job.kind === stage &&
+                  job.status === 'completed' &&
+                  (job.id === assigned.id || job.firstAttemptId === assigned.id),
+              ),
+          ).toBe(true);
+        }
+      });
+      expect(observe).toHaveBeenCalledTimes(staleBeforeRun ? 0 : 1);
+      expect(commit).toHaveBeenCalledTimes(stage === 'fix' && !staleBeforeRun ? 1 : 0);
+      if (change === 'during plan') {
+        expect(instance.store.getTask(task.id).state).toBe('queued');
+        await instance.worker.tick();
+        await vi.waitFor(() => {
+          expect(independentReview).toHaveBeenCalledExactlyOnceWith(pinned.revision!.head);
+          expect(instance.store.busy(task.id)).toBe(false);
+        });
+        expect(instance.store.getTask(task.id)).toMatchObject({
+          state: 'needs_input',
+          reason: 'Does the new summary cover the same queue?',
+        });
+        expect(
+          instance.store.events(task.id).some((event) => event.type === 'review.architect_planned'),
+        ).toBe(false);
+      } else if (!staleBeforeRun && stage === 'chat') {
+        expect(
+          instance.store.messages(task.id).filter((message) => message.text === plan),
+        ).toHaveLength(1);
+      } else if (!staleBeforeRun) {
+        const result = instance.store.getTask(task.id);
+        expect(result.reviewRecovery?.runId).toBe(pinned.reviewRecovery?.runId);
+        expect(result.reviewRecovery?.plan).toBe(plan);
+        if (stage === 'plan')
+          expect(instance.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+        else expect(result.state).toBe('awaiting_push');
+      }
+      if (provider === 'github' && quotaFailure) {
+        const resumed = () =>
+          instance.store.events(task.id).filter((event) => event.type === 'job.quota_resumed');
+        expect(resumed()).toHaveLength(staleBeforeRun ? 0 : 1);
+        expect(instance.store.job(assigned.id)?.status).toBe('failed');
+        if (staleBeforeRun || stage === 'chat') {
+          vi.setSystemTime(Date.now() + 65_000);
+          await instance.worker.tick();
+          await instance.worker.waitForGroup(group.id);
+          expect(resumed()).toHaveLength(staleBeforeRun ? 0 : 1);
+          expect(observe).toHaveBeenCalledTimes(staleBeforeRun ? 0 : 1);
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+      if (restarted) await restarted.close();
+      else if (!closed) await f.close();
+    }
+  },
+);
+
 it('preserves the architecture gate across restart, pause, a stale result and a cross-task ownership decision', async () => {
   const { f, group, task, current, claimed, finish, reachArchitect } = await scenario();
   try {
@@ -286,62 +568,73 @@ it('preserves the architecture gate across restart, pause, a stale result and a 
   }
 });
 
-it('preserves failed examples across a plan handoff and shows the previous strategy only for the matching publication', async () => {
-  const { f, task, claimed, finish, current, reachArchitect, review, fix } = await scenario();
-  try {
-    await reachArchitect();
-    const planner = claimed();
-    const earlier = current();
-    const summary = 'Rely on the last write to src/queue.ts.';
-    await f.engine.completeJob(planner, {
-      status: 'completed',
-      summary,
-      checkedHead: earlier.revision!.head,
-    });
-    finish(planner);
-    const [worker] = f.store.activeJobs(task.id);
-    const firstHandoff = buildContext(f.store, current(), worker);
-    expect(firstHandoff).toContain('First counterexample');
-    expect(firstHandoff).toContain('Changed wording on a different source line');
-    const changed = current();
-    changed.review!.id = 'a different publication';
-    expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');
-    await fix('Tested the latest write');
-    await review('deliver', 'The retry still lost the earlier write');
-    await fix('Tested retries');
-    await review('deliver', 'The next delivery lost a concurrent write');
-    const [next] = f.store.activeJobs(task.id);
-    expect(next.kind).toBe('plan');
-    const retry = buildContext(f.store, current(), next);
-    expect(retry).toContain(summary);
-    expect(retry).toContain('The retry still lost the earlier write');
-    expect(retry).toContain('The next delivery lost a concurrent write');
-    // Older writers could commit the acceptance receipt before completing the job.
-    for (const status of ['cancelled', 'failed'] as const) {
-      f.store.saveJob({ ...planner, status });
-      expect(buildContext(f.store, current(), next)).toContain(summary);
+it.each(['current provider', 'GitLab upgrade', 'Arcanum upgrade'] as const)(
+  'preserves failed examples across a plan handoff and shows the previous strategy only for the matching publication (%s)',
+  async (format) => {
+    const native =
+      format === 'current provider'
+        ? undefined
+        : format === 'GitLab upgrade'
+          ? { provider: 'gitlab' as const, authorId: '12', legacy: true }
+          : { provider: 'arcadia' as const, authorId: 'tester', legacy: true };
+    const { f, task, claimed, finish, current, reachArchitect, review, fix } =
+      await scenario(native);
+    try {
+      await reachArchitect();
+      const planner = claimed();
+      const earlier = current();
+      const summary = 'Rely on the last write to src/queue.ts.';
+      await f.engine.completeJob(planner, {
+        status: 'completed',
+        summary,
+        checkedHead: earlier.revision!.head,
+      });
+      finish(planner);
+      const [worker] = f.store.activeJobs(task.id);
+      const firstHandoff = buildContext(f.store, current(), worker);
+      expect(firstHandoff).toContain('First counterexample');
+      expect(firstHandoff).toContain('Changed wording on a different source line');
+      const changed = current();
+      changed.review!.id = 'a different publication';
+      expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');
+      if (native) native.legacy = false;
+      await fix('Tested the latest write');
+      await review('deliver', 'The retry still lost the earlier write');
+      await fix('Tested retries');
+      await review('deliver', 'The next delivery lost a concurrent write');
+      const [next] = f.store.activeJobs(task.id);
+      expect(next.kind).toBe('plan');
+      const retry = buildContext(f.store, current(), next);
+      expect(retry).toContain(summary);
+      expect(retry).toContain('The retry still lost the earlier write');
+      expect(retry).toContain('The next delivery lost a concurrent write');
+      // Older writers could commit the acceptance receipt before completing the job.
+      for (const status of ['cancelled', 'failed'] as const) {
+        f.store.saveJob({ ...planner, status });
+        expect(buildContext(f.store, current(), next)).toContain(summary);
+      }
+      const other = current();
+      other.reviewRecovery!.criteria = ['other'];
+      expect(buildContext(f.store, other, next)).not.toContain(summary);
+      const changeReceipt = f.store.db.prepare(
+        "UPDATE events SET data=json_set(data,'$.reviewId',?,'$.fingerprint',?) WHERE task_id=? AND run_id=? AND type='review.architect_planned'",
+      );
+      const { reviewId, fingerprint } = earlier.reviewRecovery!;
+      changeReceipt.run('a different publication', fingerprint, task.id, planner.id);
+      expect(buildContext(f.store, current(), next)).not.toContain(summary);
+      changeReceipt.run(reviewId, 'edited', task.id, planner.id);
+      expect(buildContext(f.store, current(), next)).not.toContain(summary);
+      f.store.db
+        .prepare(
+          "DELETE FROM events WHERE task_id=? AND run_id=? AND type='review.architect_planned'",
+        )
+        .run(task.id, planner.id);
+      expect(buildContext(f.store, current(), next)).not.toContain(summary);
+    } finally {
+      await f.close();
     }
-    const other = current();
-    other.reviewRecovery!.criteria = ['other'];
-    expect(buildContext(f.store, other, next)).not.toContain(summary);
-    const changeReceipt = f.store.db.prepare(
-      "UPDATE events SET data=json_set(data,'$.reviewId',?,'$.fingerprint',?) WHERE task_id=? AND run_id=? AND type='review.architect_planned'",
-    );
-    const { reviewId, fingerprint } = earlier.reviewRecovery!;
-    changeReceipt.run('a different publication', fingerprint, task.id, planner.id);
-    expect(buildContext(f.store, current(), next)).not.toContain(summary);
-    changeReceipt.run(reviewId, 'edited', task.id, planner.id);
-    expect(buildContext(f.store, current(), next)).not.toContain(summary);
-    f.store.db
-      .prepare(
-        "DELETE FROM events WHERE task_id=? AND run_id=? AND type='review.architect_planned'",
-      )
-      .run(task.id, planner.id);
-    expect(buildContext(f.store, current(), next)).not.toContain(summary);
-  } finally {
-    await f.close();
-  }
-});
+  },
+);
 
 it('ignores a repeated read, unrelated criteria and a revision without both confirmed fix edges', async () => {
   const { f, task, current, review, fix } = await scenario();
@@ -376,20 +669,73 @@ it.each([
   'other branch',
   'external head',
   'unknown assignment',
-])('follows confirmed CI repairs without counting them as review fixes (%s)', async (sequence) => {
-  const { f, task, remote, claimed, finish, current, review, fix } = await scenario();
+  'between after quota',
+  'latest after quota',
+  'only one fix after quota',
+  'unconfirmed after quota',
+])('follows confirmed CI repairs without counting them as review fixes (%s)', async (name) => {
+  const { f, task, group, remote, claimed, finish, current, review, fix } = await scenario();
+  const quota = name.endsWith(' after quota');
+  const sequence = name.replace(/ after quota$/, '');
+  let allowed = false;
+  if (quota) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    f.engine.codexQuota = new CodexQuota(f.store, {
+      read: async () => ({
+        engine: 'codex',
+        name: 'Codex',
+        source: 'fixture',
+        available: true,
+        stale: false,
+        ordinaryUsageAllowed: allowed,
+        retrievedAt: new Date().toISOString(),
+        buckets: [],
+        resets: { availableCount: null, canUse: false, credits: [] },
+      }),
+    });
+  }
   const ci = async (sha: string) => {
     const pr = await remote.getPR(prRef(current()));
     f.store.setSetting('demo-pr:147', { ...pr, checks: 'failing' });
     await f.engine.review(task.id);
-    const job = claimed();
     expect(current().ciRepairRevision?.head).toBe(pr.head);
-    await f.engine.completeJob(
-      job,
-      { status: 'completed', checkedHead: pr.head, summary: 'Repair the failing checks' },
-      async () => sha,
-    );
-    finish(job);
+    const result = {
+      status: 'completed' as const,
+      checkedHead: pr.head,
+      summary: 'Repair the failing checks',
+    };
+    let job: Job;
+    if (quota) {
+      const queued = f.store.activeJobs(task.id)[0]!;
+      const calls = f.agentRuntime.run.mock.calls.length;
+      allowed = false;
+      f.agentRuntime.run.mockRejectedValueOnce(
+        new AppError(
+          'incomplete_turn',
+          'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+        ),
+      );
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.store.job(queued.id)?.status).toBe('failed');
+      expect(f.store.getTask(task.id).state).toBe('needs_input');
+      vi.spyOn(f.checkouts, 'commitFix').mockResolvedValueOnce(sha);
+      f.agentRuntime.run.mockResolvedValueOnce(result);
+      allowed = true;
+      vi.setSystemTime(Date.now() + 61_000);
+      await vi.waitFor(async () => {
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        expect(current().state).toBe('awaiting_push');
+      });
+      job = f.store.jobs(task.id).at(-1)!;
+      expect(job).toMatchObject({ kind: 'fix', firstAttemptId: queued.id, status: 'completed' });
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2);
+    } else {
+      job = claimed();
+      await f.engine.completeJob(job, result, async () => sha);
+      finish(job);
+    }
     await f.engine.submitSavedFix(task.id, async (_, head) => {
       f.store.setSetting('demo-pr:147', { ...pr, head, checks: 'passing' });
     });
@@ -431,6 +777,28 @@ it.each([
     if (sequence === 'latest') await ci('3'.repeat(40));
     await review('one', 'Still failing');
     const expected = sequence === 'between' || sequence === 'latest';
+    if (quota) {
+      const observed = vi.fn();
+      f.agentRuntime.run.mockImplementationOnce(async ({ job, task: delivered }) => {
+        observed(
+          job.kind,
+          delivered.reviewRecovery?.attempts.map((attempt) => attempt.after),
+        );
+        return {
+          status: 'needs_input',
+          question: 'Which queue owns the correction?',
+          summary: 'Inspect the original attempts',
+          checkedHead: delivered.revision!.head,
+        };
+      });
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(observed.mock.calls).toEqual([
+        expected ? ['plan', [first, second]] : ['fix', undefined],
+      ]);
+      expect(current().reason).toBe('Which queue owns the correction?');
+      return;
+    }
     expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: expected ? 'plan' : 'fix' }]);
     if (expected) {
       const state = current();
@@ -447,6 +815,7 @@ it.each([
       }
     }
   } finally {
+    vi.useRealTimers();
     await f.close();
   }
 });
@@ -1532,6 +1901,7 @@ it.each([
   'edited partial finding with target advance retaining conflict with premerge edits',
   'legacy third full review without summary marker',
   'third full publication without summary marker',
+  'third full publication without summary marker edited before saving',
   'legacy timeout with unrelated reason',
   'accepted conflict recheck after target advance',
   'legacy recheck with failed CI on a replaced head',
@@ -1750,7 +2120,7 @@ it.each([
       store.db
         .prepare("SELECT * FROM operations WHERE task_id=? AND status='pending' ORDER BY id")
         .all(task.id);
-    const review = async (finding?: string, beforePublish?: () => void, incomplete = false) => {
+    const review = async (finding?: string, afterPublish?: () => void, incomplete = false) => {
       await f.engine.review(task.id);
       if (
         reviewWrite &&
@@ -1870,6 +2240,11 @@ it.each([
             clock.mockRestore();
           }
           expect(publish).toHaveBeenCalledOnce();
+          expect(
+            f.store.db
+              .prepare('SELECT status FROM operations WHERE id=?')
+              .get(finished.review!.marker + ':publish'),
+          ).toMatchObject({ status: 'done' });
           publish?.mockRestore();
         }
         expect(current().snapshot?.status).toBe('published');
@@ -1881,7 +2256,7 @@ it.each([
             f.store.events(task.id).some((event) => event.type === 'review.findings_published'),
           ).toBe(true);
         expect(operationRows(f.store)).toHaveLength(
-          /confirmed add|retry publication/.test(reviewWrite)
+          /confirmed add|retry publication|poll publication/.test(reviewWrite)
             ? 0
             : reviewWrite.endsWith('and add')
               ? 2
@@ -1928,11 +2303,18 @@ it.each([
         verifiedCommentIds: finding ? [] : current().feedback?.comments.map((c) => c.id),
       });
       f.store.saveJob({ ...job, status: 'completed' });
-      if (beforePublish) {
+      if (markerlessFull && finding === 'third failure') {
+        // The owner changed the draft before submission. The publication receipt
+        // must pin that text so later polls and the conflict worker see the same review.
+        const key = 'demo-review:' + current().review!.id;
+        const draft = f.store.setting<NonNullable<ReturnType<typeof current>['snapshot']>>(key)!;
+        f.store.setSetting(key, { ...draft, body: 'Plain external summary' });
+      }
+      if (afterPublish) {
         const publish = f.engine.broker.publish.bind(f.engine.broker);
         vi.spyOn(f.engine.broker, 'publish').mockImplementationOnce(async (pinned) => {
           const snapshot = await publish(pinned);
-          beforePublish();
+          afterPublish();
           return f.store.setting<typeof snapshot>('demo-review:' + pinned.review!.id) ?? snapshot;
         });
       }
@@ -2171,7 +2553,7 @@ it.each([
       partialEdited || variant === 'partial review unchanged before conflict fix';
     const mixed = queuedLegacy || provenMixed || partialMixed || variant === 'review count only';
     const movedAtPublication = variant === 'conflict with base advancing at publication';
-    const markerlessFull = variant.endsWith('without summary marker');
+    const markerlessFull = variant.includes('without summary marker');
     const thirdAlreadyQueued =
       variant === 'third review already queued as legacy conflict' ||
       variant === 'legacy third full review without summary marker';
@@ -2471,8 +2853,11 @@ it.each([
         const [repair] = f.store.activeJobs(task.id);
         expect(await f.engine.admitConflictWork(repair, pr)).toBe(true);
         const saved = current();
-        expect(saved.conflictFeedback?.snapshot.body).toBe('Plain external summary');
-        delete saved.conflictFeedback!.marker;
+        // The old admission path had already saved the owner's markerless summary.
+        saved.conflictFeedback = {
+          reviewId: bound.reviewId,
+          snapshot: { ...bound.snapshot, body: 'Plain external summary' },
+        };
         f.store.saveTask(saved);
         await f.engine.action(task.id, 'pause');
         await f.engine.action(task.id, 'resume');
@@ -3354,12 +3739,6 @@ it.each([
       finalConflict
         ? () => {
             preHandoff = current();
-            if (markerlessFull) {
-              const key = 'demo-review:' + preHandoff.review!.id;
-              const snapshot = f.store.setting<NonNullable<typeof preHandoff.feedback>>(key)!;
-              snapshot.body = 'Plain external summary';
-              f.store.setSetting(key, snapshot);
-            }
             update({
               ...(movedAtPublication && { base: lastBase, start: lastBase }),
               mergeable: false,
@@ -6751,6 +7130,32 @@ it.each([
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 2);
           return;
         }
+      }
+      if (markerlessFull && variant.endsWith('edited before saving')) {
+        const { reviewId, snapshot } = current().conflictFeedback!;
+        expect(snapshot.body).toBe('Plain external summary');
+        const commit = vi.spyOn(f.checkouts, 'commitFix');
+        const push = vi.spyOn(f.checkouts, 'pushSavedFix');
+        f.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
+          expect(job.kind).toBe('fix');
+          const key = 'demo-review:' + reviewId;
+          const published = f.store.setting<typeof snapshot>(key)!;
+          f.store.setSetting(key, {
+            ...published,
+            body: 'Edited after the conflict worker started',
+          });
+          return { status: 'completed', summary: 'Resolved conflict', checkedHead: b };
+        });
+        await runWorkerTurn();
+        await runWorkerTurn();
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 1);
+        expect(current()).toMatchObject({
+          state: 'needs_input',
+          reason: expect.stringContaining('published review changed'),
+        });
+        expect(commit).not.toHaveBeenCalled();
+        expect(push).not.toHaveBeenCalled();
+        return;
       }
       third = await fix('third fix', false, 'third failure');
       if (afterQuestion || pollDuringFix || queueEvent === 'resource pause') {

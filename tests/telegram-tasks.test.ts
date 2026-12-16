@@ -674,13 +674,37 @@ it('shares task IDs, the queue and worker profiles between Telegram and the web 
     f.store.saveTask({ ...withPr, revision: { ...withPr.revision!, head: 'c'.repeat(40) } });
     await bot.handle(click(stale));
     expect(lastText()).toContain('The task changed');
-    const pr = {
-      ...(await new DemoProvider(f.store).getPR(taskPrRef(withPr))),
+    const ref = taskPrRef(withPr);
+    const provider = new DemoProvider(f.store);
+    const reviewPr = {
+      ...(await provider.getPR(ref)),
       ...withPr.revision!,
+      checks: 'passing' as const,
+    };
+    const pr = {
+      ...reviewPr,
       checks: 'missing' as const,
     };
+    // Reach the post-review CI gate through publication so the waiver has evidence to verify.
+    f.store.cancelJobs(tenth.id);
+    f.store.setSetting('demo-pr:10', reviewPr);
+    f.store.saveTask({ ...withPr, pr: reviewPr, state: 'queued' });
+    await f.engine.review(tenth.id);
+    const waiverReview = f.store.claim((job) => job.taskId === tenth.id)!;
+    expect(waiverReview).toMatchObject({ kind: 'review' });
+    await f.engine.completeJob(waiverReview, {
+      status: 'completed',
+      summary: 'Reviewed',
+      checkedHead: reviewPr.head,
+    });
+    f.store.saveJob({ ...waiverReview, status: 'completed' });
     f.store.setSetting('demo-pr:10', pr);
-    f.store.saveTask({ ...withPr, pr, state: 'awaiting_checks' });
+    const published = await f.engine.publish(tenth.id);
+    expect(published).toMatchObject({
+      state: 'awaiting_checks',
+      reviewFinished: true,
+      snapshot: { status: 'published' },
+    });
     const currentWaiver = {
       action: 'waive-checks',
       taskId: tenth.id,
@@ -741,6 +765,7 @@ it('shares task IDs, the queue and worker profiles between Telegram and the web 
     expect(f.store.events(tenth.id).filter(({ type }) => type === 'checks.waived')).toMatchObject([
       { data: { reason: 'Reviewed locally', head: withPr.revision!.head } },
     ]);
+    expect(f.store.getTask(tenth.id).state).toBe('awaiting_merge');
 
     const beforeReview = { ...withPr, pr, state: 'awaiting_review_checks' as const };
     f.store.saveTask(beforeReview);
@@ -775,7 +800,6 @@ it('shares task IDs, the queue and worker profiles between Telegram and the web 
         .at(-1)?.data,
     ).toMatchObject({ reason: offlineReason, head: withPr.revision!.head });
 
-    const reviewPr = { ...pr, checks: 'passing' as const };
     f.store.setSetting('demo-pr:10', reviewPr);
     f.store.cancelJobs(tenth.id);
     f.store.saveTask({

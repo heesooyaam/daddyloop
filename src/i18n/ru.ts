@@ -1,5 +1,6 @@
 /** English source copy is the stable key; protocol values and user content are not translated. */
 export const ru: Record<string, string> = {
+  'Waiting for Codex quota to recover': 'Ждём восстановления квоты Codex',
   'Continue in the private bot chat.': 'Продолжи в личке бота.',
   'The CI waiver reason must be at most {limit} characters.':
     'Причина исключения для CI должна быть не длиннее {limit} символов.',

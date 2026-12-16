@@ -1,5 +1,6 @@
 import { appendReviewLessons } from '../core/review-lessons.js';
 import {
+  publishedFixFeedback,
   feedbackFingerprint,
   recoveryEvidence,
   relatedArchitecturePlans,
@@ -49,14 +50,6 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
   const message = store.messageById(task.id, runId);
   if (message?.runId === runId && message.role === 'author' && message.sender === 'agent')
     return message.text.trim().slice(0, 2400) || undefined;
-}
-
-export function publishedFixFeedback(task: Task, job: Job) {
-  if (job.kind !== 'fix') return;
-  const feedback = task.fixingMergeConflict
-    ? (task.conflictFeedback?.snapshot ?? task.feedback)
-    : task.feedback;
-  if (feedback?.status === 'published') return feedback;
 }
 
 export function buildContext(
@@ -193,7 +186,7 @@ export function buildContext(
         }
       : {
           ...(task.fixingMergeConflict && !task.conflictFeedback
-            ? { previousPublishedFeedback: fixFeedback }
+            ? { previousPublishedFeedback: correction ? task.feedback : undefined }
             : { publishedFeedback: fixFeedback }),
         }),
   };
