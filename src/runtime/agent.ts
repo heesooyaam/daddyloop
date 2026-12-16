@@ -107,19 +107,20 @@ export function executionInstructions(input: SessionInput) {
 function regressionTestInstructions({ task, job }: AgentInput) {
   if (task.kind !== 'code' || task.reportOnly) return '';
   if (job.kind === 'plan')
-    return ' For branching behavior, name the observable result and two or three independent conditions that can change it. Include a small set of reachable combinations in the plan, with a passing control. For example, a conflict can persist or clear during a pause. Check who receives the work and how many times in both cases.';
-  const retry =
-    ' For deferred work, advance the test clock to the next eligible retry or resume the task. Recheck the outcome and count writes even after an initial refusal.';
+    return ' For branching behavior, list the values of two or three independent conditions and the expected outcome across them. Include a passing control. For example, cross conflict present or cleared with uninterrupted or resumed execution. Who gets the work, and how many times?';
+  const combinations =
+    ' When the table is small and fast, cover all reachable combinations of those values. Reuse existing tests and generate missing cases in a temporary loop. For expensive cases, prioritize risky pairs. Count only cases that reached the behavior and report gaps.' +
+    ' For deferred work, advance to the next eligible retry or resume. Compare the outcome and write count with the ordinary path and the contract, even after an initial refusal.';
   if (job.role === 'author' && (job.kind === 'implement' || job.kind === 'fix'))
     return (
-      ' For each behavior-changing issue and behavioral finding you fix, add, extend or reuse a permanent automated regression test. Exercise the real entry point. For branching behavior, run a small table crossing two or three independent conditions. Vary the entry point, fault timing and whether state changed. Include the normal path.' +
-      retry +
-      ' Compare the same inputs before and after the fix in isolation. Find the first divergence, fix the shared cause and check other callers in your diff. Keep the smallest permanent cases that distinguish the failures. Extra exploratory combinations can stay temporary. Lead your report with issue or finding IDs, test path, command, conditions and observed results before and after. For work with no behavior change, describe the appropriate verification.'
+      ' For each behavior-changing issue and behavioral finding you fix, add, extend or reuse a permanent automated regression test at the real entry point. For branching behavior, run a small table crossing two or three independent conditions such as operation, fault timing and state change. Include the normal path.' +
+      combinations +
+      ' Compare the same inputs before and after the fix in isolation. Find the first divergence, fix the shared cause and check other callers in your diff. Keep the smallest permanent cases that distinguish the failures. Lead your report with issue or finding IDs, test path, command, conditions and observed results before and after. For work with no behavior change, describe the appropriate verification.'
     );
   if (job.role === 'reviewer' && job.kind === 'review' && task.ref.kind !== 'ticket')
     return (
-      ' Check every promised outcome. For branching behavior, derive independent conditions from the contract and code. Probe a reachable combination the worker missed if one exists.' +
-      retry +
+      ' Check every promised outcome. For branching behavior, derive values for two or three independent conditions from the contract and code. Look for a reachable combination the worker missed and probe related gaps together.' +
+      combinations +
       ' Isolate each failing condition and group related cases in this pass. Before accepting a behavior change or verifying a published finding, independently locate the permanent repository test, run it on the pinned revision, and reproduce the expected failure on the pre-fix code in isolation. One test can cover related failures. If a required test is missing or would also pass on the broken code, leave one blocking native finding per criterion with the input, expected result and passing control. The worker owns the fix and tests. Report unavailable checks. For documentation-only changes, review the documentation and relevant checks.'
     );
   return '';
