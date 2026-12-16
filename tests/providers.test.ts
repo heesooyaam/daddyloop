@@ -874,6 +874,7 @@ async function publicationFixture(provider: string) {
     nextPage: undefined as 'failure' | 'success' | undefined,
     publishOnDiscard: 0,
     hidePublishedReview: false,
+    beforeReviewPageReturns: undefined as (() => Promise<void>) | undefined,
     deletes: 0,
     copyMarker: false,
     fencedCopy: false,
@@ -1106,13 +1107,18 @@ async function publicationFixture(provider: string) {
       if (path.startsWith('/user')) {
         return { id: 7 };
       }
-      if (path.includes('/reviews/10/comments'))
-        return reviewPage(
+      if (path.includes('/reviews/10/comments')) {
+        const page = reviewPage(
           path,
           !nativeState.published && nativeState.publishOnDiscard
             ? []
             : [...readNotes([1, 2, 3]), ...visibleAddedNote(nativeState.published)],
         );
+        const beforeReturn = nativeState.beforeReviewPageReturns;
+        nativeState.beforeReviewPageReturns = undefined;
+        if (beforeReturn) await beforeReturn();
+        return page;
+      }
       expect(path).toMatch(/\/reviews\/10$/);
       if (nativeState.failSibling) return unavailable();
       if (nativeState.failMetadata) {
@@ -4159,9 +4165,11 @@ it.each([
   ['automatic', 2, 503, 'add'],
   ['manual', 2, 404, 'edit'],
   ['automatic', 2, 503, 'edit'],
+  ['manual', 2, 404, 'edit', true],
+  ['automatic', 2, 503, 'edit', true],
 ] as const)(
-  'rechecks GitHub findings before the author starts (%s publication, PR read %d, HTTP %d, %s)',
-  async (publication, timing, status, change) => {
+  'rechecks GitHub findings before the author starts (%s publication, PR read %d, HTTP %d, %s, repeat=%s)',
+  async (publication, timing, status, change, repeat: boolean = false) => {
     const edit = change === 'edit';
     const f = await publicationFixture('github');
     const { task, store, engine, nativeState } = f;
@@ -4189,32 +4197,47 @@ it.each([
         await engine.reconcile(task.id);
       } else await engine.publish(task.id);
       expect(store.getTask(task.id).state).toBe('fixing');
-      const read = f.provider.getPR.bind(f.provider);
-      let reads = 0;
-      vi.spyOn(f.provider, 'getPR').mockImplementation(async (ref) => {
-        const pr = await read(ref);
-        if (++reads === timing) {
-          nativeState.discovered = !edit;
-          nativeState.edited = true;
-          nativeState.editOnly = edit ? 2 : 3;
-          nativeState.hidePublishedReview = status === 404;
-          nativeState.failMetadata = status === 503;
-          try {
-            const observation = engine.broker.observeReview(
-              store.getTask(task.id),
-              task.review!,
-              f.provider,
-            );
-            if (status === 404)
-              await expect(observation).resolves.toMatchObject({ status: 'partial', comments: [] });
-            else await expect(observation).rejects.toMatchObject({ code: 'provider_503' });
-          } finally {
-            nativeState.hidePublishedReview = nativeState.failMetadata = false;
-          }
+      const observeChange = async () => {
+        nativeState.discovered = !edit;
+        nativeState.edited = true;
+        nativeState.editOnly = edit ? 2 : 3;
+        nativeState.hidePublishedReview = status === 404;
+        nativeState.failMetadata = status === 503;
+        try {
+          const observation = engine.broker.observeReview(
+            store.getTask(task.id),
+            task.review!,
+            f.provider,
+          );
+          if (status === 404)
+            await expect(observation).resolves.toMatchObject({ status: 'partial', comments: [] });
+          else await expect(observation).rejects.toMatchObject({ code: 'provider_503' });
+        } finally {
+          nativeState.hidePublishedReview = nativeState.failMetadata = false;
         }
-        return pr;
-      });
+      };
+      if (repeat) {
+        await observeChange();
+        nativeState.edited = false;
+        nativeState.beforeReviewPageReturns = observeChange;
+      } else {
+        const read = f.provider.getPR.bind(f.provider);
+        let reads = 0;
+        vi.spyOn(f.provider, 'getPR').mockImplementation(async (ref) => {
+          const pr = await read(ref);
+          if (++reads === timing) await observeChange();
+          return pr;
+        });
+      }
       await worker.tick();
+      if (repeat) {
+        await vi.waitFor(() => expect(store.busy(task.id)).toBe(false));
+        if (run.mock.calls.length === 0) {
+          expect(store.getTask(task.id).state).toBe('needs_input');
+          await engine.action(task.id, 'resume');
+          await worker.tick();
+        }
+      }
       await vi.waitFor(() =>
         expect(store.getTask(task.id).reason).toBe('Author received the latest findings'),
       );

@@ -240,11 +240,11 @@ export class Broker {
         const candidateKey = 'unconfirmed:' + commentKey;
         const previous = current.get(candidateKey);
         const versions = JSON.stringify([version]);
-        if (previous) {
-          const [previousVersion] = JSON.parse(previous) as [string, number];
-          if (previousVersion === versions) continue;
-        } else if (confirmed === versions) continue;
-        if (previous !== seen.get(candidateKey)) conflicted = true;
+        const previousVersion = previous && (JSON.parse(previous) as [string, number])[0];
+        if (confirmed === versions && (!previous || previousVersion === versions)) continue;
+        // Even a repeat renews an unresolved discrepancy. A full read
+        // already in flight must not clear it with a contradictory page.
+        if (previous !== seen.get(candidateKey) && previousVersion !== versions) conflicted = true;
         changes.set(candidateKey, versions);
       }
       if (!changes.size) return;

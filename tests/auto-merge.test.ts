@@ -3983,9 +3983,18 @@ it.each([
   ['last', 'missing'],
   ['last', 'unchanged'],
   ['last', 'unchanged', 404],
+  ...(['first', 'repeat'] as const).flatMap((receipt) =>
+    ([404, 503, 'confirmed'] as const).flatMap((metadata) =>
+      (['edit', 'unchanged'] as const).map(
+        (change) => ['stale list', change, metadata, receipt] as const,
+      ),
+    ),
+  ),
+  ['stale second page', 'move', 404, 'repeat'],
+  ['stale second page', 'unchanged', 404, 'repeat'],
 ] as const)(
-  'keeps published finding versions current through the final PR read (%s, %s, %s)',
-  async (timing, change, partialRead = undefined) => {
+  'keeps published finding versions current through the final PR read (%s, %s, %s, %s)',
+  async (timing, change, partialRead = undefined, receipt = undefined) => {
     const f = await setup(daddyFixture(true));
     const { id } = f.task;
     const head = 'f'.repeat(40);
@@ -3999,7 +4008,8 @@ it.each([
       html_url: f.task.ref.url + '#discussion_r56',
     };
     const metadataFirst = partialRead === 'metadata first' || partialRead === 'pending first';
-    const paginated = partialRead === 'page first' || metadataFirst;
+    const staleList = timing === 'stale list' || timing === 'stale second page';
+    const paginated = partialRead === 'page first' || metadataFirst || staleList;
     const extraRows = paginated
       ? Array.from({ length: 99 }, (_, i) => ({ ...initial, id: 100 + i }))
       : [];
@@ -4012,13 +4022,23 @@ it.each([
     const finishOldList = deferred<void>();
     const finishMetadata = deferred<void>();
     let inspectMetadata = false;
+    let metadataStatus = typeof partialRead === 'number' ? partialRead : undefined;
     let inspection: Promise<unknown> | undefined;
     let delayList = false;
     const pageReturned = deferred<void>();
     const native = new GitHubProvider('github.com', 'fixture', async (url) => {
       const request = new URL(String(url));
       if (request.pathname.endsWith('/comments')) {
-        if (request.searchParams.get('page') === '2') {
+        const second = request.searchParams.get('page') === '2';
+        if (delayList && second === (timing === 'stale second page')) {
+          // Capture the response before the concurrent inspection updates the fixture.
+          const snapshot = second ? [] : published ? [...rows, ...extraRows] : rows;
+          delayList = false;
+          oldList.resolve();
+          await finishOldList.promise;
+          return Response.json(snapshot);
+        }
+        if (second) {
           if (!pagingRace) return Response.json([]);
           secondPage.resolve();
           await confirmMetadata.promise;
@@ -4026,11 +4046,6 @@ it.each([
         }
         if (pagingRace && metadataFirst) await confirmMetadata.promise;
         const snapshot = published ? [...rows, ...extraRows] : rows;
-        if (delayList) {
-          delayList = false;
-          oldList.resolve();
-          await finishOldList.promise;
-        }
         const response = Response.json(snapshot);
         const readBody = response.text.bind(response);
         response.text = async () => {
@@ -4046,7 +4061,7 @@ it.each([
       }
       if (inspectMetadata) {
         inspectMetadata = false;
-        if (typeof partialRead === 'number') return new Response(null, { status: partialRead });
+        if (metadataStatus) return new Response(null, { status: metadataStatus });
         await finishMetadata.promise;
       }
       return Response.json({
@@ -4154,6 +4169,14 @@ it.each([
           await stale;
         }
       };
+      const observeEdit = async (status = partialRead) => {
+        rows = [changed];
+        metadataStatus = typeof status === 'number' ? status : undefined;
+        inspectMetadata = metadataStatus !== undefined;
+        if (status === 503)
+          await expect(readTaskReview(f)).rejects.toMatchObject({ code: 'provider_503' });
+        else await readTaskReview(f);
+      };
       f.getPR.mockImplementation(async (...args) => {
         const pr = await readPR(...args);
         if (!paginated && agentReturned && ++readsAfterReport === (timing === 'early' ? 1 : 2))
@@ -4167,14 +4190,33 @@ it.each([
       if (paginated) {
         expect(reopened.getTask(id).state).toBe('awaiting_checks');
         f.setRemote({ checks: 'passing' });
-        f.getPR.mockImplementation(async (...args) => {
-          const pr = await readPR(...args);
-          if (++readsAfterReport === 2) await inject();
-          return pr;
-        });
-        await engine.reconcile(id);
+        if (staleList) {
+          if (receipt === 'repeat') await observeEdit(404);
+          rows = [initial];
+          delayList = true;
+          const reconciling = engine.reconcile(id);
+          await Promise.race([
+            oldList.promise,
+            reconciling.then(() => {
+              throw new Error('Merge verification did not read the old list');
+            }),
+          ]);
+          try {
+            await observeEdit();
+          } finally {
+            finishOldList.resolve();
+            await reconciling;
+          }
+        } else {
+          f.getPR.mockImplementation(async (...args) => {
+            const pr = await readPR(...args);
+            if (++readsAfterReport === 2) await inject();
+            return pr;
+          });
+          await engine.reconcile(id);
+        }
         expect(reopened.getTask(id).state).toBe(
-          change === 'unchanged' ? 'complete' : 'needs_input',
+          change === 'unchanged' ? 'complete' : staleList ? 'awaiting_checks' : 'needs_input',
         );
       } else if (partialRead !== undefined) {
         // The metadata response has not vouched for these IDs yet.
@@ -4354,6 +4396,7 @@ it.each([
 
 it.each([
   ['before send', true, 404, 0],
+  ['old evidence', true, 404, 0],
   ['successful response', true, 503, 1],
   ['lost response', true, 404, 1],
   ['before send', false, 503, 1],
@@ -4419,15 +4462,21 @@ it.each([
         f.store.setting<import('../src/core/types.js').ReviewSnapshot>('demo-review:10')!;
       let changed = false;
       let partial = false;
+      let beforeListReturns: (() => Promise<void>) | undefined;
       const native = new GitHubProvider('github.com', 'fixture', async (url) => {
-        if (new URL(String(url)).pathname.endsWith('/comments'))
-          return Response.json([
+        if (new URL(String(url)).pathname.endsWith('/comments')) {
+          const page = Response.json([
             {
               id: 56,
               body: changed ? 'Updated wording' : snapshot.comments[0].body,
               html_url: f.task.ref.url + '#discussion_r56',
             },
           ]);
+          const beforeReturn = beforeListReturns;
+          beforeListReturns = undefined;
+          if (beforeReturn) await beforeReturn();
+          return page;
+        }
         if (partial) return new Response(null, { status });
         return Response.json({
           id: 10,
@@ -4462,7 +4511,12 @@ it.each([
         if (timing === 'before send' && ++reads === 3) await inject();
         return pr;
       });
-      if (timing !== 'before send') {
+      if (timing === 'old evidence') {
+        await inject();
+        inject.mockClear();
+        changed = false;
+        beforeListReturns = inject;
+      } else if (timing !== 'before send') {
         const send = f.send.getMockImplementation()!;
         f.send.mockImplementation(async (sha) => {
           await inject();
