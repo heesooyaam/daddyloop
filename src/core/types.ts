@@ -335,6 +335,7 @@ export interface Task {
   };
   fixingMergeConflict?: boolean;
   conflictCheckpoint?: string;
+  conflictFeedbackReview?: ReviewHandle;
   deferredWorkerInstructions?: { id: string; text: string }[];
   pendingFix?: { revision: Revision; attempted?: boolean; confirmUntil?: string };
   reviewerWorktree?: string;

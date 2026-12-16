@@ -10,6 +10,7 @@ import {
   cancelledReviewPlan,
   ciFixReason,
   feedbackFingerprint,
+  publishedFixFeedback,
   publishedFeedbackForFingerprint,
   repeatedReviewFindings,
   completedArchitectPlan,
@@ -53,6 +54,7 @@ import {
   type Revision,
   type ReviewGroup,
   type ReviewHandle,
+  type ReviewComment,
   type ReviewRecovery,
   type ReviewSnapshot,
   type TicketSource,
@@ -73,7 +75,7 @@ import {
   type Workspace,
   type WorkerRequest,
 } from './types.js';
-import type { ReviewProvider } from '../providers/provider.js';
+import { tag, type ReviewProvider } from '../providers/provider.js';
 import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
 import { resultSchema } from '../runtime/agent.js';
 import { inheritedProfiles } from './agents.js';
@@ -903,7 +905,7 @@ export class Engine {
         prefix + '*:remove_comment:*',
         prefix + '*:set_summary:*',
       );
-    const comments = new Map<string, string>();
+    const comments = new Map<string, { body: string; location?: ReviewComment['location'] }>();
     let summaryRequest: string | undefined;
     let legacyRemovals: Map<string, string> | undefined;
     for (const write of writes) {
@@ -913,7 +915,7 @@ export class Engine {
         summaryRequest = String(write.request);
         continue;
       }
-      const result = JSON.parse(String(write.result)) as { id: string; body?: string } | null;
+      const result = JSON.parse(String(write.result)) as Partial<ReviewComment> | null;
       if (scope !== 'comment' && tool === 'remove_comment') {
         // Older removal receipts only stored null. Match the confirmed request to its decision.
         legacyRemovals ??= new Map(
@@ -935,11 +937,24 @@ export class Engine {
       } else {
         if (!result?.id || typeof result.body !== 'string') return false;
         if (comments.has(result.id) !== (scope !== 'comment')) return false;
-        comments.set(result.id, result.body);
+        comments.set(result.id, {
+          body: result.body,
+          location: scope === 'comment' ? result.location : comments.get(result.id)?.location,
+        });
       }
     }
-    for (const { id, body } of draft.comments) {
-      if (comments.get(id) !== body) return false;
+    for (const { id, body, location } of draft.comments) {
+      const expected = comments.get(id);
+      if (expected?.body !== body) return false;
+      // GitLab's draft create/read API exposes the same position, including renames.
+      if (
+        task.ref.provider === 'gitlab' &&
+        (expected.location?.path !== location?.path ||
+          expected.location?.oldPath !== location?.oldPath ||
+          expected.location?.line !== location?.line ||
+          expected.location?.side !== location?.side)
+      )
+        return false;
       comments.delete(id);
     }
     if (comments.size) return false;
@@ -1032,7 +1047,7 @@ export class Engine {
     if (action.kind === 'repair' && !job.quotaReview && !codexQuotaFailure(job))
       return this.applyRepair(task, pr, action, { snapshot, finishingRun: true });
     if (action.kind !== 'publish-findings') return false;
-    const recoveredReview = job.deferredResult && !job.quotaReview && task.ref.provider !== 'demo';
+    const recoveredReview = job.deferredResult && task.ref.provider !== 'demo';
     if (
       recoveredReview &&
       ((job.nativeReviewMarker && job.nativeReviewMarker !== task.review.marker) ||
@@ -1248,6 +1263,7 @@ export class Engine {
     task.verifiedMerge = undefined;
     task.fixingMergeConflict = undefined;
     task.conflictCheckpoint = undefined;
+    delete task.conflictFeedbackReview;
     this.store.event(task.id, 'revision.changed', {
       revision: task.revision,
       generation: task.generation,
@@ -1695,6 +1711,22 @@ export class Engine {
           stale();
           return;
         }
+        const conflictFeedback =
+          step.kind === 'fix' && task.fixingMergeConflict
+            ? (this.releasedFixFeedback(step) ?? publishedFixFeedback(task, step))
+            : undefined;
+        if (conflictFeedback) {
+          const proof = await this.readConflictFeedback(task, conflictFeedback);
+          if (!proof) {
+            stale();
+            return;
+          }
+          quotaReview = {
+            id: proof.handle.id,
+            revision: revisionOf(pr),
+            fingerprint: feedbackFingerprint(proof.snapshot),
+          };
+        }
         const handle = task.review;
         const usesPublishedFindings =
           (step.kind === 'fix' &&
@@ -1822,6 +1854,19 @@ export class Engine {
   async checkQuotaReview(task: Task, job: Job, pr: PullRequest, observed?: ReviewSnapshot) {
     const expected = job.quotaReview;
     if (!expected) return;
+    if (job.kind === 'fix' && task.fixingMergeConflict) {
+      const feedback = publishedFixFeedback(task, job);
+      const proof = feedback && (await this.readConflictFeedback(task, feedback));
+      if (
+        proof &&
+        proof.handle.id === expected.id &&
+        sameRevision(pr, expected.revision) &&
+        this.quotaTargetMatches(task, job, pr) &&
+        feedbackFingerprint(proof.snapshot) === expected.fingerprint
+      )
+        return;
+      throw new AppError('stale_revision', 'The PR or review changed after Codex quota recovered.');
+    }
     const handle = task.review;
     if (
       handle?.id === expected.id &&
@@ -2161,6 +2206,7 @@ export class Engine {
       checkpoint = await options.checkpoint(task);
     }
     const feedback = options.snapshot ?? task.snapshot;
+    const review = task.review ?? task.conflictFeedbackReview;
     this.store.transaction(() => {
       if (action.preparation !== 'resume') {
         this.invalidate(task, pr, !options.finishingRun);
@@ -2168,6 +2214,12 @@ export class Engine {
         task.conflictCheckpoint = checkpoint;
         if (feedback?.status === 'published' && feedback.revision.head === pr.head)
           task.feedback = feedback;
+        if (
+          task.feedback?.status === 'published' &&
+          review &&
+          sameRevision(review.revision, task.feedback.revision)
+        )
+          task.conflictFeedbackReview = review;
       }
       task.fixingMergeConflict = true;
       this.state(task, 'fixing', 'Worker assigned to resolve the GitHub merge conflict');
@@ -4831,10 +4883,10 @@ export class Engine {
       job.profile?.engine !== 'codex' ||
       isTicket(task) ||
       task.ref.provider === 'demo' ||
-      !task.review ||
-      (job.nativeReviewMarker && job.nativeReviewMarker !== task.review.marker) ||
+      (job.kind === 'review' && !task.review) ||
+      (job.nativeReviewMarker && job.nativeReviewMarker !== task.review?.marker) ||
       (job.groupId && job.groupGeneration !== this.store.getGroup(job.groupId).generation) ||
-      this.store.pendingReviewWrites(task.id, task.review.marker).length
+      (task.review && this.store.pendingReviewWrites(task.id, task.review.marker).length)
     )
       return;
     // Only the adapter's validated final result, after the tool chain settled, is deliverable.
@@ -4865,22 +4917,82 @@ export class Engine {
     const decoded = resultSchema.safeParse(reply.result);
     if (!decoded.success || decoded.data.checkedHead !== task.revision?.head) return;
     const result = { ...decoded.data, question: decoded.data.question ?? undefined };
-    if (result.status !== 'completed' && !requestsHumanInput(result)) return;
+    if (
+      result.status !== 'completed' &&
+      !requestsHumanInput(result) &&
+      !(job.kind === 'review' && result.status === 'incomplete')
+    )
+      return;
     const feedback = job.kind === 'fix' ? this.releasedFixFeedback(job) : undefined;
-    if (job.kind === 'fix' && !feedback && !task.ciRepairRevision && !task.fixingMergeConflict)
+    if (
+      job.kind === 'fix' &&
+      !feedback &&
+      !sameRevision(task.ciRepairRevision, task.revision) &&
+      !task.fixingMergeConflict
+    )
       return;
     return {
       deferredResult: result,
       deferredResultRunId: job.id,
-      deferredFixFeedback: feedback,
+      deferredFixFeedback:
+        feedback ?? (task.fixingMergeConflict ? publishedFixFeedback(task, job) : undefined),
     };
+  }
+
+  private async readConflictFeedback(task: Task, expected: ReviewSnapshot) {
+    let handle = task.conflictFeedbackReview;
+    if (!handle) {
+      // The installed writer clears task.review when repair starts, but journals the release.
+      const publication = this.store.db
+        .prepare(
+          `SELECT data FROM events WHERE task_id=?
+           AND type IN ('review.published','review.findings_published') ORDER BY id DESC LIMIT 1`,
+        )
+        .get(task.id);
+      if (!publication) return;
+      const receipt = JSON.parse(String(publication.data)) as {
+        reviewId?: string;
+        snapshot?: ReviewSnapshot;
+        revision?: Revision;
+      };
+      const marker = expected.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
+      if (
+        !receipt.reviewId ||
+        !marker?.startsWith('daddyloop:' + task.id + ':') ||
+        !sameRevision(expected.revision, receipt.snapshot?.revision ?? receipt.revision) ||
+        (receipt.snapshot &&
+          feedbackFingerprint(receipt.snapshot) !== feedbackFingerprint(expected))
+      )
+        return;
+      handle = {
+        id: receipt.reviewId,
+        revision: expected.revision,
+        authorId: expected.authorId,
+        marker,
+      };
+    }
+    const snapshot = await this.provider(prRef(task)).getReview(prRef(task), handle);
+    if (
+      expected.status === 'published' &&
+      snapshot.status === 'published' &&
+      snapshot.body.trimEnd().endsWith(tag(handle.marker)) &&
+      (!handle.authorId || snapshot.authorId === handle.authorId) &&
+      sameRevision(expected.revision, handle.revision) &&
+      sameRevision(snapshot.revision, expected.revision) &&
+      feedbackFingerprint(snapshot) === feedbackFingerprint(expected) &&
+      !this.store.pendingReviewWrites(task.id, handle.marker).length
+    )
+      return { handle, snapshot };
   }
 
   private async checkDeferredFix(task: Task, job: Job, feedback?: ReviewSnapshot | null) {
     const provider = this.provider(prRef(task));
     const pr = await provider.getPR(prRef(task));
     const sameTarget = this.quotaTargetMatches(task, job, pr);
-    if (task.fixingMergeConflict || sameRevision(task.ciRepairRevision, task.revision)) {
+    if (task.fixingMergeConflict) {
+      const expected = feedback ?? this.releasedFixFeedback(job) ?? publishedFixFeedback(task, job);
+      if (sameTarget && (!expected || (await this.readConflictFeedback(task, expected)))) return;
+    } else if (sameRevision(task.ciRepairRevision, task.revision)) {
       if (sameTarget) return;
     } else if (sameTarget || (await this.fixCanContinueOnAdvancedBase(task, pr))) {
       const expected = feedback ?? this.releasedFixFeedback(job);
@@ -5075,7 +5187,11 @@ export class Engine {
         this.codexQuota?.hold();
         this.recordJobFailure(job, error, true);
       });
-    } else this.recordJobFailure(job, error, false);
+    } else {
+      const task = this.store.getTask(job.taskId);
+      if (task.state === 'fixing' && this.queueConflictContinuation(task, job)) return;
+      this.store.transaction(() => this.recordJobFailure(job, error, false));
+    }
   }
   private recordJobFailure(job: Job, error: unknown, quota: boolean) {
     const task = this.store.getTask(job.taskId);
@@ -5088,7 +5204,6 @@ export class Engine {
     if (quota) task.quotaResumeRunId = job.id;
     if (job.role === 'reviewer') task.reviewFinished = false;
     const reason = redact(String(error));
-    if (task.state === 'fixing' && this.queueConflictContinuation(task, job)) return;
     if (job.kind === 'fix' && task.pendingFix && task.pendingAuthorHead) {
       task.resumeState = 'awaiting_push';
       this.state(

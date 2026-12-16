@@ -23,6 +23,10 @@ export function findingKey(taskId: string, finding: ReviewComment) {
   return match?.[1] === taskId ? match[2] : undefined;
 }
 
+export function publishedFixFeedback(task: Task, job: Job) {
+  if (job.kind === 'fix' && task.feedback?.status === 'published') return task.feedback;
+}
+
 export function feedbackFingerprint(snapshot: ReviewSnapshot) {
   return createHash('sha256')
     .update(

@@ -4,6 +4,7 @@ import { feedbackFingerprint } from '../src/core/review-recovery.js';
 import { buildContext } from '../src/runtime/context.js';
 import type { SessionInput } from '../src/runtime/agent.js';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
@@ -942,6 +943,12 @@ describe('opt-in GitHub merging', () => {
               'duplicate',
               'reordered',
               'lost response',
+              'line before delivery',
+              'line after delivery',
+              'line unchanged',
+              'line before delivery without quota',
+              'line before delivery after edit',
+              'line unchanged after edit',
             ]
           : []),
       ].map((change) => [host, change] as const),
@@ -956,8 +963,11 @@ describe('opt-in GitHub merging', () => {
       let branch = 'main',
         user = 12,
         allowed = false;
-      const drafts: { id: number; note: string }[] = [];
-      const notes: { id: number; body: string; author: { id: number } }[] = [];
+      type Position = { new_path: string; old_path: string; new_line: number };
+      const drafts: { id: number; note: string; position?: Position }[] = [];
+      const notes: { id: number; body: string; author: { id: number }; position?: Position }[] = [];
+      const checksLine = change.startsWith('line ');
+      const lineCopy = join(f.dir, 'review-delivery.sqlite');
       const arcNotes: {
         id: number;
         content: string;
@@ -969,6 +979,7 @@ describe('opt-in GitHub merging', () => {
       const publishedFix = upgrade || change.startsWith('current');
       const publishesFindings =
         publishedFix ||
+        checksLine ||
         [
           'renumbered',
           'same IDs',
@@ -1038,7 +1049,8 @@ describe('opt-in GitHub merging', () => {
               if (path.endsWith('/user')) return Response.json({ id: user });
               if (path.endsWith('/draft_notes')) {
                 if (init?.method === 'POST') {
-                  const note = { id: 8 + drafts.length, note: JSON.parse(String(init.body)).note };
+                  const { note: body, position } = JSON.parse(String(init.body));
+                  const note = { id: 8 + drafts.length, note: body, position };
                   drafts.push(note);
                   return Response.json(note);
                 }
@@ -1048,7 +1060,9 @@ describe('opt-in GitHub merging', () => {
               if (update && init?.method === 'PUT') {
                 const note = drafts.find((item) => item.id === Number(update[1]))!;
                 note.note = JSON.parse(String(init.body)).note;
-                return Response.json(note);
+                return Response.json(
+                  change.endsWith('after edit') ? { ...note, position: undefined } : note,
+                );
               }
               const publishing = path.match(/draft_notes\/(\d+)\/publish$/);
               if (publishing) {
@@ -1063,6 +1077,7 @@ describe('opt-in GitHub merging', () => {
                         ? note.note.replace('Fix the queue', 'Edited')
                         : note.note,
                     author: { id: 12 },
+                    position: note.position,
                   });
                 if (finding && change === 'duplicate') notes.push({ ...notes[0], id: 209 });
                 if (!finding && change === 'lost response' && !publicationResponseLost) {
@@ -1118,12 +1133,34 @@ describe('opt-in GitHub merging', () => {
         const review = async (input: Parameters<typeof f.agentRuntime.run>[0]) => {
           expect(input.job.kind).toBe('review');
           await input.onTool('set_summary', { body: 'Final' }, 'summary');
-          await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
+          await input.onTool(
+            'add_comment',
+            {
+              key: 'root',
+              body: 'Fix the queue',
+              ...(checksLine && { path: 'src/queue.ts', line: 15, side: 'RIGHT' }),
+            },
+            'finding',
+          );
+          if (change.endsWith('after edit'))
+            await input.onTool('edit_comment', { id: '9', body: 'Fix the queue ordering' }, 'edit');
+          if (checksLine)
+            vi.spyOn(provider, 'getPR').mockImplementationOnce(async () => {
+              f.store.db.prepare('VACUUM INTO ?').run(lineCopy);
+              throw new GitHubRetryError(
+                'github_read_unavailable',
+                '503',
+                Date.now() + 1000,
+                false,
+                503,
+              );
+            });
           if (change === 'reordered')
             await input.onTool('add_comment', { key: 'other', body: 'Add tests' }, 'other');
           return { status: 'completed' as const, checkedHead: head, summary: 'Reviewed' };
         };
-        if (publishedFix) f.agentRuntime.run.mockImplementationOnce(review);
+        const skipsQuota = publishedFix || change.endsWith('without quota');
+        if (skipsQuota) f.agentRuntime.run.mockImplementationOnce(review);
         else
           f.agentRuntime.run
             .mockImplementationOnce(async () => {
@@ -1134,6 +1171,60 @@ describe('opt-in GitHub merging', () => {
             })
             .mockImplementationOnce(review);
         await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        if (checksLine) {
+          if (!skipsQuota) {
+            allowed = true;
+            vi.setSystemTime(Date.now() + 61_000);
+            await vi.waitFor(async () => {
+              if (f.agentRuntime.run.mock.calls.length < 2) await f.worker.tick();
+              expect(existsSync(lineCopy)).toBe(true);
+            });
+            await f.worker.waitForGroup(group.id);
+          }
+          expect(existsSync(lineCopy)).toBe(true);
+          await f.close(true);
+          renameSync(lineCopy, join(f.dir, 'state.sqlite'));
+          const reader = (reopened = daddyFixture(true, 1, f.dir, () => provider));
+          vi.spyOn(reader.checkouts, 'prepare').mockResolvedValue(f.dir);
+          const finding = drafts.find((note) => note.id === 9)!;
+          expect(finding.position?.new_line).toBe(15);
+          if (change.startsWith('line before delivery')) finding.position!.new_line = 25;
+          reader.engine.recoverInterruptedJobs();
+          await reader.worker.tick();
+          await reader.worker.waitForGroup(group.id);
+          expect(reader.agentRuntime.run).not.toHaveBeenCalled();
+          if (change.startsWith('line after delivery')) {
+            finding.position!.new_line = 25;
+            await expect(reader.engine.publish(task.id)).rejects.toMatchObject({
+              code: 'draft_changed',
+            });
+          } else if (reader.store.getTask(task.id).state === 'awaiting_publication') {
+            await reader.engine.publish(task.id);
+          }
+          if (!change.startsWith('line unchanged')) {
+            expect(notes).toEqual([]);
+            expect(reader.store.activeJobs(task.id)).toEqual([]);
+            return;
+          }
+          reader.agentRuntime.run.mockImplementationOnce(async ({ task: current, job }) => {
+            expect(job.kind).toBe('fix');
+            expect(current.feedback?.comments[0]).toMatchObject({
+              id: '109',
+              location: { line: 15 },
+            });
+            return {
+              status: 'needs_input',
+              question: 'Which queue?',
+              checkedHead: head,
+              summary: 'Found the queue',
+            };
+          });
+          await reader.worker.tick();
+          await reader.worker.waitForGroup(group.id);
+          expect(reader.store.getTask(task.id).reason).toBe('Which queue?');
+          return;
+        }
         await vi.waitFor(() => expect(f.store.busy(task.id)).toBe(false));
         if (!publishedFix) {
           allowed = true;
@@ -2416,6 +2507,31 @@ describe('opt-in GitHub merging', () => {
     ['review', 'stop after runtime', 'unchanged', 'needs_input'],
     ['fix', 'runtime after quota', 'unchanged', 'completed'],
     ['fix', 'runtime after quota', 'unchanged', 'needs_input'],
+    ['review', 'before failed receipt', 'summary', 'completed'],
+    ['fix', 'before failed receipt', 'summary', 'completed'],
+    ['review', 'runtime result', 'unchanged', 'incomplete'],
+    ['review', 'runtime after quota', 'unchanged', 'incomplete'],
+    ['review', 'job saved', 'unchanged', 'incomplete'],
+    ['review', 'runtime after quota', 'summary', 'incomplete'],
+    ['review', 'before publish', 'summary', 'incomplete'],
+    ['fix', 'runtime after quota', 'CI repair', 'completed'],
+    ['fix', 'runtime after quota', 'CI repair', 'needs_input'],
+    ['fix', 'job saved after quota', 'CI repair', 'needs_input'],
+    ['fix', 'job saved after quota', 'CI repair', 'completed'],
+    ['fix', 'runtime result', 'pure conflict', 'completed'],
+    ['fix', 'runtime result', 'pure conflict', 'needs_input'],
+    ['fix', 'job saved', 'pure conflict', 'needs_input'],
+    ['fix', 'runtime after quota', 'pure conflict', 'completed'],
+    ['fix', 'runtime result', 'conflict unchanged', 'completed'],
+    ['fix', 'runtime result', 'conflict comment', 'completed'],
+    ['fix', 'before commit', 'conflict unchanged', 'completed'],
+    ['fix', 'before commit', 'legacy conflict unchanged', 'completed'],
+    ['fix', 'before commit', 'conflict comment', 'completed'],
+    ['fix', 'before commit after quota', 'conflict summary', 'completed'],
+    ['fix', 'before commit after quota', 'conflict unchanged', 'completed'],
+    ['fix', 'waiting for quota', 'conflict comment', 'completed'],
+    ['fix', 'after quota queued', 'conflict comment', 'completed'],
+    ['fix', 'before commit', 'conflict head', 'completed'],
     ['review', 'failed receipt', 'summary', 'completed'],
     ['review', 'failed row', 'summary', 'completed'],
     ['fix', 'failed receipt', 'summary', 'completed'],
@@ -2428,8 +2544,13 @@ describe('opt-in GitHub merging', () => {
       let closed = false;
       try {
         const { id } = f.task;
-        const originalFailure = boundary === 'failed receipt' || boundary === 'failed row';
-        const quotaRetry = originalFailure || boundary === 'runtime after quota';
+        const originalFailure = boundary.includes('failed');
+        const quotaRetry = originalFailure || boundary.includes('quota');
+        const beforeCommit = boundary.startsWith('before commit');
+        const jobSaved = boundary.startsWith('job saved');
+        const conflict = change.includes('conflict');
+        const legacyConflict = change === 'legacy conflict unchanged';
+        const ci = change === 'CI repair';
         const runtimeBoundary =
           boundary === 'runtime result' ||
           boundary === 'runtime after quota' ||
@@ -2444,24 +2565,27 @@ describe('opt-in GitHub merging', () => {
           false,
           503,
         );
-        await f.engine.review(id, true);
+        if (!ci) await f.engine.review(id, true);
         const task = f.store.getTask(id);
         const ref = prRef(task);
         const handle = { ...task.review!, authorId: 'owner' };
         const empty = await f.provider.getReview(ref, handle);
-        f.store.saveTask({ ...task, review: handle });
-        f.store.setSetting('demo-review:' + handle.id, {
-          ...empty,
-          authorId: handle.authorId,
-          body: 'Review in progress.\n\n<!-- ' + handle.marker + ' -->',
-        });
+        if (!ci) {
+          f.store.saveTask({ ...task, review: handle });
+          f.store.setSetting('demo-review:' + handle.id, {
+            ...empty,
+            authorId: handle.authorId,
+            body: 'Review in progress.\n\n<!-- ' + handle.marker + ' -->',
+          });
+        }
         const writeReview = async (
           finding: (name: string, args: unknown, callId: string) => Promise<unknown>,
         ) => {
           await finding('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
           await finding('set_summary', { body: 'Initial summary' }, 'summary');
         };
-        if (kind === 'fix') {
+        if (conflict || ci) await f.daddy.settings(f.group.id, { autoMerge: true });
+        if (kind === 'fix' && change !== 'pure conflict' && !ci) {
           const review = f.store.claim()!;
           await writeReview((name, args, callId) =>
             f.engine.broker.call(review, name, args, callId),
@@ -2472,10 +2596,40 @@ describe('opt-in GitHub merging', () => {
             summary: 'Reviewed',
           });
           f.store.saveJob({ ...review, status: 'completed' });
+          if (conflict) f.setRemote({ mergeable: false, mergeConflict: true });
           await f.engine.publish(id);
+          if (legacyConflict) {
+            // The installed writer persisted the publication receipt but cleared the task handle.
+            const current = f.store.getTask(id);
+            expect(current.review).toBeUndefined();
+            delete current.conflictFeedbackReview;
+            f.store.saveTask(current);
+          }
+        }
+        if (ci) {
+          f.setRemote({ checks: 'failing' });
+          await f.engine.review(id, true);
+          expect(f.store.getTask(id).ciRepairRevision).toEqual(task.revision);
+          expect(f.store.getTask(id).review).toBeUndefined();
+        }
+        if (change === 'pure conflict') {
+          f.store.cancelJobs(id);
+          f.setRemote({ mergeable: false, mergeConflict: true });
+          f.store.saveTask({
+            ...f.store.getTask(id),
+            state: 'queued',
+            review: undefined,
+            snapshot: undefined,
+            feedback: undefined,
+          });
+          await f.engine.reconcile(id);
+          const repair = f.store.getTask(id);
+          expect(repair.review).toBeUndefined();
+          expect(repair.fixingMergeConflict).toBe(true);
         }
 
         vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+        if (conflict) vi.spyOn(f.checkouts, 'prepareConflict').mockResolvedValue(undefined);
         if (quotaRetry) {
           const denied = new CodexRuntime({
             executable: process.execPath,
@@ -2503,25 +2657,58 @@ describe('opt-in GitHub merging', () => {
             status: 'failed',
             errorCode: 'agent_quota_exhausted',
           });
+          if (boundary === 'waiting for quota') {
+            const published = await f.provider.getReview(ref, handle);
+            await f.provider.updateComment(
+              ref,
+              handle,
+              published.comments[0]!.id,
+              'Change the API',
+            );
+            await vi.waitFor(async () => {
+              await f.engine.recoverQuotaJob(id);
+              expect(f.store.getTask(id).reason).not.toBe(quotaWaitReason);
+            });
+            await f.worker.tick();
+            await f.worker.waitForGroup(f.group.id);
+            expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+            expect(f.store.activeJobs(id)).toEqual([]);
+            return;
+          }
           await vi.waitFor(async () => {
             await f.engine.recoverQuotaJob(id);
             expect(f.store.activeJobs(id)).toEqual([
               expect.objectContaining({
                 kind,
                 firstAttemptId: interrupted.id,
-                quotaReview: {
-                  id: handle.id,
-                  revision: task.revision,
-                  fingerprint: expect.any(String),
-                },
+                ...(!ci &&
+                  !conflict && {
+                    quotaReview: {
+                      id: handle.id,
+                      revision: task.revision,
+                      fingerprint: expect.any(String),
+                    },
+                  }),
               }),
             ]);
           });
         }
+        if (boundary === 'after quota queued') {
+          const published = await f.provider.getReview(ref, handle);
+          await f.provider.updateComment(ref, handle, published.comments[0]!.id, 'Change the API');
+          const commit = vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue('d'.repeat(40));
+          await f.worker.tick();
+          await f.worker.waitForGroup(f.group.id);
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+          expect(commit).not.toHaveBeenCalled();
+          expect(f.store.getTask(id).state).toBe('needs_input');
+          expect(f.store.activeJobs(id)).toEqual([]);
+          return;
+        }
         const run = f.store.activeJobs(id).at(-1)!;
         expect(run.kind).toBe(kind);
         const localCommit = vi.spyOn(f.checkouts, 'commitFix').mockImplementation(async () => {
-          if (boundary === 'before commit') {
+          if (beforeCommit) {
             capture();
             throw temporary;
           }
@@ -2534,8 +2721,31 @@ describe('opt-in GitHub merging', () => {
             capture();
           });
         }
+        if (boundary === 'before failed receipt') {
+          const event = f.store.event.bind(f.store);
+          vi.spyOn(f.store, 'event').mockImplementation((taskId, type, data, runId) => {
+            if (type === 'job.failed' && runId === run.id && !existsSync(copy)) {
+              const observer = new DatabaseSync(join(f.dir, 'state.sqlite'), { readOnly: true });
+              try {
+                observer.prepare('VACUUM INTO ?').run(copy);
+              } finally {
+                observer.close();
+              }
+            }
+            return event(taskId, type, data, runId);
+          });
+        }
+        if (jobSaved) {
+          const save = f.store.saveJob.bind(f.store);
+          vi.spyOn(f.store, 'saveJob').mockImplementation((job) => {
+            save(job);
+            if (job.id === run.id && job.deferredResult && !existsSync(copy)) capture();
+          });
+        }
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(run.id);
+          if (conflict && change !== 'pure conflict')
+            expect(input.prompt).toContain('Fix the queue');
           const answer = {
             status,
             checkedHead: task.revision!.head,
@@ -2630,8 +2840,8 @@ describe('opt-in GitHub merging', () => {
         expect(existsSync(copy), f.store.job(run.id)?.error).toBe(true);
         if (originalFailure) expect(f.store.job(run.id)?.status).toBe('failed');
         expect(localCommit).toHaveBeenCalledTimes(
-          boundary === 'before commit' ||
-            (runtimeBoundary && kind === 'fix' && status === 'completed')
+          beforeCommit ||
+            ((runtimeBoundary || jobSaved) && kind === 'fix' && status === 'completed')
             ? 1
             : 0,
         );
@@ -2650,21 +2860,23 @@ describe('opt-in GitHub merging', () => {
           });
         vi.spyOn(next.engine, 'provider').mockReturnValue(provider);
         vi.spyOn(next.checkouts, 'prepare').mockResolvedValue(f.dir);
+        if (conflict) vi.spyOn(next.checkouts, 'prepareConflict').mockResolvedValue(undefined);
         const commit = vi.spyOn(next.checkouts, 'commitFix').mockResolvedValue('d'.repeat(40));
         const update = async () => {
           const snapshot = await provider.getReview(ref, handle);
           if (change === 'removed')
             await provider.deleteComment(ref, handle, snapshot.comments[0]!.id);
-          if (change === 'comment')
+          if (change === 'comment' || change === 'conflict comment')
             await provider.updateComment(ref, handle, snapshot.comments[0]!.id, 'Change the API');
-          if (change === 'summary') await provider.updateSummary(ref, handle, 'External summary');
+          if (change === 'summary' || change === 'conflict summary')
+            await provider.updateSummary(ref, handle, 'External summary');
           if (change === 'advanced base')
             next.store.setSetting('demo-pr:' + ref.number, {
               ...(await provider.getPR(ref)),
               base: 'e'.repeat(40),
               start: 'e'.repeat(40),
             });
-          if (change === 'head')
+          if (change === 'head' || change === 'conflict head')
             next.store.setSetting('demo-pr:' + ref.number, {
               ...(await provider.getPR(ref)),
               head: 'c'.repeat(40),
@@ -2673,8 +2885,16 @@ describe('opt-in GitHub merging', () => {
         if (!originalFailure && boundary !== 'before publish') await update();
         next.engine.recoverInterruptedJobs();
         if (originalFailure) {
+          if (boundary === 'before failed receipt') {
+            await next.worker.tick();
+            await next.worker.waitForGroup(f.group.id);
+            expect(next.agentRuntime.run).not.toHaveBeenCalled();
+          }
           next.daddy.start();
-          expect(next.store.job(run.id)).toMatchObject({ status: 'failed' });
+          expect(next.store.job(run.id)).toMatchObject({
+            status: 'failed',
+            errorCode: 'stale_revision',
+          });
           expect(
             next.store.events(id).filter((e) => e.runId === run.id && e.type === 'job.completed'),
           ).toEqual([]);
@@ -2743,17 +2963,34 @@ describe('opt-in GitHub merging', () => {
               expect.stringContaining('Fix the queue'),
             ]);
             expect(next.store.getTask(id).state).toBe('fixing');
+            if (status === 'incomplete') {
+              expect(next.store.getTask(id).partialReview?.runId).toBe(run.id);
+              expect(next.store.getTask(id).reviewFinished).toBe(false);
+              expect(next.store.getTask(id).approvedAt).toBeUndefined();
+            }
           } else {
             expect(next.store.getTask(id).state).not.toBe('complete');
             expect(next.store.activeJobs(id).filter((job) => job.kind === 'fix')).toEqual([]);
           }
-        } else if (change === 'unchanged' || change === 'advanced base') {
+        } else if (
+          [
+            'unchanged',
+            'advanced base',
+            'CI repair',
+            'pure conflict',
+            'conflict unchanged',
+            'legacy conflict unchanged',
+          ].includes(change)
+        ) {
           expect(commit).toHaveBeenCalledTimes(1);
           expect(next.store.getTask(id).state).toBe('awaiting_push');
           const push = vi.fn(async (_task, head: string) => {
             next.store.setSetting('demo-pr:' + ref.number, {
               ...(await provider.getPR(ref)),
               head,
+              mergeable: true,
+              mergeConflict: false,
+              checks: 'passing',
             });
           });
           await next.engine.submitSavedFix(id, push);

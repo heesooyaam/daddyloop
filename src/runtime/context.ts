@@ -1,5 +1,6 @@
 import { appendReviewLessons } from '../core/review-lessons.js';
 import {
+  publishedFixFeedback,
   recoveryEvidence,
   relatedArchitecturePlans,
   savedCorrectionRun,
@@ -48,10 +49,6 @@ function submittedWorkerReport(store: Store, task: Task, job: Job): string | und
   const message = store.messageById(task.id, runId);
   if (message?.runId === runId && message.role === 'author' && message.sender === 'agent')
     return message.text.trim().slice(0, 2400) || undefined;
-}
-
-export function publishedFixFeedback(task: Task, job: Job) {
-  if (job.kind === 'fix' && task.feedback?.status === 'published') return task.feedback;
 }
 
 export function buildContext(

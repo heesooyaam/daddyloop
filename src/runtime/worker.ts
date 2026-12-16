@@ -20,7 +20,8 @@ import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
 import { DemoProvider } from '../providers/demo.js';
-import { buildContext, publishedFixFeedback } from './context.js';
+import { buildContext } from './context.js';
+import { publishedFixFeedback } from '../core/review-recovery.js';
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
 import { join, sep } from 'node:path';
@@ -912,6 +913,8 @@ export class Worker {
         store.saveJob(job);
       }
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
+      if (repairingConflict && fixFeedback)
+        store.event(task.id, 'author.feedback_snapshot', fixFeedback, job.id);
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
