@@ -17,8 +17,8 @@ export interface ReviewReadOptions {
   onPublicationConfirmed?: () => void;
   onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean | 'same-kind') => void;
   onPublishedList?: (comments: ReviewComment[], scope: 'all' | 'pr' | 'diff') => void;
-  onUnconfirmedFindings?: (ids: readonly string[]) => void;
-  onDraftFindings?: (comments: ReviewComment[]) => void;
+  // Evidence for invalidating a prior read. It does not establish publication.
+  onUnconfirmedFindings?: (findings: readonly { id: string; version: string }[]) => void;
   expectedDraftIds?: readonly string[];
   onDraftCreated?: (id: string) => void;
   knownCommentIds?: readonly string[];

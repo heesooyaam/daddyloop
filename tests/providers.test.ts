@@ -4154,12 +4154,15 @@ it.each([
 );
 
 it.each([
-  ['manual', 1, 404],
-  ['manual', 2, 404],
-  ['automatic', 2, 503],
+  ['manual', 1, 404, 'add'],
+  ['manual', 2, 404, 'add'],
+  ['automatic', 2, 503, 'add'],
+  ['manual', 2, 404, 'edit'],
+  ['automatic', 2, 503, 'edit'],
 ] as const)(
-  'rechecks a new GitHub finding before the author starts (%s publication, PR read %d, HTTP %d)',
-  async (publication, timing, status) => {
+  'rechecks GitHub findings before the author starts (%s publication, PR read %d, HTTP %d, %s)',
+  async (publication, timing, status, change) => {
+    const edit = change === 'edit';
     const f = await publicationFixture('github');
     const { task, store, engine, nativeState } = f;
     const run = vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
@@ -4167,8 +4170,10 @@ it.each([
         status: 'published',
         comments: [
           expect.objectContaining({ id: '11' }),
-          expect.objectContaining({ id: '12' }),
-          expect.objectContaining({ id: '13', body: 'Updated discovered Markdown' }),
+          edit ? expect.objectContaining(f.expected[1]) : expect.objectContaining({ id: '12' }),
+          ...(edit
+            ? []
+            : [expect.objectContaining({ id: '13', body: 'Updated discovered Markdown' })]),
         ],
       });
       return {
@@ -4189,9 +4194,9 @@ it.each([
       vi.spyOn(f.provider, 'getPR').mockImplementation(async (ref) => {
         const pr = await read(ref);
         if (++reads === timing) {
-          nativeState.discovered = true;
+          nativeState.discovered = !edit;
           nativeState.edited = true;
-          nativeState.editOnly = 3;
+          nativeState.editOnly = edit ? 2 : 3;
           nativeState.hidePublishedReview = status === 404;
           nativeState.failMetadata = status === 503;
           try {
@@ -4215,8 +4220,12 @@ it.each([
       );
       expect(run).toHaveBeenCalledOnce();
       const [input] = run.mock.calls[0];
-      expect(input.task.feedback?.comments.map(({ id }) => id)).toEqual(['11', '12', '13']);
-      expect(input.prompt).toContain('Updated discovered Markdown');
+      expect(input.task.feedback?.comments.map(({ id }) => id)).toEqual(
+        edit ? ['11', '12'] : ['11', '12', '13'],
+      );
+      expect(input.prompt).toContain(
+        edit ? JSON.stringify(f.expected[1].body) : 'Updated discovered Markdown',
+      );
       expect(nativeState.sends).toBe(publication === 'manual' ? 0 : 1);
     } finally {
       await worker.stop();

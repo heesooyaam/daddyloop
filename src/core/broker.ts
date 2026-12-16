@@ -175,7 +175,7 @@ export class Broker {
     const read = () => this.store.setting<Versions>(key) ?? {};
     const seen = new Map(Object.entries(read()));
     let conflicted = false;
-    return (comments: readonly ReviewComment[], body?: string) => {
+    const published = (comments: readonly ReviewComment[], body?: string) => {
       const current = new Map(Object.entries(read()));
       const byId = new Map<string, Set<string>>();
       for (const comment of comments) {
@@ -197,29 +197,68 @@ export class Broker {
         ]);
       }
       let changed = false;
+      const candidates = [];
       for (const [id, version] of observed) {
         const existing = current.get(id);
-        if (existing === version) {
-          seen.set(id, version);
-          continue;
-        }
-        // A different observation completed while this request was in flight.
-        // Neither response establishes which version GitHub currently serves.
-        const next = seen.get(id) === existing ? version : null;
-        conflicted ||= next === null;
+        const candidateKey = 'unconfirmed:' + id;
+        const candidate = current.get(candidateKey);
+        const candidateVersion = candidate && (JSON.parse(candidate) as [string, number])[0];
+        // An overlapping read may have observed a different version before
+        // either request could confirm publication.
+        const candidateChanged =
+          candidate !== seen.get(candidateKey) && (candidateVersion ?? existing) !== version;
+        const concurrent = candidateChanged || (existing !== version && seen.get(id) !== existing);
+        const next = concurrent ? null : version;
+        conflicted ||= concurrent;
         if (existing !== next) {
           current.set(id, next);
           changed = true;
         }
-        if (next !== null) seen.set(id, next);
+        if (!concurrent) seen.set(id, version);
+        if (candidate) candidates.push(candidateKey);
       }
+      // Only a complete, consistent read can clear an unconfirmed version.
+      // Its observation has already advanced the checkpoint.
+      const resolved = body !== undefined && !conflicted && candidates.length > 0;
+      if (resolved) for (const candidate of candidates) current.delete(candidate);
       if (changed)
         this.store.transaction(() => {
           this.store.setSetting(key, Object.fromEntries(current));
           this.store.event(task.id, 'review.finding_versions_observed', { reviewId: handle.id });
         });
+      else if (resolved) this.store.setSetting(key, Object.fromEntries(current));
       return !conflicted;
     };
+    const unconfirmed: NonNullable<ReviewReadOptions['onUnconfirmedFindings']> = (findings) => {
+      const current = new Map(Object.entries(read()));
+      const changes = new Map<string, string>();
+      for (const { id, version } of findings) {
+        if (!/^\d+$/.test(id)) continue;
+        const commentKey = 'comment:' + id;
+        const confirmed = current.get(commentKey);
+        if (confirmed === undefined) continue;
+        const candidateKey = 'unconfirmed:' + commentKey;
+        const previous = current.get(candidateKey);
+        const versions = JSON.stringify([version]);
+        if (previous) {
+          const [previousVersion] = JSON.parse(previous) as [string, number];
+          if (previousVersion === versions) continue;
+        } else if (confirmed === versions) continue;
+        if (previous !== seen.get(candidateKey)) conflicted = true;
+        changes.set(candidateKey, versions);
+      }
+      if (!changes.size) return;
+      const event = this.store.event(task.id, 'review.finding_versions_observed', {
+        reviewId: handle.id,
+      });
+      for (const [id, version] of changes) {
+        const candidate = JSON.stringify([version, event.id]);
+        current.set(id, candidate);
+        seen.set(id, candidate);
+      }
+      this.store.setSetting(key, Object.fromEntries(current));
+    };
+    return { published, unconfirmed };
   }
   private previousPublications(
     task: Task,
@@ -1052,9 +1091,13 @@ export class Broker {
         ? this.previousPublications(task, handle, observePrevious)
         : undefined,
       knownCommentIds: options.knownCommentIds ?? recorded.known,
-      onDraftFindings:
-        observeDraftIds && ((comments) => observeDraftIds(comments.map(({ id }) => id))),
-      onUnconfirmedFindings: observeDraftIds,
+      onUnconfirmedFindings:
+        observeDraftIds &&
+        ((findings) =>
+          this.store.transaction(() => {
+            trackVersions.unconfirmed(findings);
+            observeDraftIds(findings.map(({ id }) => id));
+          })),
       onPublicationConfirmed: () => {
         if (this.recordedFindings(task, handle).publicationConfirmed) return;
         this.store.event(task.id, 'review.findings_observed', { handle, ids: [], confirmed: true });
@@ -1073,7 +1116,7 @@ export class Broker {
           },
           matchMarkers,
         );
-        trackVersions(comments);
+        trackVersions.published(comments);
         options.onPublishedFindings?.(comments, matchMarkers);
       },
     };
@@ -1111,7 +1154,7 @@ export class Broker {
       snapshot.status === 'published' &&
       sameRevision(snapshot.revision, handle.revision) &&
       !this.hasUnmatchedReviewLink(task, snapshot, handle.id) &&
-      !trackVersions(snapshot.comments, snapshot.body)
+      !trackVersions.published(snapshot.comments, snapshot.body)
     )
       throw new AppError(
         'feedback_unconfirmed',

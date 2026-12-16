@@ -11,6 +11,7 @@ import type {
   Location,
 } from '../core/types.js';
 import { AppError } from '../core/types.js';
+import { findingVersion } from '../core/review-decisions.js';
 import {
   type ReviewReadOptions,
   type ReviewPublishOptions,
@@ -410,30 +411,41 @@ export class GitHubProvider implements ReviewProvider {
     const url = `${path(ref)}/reviews/${review.id}`;
     const isPublished = (value: GHReview) =>
       matchesReview(review, value) && value.state !== 'PENDING' && value.state !== 'DISMISSED';
+    const earlyFindings: ReviewComment[][] = [];
+    const observeUnconfirmed = (comments: ReviewComment[]) => {
+      options?.onUnconfirmedFindings?.(
+        comments.map((item) => ({ id: item.id, version: findingVersion(item) })),
+      );
+    };
     let reviewMetadata: GHReview | undefined;
     const metadata = this.http.request<GHReview>('GET', url).then((value) => {
-      if (isPublished(value)) options?.onPublicationConfirmed?.();
+      if (isPublished(value)) {
+        options?.onPublicationConfirmed?.();
+        // The list can already have supplied evidence even if the next page fails.
+        for (const comments of earlyFindings) options?.onPublishedFindings?.(comments);
+      }
+      earlyFindings.length = 0;
       reviewMetadata = value;
       return value;
     });
-    const observePublished = options?.onPublishedFindings;
-    const observeDraft = options?.onDraftFindings;
     const [reviewResult, commentResult] = await Promise.allSettled([
       metadata,
       this.http.pages<GHComment>(
         url + '/comments',
-        (observePublished || observeDraft || options?.onUnconfirmedFindings) &&
+        (options?.onPublishedFindings || options?.onUnconfirmedFindings) &&
           ((items) => {
-            const value = reviewMetadata;
-            if (!value) {
-              // Keep candidate IDs even if metadata is delayed. Only a
-              // validated review may supply Markdown or prove publication.
-              options?.onUnconfirmedFindings?.(items.map(({ id }) => String(id)));
-              return;
-            }
-            if (value.state === 'PENDING' && review.authorId && matchesReview(review, value))
-              observeDraft?.(items.map(comment));
-            if (isPublished(value)) observePublished?.(items.map(comment));
+            const comments = items.map(comment);
+            if (!reviewMetadata) {
+              // A page can invalidate a previous read before publication is established.
+              earlyFindings.push(comments);
+              observeUnconfirmed(comments);
+            } else if (isPublished(reviewMetadata)) options?.onPublishedFindings?.(comments);
+            else if (
+              reviewMetadata.state === 'PENDING' &&
+              review.authorId &&
+              matchesReview(review, reviewMetadata)
+            )
+              observeUnconfirmed(comments);
           }),
       ),
     ]);
