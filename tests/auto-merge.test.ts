@@ -3424,7 +3424,7 @@ describe('opt-in GitHub merging', () => {
             // The installed writer persisted the publication receipt but cleared the task handle.
             const current = f.store.getTask(id);
             expect(current.review).toBeUndefined();
-            delete current.conflictFeedbackReview;
+            delete current.conflictFeedback;
             f.store.saveTask(current);
           }
         }

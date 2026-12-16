@@ -1,6 +1,7 @@
 import { appendReviewLessons } from '../core/review-lessons.js';
 import {
   publishedFixFeedback,
+  feedbackFingerprint,
   recoveryEvidence,
   relatedArchitecturePlans,
   savedCorrectionRun,
@@ -9,7 +10,7 @@ import { nativeReviewInstruction } from '../core/instructions.js';
 import { reviewDecisionContext } from '../core/review-decisions.js';
 import { codexInputLimit } from './agent.js';
 import type { Store } from '../core/store.js';
-import { AppError, type Task, type Job } from '../core/types.js';
+import { AppError, sameRevision, type Task, type Job } from '../core/types.js';
 
 function submittedWorkerReport(store: Store, task: Task, job: Job): string | undefined {
   if (
@@ -89,17 +90,24 @@ export function buildContext(
   const submittedReport = !ticket ? submittedWorkerReport(store, task, job) : undefined;
   const recovery = task.reviewRecovery;
   const revisingPlan = job.kind === 'plan' && !ticket && recovery;
+  const fixFeedback = publishedFixFeedback(task, job);
   const relevantPlan =
     recovery?.plan &&
     task.pr?.branch === recovery.branch &&
     task.pr.targetBranch === recovery.targetBranch &&
+    (job.kind !== 'fix' ||
+      !task.fixingMergeConflict ||
+      task.conflictFeedback?.reviewId === recovery.reviewId) &&
     (recovery.revision.head === task.revision?.head ||
       recovery.revision.head === task.feedback?.revision.head);
   const applyingPlan =
-    job.kind === 'fix' &&
+    fixFeedback &&
     relevantPlan &&
-    recovery.reviewId === task.review?.id &&
-    recovery.revision.head === task.revision?.head;
+    recovery.reviewId ===
+      (task.fixingMergeConflict ? task.conflictFeedback?.reviewId : task.review?.id) &&
+    recovery.revision.head === task.revision?.head &&
+    sameRevision(recovery.revision, fixFeedback.revision) &&
+    recovery.fingerprint === feedbackFingerprint(fixFeedback);
   const material = {
     task: {
       title: task.title,
@@ -117,7 +125,9 @@ export function buildContext(
     relatedPlans:
       job.kind === 'plan' && group ? relatedArchitecturePlans(task, siblings) : undefined,
     repeatedReviewCriteria:
-      revisingPlan || applyingPlan ? recoveryEvidence(store, task, recovery) : undefined,
+      revisingPlan || applyingPlan
+        ? recoveryEvidence(store, task, recovery, applyingPlan ? fixFeedback : task.feedback)
+        : undefined,
     revisedFixPlan: relevantPlan
       ? { text: recovery.plan, revision: recovery.revision, criteria: recovery.criteria }
       : undefined,
@@ -175,7 +185,9 @@ export function buildContext(
           previousPublishedFeedback: task.feedback,
         }
       : {
-          publishedFeedback: publishedFixFeedback(task, job),
+          ...(task.fixingMergeConflict && !task.conflictFeedback
+            ? { previousPublishedFeedback: correction ? task.feedback : undefined }
+            : { publishedFeedback: fixFeedback }),
         }),
   };
   const role = revisingPlan

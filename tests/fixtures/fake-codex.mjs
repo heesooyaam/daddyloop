@@ -1117,6 +1117,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     if (mode === 'exit') {
       process.exit(2);
     }
+    if (mode === 'question') result = process.argv[4];
     if (mode.startsWith('reply-json')) result = process.argv[3];
     if (mode === 'malformed') result = 'Agent said done, but no valid structured result';
     if (mode === 'review-history') {

@@ -26,9 +26,11 @@ The worker adds or extends a repository test for each behavior-changing issue an
 
 On the first review, the reviewer checks all promised outcomes and affected entry points and reports confirmed blockers together. On later reviews, the reviewer independently runs the relevant tests on the pinned revision and checks that they detect the pre-fix behavior. A missing or ineffective regression test is a blocking review finding for the worker. Plans, research reports and documentation use their own acceptance checks.
 
-If behavior depends on several conditions, the architect identifies them during planning. For example, a merge conflict can remain or disappear while a task is paused. The worker tests both outcomes with and without a pause and checks who receives the work. The reviewer independently looks for a reachable combination the worker missed. Keep a regression case for each confirmed failure. Extra exploratory combinations can stay in a temporary fixture.
+For example, a conflict can persist or clear, and execution can continue or resume after a pause. The architect identifies these conditions and describes who should receive the task in each case. The worker checks all four combinations. The reviewer independently looks for gaps and tests related cases together.
 
-For deferred work, the worker and reviewer also check the next eligible retry. For example, a service can reject a changed review at first and then publish it on the next poll. Advance the test clock to the retry and count actual writes.
+For two or three conditions with a small set of fast checks, reuse existing tests and generate the remaining reachable combinations in a temporary loop. For expensive checks, prioritize the pairs most likely to interact. Report which cases reached the behavior and which remain unverified. Keep a regression test for each confirmed failure.
+
+For deferred work, the worker and reviewer also check the next eligible retry. For example, a service can reject a changed review at first and then publish it on the next poll. Advance the test clock to the retry. Compare the outcome and the number of writes with the ordinary path and the expected behavior.
 
 ## Lessons from verified fixes
 
