@@ -213,25 +213,119 @@ export class Broker {
     return review;
   }
 
-  private reviewObservationKey(task: Task, handle: ReviewHandle) {
+  private reviewIdentity(task: Task, handle: ReviewHandle) {
     const ref = prRef(task);
-    return (
-      'review.observation:' +
-      JSON.stringify([
-        task.id,
-        ref.provider,
-        ref.host,
-        ref.repo,
-        ref.number,
-        handle.id,
-        handle.marker,
-        handle.authorId,
-        handle.revision.head,
-        handle.revision.base,
-        handle.revision.start,
-        handle.revision.revisionId,
-      ])
-    );
+    return [
+      task.id,
+      ref.provider,
+      ref.host,
+      ref.repo,
+      ref.number,
+      handle.id,
+      handle.marker,
+      handle.authorId,
+      handle.revision.head,
+    ];
+  }
+
+  private reviewObservationKey(task: Task, handle: ReviewHandle) {
+    const key = 'review.observation:' + JSON.stringify(this.reviewIdentity(task, handle));
+    if (task.ref.provider !== 'github') return key;
+    // Older evidence used the comparison base as part of the key. Fold it into
+    // the same native review before accepting a new observation or write.
+    const migrationKey = 'review.identity:' + key;
+    if (this.store.setting(migrationKey)) return key;
+    const prefix = key.slice(0, -1) + ',';
+    const migrate = () => {
+      const legacy = <T>(kind: string) => {
+        const start = kind + prefix;
+        return this.store.db
+          .prepare(
+            "SELECT value FROM settings WHERE substr(key,1,?)=? AND substr(key,-1)=']' ORDER BY rowid",
+          )
+          .all(start.length, start)
+          .map(({ value }) => JSON.parse(String(value)) as T);
+      };
+      const observations = legacy<ReviewObservation>('');
+      const headers = legacy<ReviewHeaderEvidence>('review.header:');
+      const terminalStates = [
+        ...headers.map((header) => header.terminalState),
+        ...observations.map((observation) => observation.terminalState),
+      ];
+      const terminalState = terminalStates.includes('dismissed')
+        ? 'dismissed'
+        : terminalStates.includes('published')
+          ? 'published'
+          : undefined;
+      const last = observations.at(-1);
+      if (last)
+        this.store.setSetting(key, {
+          ...last,
+          terminalState,
+          encountered: observations.flatMap(({ snapshot, encountered }) => [
+            ...snapshot.comments,
+            ...(encountered ?? []),
+          ]),
+        });
+      if (headers.length) {
+        const mergeBodies = (
+          body: 'draftBody' | 'publishedBody',
+          history: 'superseded' | 'supersededPublished',
+        ) => {
+          const old = new Set(headers.flatMap((header) => header[history] ?? []));
+          const current =
+            headers.findLast((header) => {
+              const text = header[body];
+              return text !== undefined && !old.has(reviewCommentDigest(text));
+            }) ?? headers.findLast((header) => header[body] !== undefined);
+          for (const header of headers) {
+            const text = header[body];
+            if (text !== undefined && text !== current?.[body]) old.add(reviewCommentDigest(text));
+          }
+          if (current?.[body] !== undefined) old.delete(reviewCommentDigest(current[body]));
+          return { [body]: current?.[body], [history]: [...old] };
+        };
+        this.store.setSetting('review.header:' + key, {
+          ...mergeBodies('draftBody', 'superseded'),
+          ...mergeBodies('publishedBody', 'supersededPublished'),
+          observedAfter:
+            Math.max(...headers.map((header) => header.observedAfter ?? 0)) || undefined,
+          terminalState,
+        });
+      }
+      const comments = new Map<string, CommentEvidence>();
+      for (const page of legacy<[string, CommentEvidence][]>('review.comments:')) {
+        for (const [id, evidence] of page) {
+          const known = comments.get(id);
+          if (!known) {
+            comments.set(id, evidence);
+            continue;
+          }
+          const digest = reviewFindingDigest(evidence.comment);
+          const knownDigest = reviewFindingDigest(known.comment);
+          const old = new Set([...(known.superseded ?? []), ...(evidence.superseded ?? [])]);
+          const timestamp = evidence.latestKnownUpdate ?? evidence.updatedAt;
+          const knownTimestamp = known.latestKnownUpdate ?? known.updatedAt;
+          const newer =
+            timestamp !== undefined && knownTimestamp !== undefined && timestamp !== knownTimestamp
+              ? timestamp > knownTimestamp
+              : !old.has(digest);
+          const current = newer ? evidence : known;
+          if (knownDigest !== digest) old.add(current === evidence ? knownDigest : digest);
+          old.delete(current === evidence ? digest : knownDigest);
+          comments.set(id, {
+            ...current,
+            superseded: [...old],
+            latestKnownUpdate: Math.max(timestamp ?? 0, knownTimestamp ?? 0) || undefined,
+          });
+        }
+      }
+      if (comments.size) this.store.setSetting('review.comments:' + key, [...comments]);
+      this.store.setSetting(migrationKey, true);
+    };
+    if (this.store.db.isTransaction) migrate();
+    else this.store.transaction(migrate);
+    return key;
   }
 
   hasReviewObservation(task: Task, handle: ReviewHandle) {
@@ -310,11 +404,12 @@ export class Broker {
     const comments = new Map(
       this.store.setting<[string, CommentEvidence][]>('review.comments:' + key),
     );
-    const observed = this.store.setting<{ encountered?: ReviewComment[] }>(key);
+    const observed = this.store.setting<ReviewObservation>(key);
     const listed = new Set(draft.comments.map((comment) => comment.id));
     const { removed } = this.deletionEvidence(task.id, handle.marker);
     return (
       !header?.terminalState &&
+      !observed?.terminalState &&
       (header?.draftBody === undefined || header.draftBody === draft.body) &&
       [...comments.keys(), ...(observed?.encountered ?? []).map((comment) => comment.id)].every(
         (id) => removed.has(id) || listed.has(id),
@@ -324,6 +419,21 @@ export class Broker {
         return !known || reviewFindingDigest(known.comment) === reviewFindingDigest(comment);
       })
     );
+  }
+
+  assertCurrentDraftObservation(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+    if (
+      snapshot.status === 'draft' &&
+      this.hasReviewObservation(task, handle) &&
+      !this.matchesDraftObservation(task, handle, snapshot)
+    )
+      throw new GitHubRetryError(
+        'github_read_unavailable',
+        'Waiting for GitHub to confirm the observed draft contents.',
+        Date.now() + 15000,
+        false,
+        503,
+      );
   }
 
   readObservedReview(
@@ -400,7 +510,6 @@ export class Broker {
     receiptOnly = false,
   ) {
     const ref = prRef(task);
-    const key = this.reviewObservationKey(task, handle);
     const attachment = (current: Task) =>
       JSON.stringify([
         current.generation,
@@ -419,22 +528,33 @@ export class Broker {
       ]);
     const pinned = this.store.getTask(task.id);
     const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-    const observed = this.store.setting<ReviewObservation>(key);
-    const ensureCurrent = () => {
+    const ensureObservationTarget = () => {
       const latest = this.store.getTask(task.id);
       const latestGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        latest.groupId !== task.groupId ||
+        !isDeepStrictEqual(latest.ref, task.ref) ||
+        latestGroup?.deletedAt ||
+        latestGroup?.deletion ||
+        latestGroup?.daddyState === 'archived'
+      )
+        throw new AppError('stale_task', 'The original review no longer belongs to this task');
+      return { latest, latestGroup };
+    };
+    const ensureCurrent = () => {
+      const { latest, latestGroup } = ensureObservationTarget();
       if (
         pinned.generation !== task.generation ||
         attachment(pinned) !== attachment(latest) ||
         latestGroup?.generation !== group?.generation ||
-        latestGroup?.deletedAt ||
-        latestGroup?.deletion ||
-        latestGroup?.daddyState === 'archived' ||
         (latestGroup?.daddyState === 'paused' && task.state !== 'paused')
       )
         throw new AppError('stale_task', 'The task changed while reading the original review');
       return latest;
     };
+    ensureCurrent();
+    const key = this.reviewObservationKey(task, handle);
+    const observed = this.store.setting<ReviewObservation>(key);
     const headerKey = 'review.header:' + key;
     let initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
     const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
@@ -468,8 +588,10 @@ export class Broker {
           reviewCommentDigest(previous),
         );
     };
+    // A validated response about this review is still evidence after the caller
+    // loses access. Only the complete read may update the task or return data.
     const recordHeader = (header: ReviewSnapshot) => {
-      ensureCurrent();
+      ensureObservationTarget();
       if (header.authorId !== handle.authorId || !sameRevision(header.revision, handle.revision))
         throw new AppError('draft_changed', 'The original GitHub review changed owner or commit.');
       const current = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
@@ -543,9 +665,11 @@ export class Broker {
       );
     };
 
+    let headerObserved = false;
     let commentsObserved = false;
     const recordComments = (comments: ReviewComment[], updatedAt?: Map<string, number>) => {
-      ensureCurrent();
+      ensureObservationTarget();
+      if (!headerObserved) return;
       commentsObserved = true;
       const saved = new Map(this.store.setting<[string, CommentEvidence][]>(commentsKey));
       const observedAfter = this.observationSequence(task.id);
@@ -592,7 +716,6 @@ export class Broker {
       }
       this.store.setSetting(commentsKey, [...saved]);
     };
-    let headerObserved = false;
     const snapshot = await provider.getReview(
       ref,
       handle,
@@ -602,7 +725,10 @@ export class Broker {
       },
       recordComments,
     );
-    if (!headerObserved && snapshot.authorId) recordHeader(snapshot);
+    if (!headerObserved && snapshot.authorId) {
+      recordHeader(snapshot);
+      headerObserved = true;
+    }
     if (!commentsObserved && snapshot.authorId) recordComments(snapshot.comments);
     const observation = this.store.transaction(() => {
       const latest = ensureCurrent();
@@ -1084,7 +1210,12 @@ export class Broker {
         task.conflictFeedbackReview?.id === handle.id ||
         ciSource?.id === handle.id ||
         this.hasReviewObservation(task, handle));
-    const seenKey = this.reviewObservationKey(task, handle) + ':seen:' + job.id;
+    const { base, start, revisionId } = handle.revision;
+    const seenKey =
+      'review.observation:' +
+      JSON.stringify([...this.reviewIdentity(task, handle), base, start, revisionId]) +
+      ':seen:' +
+      job.id;
     const seen = original
       ? (this.store.setting<ReviewSnapshot>(seenKey) ?? task.snapshot)
       : undefined;

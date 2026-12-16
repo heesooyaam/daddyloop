@@ -1147,6 +1147,15 @@ export class Worker {
       }
       if (job.kind === 'review' && !isTicket(task)) this.engine.broker.assertOpenReview(task);
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
+      if (
+        job.kind === 'review' &&
+        task.review &&
+        this.engine.broker.hasReviewObservation(task, task.review) &&
+        task.snapshot?.status === 'draft'
+      ) {
+        this.engine.broker.assertCurrentDraftObservation(task, task.review, task.snapshot);
+        job.checkedDraft = this.engine.broker.checkedDraft(task.review, task.snapshot);
+      }
       if (admission) {
         const current = store.getTask(task.id);
         delete current.reviewLimitResume;
@@ -1156,13 +1165,6 @@ export class Worker {
         store.saveTask(current);
         this.readingBeforeStart.delete(task.id);
       }
-      if (
-        job.kind === 'review' &&
-        task.review &&
-        this.engine.broker.hasReviewObservation(task, task.review) &&
-        task.snapshot?.status === 'draft'
-      )
-        job.checkedDraft = this.engine.broker.checkedDraft(task.review, task.snapshot);
       // Keep late tool responses from changing the draft attached to the returned report.
       const toolJob = job.checkedDraft ? { ...job } : job;
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({

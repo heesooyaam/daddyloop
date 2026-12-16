@@ -11779,3 +11779,228 @@ it.each([
     }
   },
 );
+
+it.each([
+  ['pause task', 'before', 'add', 'worker', 'receipt'],
+  ['pause task', 'during', 'add', 'worker', 'receipt'],
+  ['pause task', 'during', 'none', 'worker', 'receipt'],
+  ['pause session', 'during', 'summary', 'direct', 'receipt'],
+  ['pause session', 'during', 'published', 'direct', 'receipt'],
+  ['advance', 'before', 'edit', 'remove', 'receipt'],
+  ['advance', 'after', 'edit', 'edit', 'receipt'],
+  ['advance', 'during', 'edit', 'remove', 'lost'],
+  ['advance', 'running', 'edit', 'edit', 'lost'],
+  ['advance', 'during', 'published', 'remove', 'receipt'],
+  ['pause then advance', 'during', 'edit', 'remove', 'receipt'],
+  ['advance', 'during', 'none', 'remove', 'receipt'],
+] as const)(
+  'preserves native review evidence across pause and base advance (%s, %s, %s, %s, %s)',
+  async (transition, order, change, consumer, addition) => {
+    const f = await reviewFixture();
+    try {
+      f.enableAutoMerge();
+      const group = f.store.getGroup('auto-merge');
+      f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+      f.store.setSetting('autoMerge.session:' + group.id, false);
+      await f.engine.review(f.task.id);
+      f.options.hidden = false;
+      f.due();
+      await f.engine.review(f.task.id);
+
+      const initial = reviewer(f);
+      initial.run.mockImplementationOnce(async ({ onTool }) => {
+        const add = { ...draftWrites.add_comment, body: 'A' };
+        if (addition === 'lost') {
+          f.options.loseAddition = true;
+          await expect(onTool('add_comment', add)).rejects.toMatchObject({ code: 'provider_502' });
+        }
+        expect(await onTool('add_comment', add)).toMatchObject({ id: '457' });
+        return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+      });
+      try {
+        await initial.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+        );
+      } finally {
+        await initial.worker.stop();
+      }
+      const makeDaddy = (review: ReturnType<typeof reviewer>) =>
+        new Daddy(
+          f.engine,
+          new WorkspaceRegistry(f.store, ['/tmp']),
+          new TicketWorkflow(f.engine, review.workspaces),
+          review.worker,
+          { runSession: vi.fn() },
+          () => review.resources,
+          catalogue,
+        );
+      const daddy = makeDaddy(initial);
+      const read = (coordinator = daddy) =>
+        coordinator.call(
+          {
+            id: 'coordinator',
+            groupId: group.id,
+            generation: group.generation,
+            trigger: 'user',
+            input: 'Check the review',
+            status: 'running',
+            profile: group.daddy,
+            createdAt: group.createdAt,
+          },
+          'read_task',
+          { taskId: f.task.id },
+          'read',
+          new AbortController().signal,
+        );
+      const advance = async () => {
+        f.remote.base = f.remote.start = 'c'.repeat(40);
+        await f.engine
+          .reconcile(f.task.id)
+          .catch((error: unknown) =>
+            expect(error).toMatchObject({ code: 'github_read_unavailable' }),
+          );
+      };
+      const movesBase = transition === 'advance' || transition === 'pause then advance';
+      const interrupt = async () => {
+        if (transition === 'advance') await advance();
+        else if (transition === 'pause session') await daddy.pause(group.id);
+        else {
+          await f.engine.action(f.task.id, 'pause');
+          if (transition === 'pause then advance') {
+            await f.engine.action(f.task.id, 'resume');
+            await advance();
+          }
+        }
+      };
+
+      f.comments[0].updated_at = '2026-12-15T10:00:01Z';
+      const originalComment = { ...f.comments[0] };
+      const originalBody = f.reviews[0].body;
+      if (order === 'after' || order === 'running') await interrupt();
+
+      const observeChange = () => {
+        if (change === 'add')
+          f.comments.push({ id: 456, body: 'Human **private**', html_url: f.task.ref.url });
+        else if (change === 'summary')
+          f.reviews[0].body = 'Human **private**\n\n' + tag(f.posts[0]);
+        else if (change === 'edit')
+          f.comments[0].body = originalComment.body.replace(/^A/, 'Human **B**');
+        else if (change === 'published') f.reviews[0].state = 'COMMENTED';
+      };
+      if (order !== 'running') observeChange();
+
+      const stale = () => {
+        f.options.directComments = [originalComment];
+        f.options.directBody = originalBody;
+        f.options.directState = 'PENDING';
+      };
+
+      if (order === 'during') {
+        const received = pendingResponse<void>();
+        const release = pendingResponse<void>();
+        const get = f.github.http.request.bind(f.github.http);
+        const suffix =
+          change === 'summary' || change === 'published' ? '/reviews/123' : '/reviews/123/comments';
+        let blocked = false;
+        const spy = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
+          const value = await get(...args);
+          if (!blocked && args[0] === 'GET' && args[1].split('?')[0].endsWith(suffix)) {
+            blocked = true;
+            received.resolve();
+            await release.promise;
+          }
+          return value;
+        });
+        const outcome = read().catch((error: unknown) => error);
+        try {
+          await Promise.race([
+            received.promise,
+            outcome.then(() => {
+              throw new Error('Review read completed without waiting');
+            }),
+          ]);
+          stale();
+          await interrupt();
+        } finally {
+          release.resolve();
+          const result = await outcome;
+          spy.mockRestore();
+          expect(result).toMatchObject({ code: 'stale_task' });
+        }
+      } else if (order !== 'running') {
+        const result = await read();
+        expect(result).toMatchObject({ task: { review: { status: 'private_review' } } });
+        expect(JSON.stringify(result)).not.toContain('Human **');
+        stale();
+        if (order === 'before') await interrupt();
+      }
+
+      f.restart();
+      const next = reviewer(f);
+      if (transition === 'pause session') await makeDaddy(next).resume(group.id);
+      else if (transition === 'pause task') await f.engine.action(f.task.id, 'resume');
+      let attempted = false;
+      let editError: unknown;
+      next.run.mockImplementationOnce(async ({ onTool, task }) => {
+        expect(task.revision?.base).toBe(f.remote.base);
+        await onTool('read_review', {});
+        if (order === 'running') {
+          observeChange();
+          const result = await read(makeDaddy(next));
+          expect(result).toMatchObject({ task: { review: { status: 'private_review' } } });
+          expect(JSON.stringify(result)).not.toContain('Human **');
+          stale();
+        }
+        attempted = true;
+        const tool = consumer === 'edit' ? 'edit_comment' : 'remove_comment';
+        await onTool(tool, { ...draftWrites[tool], id: '457' }).catch((error: unknown) => {
+          editError = error;
+        });
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Rechecked' };
+      });
+      try {
+        if (consumer === 'direct')
+          await f.engine
+            .publish(f.task.id)
+            .catch((error: unknown) =>
+              expect(error).toMatchObject({ code: 'publication_unavailable' }),
+            );
+        else {
+          await next.worker.tick();
+          if ((movesBase && change === 'none') || order === 'running')
+            await vi.waitFor(() => expect(attempted).toBe(true));
+          else if (movesBase)
+            await vi.waitFor(() =>
+              expect(f.store.activeJobs(f.task.id).some((job) => job.status === 'running')).toBe(
+                false,
+              ),
+            );
+        }
+        if (change !== 'none') {
+          for (const queued of f.store.activeJobs(f.task.id)) {
+            if (queued.status === 'queued' && queued.notBefore)
+              f.store.saveJob({ ...queued, notBefore: new Date(0).toISOString() });
+          }
+          await next.worker.tick();
+          if (order === 'running')
+            await vi.waitFor(() => expect(editError).toMatchObject({ code: 'draft_changed' }));
+        }
+      } finally {
+        await next.worker.stop();
+      }
+
+      expect(f.posts).toHaveLength(1);
+      expect(f.store.getTask(f.task.id).review?.id).toBe('123');
+      expect(f.writeAttempts).toEqual(['POST', 'POST', ...(change === 'none' ? ['POST'] : [])]);
+      if (change === 'edit') expect(f.comments[0]?.body).toContain('Human **B**');
+      if (change === 'add') expect(f.comments[1]?.body).toBe('Human **private**');
+      if (change === 'summary') expect(f.reviews[0].body).toContain('Human **private**');
+      if (order === 'running' || (movesBase && change === 'none'))
+        expect(next.run).toHaveBeenCalledTimes(1);
+      else expect(next.run).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
+  },
+);

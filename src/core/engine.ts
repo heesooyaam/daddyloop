@@ -1292,6 +1292,7 @@ export class Engine {
           return task;
         }
         if (!sameRevision(intent.revision, pr) && snapshot) {
+          this.broker.assertCurrentDraftObservation(task, handle, snapshot);
           this.store.transaction(() => {
             delete task.draftStart;
             if (intent.clarification?.trim())
@@ -2327,6 +2328,8 @@ export class Engine {
           )
       : undefined;
     // The old run cannot release feedback or authorize a merge after the generation changes.
+    if (!sameRevision(handle.revision, pr))
+      this.broker.assertCurrentDraftObservation(task, handle, draft);
     this.invalidate(task, pr);
     task.reviewerThreadId = undefined;
     task.review = { ...handle, revision: revisionOf(pr) };
@@ -2362,6 +2365,7 @@ export class Engine {
   private async draftCarryProblem(task: Task, pr: PullRequest, draft: ReviewSnapshot) {
     const handle = task.review!;
     if (handle.authorId && draft.authorId !== handle.authorId) return draftInspectionRequired;
+    this.broker.assertCurrentDraftObservation(task, handle, draft);
     this.broker.reconcileDraftEdits(task, draft);
     if (this.broker.hasUnsettledDraftWrites(task, draft)) return draftSyncPending;
     if (!this.draftHasWork(handle, draft)) return;
@@ -2534,6 +2538,7 @@ export class Engine {
       if (!(await provider.targetAdvanced?.(ref, bases[i - 1], bases[i]))) return false;
     const draft = await this.broker.readObservedReview(task, handle, task.snapshot, provider);
     if (draft.status !== 'draft' || draft.revision.head !== pr.head) return false;
+    this.broker.assertCurrentDraftObservation(task, handle, draft);
     this.broker.reconcileDraftEdits(task, draft);
     if (
       this.store.pendingReviewWrites(task.id, handle.marker).length ||
