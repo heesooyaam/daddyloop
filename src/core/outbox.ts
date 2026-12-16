@@ -34,6 +34,7 @@ export class Outbox {
     recover: () => Promise<{ found: true; value: T } | { found: false }>,
     refused?: (error: unknown) => boolean,
     confirm?: (value: T) => void,
+    draftWrite?: { element: string; before?: string; after: string },
   ): Promise<T> {
     if (this.active.has(id))
       throw new AppError('operation_busy', 'This operation is already running');
@@ -62,10 +63,12 @@ export class Outbox {
         this.store.event(taskId, 'operation.recovered', { operationId: id });
         return result.value;
       }
-      this.store.db
-        .prepare('INSERT INTO operations VALUES(?,?,?,?,NULL)')
-        .run(id, taskId, 'pending', request);
-      this.store.event(taskId, 'operation.started', { operationId: id });
+      this.store.transaction(() => {
+        this.store.db
+          .prepare('INSERT INTO operations VALUES(?,?,?,?,NULL)')
+          .run(id, taskId, 'pending', request);
+        this.store.event(taskId, 'operation.started', { operationId: id, draftWrite });
+      });
       try {
         const result = await write();
         this.complete(id, result, confirm);

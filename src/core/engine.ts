@@ -1056,7 +1056,7 @@ export class Engine {
   ) {
     const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
     try {
-      const pr = await provider.getPR(prRef(task));
+      const pr = await this.broker.readReviewPR(task, provider);
       if (
         task.draftStart &&
         pr.state === 'merged' &&
@@ -1181,7 +1181,7 @@ export class Engine {
           !needsReviewChecks(task, observed) &&
           sameRevision(intent.revision, observed)
           ? async (owner) => {
-              const fresh = await provider.getPR(ref);
+              const fresh = await this.broker.readReviewPR(task, provider);
               if ((await this.provider(ref).reviewAccount?.()) !== owner)
                 throw new AppError(
                   'draft_owner_changed',
@@ -1198,6 +1198,7 @@ export class Engine {
                 );
               if (!current())
                 throw new AppError('stale_task', 'The task changed before draft creation.');
+              this.broker.assertOpenReview(task);
               const latest = this.store.getTask(task.id);
               if (latest.draftStart!.owner && latest.draftStart!.owner !== owner)
                 throw new AppError(
@@ -1210,7 +1211,7 @@ export class Engine {
           : undefined,
       );
       const account = handle && (await this.provider(ref).reviewAccount?.());
-      const pr = await provider.getPR(ref);
+      const pr = await this.broker.readReviewPR(task, provider);
       const localDraft = !!(
         handle &&
         !provider.reviewAccount &&
@@ -1226,7 +1227,9 @@ export class Engine {
             intent.revision.base !== pr.base &&
             (localDraft ||
               !!(await provider.targetAdvanced?.(ref, intent.revision.base, pr.base))) &&
-            (await provider.getPR(ref).then((fresh) => ready(fresh) && sameRevision(pr, fresh)))));
+            (await this.broker
+              .readReviewPR(task, provider)
+              .then((fresh) => ready(fresh) && sameRevision(pr, fresh)))));
       if (!current()) return this.store.getTask(task.id);
       if (approval && !this.matchesReviewLimitRevision(task, pr, approval.revision)) {
         if (handle) {
@@ -1256,6 +1259,7 @@ export class Engine {
         const snapshot = task.snapshot;
         if (
           !compatible ||
+          this.hasObservedMerge(task) ||
           !sameRevision(handle.revision, intent.revision) ||
           (provider.reviewAccount &&
             (!snapshot ||
@@ -1300,6 +1304,7 @@ export class Engine {
         task.revision = revisionOf(pr);
         return this.enqueueReview(task, intent.retry, intent.clarification);
       }
+      if (pr.state === 'open') this.broker.assertOpenReview(task);
       if (openTarget(pr) && needsReviewChecks(task, pr)) {
         // Preserve the owner's retry after a definitive refusal. No draft needs replacing.
         if (

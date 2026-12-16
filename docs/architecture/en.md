@@ -246,6 +246,8 @@ The service saves a matching review from each successful search page, so an erro
 
 A recorded merge of the same PR, target and head blocks new review writes even if a later read reports an open PR. The service can still reconcile a publication that was already sent by reading the original review. Before editing a draft, it checks the review again after the last PR read. It commits the write receipt and the corresponding summary or comment evidence in one SQLite transaction. If a reader has already seen a newer version, the receipt confirms only the earlier write and leaves the newer version in place.
 
+The service records an observed merge as soon as a PR read returns it, including reads before draft creation and after draft lookup. A stale base then cannot admit verification. Before sending a publication, the service compares the current draft with the draft accepted from the reviewer. While a draft write is pending, the journal retains the intended version so that a late read of that version cannot displace an owner edit already observed.
+
 Pausing a task changes which runs may act, while the unanswered question stays tied to the revision and the run that asked it. If GitHub reports a second base advance for the same merge commit, the last confirmed base stays on hold until the new observation is reconciled.
 
 When a conflict repair times out, the same worker resumes in its existing checkout after 30 seconds, or after five minutes on subsequent timeouts. If the target branch advanced, the service verifies ancestry before continuing and reviews the result against the current base.

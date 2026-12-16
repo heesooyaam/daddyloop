@@ -372,6 +372,36 @@ export class Broker {
     const headerKey = 'review.header:' + key;
     let initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
     const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
+    // A read can see an applied write before its receipt. Its intended text
+    // cannot displace a different version already observed during that write.
+    const supersededPendingWrite = (
+      element: string,
+      body: string,
+      previous: string | undefined,
+    ) => {
+      if (previous === undefined || previous === body) return false;
+      return !!this.store.db
+        .prepare(
+          `SELECT 1 FROM operations op
+           WHERE op.task_id=? AND op.status='pending' AND op.id GLOB ?
+           AND EXISTS (
+             SELECT 1 FROM events e WHERE e.id=(
+               SELECT id FROM events WHERE task_id=op.task_id AND type='operation.started'
+               AND json_extract(data,'$.operationId')=op.id ORDER BY id DESC LIMIT 1
+             )
+             AND json_extract(e.data,'$.draftWrite.element')=?
+             AND json_extract(e.data,'$.draftWrite.after')=?
+             AND json_extract(e.data,'$.draftWrite.before') IS NOT ?
+           ) LIMIT 1`,
+        )
+        .get(
+          task.id,
+          handle.marker + ':*',
+          element,
+          reviewCommentDigest(body),
+          reviewCommentDigest(previous),
+        );
+    };
     const recordHeader = (header: ReviewSnapshot) => {
       ensureCurrent();
       if (header.authorId !== handle.authorId || !sameRevision(header.revision, handle.revision))
@@ -409,6 +439,7 @@ export class Broker {
         const old = new Set(current.superseded);
         if (
           header.body !== lastBody &&
+          !supersededPendingWrite('summary', header.body, lastBody) &&
           (current.draftBody === initialHeader?.draftBody || current.draftBody === undefined) &&
           (!old.has(reviewCommentDigest(header.body)) || header.body === replaySummary) &&
           !(lastBody !== undefined && lastBody !== placeholder && header.body === placeholder)
@@ -438,6 +469,13 @@ export class Broker {
       initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
     }
     const commentsKey = 'review.comments:' + key;
+    const supersededPendingComment = (comment: ReviewComment, previous?: string) => {
+      const addition = comment.body.match(/<!-- (daddyloop:[^>]+:comment:[^>]+) -->/)?.[1];
+      return (
+        supersededPendingWrite(comment.id, comment.body, previous) ||
+        (!!addition && supersededPendingWrite(addition, comment.body, previous))
+      );
+    };
 
     let commentsObserved = false;
     const recordComments = (comments: ReviewComment[], updatedAt?: Map<string, number>) => {
@@ -452,6 +490,7 @@ export class Broker {
         const previousTimestamp = previous?.updatedAt;
         const latestKnownUpdate = previous?.latestKnownUpdate ?? previousTimestamp;
         const digest = reviewFindingDigest(comment);
+        if (supersededPendingComment(comment, previous?.comment.body)) continue;
         if (
           latestKnownUpdate !== undefined &&
           timestamp !== undefined &&
@@ -563,10 +602,15 @@ export class Broker {
           (snapshot.status === 'published' &&
             header?.publishedBody !== undefined &&
             snapshot.body !== header.publishedBody) ||
-          (snapshot.status === 'published' &&
+          ((snapshot.status === 'published' || snapshot.status === 'draft') &&
             snapshot.comments.some((comment) => {
               const latest = required.get(comment.id);
-              return latest && reviewFindingDigest(latest) !== reviewFindingDigest(comment);
+              return (
+                latest &&
+                ((snapshot.status === 'published' &&
+                  reviewFindingDigest(latest) !== reviewFindingDigest(comment)) ||
+                  supersededPendingComment(comment, latest.body))
+              );
             })) ||
           (terminalState === 'dismissed' && !snapshot.dismissed) ||
           (terminalState === 'published' &&
@@ -1348,7 +1392,7 @@ export class Broker {
               startLine: data.startLine,
             }
           : undefined;
-      const added = await this.outbox.perform<ReviewComment>(
+      return this.outbox.perform<ReviewComment>(
         task.id,
         marker,
         data,
@@ -1357,13 +1401,36 @@ export class Broker {
           const found = (await refresh()).comments.find((c) => c.body.includes(tag(marker)));
           return found ? { found: true, value: found } : { found: false };
         },
+        undefined,
+        original
+          ? (added) => {
+              const commentsKey = 'review.comments:' + this.reviewObservationKey(task, handle);
+              const comments = new Map(
+                this.store.setting<[string, CommentEvidence][]>(commentsKey),
+              );
+              const evidence = comments.get(added.id);
+              if (evidence && evidence.comment.body !== added.body) {
+                const superseded = new Set(evidence.superseded);
+                superseded.add(reviewFindingDigest({ ...evidence.comment, body: added.body }));
+                comments.set(added.id, { ...evidence, superseded: [...superseded] });
+                this.store.setSetting(commentsKey, [...comments]);
+                return;
+              }
+              const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
+              if (lastSeen)
+                this.store.setSetting(seenKey, {
+                  ...lastSeen,
+                  comments: [
+                    ...lastSeen.comments.filter((comment) => comment.id !== added.id),
+                    added,
+                  ],
+                });
+            }
+          : undefined,
+        original
+          ? { element: marker, after: reviewCommentDigest(data.body + '\n\n' + tag(marker)) }
+          : undefined,
       );
-      if (original && seen)
-        this.store.setSetting(seenKey, {
-          ...seen,
-          comments: [...seen.comments.filter((comment) => comment.id !== added.id), added],
-        });
-      return added;
     }
     if (tool === 'edit_comment') {
       const data = schemas.edit_comment.parse(input),
@@ -1467,6 +1534,13 @@ export class Broker {
                   });
               }
               this.store.setSetting(commentsKey, [...comments]);
+            }
+          : undefined,
+        original
+          ? {
+              element: old.id,
+              before: reviewCommentDigest(old.body),
+              after: reviewCommentDigest(next),
             }
           : undefined,
       );
@@ -1595,6 +1669,13 @@ export class Broker {
             if (lastSeen) this.store.setSetting(seenKey, { ...lastSeen, body: next });
           }
         : undefined,
+      original
+        ? {
+            element: 'summary',
+            before: reviewCommentDigest(snapshot.body),
+            after: reviewCommentDigest(next),
+          }
+        : undefined,
     );
     return { summaryUpdated: true };
   }
@@ -1691,6 +1772,7 @@ export class Broker {
       handle = task.review;
     const original = this.hasReviewObservation(task, handle);
     const key = handle.marker + ':publish';
+    const reviewed = task.reviewedDraft ?? task.snapshot;
     const assertMayPublish = (draft: ReviewSnapshot) => {
       this.assertOpenReview(task);
       if (!original) return;
@@ -1699,13 +1781,20 @@ export class Broker {
       const comments = new Map(
         this.store.setting<[string, CommentEvidence][]>('review.comments:' + observation),
       );
+      const observed = this.store.setting<{ encountered?: ReviewComment[] }>(observation);
+      const listed = new Set(draft.comments.map((comment) => comment.id));
+      const { removed } = this.deletionEvidence(task.id, handle.marker);
       const latest = this.store.getTask(task.id);
       if (
         latest.generation !== task.generation ||
         latest.review?.id !== handle.id ||
         latest.state !== 'awaiting_publication' ||
+        (reviewed?.status === 'draft' && draftFingerprint(reviewed) !== draftFingerprint(draft)) ||
         header?.terminalState ||
         (header?.draftBody !== undefined && header.draftBody !== draft.body) ||
+        [...comments.keys(), ...(observed?.encountered ?? []).map((comment) => comment.id)].some(
+          (id) => !removed.has(id) && !listed.has(id),
+        ) ||
         draft.comments.some((comment) => {
           const known = comments.get(comment.id);
           return known && reviewFindingDigest(known.comment) !== reviewFindingDigest(comment);
