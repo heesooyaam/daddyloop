@@ -443,14 +443,19 @@ export class Broker {
     );
     return { summaryUpdated: true };
   }
-  hasUnsettledDraftWrites(task: Task, draft: ReviewSnapshot, publishing = false) {
+  hasUnsettledDraftWrites(
+    task: Task,
+    draft: ReviewSnapshot,
+    { publishing = false, confirmedContent = false } = {},
+  ) {
     const handle = task.review!;
     const reviewed =
-      task.reviewFinished === true &&
-      task.snapshot?.status === 'draft' &&
       !!handle.authorId &&
       handle.authorId === draft.authorId &&
-      draftFingerprint(task.snapshot) === draftFingerprint(draft);
+      (confirmedContent ||
+        (task.reviewFinished === true &&
+          task.snapshot?.status === 'draft' &&
+          draftFingerprint(task.snapshot) === draftFingerprint(draft)));
     return this.hasUnsettledReviewWrites(task, handle, draft, reviewed, publishing);
   }
 
@@ -508,13 +513,20 @@ export class Broker {
     });
   }
 
-  private verifyPublishedWrite(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
+  private verifyPublishedWrite(
+    task: Task,
+    handle: ReviewHandle,
+    publication: ReviewSnapshot,
+    pending: boolean,
+  ) {
+    const fingerprint = this.store.setting<string>(publishContentKey(handle));
     if (
       task.ref.provider === 'github' &&
-      (!handle.authorId ||
+      (pending || fingerprint !== undefined) &&
+      ((pending && !handle.authorId) ||
         handle.authorId !== publication.authorId ||
         !sameRevision(handle.revision, publication.revision) ||
-        this.store.setting<string>(publishContentKey(handle)) !== draftFingerprint(publication))
+        fingerprint !== draftFingerprint(publication))
     )
       throw new AppError(
         'draft_changed',
@@ -524,9 +536,12 @@ export class Broker {
 
   async confirmPublishedWrite(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
     const key = handle.marker + ':publish';
-    if (!this.store.pendingReviewWrites(task.id, handle.marker).some((row) => row.id === key))
-      return;
-    this.verifyPublishedWrite(task, handle, publication);
+    const pending = this.store
+      .pendingReviewWrites(task.id, handle.marker)
+      .some((row) => row.id === key);
+    // The receipt settles the write. Releasing its content still requires a matching observation.
+    this.verifyPublishedWrite(task, handle, publication, pending);
+    if (!pending) return;
     await this.outbox.perform(
       task.id,
       key,
@@ -584,7 +599,7 @@ export class Broker {
       async () => {
         const current = await read();
         if (current.status === 'published') {
-          this.verifyPublishedWrite(task, handle, current);
+          this.verifyPublishedWrite(task, handle, current, true);
           return { found: true, value: null };
         }
         if (ref.provider !== 'github') return { found: false };
@@ -610,7 +625,7 @@ export class Broker {
           current.revision.head !== handle.revision.head ||
           !expected ||
           expected !== draftFingerprint(current) ||
-          this.hasUnsettledDraftWrites(task, current, true)
+          this.hasUnsettledDraftWrites(task, current, { publishing: true })
         )
           throw new AppError(
             'draft_changed',
@@ -621,6 +636,8 @@ export class Broker {
         return { found: true, value: await send() };
       },
     );
-    return provider.getReview(prRef(task), task.review);
+    const published = await provider.getReview(ref, handle);
+    if (published.status === 'published') this.verifyPublishedWrite(task, handle, published, false);
+    return published;
   }
 }

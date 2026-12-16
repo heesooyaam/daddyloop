@@ -106,6 +106,21 @@ describe('opt-in GitHub merging', () => {
     ['ordinary', false, true],
     ['ordinary', false, false],
     ['ordinary without auto-merge', false, true],
+    ['poll after write confirmed unchanged', false, false],
+    ['poll after write confirmed deleted', false, false],
+    ['publish after write confirmed summary', false, false],
+    ['retry review after write confirmed deleted', false, false],
+    ['poll after write waiting deleted', false, false],
+    ['poll after write waiting unchanged', false, false],
+    ['503 PR read', false, true],
+    ['503 review read', false, false],
+    ['503 PR read absent add', false, false],
+    ['503 review read superseded summary', false, false],
+    ['503 review read unconfirmed summary', false, false],
+    ['ordinary base before save', false, true],
+    ['ordinary base after save', false, true],
+    ['ordinary base before save without auto-merge', false, true],
+    ['ordinary base unrelated before save', false, true],
   ] as const)(
     'delivers confirmed published feedback to one fix (%s, conflict=%s, draft=%s)',
     async (scenario, conflict, draft) => {
@@ -115,7 +130,21 @@ describe('opt-in GitHub merging', () => {
         const { id } = f.task;
         const ref = prRef(f.task);
         const temporary = new AppError('provider_502', 'Uncertain write');
-        await f.daddy.settings(f.group.id, { autoMerge: conflict || scenario === 'ordinary' });
+        const afterConfirmation =
+          scenario.includes(' confirmed ') || scenario.includes(' waiting ');
+        const publicationChanged =
+          scenario === 'changed after write' ||
+          (afterConfirmation && !scenario.endsWith(' unchanged'));
+        const advancedBase = 'e'.repeat(40);
+        const movingBase = scenario.includes(' base ');
+        const deferReview = scenario.startsWith('503 ');
+        const unconfirmedSummary = scenario.endsWith(' unconfirmed summary');
+        await f.daddy.settings(f.group.id, {
+          autoMerge:
+            conflict ||
+            afterConfirmation ||
+            (scenario.startsWith('ordinary') && !scenario.endsWith('without auto-merge')),
+        });
         await f.engine.review(id, true);
         const task = f.store.getTask(id);
         const handle = { ...task.review!, authorId: 'owner' };
@@ -126,7 +155,7 @@ describe('opt-in GitHub merging', () => {
           body: 'Review in progress.\n\n<!-- ' + handle.marker + ' -->',
         });
         vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
-        const setSummary = scenario === 'superseded summary';
+        const setSummary = scenario.endsWith('superseded summary');
         const absentAdd = scenario.endsWith('absent add');
         f.agentRuntime.run.mockImplementationOnce(async ({ onTool }) => {
           if (absentAdd) {
@@ -149,6 +178,26 @@ describe('opt-in GitHub merging', () => {
           }
           await onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
           await onTool('set_summary', { body: 'Reviewed' }, 'summary');
+          if (unconfirmedSummary) {
+            const summary = vi
+              .spyOn(DemoProvider.prototype, 'updateSummary')
+              .mockRejectedValueOnce(temporary);
+            await expect(onTool('set_summary', { body: 'Unconfirmed' }, 'last')).rejects.toBe(
+              temporary,
+            );
+            summary.mockRestore();
+          }
+          if (deferReview) {
+            const retry = new GitHubRetryError(
+              'github_read_unavailable',
+              '503',
+              Date.now() + 1_000,
+              false,
+              503,
+            );
+            if (scenario.startsWith('503 PR')) f.getPR.mockRejectedValueOnce(retry);
+            else vi.spyOn(f.provider, 'getReview').mockRejectedValueOnce(retry);
+          }
           return {
             status: scenario === 'partial absent add' ? 'incomplete' : 'completed',
             checkedHead: task.revision!.head,
@@ -157,7 +206,16 @@ describe('opt-in GitHub merging', () => {
         });
         await f.worker.tick();
         await f.worker.waitForGroup(f.group.id);
-        expect(f.store.getTask(id).state, f.store.getTask(id).reason).toBe('awaiting_publication');
+        const reviewRun = f.store.jobs(id).at(-1)!;
+        if (deferReview)
+          expect(reviewRun, reviewRun.error).toMatchObject({
+            status: 'queued',
+            deferredResult: { status: 'completed' },
+          });
+        else
+          expect(f.store.getTask(id).state, f.store.getTask(id).reason).toBe(
+            'awaiting_publication',
+          );
         if (conflict) f.setRemote({ mergeable: false, mergeConflict: true });
 
         const uncertain = scenario.includes('write');
@@ -172,13 +230,60 @@ describe('opt-in GitHub merging', () => {
             });
             await f.engine.publish(id);
             expect(f.store.pendingReviewWrites(id, handle.marker)).toHaveLength(1);
-            if (scenario === 'changed after write')
-              await f.provider.updateSummary(ref, handle, 'External summary');
+            if (afterConfirmation) {
+              const time = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 32_000);
+              try {
+                if (scenario.includes(' waiting ')) {
+                  f.setRemote({ mergeable: undefined });
+                  await f.worker.tick();
+                  f.setRemote({ mergeable: true });
+                } else {
+                  const record = f.store.event.bind(f.store);
+                  const interruption = new Error('Interrupted after confirming publication');
+                  const event = vi.spyOn(f.store, 'event').mockImplementation((...args) => {
+                    if (args[1] === 'operation.recovered') throw interruption;
+                    return record(...args);
+                  });
+                  try {
+                    await expect(f.engine.reconcile(id)).rejects.toBe(interruption);
+                  } finally {
+                    event.mockRestore();
+                  }
+                }
+                expect(f.store.pendingReviewWrites(id, handle.marker)).toHaveLength(0);
+                expect(f.store.getTask(id).state).toBe('awaiting_publication');
+              } finally {
+                time.mockRestore();
+              }
+            }
+            if (publicationChanged) {
+              if (scenario.endsWith(' deleted')) {
+                const snapshot = await f.provider.getReview(ref, handle);
+                await f.provider.deleteComment(ref, handle, snapshot.comments[0]!.id);
+              } else await f.provider.updateSummary(ref, handle, 'External summary');
+            }
           }
-          await f.close(true);
-          const reopened = (next = daddyFixture(true, 1, f.dir));
+          const keepOpen = scenario.includes(' waiting ');
+          if (!keepOpen) await f.close(true);
+          const reopened = keepOpen ? f : (next = daddyFixture(true, 1, f.dir));
+          if (keepOpen) reopened.agentRuntime.run.mockClear();
           const provider = new DemoProvider(reopened.store);
-          vi.spyOn(reopened.engine, 'provider').mockReturnValue(provider);
+          const targetAdvanced = vi.fn(
+            async (_ref, from: string, to: string) =>
+              !scenario.includes('unrelated') &&
+              from === task.revision!.base &&
+              to === advancedBase,
+          );
+          vi.spyOn(reopened.engine, 'provider').mockReturnValue(
+            Object.assign(provider, { targetAdvanced }),
+          );
+          const advanceBase = async () => {
+            reopened.store.setSetting('demo-pr:' + ref.number, {
+              ...(await provider.getPR(ref)),
+              base: advancedBase,
+              start: advancedBase,
+            });
+          };
           vi.spyOn(reopened.checkouts, 'prepare').mockResolvedValue(f.dir);
           vi.spyOn(reopened.checkouts, 'prepareConflict').mockResolvedValue(undefined);
           const commit = vi
@@ -188,6 +293,7 @@ describe('opt-in GitHub merging', () => {
             expect(job.kind).toBe('fix');
             expect(prompt).toContain('Fix the queue');
             expect(prompt).not.toContain('Unconfirmed');
+            if (movingBase && scenario.includes('before save')) await advanceBase();
             if (uncertain) {
               const operation = reopened.store.db
                 .prepare('SELECT status FROM operations WHERE id=?')
@@ -197,28 +303,71 @@ describe('opt-in GitHub merging', () => {
             return { status: 'completed', checkedHead: task.revision!.head, summary: 'Fixed' };
           });
           reopened.engine.recoverInterruptedJobs();
-          const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 32_000);
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.advanceTimersByTime(32_000);
           try {
-            if (scenario === 'publish after write') await reopened.engine.publish(id);
-            if (scenario === 'retry review after write') await reopened.engine.review(id, true);
+            if (scenario.startsWith('publish after write')) {
+              const publication = reopened.engine.publish(id);
+              if (publicationChanged)
+                await publication.catch((error) => {
+                  if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
+                });
+              else await publication;
+            }
+            if (scenario.startsWith('retry review after write'))
+              await reopened.engine.review(id, true);
+            if (deferReview) {
+              await reopened.worker.tick();
+              await reopened.worker.waitForGroup(f.group.id);
+              expect(reopened.agentRuntime.run).not.toHaveBeenCalled();
+              if (unconfirmedSummary) {
+                expect(reopened.store.job(reviewRun.id)?.status).toBe('failed');
+                expect(reopened.store.getTask(id).state).toBe('needs_input');
+                expect(published).not.toHaveBeenCalled();
+                return;
+              }
+              expect(reopened.store.job(reviewRun.id)?.status).toBe('completed');
+              expect(reopened.store.getTask(id).state).toBe('awaiting_publication');
+              await reopened.engine.publish(id);
+            }
             await reopened.worker.tick();
             await reopened.worker.waitForGroup(f.group.id);
           } finally {
-            clock.mockRestore();
+            vi.useRealTimers();
           }
           expect(published).toHaveBeenCalledTimes(beforeWrite ? 2 : 1);
           const pending = reopened.store.pendingReviewWrites(id, handle.marker);
-          if (scenario === 'changed after write') {
+          if (publicationChanged) {
             expect(commit).not.toHaveBeenCalled();
             expect(reopened.agentRuntime.run).not.toHaveBeenCalled();
             expect(reopened.store.getTask(id).state).toBe('needs_input');
-            expect(pending).toHaveLength(1);
+            expect(pending).toHaveLength(afterConfirmation ? 0 : 1);
+            const merge = vi.fn();
+            Object.assign(provider, { prepareMerge: merge });
+            await reopened.engine.action(id, 'resume');
+            await reopened.worker.tick();
+            await reopened.worker.waitForGroup(f.group.id);
+            await pollAutoMerge(reopened.engine, () => false);
+            expect(reopened.agentRuntime.run).not.toHaveBeenCalled();
+            expect(commit).not.toHaveBeenCalled();
+            expect(merge).not.toHaveBeenCalled();
+            expect(published).toHaveBeenCalledTimes(1);
+            return;
+          }
+          if (scenario.includes('unrelated')) {
+            expect(targetAdvanced).toHaveBeenCalledWith(ref, task.revision!.base, advancedBase);
+            expect(commit).not.toHaveBeenCalled();
+            expect(reopened.store.getTask(id).state).toBe('needs_input');
+            const push = vi.fn();
+            await reopened.engine.submitSavedFix(id, push);
+            expect(push).not.toHaveBeenCalled();
             return;
           }
           expect(commit).toHaveBeenCalledTimes(1);
           expect(pending).toHaveLength(absentAdd || setSummary ? 1 : 0);
           expect(reopened.store.getTask(id).state).toBe('awaiting_push');
           const verifiedCommentIds = reopened.store.getTask(id).feedback!.comments.map((c) => c.id);
+          if (movingBase && scenario.includes('after save')) await advanceBase();
           const push = vi.fn(async (_task, head: string) => {
             reopened.store.setSetting('demo-pr:' + ref.number, {
               ...(await provider.getPR(ref)),
@@ -229,6 +378,8 @@ describe('opt-in GitHub merging', () => {
           });
           await reopened.engine.submitSavedFix(id, push);
           expect(push).toHaveBeenCalledTimes(1);
+          if (movingBase)
+            expect(targetAdvanced).toHaveBeenCalledWith(ref, task.revision!.base, advancedBase);
           reopened.agentRuntime.run.mockImplementationOnce(async ({ job, task }) => {
             expect(job.kind).toBe('review');
             expect(task.revision?.head).toBe('d'.repeat(40));
@@ -652,6 +803,7 @@ describe('opt-in GitHub merging', () => {
     'revoked',
     'late check failure',
     'late native findings',
+    'late edited summary',
   ] as const)('holds the merge for %s', async (why) => {
     const f = await setup();
     try {
@@ -684,6 +836,12 @@ describe('opt-in GitHub merging', () => {
             ...native,
             comments: [{ id: 'new-finding' }],
           });
+          return f.send;
+        });
+      if (why === 'late edited summary')
+        f.prepareMerge.mockImplementationOnce(async () => {
+          const task = f.store.getTask(f.task.id);
+          await f.provider.updateSummary(prRef(task), task.review!, 'External summary');
           return f.send;
         });
       if (why === 'revoked')
@@ -2778,6 +2936,8 @@ describe('opt-in GitHub merging', () => {
     ['review', 'runtime result', 'refused write', 'completed'],
     ['review', 'runtime result', 'legacy refused write', 'completed'],
     ['review', 'runtime result', 'written without receipt', 'completed'],
+    ['review', 'runtime result', 'absent add on publication', 'completed'],
+    ['review', 'job saved', 'absent add on publication', 'completed'],
     ['review', 'runtime result', 'invalid', 'completed'],
     ['fix', 'runtime result', 'unchanged', 'completed'],
     ['fix', 'runtime result', 'absent add on publication', 'completed'],
@@ -2928,26 +3088,27 @@ describe('opt-in GitHub merging', () => {
           }
         };
         if (conflict || ci || checkpoint) await f.daddy.settings(f.group.id, { autoMerge: true });
+        const writeAbsentAdd = async (
+          write: (name: string, args: unknown, callId: string) => Promise<unknown>,
+        ) => {
+          const uncertain = new AppError('provider_502', 'Uncertain add');
+          const add = vi
+            .spyOn(DemoProvider.prototype, 'createComment')
+            .mockRejectedValueOnce(uncertain);
+          try {
+            await expect(
+              write('add_comment', { key: 'absent', body: 'Missing' }, 'absent'),
+            ).rejects.toBe(uncertain);
+          } finally {
+            add.mockRestore();
+          }
+        };
         if (kind === 'fix' && change !== 'pure conflict' && !ci) {
           const review = f.store.claim()!;
-          if (absentAdd) {
-            const uncertain = new AppError('provider_502', 'Uncertain add');
-            const add = vi
-              .spyOn(DemoProvider.prototype, 'createComment')
-              .mockRejectedValueOnce(uncertain);
-            try {
-              await expect(
-                f.engine.broker.call(
-                  review,
-                  'add_comment',
-                  { key: 'absent', body: 'Missing' },
-                  'absent',
-                ),
-              ).rejects.toBe(uncertain);
-            } finally {
-              add.mockRestore();
-            }
-          }
+          if (absentAdd)
+            await writeAbsentAdd((name, args, callId) =>
+              f.engine.broker.call(review, name, args, callId),
+            );
           await writeReview((name, args, callId) =>
             f.engine.broker.call(review, name, args, callId),
           );
@@ -3139,7 +3300,7 @@ describe('opt-in GitHub merging', () => {
         }
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.id).toBe(run.id);
-          if (absentAdd) {
+          if (absentAdd && kind === 'fix') {
             expect(input.prompt).toContain('Fix the queue');
             expect(input.prompt).not.toContain('Missing');
           }
@@ -3153,7 +3314,10 @@ describe('opt-in GitHub merging', () => {
             verifiedCommentIds: [],
             disputedCommentIds: [],
           };
-          if (kind === 'review' && status !== 'needs_input') await writeReview(input.onTool);
+          if (kind === 'review' && status !== 'needs_input') {
+            if (absentAdd) await writeAbsentAdd(input.onTool);
+            await writeReview(input.onTool);
+          }
           if (originalFailure) await f.provider.updateSummary(ref, handle, 'External summary');
           if (checkpoint) f.setRemote({ mergeable: false, mergeConflict: true });
           if (boundary === 'during model' && !change.endsWith('unchanged')) {

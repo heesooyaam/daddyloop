@@ -2324,7 +2324,7 @@ export class Engine {
       !pinned ||
       task.pendingFix ||
       (task.pendingAuthorHead && task.pendingAuthorHead !== pinned.head) ||
-      pr.draft !== false ||
+      (pr.draft !== false && (task.fixingMergeConflict || pr.draft !== true)) ||
       pr.head !== pinned.head ||
       pr.base === pinned.base ||
       !sameOpenTarget(task.pr, pr)
@@ -2678,6 +2678,14 @@ export class Engine {
         previous: task.snapshot,
         current: snapshot,
       });
+    if (
+      task.state === 'awaiting_publication' &&
+      snapshot.status === 'published' &&
+      sameRevision(snapshot.revision, task.revision)
+    ) {
+      await this.advancePublishedReview(task, pr, snapshot);
+      return this.store.getTask(id);
+    }
     task.snapshot = snapshot;
     if (!sameRevision(snapshot.revision, task.revision)) {
       this.state(task, 'needs_input', mismatchedDraftRevision);
@@ -2693,12 +2701,10 @@ export class Engine {
       );
       return task;
     }
-    if (task.state === 'awaiting_publication' && snapshot.status === 'published') {
-      await this.advancePublishedReview(task, pr, snapshot);
-    } else if (task.state === 'awaiting_merge' && !autoMergeRequested(this.store, task)) {
-      if (snapshot.status === 'published' && task.reviewFinished && !snapshot.comments.length)
-        await this.finish(task);
-      else
+    if (task.state === 'awaiting_merge' && !autoMergeRequested(this.store, task)) {
+      if (snapshot.status === 'published' && task.reviewFinished && !snapshot.comments.length) {
+        if (await this.acceptPublication(task, snapshot)) await this.finish(task);
+      } else
         this.state(
           task,
           'needs_input',
@@ -3252,19 +3258,23 @@ export class Engine {
       );
       return true;
     }
-    try {
-      if (task.quotaReviewPublication) this.verifyDeliveredPublication(task, pr, snapshot);
-      await this.broker.confirmPublishedWrite(task, task.review, snapshot);
-    } catch (error) {
-      if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
-      this.state(task, 'needs_input', draftInspectionRequired);
-      return true;
-    }
+    if (!(await this.acceptPublication(task, snapshot, pr))) return true;
     task.snapshot = snapshot;
     task.feedback = snapshot;
     if (sameRevision(task.revision, pr)) task.pr = pr;
     await this.afterPublishedReview(task, pr, snapshot);
     return true;
+  }
+  private async acceptPublication(task: Task, snapshot: ReviewSnapshot, pr?: PullRequest) {
+    try {
+      if (pr && task.quotaReviewPublication) this.verifyDeliveredPublication(task, pr, snapshot);
+      await this.broker.confirmPublishedWrite(task, task.review!, snapshot);
+      return true;
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
+      this.state(task, 'needs_input', draftInspectionRequired);
+      return false;
+    }
   }
   private async afterPublishedReview(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     delete task.publicationRetry;
@@ -3509,7 +3519,10 @@ export class Engine {
       !sameRevision(task.review.revision, pr) ||
       !sameRevision(task.review.revision, snapshot.revision) ||
       !matches ||
-      this.broker.hasUnsettledDraftWrites(task, snapshot, true)
+      this.broker.hasUnsettledDraftWrites(task, snapshot, {
+        publishing: true,
+        confirmedContent: true,
+      })
     )
       throw new AppError('draft_changed', draftInspectionRequired);
   }
@@ -4049,7 +4062,9 @@ export class Engine {
           job.quotaReview || (job.deferredResult && task.ref.provider !== 'demo');
         if (
           validateDraft &&
-          (!this.quotaTargetMatches(task, job, pr) ||
+          (!(job.quotaReview
+            ? this.quotaTargetMatches(task, job, pr)
+            : sameRevision(task.revision, pr) && sameOpenTarget(task.pr, pr)) ||
             !sameRevision(task.review?.revision, snapshot.revision) ||
             (job.nativeReviewMarker && job.nativeReviewMarker !== task.review?.marker) ||
             (job.quotaReview &&
@@ -4057,11 +4072,13 @@ export class Engine {
                 !sameRevision(job.quotaReview.revision, snapshot.revision))) ||
             ((task.review?.authorId || !job.quotaReview) &&
               (!this.matchesLatestDraftWrites(task, snapshot) ||
-                this.broker.hasUnsettledDraftWrites(task, snapshot))))
+                this.broker.hasUnsettledDraftWrites(task, snapshot, { confirmedContent: true }))))
         )
           throw new AppError(
             'stale_revision',
-            'The PR or review changed after Codex quota recovered.',
+            job.quotaReview
+              ? 'The PR or review changed after Codex quota recovered.'
+              : 'The PR or review changed before review delivery.',
           );
         const verified = new Set(result.verifiedCommentIds ?? []);
         if (!snapshot.comments.length && this.hasUnverifiedFindings(task, verified)) {
@@ -4908,7 +4925,11 @@ export class Engine {
     )
       return;
     const feedback = job.kind === 'fix' ? this.releasedFixFeedback(job) : undefined;
-    if (task.review && this.store.pendingReviewWrites(task.id, task.review.marker).length) {
+    if (
+      job.kind === 'fix' &&
+      task.review &&
+      this.store.pendingReviewWrites(task.id, task.review.marker).length
+    ) {
       // Older draft operations may belong to a confirmed publication that the
       // author already received. The delivery path will recheck it at the provider.
       if (
@@ -4929,6 +4950,12 @@ export class Engine {
         )
         .get(task.id, job.id, reply.eventId);
       if (delivery?.type === 'job.result_delivery_blocked') return;
+      if (
+        !delivery &&
+        task.review &&
+        this.store.pendingReviewWrites(task.id, task.review.marker).length
+      )
+        return;
       // Older workers recorded the tool name without a call ID on failure.
       // A later tool success alone cannot establish that the same write was confirmed.
       if (
