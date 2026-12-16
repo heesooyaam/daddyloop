@@ -881,6 +881,22 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     expect(firstReview.readOnly).toBe(true);
     expect(firstReview.instructions).toContain('missing or would also pass on the broken code');
     expect(first.input).toContain('all confirmed blockers together');
+    const ticket: Task = {
+      ...initial,
+      ref: { ...prRef(initial), kind: 'ticket', key: 'verification' },
+    };
+    const plan = session(ticket, { ...first, kind: 'plan', role: 'author' });
+    expect(plan.readOnly).toBe(true);
+    expect(plan.instructions).toContain('independent conditions');
+    expect(plan.instructions).not.toContain('run a small table');
+    const implementation = session(ticket, { ...first, kind: 'implement', role: 'author' });
+    expect(implementation.instructions).toContain('run a small table');
+    expect(firstReview.instructions).toContain('a reachable combination the worker missed');
+    const reportPlan = session(
+      { ...ticket, reportOnly: true },
+      { ...first, kind: 'plan', role: 'author' },
+    );
+    expect(reportPlan.instructions).not.toContain('independent conditions');
     // Planning and report-only work keep their existing acceptance contract.
     expect(session({ ...initial, kind: 'plan' }, first).instructions).not.toContain(
       'blocking native finding',
@@ -903,6 +919,7 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     const fix = session(fixing, author);
     expect(fix.readOnly).toBe(false);
     expect(fix.instructions).toContain('permanent automated regression test');
+    expect(fix.instructions).toContain('run a small table');
     expect(fix.prompt).toContain(body);
     await f.provider.advance(prRef(fixing));
     await f.engine.completeJob(author, f.result());
@@ -913,6 +930,7 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     expect(corrected.revision?.head).not.toBe(initial.revision?.head);
     expect(repeat.input).toContain('Check the correction on the pinned revision');
     const correction = session(corrected, repeat);
+    expect(correction.instructions).toContain('a reachable combination the worker missed');
     expect(correction.prompt).toContain(added.id);
     expect(correction.prompt).toContain('Unit tests · demo fixture');
     expect(correction.instructions).toContain('run it on the pinned revision');

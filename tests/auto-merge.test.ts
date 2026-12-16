@@ -262,6 +262,114 @@ describe('opt-in GitHub merging', () => {
     },
   );
 
+  it.each([
+    'same target',
+    'other branch',
+    'other repository',
+    'waiting',
+    'slow provider',
+    'manual',
+    'author',
+  ])('does not race the next review against a ready merge: %s', async (scenario) => {
+    const f = await setup();
+    let release!: () => void;
+    const pending = new Promise<void>((done) => {
+      release = done;
+    });
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      f.engine.finishReviewedTask(f.store.getTask(f.task.id));
+      const second = f.daddy.create({ workspaceId: f.workspace.id });
+      const repo = scenario === 'other repository' ? 'test/other' : 'test/repo';
+      const ref = {
+        ...prRef(f.task),
+        repo,
+        number: 13,
+        url: `https://github.com/${repo}/pull/13`,
+      };
+      const provider = new DemoProvider(f.store);
+      const pr = {
+        ...(await provider.getPR(ref)),
+        draft: false,
+        targetBranch: scenario === 'other branch' ? 'release' : 'main',
+      };
+      f.store.setSetting('demo-pr:13', pr);
+      vi.mocked(f.engine.provider).mockImplementation((r) =>
+        r.number === 13 ? provider : f.provider,
+      );
+      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      const task = await f.engine.create({
+        groupId: second.id,
+        requirements: 'Review the next change',
+        ref,
+        repoPath: f.dir,
+      });
+      await f.engine.review(task.id);
+      if (scenario === 'manual') f.daddy.taskAutoMerge(f.group.id, f.task.id, 'off');
+      if (scenario === 'author') {
+        const review = f.store.claim()!;
+        await f.engine.broker.call(review, 'add_comment', { key: 'missing', body: 'Check reset' });
+        await f.engine.completeJob(review, {
+          status: 'completed',
+          summary: 'Checked',
+          checkedHead: pr.head,
+        });
+        f.store.saveJob({ ...review, status: 'completed' });
+        await f.engine.publish(task.id);
+        vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue('e'.repeat(40));
+      }
+      const [original] = f.store.activeJobs(task.id);
+      if (scenario === 'waiting') f.setRemote({ checks: 'pending' });
+      else
+        f.send.mockImplementationOnce(async () => {
+          await pending;
+          return 'confirmed';
+        });
+      await f.worker.tick();
+      await f.worker.waitForGroup(second.id);
+      if (['other branch', 'other repository', 'manual', 'author'].includes(scenario)) {
+        expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+        expect(f.agentRuntime.run.mock.calls[0][0].job.kind).toBe(
+          scenario === 'author' ? 'fix' : 'review',
+        );
+        return;
+      }
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ id: original.id, status: 'queued' }]);
+      if (scenario === 'waiting') {
+        await vi.waitFor(() =>
+          expect(
+            autoMergeSettings(f.store, f.group, f.store.getTask(f.task.id)).result?.state,
+          ).toBe('waiting'),
+        );
+      } else {
+        await vi.waitFor(() => expect(f.send).toHaveBeenCalledOnce());
+        await f.worker.tick();
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        if (scenario === 'slow provider') {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.advanceTimersByTime(31_000);
+        } else {
+          f.store.setSetting('demo-pr:13', { ...pr, checks: 'pending' });
+          release();
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('complete'));
+        }
+      }
+      await f.worker.tick();
+      await f.worker.waitForGroup(second.id);
+      if (scenario === 'same target') {
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        expect(f.store.getTask(task.id).state).toBe('awaiting_review_checks');
+      } else {
+        expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+      }
+    } finally {
+      vi.useRealTimers();
+      release();
+      await f.close();
+    }
+  });
+
   function expectStatus(
     f: Awaited<ReturnType<typeof setup>>,
     label: string,

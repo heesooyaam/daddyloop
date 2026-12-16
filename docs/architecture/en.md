@@ -230,6 +230,8 @@ For example, GitHub may still be calculating mergeability when findings are publ
 
 [nextPrAction](../../src/core/pr-routing.ts) defines the order of decisions. [Engine](../../src/core/engine.ts) preserves drafts or local changes and assigns the worker. [Auto-merge](../../src/core/auto-merge.ts) consults the same rule after reading the review and immediately before writing to GitHub. The [regression tests](../../tests/auto-merge.test.ts) exercise the same conflict through different entry points.
 
+For example, one PR is ready to merge into main and another review is queued against that branch. The [scheduler](../../src/core/auto-merge.ts) allows up to 30 seconds for the first merge check in the same repository and target branch. After a merge, the next review checks the updated base. If GitHub reports a blocker, the queue continues immediately. Authors, other branches and running reviews keep working. See the [queue tests](../../tests/auto-merge.test.ts).
+
 A transient GitHub read failure is retried by the scheduler, with a persistent backoff. When a PR was already created the service records its URL, submitted commit and task generation and retries only the read needed to attach it. If the response to PR creation was lost, daddy searches for the original submission using its marker, branch and author before taking further action. The queue displays the retry time or an actual owner question.
 
 If creating a GitHub review draft returns a transient error, the task records the marker and retry time. The scheduler rechecks the current revision and the account’s reviews, then resumes its marked draft or creates it on the verified commit if the draft slot is free. The queue shows the retry time. Existing edits are preserved. Publication retries target the same review ID. The service checks its state and the recorded content of the draft before resubmitting it. If the base moves, the draft must be reviewed against the updated revision.
@@ -257,6 +259,8 @@ This prevents two runs from editing one working copy at once and starts review a
 `Store.claim()` enforces this by skipping tasks that already have a running job. Selecting a queued job and marking it as running are saved together. The database also rejects a second running job for the same task ID; that is what the `one_running_per_task` index does.
 
 Two other limits apply. Reviews within one session run in order; its coordinator and reviewer cannot overlap either. They share a model profile but have separate conversation histories. A host-wide setting limits simultaneous task runs (`worker.maxAgents`, including reviews); separately, one coordinator turn may run at a time.
+
+If CI restarts while its repair is queued, the scheduler can return the task to waiting for checks before the worker starts. On restart, [daddy](../../src/core/daddy.ts) skips a recovery turn for this cancellation if the saved task is waiting for CI or held at the review limit. An actual model interruption or another failure in the session still triggers recovery. See the [restart tests](../../tests/review-ci.test.ts).
 
 **Shrinking the pool waits for tasks to finish.** Changing its size from three to one preserves slots for assigned tasks. Those slots stay occupied through review, fixes and checks, even while paused. New tasks wait for room in the smaller pool. A dependency “A before B” also holds B, but does not transfer changes from A's branch into it.
 
