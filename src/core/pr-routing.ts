@@ -7,14 +7,26 @@ import {
   type Task,
 } from './types.js';
 
-export function sameOpenTarget(expected: PullRequest | undefined, current: PullRequest) {
+type BranchTarget = Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl'>;
+
+function sameBranchTarget(expected: BranchTarget | undefined, current: PullRequest) {
   return (
-    current.state === 'open' &&
     !!expected &&
     current.branch === expected.branch &&
     current.targetBranch === expected.targetBranch &&
     current.cloneUrl === expected.cloneUrl
   );
+}
+
+export function sameOpenTarget(expected: BranchTarget | undefined, current: PullRequest) {
+  return current.state === 'open' && sameBranchTarget(expected, current);
+}
+
+export function sameReviewTarget(
+  expected: (BranchTarget & Pick<PullRequest, 'targetCloneUrl'>) | undefined,
+  current: PullRequest,
+) {
+  return sameBranchTarget(expected, current) && expected?.targetCloneUrl === current.targetCloneUrl;
 }
 
 export function hasReleasedReview(task: Task) {
@@ -95,6 +107,17 @@ const repairableStates = new Set<Task['state']>([
   'awaiting_merge',
   'complete',
 ]);
+export const confirmedAutoMergeConflict = (pr: PullRequest, enabled: boolean) =>
+  enabled && pr.draft === false && pr.mergeConflict === true;
+
+export function blocksIndependentReviewForConflict(task: Task, pr: PullRequest, enabled: boolean) {
+  return (
+    confirmedAutoMergeConflict(pr, enabled) &&
+    !needsFeedbackRecheck(task, pr) &&
+    (!task.pendingAuthorHead || task.pendingAuthorHead === pr.head)
+  );
+}
+
 const wait = (reason: string): PrAction => ({ kind: 'wait', reason });
 
 // Pure routing policy. All callers describe the observed work, independently of who noticed the PR.
@@ -129,8 +152,7 @@ export function nextPrAction(
     task.pr?.targetCloneUrl === pr.targetCloneUrl &&
     !task.inputRequest &&
     !needsFeedbackRecheck(task, pr);
-  const conflict =
-    !needsFeedbackRecheck(task, pr) && enabled && pr.draft === false && pr.mergeConflict === true;
+  const conflict = !needsFeedbackRecheck(task, pr) && confirmedAutoMergeConflict(pr, enabled);
   const waitingFix = (): PrAction => {
     if (pr.mergeable == null) return { kind: 'wait-mergeability' };
     return conflict
@@ -255,11 +277,10 @@ export function nextPrAction(
   )
     return wait('Waiting for queued worker instructions');
   if (
-    conflict &&
+    blocksIndependentReviewForConflict(task, pr, enabled) &&
     repairableStates.has(task.state) &&
     !jobs.length &&
-    (!task.review || task.snapshot?.status === 'published') &&
-    (!task.pendingAuthorHead || task.pendingAuthorHead === pr.head)
+    (!task.review || task.snapshot?.status === 'published')
   )
     return { kind: 'repair', preparation: 'clean' };
 

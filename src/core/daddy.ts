@@ -19,7 +19,6 @@ import {
   assertTaskVersion,
   type ExpectedTask,
   now,
-  prRef,
   isTicket,
   sameRevision,
   type DaddyJob,
@@ -1139,6 +1138,7 @@ export class Daddy {
     if (group.workspacePreparation?.state === 'preparing')
       group.workspacePreparation = { state: 'pending' };
     this.store.saveGroup(group);
+    for (const task of tasks) this.engine.preserveReviewQuestion(task);
     const stopped = pauseSessionWork(this.store, group, tasks);
     this.store.event(id, 'daddy.paused', { snapshot: true });
     return stopped;
@@ -1907,7 +1907,7 @@ export class Daddy {
       const task = this.task(group.id, (input as { taskId: string }).taskId);
       const review =
         task.ref.kind !== 'ticket' && task.review
-          ? await this.engine.provider(prRef(task)).getReview(prRef(task), task.review)
+          ? await this.engine.broker.readObservedReview(task, task.review)
           : undefined;
       this.active(job, signal);
       return {
@@ -2315,9 +2315,7 @@ export class Daddy {
                 'review_pending',
                 'Wait for the pinned review before sending more instructions to this worker',
               );
-            const review = await this.engine
-              .provider(prRef(task))
-              .getReview(prRef(task), task.review);
+            const review = await this.engine.broker.readObservedReview(task, task.review);
             this.active(job, signal);
             const latest = this.task(group.id, task.id);
             if (
@@ -2346,13 +2344,7 @@ export class Daddy {
         } else if (name === 'retry_review') {
           if (this.store.busy(task.id))
             throw new AppError('review_busy', 'Wait for the current task run');
-          const question = this.engine.coordinationBlocker(task)?.question;
-          if (task.state === 'needs_input' && question && !options.clarification?.trim())
-            throw new AppError(
-              'review_clarification_required',
-              'Read the actual question in read_task.blocker and supply the clarification before repeating this review.',
-            );
-          await this.engine.review(task.id, true, options.clarification);
+          await this.engine.review(task.id, true, options.clarification, true);
         } else if (name === 'set_architect_model') {
           await this.taskArchitect(
             group.id,

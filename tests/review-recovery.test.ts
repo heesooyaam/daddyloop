@@ -10,9 +10,9 @@ import { redact } from '../src/core/security.js';
 import { daddyFixture } from './daddy-fixture.js';
 import { draftFingerprint } from '../src/core/broker.js';
 import { DemoProvider } from '../src/providers/demo.js';
+import { codexInputLimit, taskSession } from '../src/runtime/agent.js';
 import { ProviderHttp } from '../src/providers/http.js';
 import { GitHubRetryError } from '../src/providers/github-quota.js';
-import { taskSession } from '../src/runtime/agent.js';
 import { Store } from '../src/core/store.js';
 import { Engine } from '../src/core/engine.js';
 import { Daddy } from '../src/core/daddy.js';
@@ -303,6 +303,13 @@ it('preserves failed examples across a plan handoff and shows the previous strat
     const firstHandoff = buildContext(f.store, current(), worker);
     expect(firstHandoff).toContain('First counterexample');
     expect(firstHandoff).toContain('Changed wording on a different source line');
+    const limitedHandoff = buildContext(f.store, current(), worker, [
+      'x'.repeat(codexInputLimit - firstHandoff.length + 100),
+    ]);
+    expect(limitedHandoff.length).toBeLessThanOrEqual(codexInputLimit);
+    expect(limitedHandoff).not.toContain('First counterexample');
+    expect(limitedHandoff).toContain('The final consumer still lost the text');
+    expect(limitedHandoff).toContain(summary);
     const changed = current();
     changed.review!.id = 'a different publication';
     expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');

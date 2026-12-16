@@ -11,6 +11,21 @@ export class Outbox {
   isActive(id: string) {
     return this.active.has(id);
   }
+  writeEvidence(taskId: string, id: string): 'not_started' | 'refused' | 'unknown' {
+    const evidence = this.store.db
+      .prepare(
+        `SELECT EXISTS (SELECT 1 FROM operations WHERE id=?) AS receipt,
+              (SELECT type FROM events WHERE task_id=?
+               AND type IN ('operation.started', 'operation.refused', 'operation.completed',
+                            'operation.uncertain', 'operation.recovered')
+               AND json_extract(data, '$.operationId')=?
+               ORDER BY id DESC LIMIT 1) AS lastEvent`,
+      )
+      .get(id, taskId, id);
+    if (evidence?.receipt) return 'unknown';
+    if (evidence?.lastEvent === 'operation.refused') return 'refused';
+    return evidence?.lastEvent ? 'unknown' : 'not_started';
+  }
   async perform<T>(
     taskId: string,
     id: string,
@@ -18,6 +33,8 @@ export class Outbox {
     write: () => Promise<T>,
     recover: () => Promise<{ found: true; value: T } | { found: false }>,
     refused?: (error: unknown) => boolean,
+    confirm?: (value: T) => void,
+    draftWrite?: { element: string; before?: string; after: string },
   ): Promise<T> {
     if (this.active.has(id))
       throw new AppError('operation_busy', 'This operation is already running');
@@ -30,7 +47,11 @@ export class Outbox {
           'idempotency_conflict',
           'This operation key was already used with different arguments',
         );
-      if (existing?.status === 'done') return JSON.parse(existing.result as string) as T;
+      if (existing?.status === 'done') {
+        const value = JSON.parse(existing.result as string) as T;
+        if (confirm) this.store.transaction(() => confirm(value));
+        return value;
+      }
       if (existing) {
         const result = await recover();
         if (!result.found)
@@ -38,27 +59,31 @@ export class Outbox {
             'ambiguous_write',
             'The previous provider write has an uncertain result. Inspect the native review; automatic retry is stopped.',
           );
-        this.complete(id, result.value);
+        this.complete(id, result.value, confirm);
         this.store.event(taskId, 'operation.recovered', { operationId: id });
         return result.value;
       }
-      this.store.db
-        .prepare('INSERT INTO operations VALUES(?,?,?,?,NULL)')
-        .run(id, taskId, 'pending', request);
-      this.store.event(taskId, 'operation.started', { operationId: id });
+      this.store.transaction(() => {
+        this.store.db
+          .prepare('INSERT INTO operations VALUES(?,?,?,?,NULL)')
+          .run(id, taskId, 'pending', request);
+        this.store.event(taskId, 'operation.started', { operationId: id, draftWrite });
+      });
       try {
         const result = await write();
-        this.complete(id, result);
+        this.complete(id, result, confirm);
         this.store.event(taskId, 'operation.completed', { operationId: id });
         return result;
       } catch (error) {
         const definitive =
           (error instanceof GitHubRetryError && error.refusedWrite) || refused?.(error) === true;
-        if (definitive)
-          this.store.db.prepare("DELETE FROM operations WHERE id=? AND status='pending'").run(id);
-        this.store.event(taskId, definitive ? 'operation.refused' : 'operation.uncertain', {
-          operationId: id,
-          error: redact(String(error)),
+        this.store.transaction(() => {
+          if (definitive)
+            this.store.db.prepare("DELETE FROM operations WHERE id=? AND status='pending'").run(id);
+          this.store.event(taskId, definitive ? 'operation.refused' : 'operation.uncertain', {
+            operationId: id,
+            error: redact(String(error)),
+          });
         });
         throw error;
       }
@@ -66,9 +91,12 @@ export class Outbox {
       this.active.delete(id);
     }
   }
-  private complete(id: string, value: unknown) {
-    this.store.db
-      .prepare("UPDATE operations SET status='done',result=? WHERE id=?")
-      .run(JSON.stringify(value ?? null), id);
+  private complete<T>(id: string, value: T, confirm?: (value: T) => void) {
+    this.store.transaction(() => {
+      this.store.db
+        .prepare("UPDATE operations SET status='done',result=? WHERE id=?")
+        .run(JSON.stringify(value ?? null), id);
+      confirm?.(value);
+    });
   }
 }

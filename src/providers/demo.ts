@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Store } from '../core/store.js';
 import {
   AppError,
+  sameRevision,
   type PRRef,
   type PullRequest,
   type Revision,
@@ -11,6 +12,7 @@ import {
 } from '../core/types.js';
 import { type ReviewProvider, tag } from './provider.js';
 export class DemoProvider implements ReviewProvider {
+  readonly idempotentReviewCreation = true;
   constructor(private store: Store) {}
   async getPR(ref: PRRef): Promise<PullRequest> {
     return (
@@ -38,20 +40,34 @@ export class DemoProvider implements ReviewProvider {
     return this.store.setting<ReviewHandle>(`demo-handle:${marker}`);
   }
   async createReview(ref: PRRef, revision: Revision, marker: string) {
-    const handle = { id: randomUUID(), marker, revision };
-    this.store.setSetting(`demo-handle:${marker}`, handle);
-    this.store.setSetting(`demo-review:${handle.id}`, {
-      status: 'draft',
-      body: tag(marker),
-      comments: [],
-      url: ref.url,
-      revision,
+    return this.store.transaction(() => {
+      const key = `demo-handle:${marker}`;
+      const existing = this.store.setting<ReviewHandle>(key);
+      if (existing) {
+        if (!sameRevision(existing.revision, revision))
+          throw new AppError(
+            'idempotency_conflict',
+            'This review marker belongs to another revision.',
+          );
+        return existing;
+      }
+      const handle = { id: randomUUID(), marker, revision };
+      this.store.setSetting(key, handle);
+      this.store.setSetting(`demo-review:${handle.id}`, {
+        status: 'draft',
+        body: tag(marker),
+        comments: [],
+        url: ref.url,
+        revision,
+      });
+      return handle;
     });
-    return handle;
   }
   async getReview(_ref: PRRef, review: ReviewHandle) {
     const snapshot = this.store.setting<ReviewSnapshot>(`demo-review:${review.id}`);
     if (!snapshot) throw new AppError('not_found', 'Demo review not found', 404);
+    if (snapshot.status === 'draft' && snapshot.revision.head === review.revision.head)
+      return { ...snapshot, revision: review.revision };
     return snapshot;
   }
   async createComment(
