@@ -260,6 +260,8 @@ This prevents two runs from editing one working copy at once and starts review a
 
 Two other limits apply. Reviews within one session run in order; its coordinator and reviewer cannot overlap either. They share a model profile but have separate conversation histories. A host-wide setting limits simultaneous task runs (`worker.maxAgents`, including reviews); separately, one coordinator turn may run at a time.
 
+If CI restarts while its repair is queued, the scheduler can return the task to waiting for checks before the worker starts. On restart, [daddy](../../src/core/daddy.ts) skips a recovery turn for this cancellation if the saved task is waiting for CI or held at the review limit. An actual model interruption or another failure in the session still triggers recovery. See the [restart tests](../../tests/review-ci.test.ts).
+
 **Shrinking the pool waits for tasks to finish.** Changing its size from three to one preserves slots for assigned tasks. Those slots stay occupied through review, fixes and checks, even while paused. New tasks wait for room in the smaller pool. A dependency “A before B” also holds B, but does not transfer changes from A's branch into it.
 
 Code: [job selection and duplicate prevention](../../src/core/store.ts), [worker pool](../../src/core/worker-pool.ts), [shared reviewer](../../src/runtime/worker.ts).
