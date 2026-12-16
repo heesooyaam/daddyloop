@@ -220,6 +220,7 @@ export interface ReviewSnapshot {
 export interface ReviewFixAttempt {
   runId: string;
   before: Revision;
+  feedbackRevision?: Revision;
   after: string;
   reviewId?: string;
 }
@@ -242,6 +243,7 @@ export interface Task {
     role: Role;
     generation: number;
     reviewDispute?: 'daddy' | 'owner';
+    pausedQuestion?: string;
   };
   resourcePause?: { generation: number; at: string };
   id: string;
@@ -289,6 +291,8 @@ export interface Task {
   };
   draftRecheck?: { commentIds: string[]; retried?: boolean };
   reviewRecovery?: ReviewRecovery;
+  feedbackRecheck?: Revision | true;
+  feedbackRecheckReview?: ReviewHandle;
   reviewLessonProof?: { digest: string; reviewId: string; revision: Revision; at: string };
   snapshot?: ReviewSnapshot;
   workerReport?: { runId: string; revision: Revision };
@@ -320,8 +324,15 @@ export interface Task {
   };
   fixingMergeConflict?: boolean;
   conflictCheckpoint?: string;
+  obsoleteConflict?: { revision: Revision; checkpoint?: string };
+  conflictFeedback?: { reviewId: string; snapshot: ReviewSnapshot; marker?: string } | null;
   deferredWorkerInstructions?: { id: string; text: string }[];
-  pendingFix?: { revision: Revision; attempted?: boolean; confirmUntil?: string };
+  pendingFix?: {
+    revision: Revision;
+    receiptId?: number;
+    attempted?: boolean;
+    confirmUntil?: string;
+  };
   reviewerWorktree?: string;
   arcWorkspaces?: Partial<
     Record<
@@ -444,13 +455,14 @@ export interface Job {
   error?: string;
   startedAt?: string;
   firstStartedAt?: string;
+  reviewClaimId?: number;
   preparingCIFix?: boolean;
   chatClaimEventId?: number;
   finishedAt?: string;
   createdAt: string;
   actionId?: string;
   firstAttemptId?: string;
-  /** A resumed task can have a new job ID and a merge already in progress. */
+  /** Base pinned before preparation of a conflict assignment, including one switched to an ordinary fix. */
   initialConflictBase?: string;
   notBefore?: string;
 }

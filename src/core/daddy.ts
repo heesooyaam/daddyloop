@@ -2323,7 +2323,8 @@ export class Daddy {
             if (
               review.status !== 'published' ||
               latest.generation !== task.generation ||
-              !sameRevision(review.revision, latest.revision)
+              latest.review?.id !== task.review.id ||
+              !sameRevision(review.revision, this.engine.workerPublicationRevision(latest))
             )
               throw new AppError(
                 'unpublished_feedback',
