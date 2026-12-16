@@ -1356,8 +1356,20 @@ it.each([
         if (pending?.notBefore) f.store.saveJob({ ...pending, notBefore: undefined });
         else f.due();
         await worker.tick();
+        if (phase === 'conflict repair') {
+          await vi.waitFor(() =>
+            expect(f.store.getTask(f.task.id)).toMatchObject({
+              state: 'queued',
+              feedbackRecheckReview: { id: '123' },
+            }),
+          );
+          expect(run).not.toHaveBeenCalled();
+          expect(f.writeAttempts).toEqual(['POST']);
+          await worker.tick();
+        }
         await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
         const input = run.mock.calls[0][0];
+        if (phase === 'conflict repair') expect(input.job.kind).toBe('review');
         expect(merged ? input.task.snapshot : input.task.feedback).toMatchObject({
           comments: restored.map(({ id, body }) => ({ id: String(id), body })),
         });
@@ -8756,7 +8768,9 @@ it.each([
   ['ordinary', 'redirected during preparation'],
   ['ordinary', 'author changed'],
   ['conflict', 'current'],
+  ['conflict', 'current unchanged'],
   ['conflict', 'advanced'],
+  ['conflict', 'advanced unchanged'],
   ['conflict', 'rewritten'],
   ['conflict', 'legacy'],
   ['conflict', 'legacy edited'],
@@ -8786,9 +8800,9 @@ it.each([
       task.state = 'awaiting_publication';
       f.store.saveTask(task);
       f.remote.mergeConflict = true;
-      if (scenario === 'advanced' || scenario === 'rewritten') {
+      if (scenario.startsWith('advanced') || scenario === 'rewritten') {
         f.remote.base = f.remote.start = 'e'.repeat(40);
-        vi.mocked(f.github.targetAdvanced).mockResolvedValue(scenario === 'advanced');
+        vi.mocked(f.github.targetAdvanced).mockResolvedValue(scenario.startsWith('advanced'));
       }
       await f.engine.reconcile(task.id);
       expect(f.store.getTask(task.id).conflictFeedbackReview?.id).toBe(originalId);
@@ -8799,6 +8813,7 @@ it.each([
       ) {
         const current = f.store.getTask(task.id);
         delete current.conflictFeedbackReview;
+        delete current.conflictFeedback;
         if (scenario === 'legacy edited') {
           f.comments[0].body = 'Edited before the upgrade';
           current.feedback = await f.github.getReview(prRef(task), task.review!);
@@ -8818,8 +8833,15 @@ it.each([
           reviewId: originalId,
           snapshot: task.snapshot,
         });
-        if (scenario === 'ambiguous publication')
+        if (scenario === 'ambiguous publication') {
+          // Model a legacy copy without the publication tied to its merge preparation.
+          f.store.db
+            .prepare(
+              "DELETE FROM events WHERE task_id=? AND type='review.published' AND id < (SELECT max(id) FROM events WHERE task_id=? AND type='revision.changed')",
+            )
+            .run(task.id, task.id);
           f.store.event(task.id, 'review.published', { reviewId: '124', snapshot: task.snapshot });
+        }
         f.restart();
       }
     } else {
@@ -8833,7 +8855,8 @@ it.each([
     if (scenario === 'held by review recovery') admission.mockResolvedValueOnce(false);
     if (scenario === 'redirected before claim') f.remote.targetBranch = 'release';
     const duringPreparation = () => {
-      f.comments[0].body = '**Current comment**\nPreserve this Markdown';
+      if (!scenario.endsWith('unchanged'))
+        f.comments[0].body = '**Current comment**\nPreserve this Markdown';
       if (scenario === 'redirected during preparation') f.remote.targetBranch = 'release';
       if (scenario === 'author changed') f.reviews[0].user.id = 99;
     };
@@ -8861,22 +8884,28 @@ it.each([
           expect.objectContaining({ head: f.remote.head, targetBranch: f.remote.targetBranch }),
         );
       } else expect(admission).not.toHaveBeenCalled();
-      if (scenario === 'advanced' || scenario === 'rewritten')
+      if (scenario.startsWith('advanced') || scenario === 'rewritten')
         expect(f.github.targetAdvanced).toHaveBeenCalledWith(
           prRef(task),
           originalRevision.base,
           f.remote.base,
         );
-      if (
-        scenario === 'current' ||
-        scenario === 'advanced' ||
-        scenario === 'legacy' ||
-        scenario === 'legacy edited'
-      ) {
+      if ((kind === 'ordinary' && scenario === 'current') || scenario.endsWith('unchanged')) {
         expect(run).toHaveBeenCalledTimes(1);
         expect(run.mock.calls[0][0].task.feedback?.comments).toMatchObject([
           { id: '456', body: f.comments[0].body },
         ]);
+      } else if (
+        kind === 'conflict' &&
+        ['current', 'advanced', 'legacy', 'legacy edited'].includes(scenario)
+      ) {
+        expect(run).not.toHaveBeenCalled();
+        expect(f.store.getTask(task.id)).toMatchObject({
+          state: 'queued',
+          feedbackRecheckReview: { id: originalId, revision: originalRevision },
+          feedback: { comments: [{ id: '456', body: f.comments[0].body }] },
+        });
+        expect(f.writeAttempts).toEqual(['POST']);
       } else if (scenario === 'held by review recovery') {
         expect(run).not.toHaveBeenCalled();
         expect(f.store.jobs(task.id).at(-1)).toMatchObject({ kind: 'fix', status: 'cancelled' });

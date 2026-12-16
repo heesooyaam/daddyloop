@@ -81,6 +81,114 @@ async function setup(f = daddyFixture(), initial: Partial<PullRequest> = {}, rep
 }
 
 describe('opt-in GitHub merging', () => {
+  it.each([
+    'same target',
+    'other branch',
+    'other repository',
+    'waiting',
+    'slow provider',
+    'manual',
+    'author',
+  ])('does not race the next review against a ready merge: %s', async (scenario) => {
+    const f = await setup();
+    let release!: () => void;
+    const pending = new Promise<void>((done) => {
+      release = done;
+    });
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      f.engine.finishReviewedTask(f.store.getTask(f.task.id));
+      const second = f.daddy.create({ workspaceId: f.workspace.id });
+      const repo = scenario === 'other repository' ? 'test/other' : 'test/repo';
+      const ref = {
+        ...prRef(f.task),
+        repo,
+        number: 13,
+        url: `https://github.com/${repo}/pull/13`,
+      };
+      const provider = new DemoProvider(f.store);
+      const pr = {
+        ...(await provider.getPR(ref)),
+        draft: false,
+        targetBranch: scenario === 'other branch' ? 'release' : 'main',
+      };
+      f.store.setSetting('demo-pr:13', pr);
+      vi.mocked(f.engine.provider).mockImplementation((r) =>
+        r.number === 13 ? provider : f.provider,
+      );
+      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      const task = await f.engine.create({
+        groupId: second.id,
+        requirements: 'Review the next change',
+        ref,
+        repoPath: f.dir,
+      });
+      await f.engine.review(task.id);
+      if (scenario === 'manual') f.daddy.taskAutoMerge(f.group.id, f.task.id, 'off');
+      if (scenario === 'author') {
+        const review = f.store.claim()!;
+        await f.engine.broker.call(review, 'add_comment', { key: 'missing', body: 'Check reset' });
+        await f.engine.completeJob(review, {
+          status: 'completed',
+          summary: 'Checked',
+          checkedHead: pr.head,
+        });
+        f.store.saveJob({ ...review, status: 'completed' });
+        await f.engine.publish(task.id);
+        vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue('e'.repeat(40));
+      }
+      const [original] = f.store.activeJobs(task.id);
+      if (scenario === 'waiting') f.setRemote({ checks: 'pending' });
+      else
+        f.send.mockImplementationOnce(async () => {
+          await pending;
+          return 'confirmed';
+        });
+      await f.worker.tick();
+      await f.worker.waitForGroup(second.id);
+      if (['other branch', 'other repository', 'manual', 'author'].includes(scenario)) {
+        expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+        expect(f.agentRuntime.run.mock.calls[0][0].job.kind).toBe(
+          scenario === 'author' ? 'fix' : 'review',
+        );
+        return;
+      }
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ id: original.id, status: 'queued' }]);
+      if (scenario === 'waiting') {
+        await vi.waitFor(() =>
+          expect(
+            autoMergeSettings(f.store, f.group, f.store.getTask(f.task.id)).result?.state,
+          ).toBe('waiting'),
+        );
+      } else {
+        await vi.waitFor(() => expect(f.send).toHaveBeenCalledOnce());
+        await f.worker.tick();
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        if (scenario === 'slow provider') {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.advanceTimersByTime(31_000);
+        } else {
+          f.store.setSetting('demo-pr:13', { ...pr, checks: 'pending' });
+          release();
+          await vi.waitFor(() => expect(f.store.getTask(f.task.id).state).toBe('complete'));
+        }
+      }
+      await f.worker.tick();
+      await f.worker.waitForGroup(second.id);
+      if (scenario === 'same target') {
+        expect(f.agentRuntime.run).not.toHaveBeenCalled();
+        expect(f.store.getTask(task.id).state).toBe('awaiting_review_checks');
+      } else {
+        expect(f.agentRuntime.run).toHaveBeenCalledOnce();
+      }
+    } finally {
+      vi.useRealTimers();
+      release();
+      await f.close();
+    }
+  });
+
   function expectStatus(
     f: Awaited<ReturnType<typeof setup>>,
     label: string,
@@ -445,6 +553,86 @@ describe('opt-in GitHub merging', () => {
       }
     },
   );
+
+  it.each([
+    'advance',
+    'new head',
+    'different target',
+    'unrelated base',
+    'disabled',
+    'paused',
+    'retry',
+  ])('checks a waiting conflict before starting the worker: %s', async (scenario) => {
+    const f = await setup();
+    try {
+      await f.daddy.settings(f.group.id, { autoMerge: true });
+      const group = f.store.getGroup(f.group.id);
+      const { id } = f.task;
+      saveWorkerSlots(f.store, group, [{ number: 1, taskId: id }]);
+      const base = 'c'.repeat(40);
+      f.setRemote({ base, start: base, mergeable: false, mergeConflict: true });
+      await f.engine.reconcile(id);
+      const repair = f.store.getTask(id);
+      const first = f.store.activeJobs(id)[0];
+      expect(repair.fixingMergeConflict).toBe(true);
+      const nextBase = 'd'.repeat(40);
+      const checkpoint = 'f'.repeat(40);
+      f.store.saveTask({ ...repair, conflictCheckpoint: checkpoint });
+      const advanced = vi.fn(async () => {
+        if (scenario === 'paused') await f.engine.action(id, 'pause');
+        return scenario !== 'unrelated base';
+      });
+      Object.assign(f.provider, { targetAdvanced: advanced });
+      f.setRemote({
+        base: nextBase,
+        start: nextBase,
+        ...(scenario === 'new head' && { head: 'e'.repeat(40) }),
+        ...(scenario === 'different target' && { targetBranch: 'release' }),
+      });
+      if (scenario === 'disabled') f.daddy.taskAutoMerge(group.id, id, 'off');
+      if (scenario === 'retry') f.store.saveJob({ ...first, firstAttemptId: 'earlier-run' });
+      const last = f.store.events(id).at(-1)!.id;
+      await f.worker.tick();
+      await vi.waitFor(() =>
+        expect(f.store.jobs(id).find((job) => job.id === first.id)?.status).toMatch(
+          /cancelled|failed/,
+        ),
+      );
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(f.send).not.toHaveBeenCalled();
+      if (scenario !== 'advance') {
+        if (scenario === 'paused') expect(f.store.getTask(id).state).toBe('paused');
+        expect(f.store.getTask(id).revision?.base).not.toBe(nextBase);
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+        return;
+      }
+      expect(advanced).toHaveBeenCalledWith(prRef(repair), base, nextBase);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'fixing',
+        generation: repair.generation + 1,
+        fixingMergeConflict: true,
+        conflictCheckpoint: checkpoint,
+        revision: { head: repair.revision!.head, base: nextBase },
+        round: repair.round,
+      });
+      expect(f.store.activeJobs(id)).toMatchObject([
+        { kind: 'fix', generation: repair.generation + 1, status: 'queued' },
+      ]);
+      expect(workerSlots(f.store, f.store.getGroup(group.id))[0].taskId).toBe(id);
+      expect(
+        f.store
+          .events(id, last)
+          .some(
+            (event) =>
+              event.type === 'job.failed' ||
+              (event.type === 'task.state' &&
+                (event.data as { state: string }).state === 'needs_input'),
+          ),
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
 
   it.each(['completed', 'incomplete'] as const)(
     'waits for GitHub before dispatching fixes from a %s review',

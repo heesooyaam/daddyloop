@@ -40,21 +40,28 @@ export function hasReleasedReview(task: Task) {
 }
 const dirtyConflictCopy =
   'AppError: The worker copy contains earlier changes. Inspect them before resolving the merge conflict.';
+export function staleConflictPreparationReason(reason: string | undefined) {
+  return (
+    reason === dirtyConflictCopy ||
+    reason === 'AppError: The worker copy has no pending merge of the expected target commit.' ||
+    reason ===
+      'AppError: The PR changed before the queued job started. Reconcile and review the new revision.'
+  );
+}
 export function staleConflictPreparation(task: Task) {
   return (
     task.state === 'needs_input' &&
     task.fixingMergeConflict === true &&
     !task.pendingFix &&
     task.resumeState === 'fixing' &&
-    (task.reason === dirtyConflictCopy ||
-      task.reason ===
-        'AppError: The worker copy has no pending merge of the expected target commit.' ||
-      task.reason ===
-        'AppError: The PR changed before the queued job started. Reconcile and review the new revision.')
+    staleConflictPreparationReason(task.reason)
   );
 }
 
 export interface PrEvidence {
+  admittingRepairId?: string;
+  unstartedConflict?: boolean;
+  retainedReviewIsAcceptedPublication?: boolean;
   // Supplied after reading the native review. Cached task.snapshot is not fresh publication evidence.
   nativeReview?: ReviewSnapshot;
   resumeRepair?: boolean;
@@ -78,10 +85,12 @@ export type PrAction =
         | 'publish-findings'
         | 'publish-review'
         | 'fix-findings'
+        | 'fix-published'
         | 'confirm-merge'
         | 'confirm-fix'
         | 'check-review-ci'
         | 'check-fix-base'
+        | 'check-plan-base'
         | 'hold-incomplete'
         | 'finish'
         | 'refresh'
@@ -124,24 +133,62 @@ export function nextPrAction(
     if (task.fixingMergeConflict && task.state === 'fixing') return { kind: 'inspect-repair' };
     return { kind: 'target-changed' };
   }
-  if (resumeRepair && task.fixingMergeConflict && task.resumeState === 'fixing' && !jobs.length) {
-    if (!enabled) return wait('Enable auto-merge before resuming conflict resolution.');
-    return sameRevision(task.revision, pr) && pr.draft === false
-      ? { kind: 'repair', preparation: 'resume' }
-      : { kind: 'inspect-repair' };
-  }
-  if (task.state === 'paused') return wait('Paused');
   const pinned = task.revision;
   const sameHead = pinned?.head === pr.head;
   const unchanged = sameRevision(pinned, pr);
+  const unstarted =
+    facts.unstartedConflict &&
+    enabled &&
+    pr.draft === false &&
+    sameHead &&
+    task.pr?.targetCloneUrl === pr.targetCloneUrl &&
+    !task.inputRequest &&
+    !needsFeedbackRecheck(task, pr);
+  const conflict =
+    !needsFeedbackRecheck(task, pr) && enabled && pr.draft === false && pr.mergeConflict === true;
+  const waitingFix = (): PrAction => {
+    if (pr.mergeable == null) return { kind: 'wait-mergeability' };
+    return conflict
+      ? { kind: 'repair', preparation: 'preserve-checkpoint' }
+      : { kind: 'fix-published' };
+  };
+  if (resumeRepair && task.resumeState === 'fixing' && !jobs.length) {
+    if (unstarted && facts.retainedReviewIsAcceptedPublication) return waitingFix();
+    if (task.fixingMergeConflict) {
+      if (!enabled) return wait('Enable auto-merge before resuming conflict resolution.');
+      return unchanged && pr.draft === false
+        ? { kind: 'repair', preparation: 'resume' }
+        : { kind: 'inspect-repair' };
+    }
+  }
+  if (task.state === 'paused') return wait('Paused');
   if (
     (task.pendingFix && (task.pendingAuthorHead !== pr.head || !unchanged)) ||
     (task.state === 'awaiting_push' &&
       task.pendingAuthorHead &&
       task.pendingAuthorHead !== pinned?.head)
-  )
+  ) {
     return { kind: 'confirm-fix' };
-  const conflict = confirmedAutoMergeConflict(pr, enabled);
+  }
+  const [first] = jobs;
+  if (
+    unstarted &&
+    (unchanged || pinned.base !== pr.base) &&
+    (!unchanged || !!task.fixingMergeConflict !== conflict || pr.mergeable == null) &&
+    (facts.retainedReviewIsAcceptedPublication ||
+      (!unchanged &&
+        task.fixingMergeConflict &&
+        !task.review &&
+        (pr.mergeConflict === true || pr.mergeable == null))) &&
+    task.state === 'fixing' &&
+    jobs.length === 1 &&
+    first.id === facts.admittingRepairId &&
+    first.generation === task.generation &&
+    first.role === 'author' &&
+    first.kind === 'fix' &&
+    first.status === 'running'
+  )
+    return waitingFix();
   const recovered = staleConflictPreparation(task);
   if (
     task.fixingMergeConflict &&
@@ -232,17 +279,19 @@ export function nextPrAction(
     return { kind: 'repair', preparation: 'clean' };
 
   if (!unchanged) {
-    if (
-      task.state === 'fixing' &&
-      sameHead &&
-      jobs.some(
-        (j) =>
-          j.generation === task.generation &&
-          (j.kind === 'fix' ||
-            (j.kind === 'plan' && task.reviewRecovery?.runId === (j.firstAttemptId ?? j.id))),
+    if (task.state === 'fixing' && sameHead) {
+      if (
+        jobs.some(
+          (j) =>
+            j.generation === task.generation &&
+            j.kind === 'plan' &&
+            task.reviewRecovery?.runId === (j.firstAttemptId ?? j.id),
+        )
       )
-    )
-      return { kind: 'check-fix-base' };
+        return { kind: 'check-plan-base' };
+      if (jobs.some((j) => j.generation === task.generation && j.kind === 'fix'))
+        return { kind: 'check-fix-base' };
+    }
     return { kind: 'refresh' };
   }
 
@@ -278,6 +327,24 @@ export function nextPrAction(
   if (task.state === 'queued' || task.state === 'awaiting_review_checks')
     return needsReviewChecks(task, pr) ? { kind: 'check-review-ci' } : { kind: 'review' };
   return { kind: 'continue' };
+}
+
+export const feedbackRecheckReason =
+  'Published findings changed. Independent review will check the current evidence.';
+
+export const targetDivergenceRecheckReason =
+  'The target branch history changed. Independent review will check the current evidence.';
+
+export const conflictTimeoutRetryReason =
+  'Continuing conflict resolution in the saved worker copy after a timeout';
+
+export function unconfirmedFix(head: string, remote: string) {
+  return `Submission of saved fix ${head} is unconfirmed; the PR still shows ${remote}. Inspect the outcome and resume to retry this exact commit.`;
+}
+
+export function needsFeedbackRecheck(task: Task, pr: PullRequest) {
+  const revision = task.feedbackRecheck === true ? task.revision : task.feedbackRecheck;
+  return revision?.head === pr.head && sameOpenTarget(task.pr, pr);
 }
 
 export function needsReviewChecks(task: Task, pr: PullRequest) {

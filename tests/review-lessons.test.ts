@@ -215,6 +215,109 @@ it.each([
   }
 });
 
+it.each([2400, 2401])(
+  'bounds a published lesson by the complete UTF-8 entry at %i bytes',
+  async (size) => {
+    const { f, source, head, lookup, stage, close } = await lessonFixture();
+    try {
+      const entry = { ...meta, head, review: source.ref.url, text: note };
+      const room = size - Buffer.byteLength(JSON.stringify([entry]));
+      const text = note + 'я'.repeat(Math.floor(room / 2)) + 'x'.repeat(room % 2);
+      const body = annotated(text);
+      await stage(body);
+      await f.engine.publish(source.id);
+      const task = f.store.getTask(source.id);
+      expect(task.state).toBe('complete');
+      expect(task.snapshot?.body).toContain(body);
+      const retained = f.store.db.prepare('SELECT data FROM review_lessons').all();
+      if (size === 2400) {
+        expect(lookup()).toEqual([{ ...entry, text }]);
+        expect(Buffer.byteLength(JSON.stringify(lookup()))).toBe(size);
+      } else {
+        // Skipping only at lookup would allow this write to replace a usable lesson.
+        expect(retained).toHaveLength(0);
+      }
+    } finally {
+      await close();
+    }
+  },
+);
+
+it('points to the original GitHub lines for a recurring published finding without sharing draft text', async () => {
+  const { f, target, job, head, close } = await lessonFixture();
+  try {
+    const ref = { ...prRef(target), provider: 'github' };
+    const task = { ...target, ref, round: 1 };
+    const publish = (round: number, sha: string, path: string) => {
+      const marker = `daddyloop:${task.id}:1:${round}:comment:retry`;
+      const id = String(71000 + round);
+      const comment = {
+        id,
+        nodeId: 'native-' + id,
+        body: `Published ${round}\n\n<!-- ${marker} -->`,
+        url: ref.url + '#discussion_r' + id,
+      };
+      const receipt = {
+        ...comment,
+        marker,
+        body: 'Private draft wording',
+        location: { path, line: 42, side: 'RIGHT' },
+      };
+      f.store.db
+        .prepare("INSERT INTO operations VALUES(?,?,'done','hash',?)")
+        .run(marker, task.id, JSON.stringify(receipt));
+      const snapshot = {
+        status: 'published' as const,
+        revision: { ...target.revision!, head: sha },
+        body: '',
+        url: ref.url + '#pullrequestreview-' + round,
+        comments: [comment],
+      };
+      f.store.event(task.id, 'review.published', { snapshot });
+      task.feedback = snapshot;
+      task.round = round;
+      return marker;
+    };
+    const fix = { ...job, kind: 'fix' as const };
+    const render = () => buildContext(f.store, task, fix);
+    publish(1, 'a'.repeat(40), 'src/earlier.ts');
+    expect(render()).toContain('src/earlier.ts:42');
+    const latest = publish(2, head, 'src/latest.ts');
+    const before = structuredClone(task.feedback);
+    for (const turn of [fix, job, { ...job, role: 'reviewer', kind: 'review' } as const]) {
+      const prompt = buildContext(f.store, task, turn);
+      expect(prompt).toContain('src/latest.ts:42');
+      expect(prompt).toContain('src/earlier.ts:42');
+      expect(prompt).not.toMatch(/Private draft wording|Published 1|discussion_r71001/);
+    }
+    expect(task.feedback).toEqual(before);
+    expect(appendReviewLessons(f.store, task, fix, 'required', 10)).toBe('required');
+    expect(
+      appendReviewLessons(
+        f.store,
+        task,
+        { ...fix, generation: fix.generation + 1 },
+        'required',
+        4096,
+      ),
+    ).toBe('required');
+    task.feedback!.url = ref.url + '#different-review';
+    expect(render()).not.toContain('src/latest.ts');
+    task.feedback = structuredClone(before);
+    task.feedback!.comments[0].body = 'Edited ' + task.feedback!.comments[0].body;
+    expect(render()).not.toContain('src/latest.ts');
+    task.feedback = before;
+    f.store.db
+      .prepare("UPDATE operations SET result=json_set(result, '$.nodeId', 'other') WHERE id=?")
+      .run(latest);
+    expect(render()).not.toContain('src/latest.ts');
+    f.store.db.exec("UPDATE operations SET status='pending'");
+    expect(render()).not.toContain('src/earlier.ts');
+  } finally {
+    await close();
+  }
+});
+
 it('ranks exact paths, limits the shared excerpt and gives near-limit task evidence priority', async () => {
   const { f, source, target, job, lookup, stage, close } = await lessonFixture();
   try {

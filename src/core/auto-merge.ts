@@ -143,6 +143,58 @@ function enabled(store: Store, task: Task) {
   );
 }
 
+function mergeTarget(task: Task) {
+  if (task.ref.provider !== 'github' || isTicket(task) || !task.pr?.targetBranch) return;
+  return JSON.stringify([
+    task.ref.host.toLowerCase(),
+    task.ref.repo.toLowerCase(),
+    task.pr.targetBranch,
+  ]);
+}
+
+// Give the first merge poll a chance to finish before spending a review turn
+// on a base that is about to move. A slow or blocked merge must not stall work.
+export function reviewMergeWait(store: Store, tasks: Task[]) {
+  const targets = new Set<string>();
+  const now = Date.now();
+  for (const task of tasks) {
+    if (
+      task.state !== 'awaiting_merge' ||
+      task.pr?.state !== 'open' ||
+      task.pr.draft ||
+      task.pr.mergeConflict ||
+      !task.revision
+    )
+      continue;
+    const target = mergeTarget(task);
+    if (!target || !enabled(store, task)) continue;
+    const result = store.setting<MergeResult>(`autoMerge.result:${task.id}`);
+    if (
+      result?.generation === task.generation &&
+      result.head === task.revision.head &&
+      result.state !== 'uncertain'
+    )
+      continue;
+    // Saving a task or checking GitHub again must not extend the window.
+    const transition = store.db
+      .prepare(
+        `SELECT at FROM events WHERE task_id=? AND type='task.state'
+         AND json_extract(data,'$.state')='awaiting_merge'
+         AND json_extract(data,'$.previousState')!='awaiting_merge'
+         AND json_extract(data,'$.generation')=? AND json_extract(data,'$.head')=?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, task.generation, task.revision.head);
+    const elapsed = now - Date.parse(String(transition?.at));
+    if (elapsed >= 0 && elapsed < 30_000) targets.add(target);
+  }
+  return (job: Job) =>
+    targets.size > 0 &&
+    job.kind === 'review' &&
+    !job.deferredResult &&
+    targets.has(mergeTarget(store.getTask(job.taskId)) ?? '');
+}
+
 export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
   const { store } = engine;
   for (const candidate of store.tasks()) {
