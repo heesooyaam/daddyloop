@@ -10,6 +10,7 @@ import { redact } from '../src/core/security.js';
 import { daddyFixture } from './daddy-fixture.js';
 import { draftFingerprint } from '../src/core/broker.js';
 import { DemoProvider } from '../src/providers/demo.js';
+import { ProviderHttp } from '../src/providers/http.js';
 import { GitHubRetryError } from '../src/providers/github-quota.js';
 import { taskSession } from '../src/runtime/agent.js';
 import { Store } from '../src/core/store.js';
@@ -1618,12 +1619,21 @@ it.each([
     ['task pause', 'working', 'explicit task pause'],
     ['session pause', 'working', 'worker stop'],
     ['session pause', 'working', 'resource recovery'],
+    ['session pause', 'before snapshot', 'resume before advance', 'old add'],
+    ['session pause', 'after snapshot', 'resume on same base', 'old add'],
+    ['task pause', 'after snapshot', 'poll after 503', 'old summary'],
+    ['session pause', 'after snapshot', 'resume on same base', 'confirmed add'],
+    ['session pause', 'after snapshot', 'resume on same base', 'current add'],
+    ['session pause', 'after snapshot', 'publication edited after resume', 'old add'],
+    ['session pause', 'working', 'resource recovery', 'old add'],
   ].map(
-    ([event, stage, recovery]) =>
-      `new conflict during the architect runs / queued fix base advances after ${event} / clean / restart admitted fix ${stage} / ${recovery}`,
+    ([event, stage, recovery, write]) =>
+      `new conflict during the architect runs / queued fix base advances after ${event} / clean / restart admitted fix ${stage} / ${recovery}` +
+      (write ? ' / review write ' + write : ''),
   ),
 ])('counts corrections from the same confirmed PR history (#201) — %s', async (variant) => {
-  const [order, interruption, advancedOutcome, stopStage, recoveryEntry] = variant.split(' / ');
+  const [order, interruption, advancedOutcome, stopStage, recoveryEntry, reviewWrite] =
+    variant.split(' / ');
   const conflictCleared =
     advancedOutcome === 'unknown then clean' ||
     (advancedOutcome?.startsWith('clean') && advancedOutcome !== 'clean then conflict');
@@ -1726,8 +1736,73 @@ it.each([
       string,
       NonNullable<ReturnType<typeof current>['feedback']>['comments'][number]
     >();
+    const failedWrites = vi.fn(async () => new Response('Upstream error', { status: 502 }));
+    const reviewHttp = new ProviderHttp('https://review.test', {}, failedWrites);
+    const operationRows = (store: Store) =>
+      store.db
+        .prepare("SELECT * FROM operations WHERE task_id=? AND status='pending' ORDER BY id")
+        .all(task.id);
     const review = async (finding?: string, beforePublish?: () => void, incomplete = false) => {
       await f.engine.review(task.id);
+      if (
+        reviewWrite &&
+        finding === (reviewWrite.endsWith('current add') ? 'third failure' : 'first failure')
+      ) {
+        await setReviewOwner();
+        f.agentRuntime.run.mockImplementationOnce(async ({ job }) => {
+          const broker = f.engine.broker;
+          if (reviewWrite.endsWith('summary')) {
+            vi.spyOn(DemoProvider.prototype, 'updateSummary').mockImplementationOnce(async () => {
+              await reviewHttp.request('PATCH', '/reviews/first');
+            });
+            await expect(
+              broker.call(job, 'set_summary', { body: 'Early summary' }),
+            ).rejects.toMatchObject({
+              code: 'provider_502',
+            });
+            await broker.call(job, 'set_summary', { body: finding });
+          } else {
+            await broker.call(job, 'set_summary', { body: finding });
+            const add = DemoProvider.prototype.createComment;
+            vi.spyOn(DemoProvider.prototype, 'createComment').mockImplementationOnce(
+              async function (this: DemoProvider, ...args) {
+                if (reviewWrite.endsWith('confirmed add')) await add.call(this, ...args);
+                await reviewHttp.request('POST', '/reviews/comments');
+                throw new Error('Expected HTTP 502');
+              },
+            );
+            const absent = { key: 'absent', body: 'Earlier finding', path: 'feature', line: 1 };
+            await expect(broker.call(job, 'add_comment', absent)).rejects.toMatchObject({
+              code: 'provider_502',
+            });
+            if (reviewWrite.endsWith('confirmed add')) {
+              const added = (await broker.call(job, 'add_comment', absent)) as { id: string };
+              await broker.call(job, 'remove_comment', {
+                id: added.id,
+                outcome: 'withdrawn',
+                reason: 'Already covered by the criterion',
+              });
+            }
+          }
+          await broker.call(job, 'add_comment', {
+            key: 'criterion',
+            body: finding,
+            path: 'feature',
+            line: 1,
+          });
+          return { status: 'completed', checkedHead: pr.head, summary: 'Full review' };
+        });
+        await runWorkerTurn();
+        const finished = current();
+        if (finished.snapshot?.status !== 'published') {
+          expect(finished.state, finished.reason).toBe('awaiting_publication');
+          await f.engine.publish(task.id);
+        }
+        expect(current().snapshot?.status).toBe('published');
+        expect(current().snapshot?.comments).toHaveLength(1);
+        expect(operationRows(f.store)).toHaveLength(reviewWrite.endsWith('confirmed add') ? 0 : 1);
+        return;
+      }
       const job = f.store.claim()!;
       expect(job.kind).toBe('review');
       if (finding === 'second failure' && ['confirmed merge', 'mixed repair'].includes(variant)) {
@@ -6229,6 +6304,7 @@ it.each([
         const serviceStop = recoveryEntry === 'worker stop';
         const autoPoll = recoveryEntry === 'poll after 503';
         const advanceAfterResume = recoveryEntry === 'resume before advance';
+        const sameBase = recoveryEntry === 'resume on same base';
         const changedPublication = recoveryEntry === 'publication edited after resume';
         const liveFile = join(f.dir, 'state.sqlite');
         const copyPath = join(f.dir, 'admission.sqlite');
@@ -6296,7 +6372,8 @@ it.each([
             event.mockRestore();
           }
         }
-        if (!advanceAfterResume) await advanceCleanTarget('Advance while delivery is interrupted');
+        if (!advanceAfterResume && !sameBase)
+          await advanceCleanTarget('Advance while delivery is interrupted');
         const recovered = new Store(working ? liveFile : copyPath);
         recovered.setSetting('demo-pr:' + ref.number, pr);
         const recoveredProvider = localProvider(recovered);
@@ -6327,6 +6404,7 @@ it.each([
         };
         try {
           engine.recoverInterruptedJobs();
+          const operations = operationRows(recovered);
           const initial = recovered.getTask(task.id);
           expect(initial.state).toBe(manualPause ? 'paused' : 'needs_input');
           if (resource) {
@@ -6347,6 +6425,21 @@ it.each([
                 'resume-author',
                 new AbortController().signal,
               );
+            if (reviewWrite?.endsWith('current add')) {
+              await expect(resume()).rejects.toMatchObject({ code: 'stale_revision' });
+              const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 65_000);
+              try {
+                await turn();
+                await turn();
+              } finally {
+                clock.mockRestore();
+              }
+              expect(recovered.activeJobs(task.id)).toHaveLength(0);
+              expect(recovered.getTask(task.id).state).toBe('needs_input');
+              expect(operationRows(recovered)).toEqual(operations);
+              expect(failedWrites).toHaveBeenCalledOnce();
+              return;
+            }
             await resume();
             await resume();
           } else {
@@ -6388,6 +6481,7 @@ it.each([
             const [reviewer] = f.agentRuntime.run.mock.calls[resumedCall];
             expect(reviewer.job).toMatchObject({ kind: 'review', role: 'reviewer' });
             expect(reviewer.prompt).toContain('Summary edited while the continuation waited');
+            expect(operationRows(recovered)).toEqual(operations);
             return;
           }
           f.agentRuntime.run.mockImplementationOnce(async (input) => {
@@ -6480,7 +6574,9 @@ it.each([
           expect(reviewer.job).toMatchObject({ kind: 'review', role: 'reviewer' });
           expect(reviewer.task.revision?.head).toBe(head);
           expect(reviewer.cwd).not.toBe(t.authorWorktree);
+          if (reviewWrite) expect(operationRows(recovered)).toEqual(operations);
         } finally {
+          if (reviewWrite) expect(failedWrites).toHaveBeenCalledOnce();
           await coordinator.stop();
           await worker.stop();
           recovered.close();
