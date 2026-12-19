@@ -1025,10 +1025,18 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     expect(repeat.input).toContain('Check the correction on the pinned revision');
     const correction = session(corrected, repeat);
     expect(correction.instructions).toContain('a reachable combination the worker missed');
+    for (const turn of [plan, implementation, firstReview, fix, correction]) {
+      expect(turn.instructions).toMatch(/edit or remove.*independent conditions/);
+      expect(turn.instructions).toContain('request, application and reply');
+    }
     for (const turn of [implementation, firstReview, fix, correction]) {
       expect(turn.instructions).toContain('all reachable combinations');
+      expect(turn.instructions).toContain('extend only valid prefixes');
       expect(turn.instructions).toContain('report gaps');
     }
+    expect(plan.instructions).not.toContain('extend only valid prefixes');
+    for (const turn of [reportPlan, session({ ...initial, reportOnly: true }, first)])
+      expect(turn.instructions).not.toContain('request, application and reply');
     for (const turn of [plan, reportPlan, session({ ...initial, reportOnly: true }, first)])
       expect(turn.instructions).not.toContain('all reachable combinations');
     expect(correction.prompt).toContain(added.id);

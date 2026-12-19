@@ -26,9 +26,25 @@ The worker adds or extends a repository test for each behavior-changing issue an
 
 On the first review, the reviewer checks all promised outcomes and affected entry points and reports confirmed blockers together. On later reviews, the reviewer independently runs the relevant tests on the pinned revision and checks that they detect the pre-fix behavior. A missing or ineffective regression test is a blocking review finding for the worker. Plans, research reports and documentation use their own acceptance checks.
 
-For example, a conflict can persist or clear, and execution can continue or resume after a pause. The architect identifies these conditions and describes who should receive the task in each case. The worker checks all four combinations. The reviewer independently looks for gaps and tests related cases together.
+First trace every supported action in scope to the final result. For example, a reviewer may edit a comment or remove it. Testing every reply order for edits still misses a late reply that brings back a removed comment. The architect identifies both outcomes. The worker checks what gets published in each case, including an ordinary run. The reviewer independently checks for missing actions and related failures.
 
 For two or three conditions with a small set of fast checks, reuse existing tests and generate the remaining reachable combinations in a temporary loop. For expensive checks, prioritize the pairs most likely to interact. Report which cases reached the behavior and which remain unverified. Keep a regression test for each confirmed failure.
+
+For a race, separate sending a request, applying the change and receiving the reply. Suppose a write has taken effect and its reply P is pending. Read a starts before read b. Each reply A or B follows its own request. This gives 15 legal orders. To generate them, add one event at a time after its prerequisites.
+
+```js
+const requires = { a: '', b: 'a', A: 'a', B: 'b', P: '' };
+function* orders(done = '') {
+  if (done.length === Object.keys(requires).length) yield done;
+  for (const [event, before] of Object.entries(requires)) {
+    if (!done.includes(event) && [...before].every((e) => done.includes(e))) {
+      yield* orders(done + event);
+    }
+  }
+}
+```
+
+Replay each order in isolation. After all replies, check the published content and the number of writes. A single path without a race only needs a direct check.
 
 For deferred work, the worker and reviewer also check the next eligible retry. For example, a service can reject a changed review at first and then publish it on the next poll. Advance the test clock to the retry. Compare the outcome and the number of writes with the ordinary path and the expected behavior.
 
