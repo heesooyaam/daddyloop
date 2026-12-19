@@ -999,7 +999,7 @@ it('routes a missing behavior test to the worker and reviews its correction on t
       'blocking native finding',
     );
     const body =
-      'Changing a setting is tested. Add a case that clears it from Telegram and observes the saved profile.';
+      'Telegram rejects clearing a setting before saving. Add a regression through reload. The saved profile is still unverified.';
     const added = (await f.engine.broker.call(first, 'add_comment', {
       key: 'clear-setting',
       body,
@@ -1015,6 +1015,8 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     expect(fix.instructions).toContain('permanent automated regression test');
     expect(fix.instructions).toContain('run a small table');
     expect(fix.prompt).toContain(body);
+    expect(fix.instructions).toContain('rerun past the first failure');
+    expect(fix.instructions).not.toContain('in the same finding');
     await f.provider.advance(prRef(fixing));
     await f.engine.completeJob(author, f.result());
     f.store.saveJob({ ...author, status: 'completed' });
@@ -1024,6 +1026,11 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     expect(corrected.revision?.head).not.toBe(initial.revision?.head);
     expect(repeat.input).toContain('Check the correction on the pinned revision');
     const correction = session(corrected, repeat);
+    expect(correction.prompt).toContain(body);
+    for (const turn of [firstReview, correction]) {
+      expect(turn.instructions).toContain('in the same finding');
+      expect(turn.instructions).not.toContain('rerun past the first failure');
+    }
     expect(correction.instructions).toContain('a reachable combination the worker missed');
     for (const turn of [plan, implementation, firstReview, fix, correction]) {
       expect(turn.instructions).toMatch(/edit or remove.*independent conditions/);
