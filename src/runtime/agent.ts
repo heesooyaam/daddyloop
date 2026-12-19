@@ -1,6 +1,7 @@
 import { withReviewChecks } from './review-ci.js';
 import type { ReviewSteps } from '../providers/provider.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
+import { coverageTool } from '../core/review-coverage.js';
 import { z } from 'zod';
 import { withInstructions } from '../core/instructions.js';
 import type { Job, Task, AgentResult, AgentProfile, RunTurnUsage } from '../core/types.js';
@@ -167,6 +168,9 @@ export function taskSession(input: AgentInput): SessionInput {
           regressionTestInstructions(input),
         input.job.instructions,
       ) +
+      (input.tools?.some((tool) => tool.name === coverageTool.name)
+        ? '\nBefore reporting a clean review, call check_review_coverage with your proposed verifiedCommentIds. Account for all publications, including older ones. Each missing entry in reviewCoverage is [publication, comment, id] for read_published_review. Follow nextOffset until null. Independently verify each outstanding finding or record a supported decision. Never copy IDs as proof. Return every ID you verified in the final answer. If blocked, report incomplete with the remaining checks.'
+        : '') +
       (decisionHistoryAvailable
         ? '\nThe starting context may omit recorded decisions. Use read_review_decisions to read records scoped to this task. Filter by commentId or head, and pass nextBefore unchanged as before with the same filters until null. A page with reasonOffset carries one fragment. Join the reason fragments for its decision ID in order. For recordFragment, join its json strings for that ID and parse the assembled JSON when complete is true. Each entry applies to its recorded head. In Codex this tool is provided by the daddyloop_history MCP server.'
         : ''),

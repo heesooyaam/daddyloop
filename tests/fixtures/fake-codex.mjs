@@ -1153,6 +1153,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           } else {
             if (!tools.some((tool) => tool.name === 'read_published_review'))
               throw new Error('Expected the read-only published review tool on a resumed thread');
+            const preview = await client.callTool({
+              name: 'check_review_coverage',
+              arguments: { verifiedCommentIds: ['latest-0'] },
+            });
+            const coverage = JSON.parse(preview.content[0].text);
+            if (coverage.total !== 18 || coverage.missingCount !== 17)
+              throw new Error('Expected remaining findings across both publications');
             const found = [];
             async function record(publication, comment) {
               let offset = 0,

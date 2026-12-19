@@ -18,6 +18,10 @@ When a worker disputes a published finding, the task shows **Waiting for daddyâ€
 
 ## Regression tests and independent review
 
+Suppose the worker fixed two recent findings and the PR has 51 older ones. A clean review must account for all 53. The reviewer gets a list of outstanding findings across publications and can call check_review_coverage with the IDs it has independently verified. Each row points to the publication and comment in read_published_review. For a long list, repeat the query with the same IDs and the returned offset until nextOffset is null.
+
+The preview records no decisions. The service checks the live findings again before accepting the result. A verification applies only to the same revision and finding version. If two attempts omit the same IDs without a change in evidence, daddy stops automatic retries. The task retains its draft and shows the remaining count and example IDs. An explicit retry is still available.
+
 For a pull request that requires CI, the service checks the pushed commit before opening a review round and again before starting a queued reviewer. The same check applies when the target branch moves during a pause and a draft needs to continue on the new base. Pending or missing checks put the task in **Waiting for CI before review**. A failed check goes to the assigned worker with its name and link. A new commit goes through CI again. An explicit waiver applies only to the pinned revision. Automatic merge still requires passing CI.
 
 A task may have its own review round limit. A limit of 15 allows round 15 and pauses that task before round 16. Existing drafts can continue within their round. Other tasks keep running. The task card shows the reason. With notifications enabled, Telegram sends one status when the task reaches the limit. Change or clear the limit and resume the task to continue.
