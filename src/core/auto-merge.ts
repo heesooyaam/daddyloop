@@ -346,12 +346,16 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         ]);
         const final = await observe(fresh, review);
         if (final !== 'merge') return final === 'refresh';
+        if (!(await engine.confirmReviewCompletion(task, fresh, review))) return;
         if (!(await engine.completedReviewFindingsCurrent(task)))
           return record('waiting', 'Published findings changed. Retry review before merging.');
         const confirmed = await provider.getPR(ref);
-        const ready = await observe(confirmed, review);
+        const finalReview = await engine.broker.readCurrentReview(task, [], provider);
+        const ready = await observe(confirmed, finalReview);
         if (ready !== 'merge') return ready === 'refresh';
+        if (!(await engine.confirmReviewCompletion(task, confirmed, finalReview))) return;
         engine.broker.assertFindingCheckpoint(task.id, checkpoint);
+        if (stopping() || !enabled(store, store.getTask(task.id))) return;
         const commit = await engine.broker.outbox.perform(
           task.id,
           key,

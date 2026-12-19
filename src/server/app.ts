@@ -1,3 +1,4 @@
+import { CodexQuota } from '../core/agent-quota.js';
 import { ModuleUsage } from '../modules/agents/usage.js';
 import { ResourceRecovery } from '../core/resource-recovery.js';
 import { RunProcesses } from '../runtime/run-processes.js';
@@ -125,6 +126,8 @@ export async function buildApp(options: ServerOptions) {
       dataDir,
       executable: (id) => () => executable(id),
     });
+  const codexUsage = agents.all().find(({ id }) => id === 'codex')?.usage;
+  if (codexUsage) engine.codexQuota = new CodexQuota(store, codexUsage);
   const catalogue = options.catalogue ?? agents;
   const tickets = new TicketWorkflow(
     engine,

@@ -2,7 +2,7 @@ import { on } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
 import { prRef } from '../src/core/types.js';
 import { Store } from '../src/core/store.js';
@@ -25,17 +25,6 @@ const query = `
   ORDER BY u.thread_id, u.turn_id
 `;
 
-async function backupLiveUsage(source: string, destination: string) {
-  // Use the same separate read connection as the service backup. The worker
-  // can be writing to its own connection while the snapshot is copied.
-  const reader = new DatabaseSync(source, { readOnly: true });
-  try {
-    await backup(reader, destination);
-  } finally {
-    reader.close();
-  }
-}
-
 const runtime = (mode: string, usageStore?: Store, resumeFile?: string) =>
   new CodexRuntime({
     executable: process.execPath,
@@ -46,6 +35,12 @@ const runtime = (mode: string, usageStore?: Store, resumeFile?: string) =>
 
 const registry = (store: Store, runtime: CodexRuntime) =>
   new AgentRegistry([{ ...codexModule(process.execPath, store), runtime }]);
+
+function snapshotDatabase(db: DatabaseSync, path: string) {
+  // Capture the current state without letting worker events write to the same
+  // connection while node:sqlite copies it on a background thread.
+  db.prepare('VACUUM INTO ?').run(path);
+}
 
 const interiorOrders = ['early', 'early-repeat', 'before', 'after', 'omitted'];
 const incomparableOrders = ['first-first', 'second-first'].flatMap((order) => [
@@ -240,9 +235,9 @@ it.each([
     };
     const checkRecoveredUsage = async (label: string, expected: object) => {
       if (!/:five-(boundary|exact)-/.test(order)) return;
-      const copyPath = join(dir, label + '.sqlite');
-      await backupLiveUsage(path, copyPath);
-      const reopened = new Store(copyPath);
+      const path = join(dir, label + '.sqlite');
+      snapshotDatabase(f.store.db, path);
+      const reopened = new Store(path);
       try {
         new Engine(reopened, () => f.provider).recoverInterruptedJobs();
         expect.soft(reopened.db.prepare(query).get(id)).toMatchObject(expected);
@@ -288,7 +283,7 @@ it.each([
     await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
     await worker.stop();
     const copyPath = join(dir, 'copy.sqlite');
-    await backupLiveUsage(path, copyPath);
+    snapshotDatabase(f.store.db, copyPath);
     const copy = new DatabaseSync(copyPath, { readOnly: true });
     try {
       expect(copy.prepare(query).get(id)).toMatchObject({ ...expected, status: 'cancelled' });
@@ -414,7 +409,7 @@ it.each([
       await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
       await worker.stop();
       const copyPath = join(dir, 'copy.sqlite');
-      await backup(f.store.db, copyPath);
+      snapshotDatabase(f.store.db, copyPath);
       const copy = new DatabaseSync(copyPath, { readOnly: true });
       try {
         expect(copy.prepare(query).all(second.id)).toEqual([
@@ -639,7 +634,7 @@ it.each<{
         .soft(f.store.db.prepare(query).get(second.id))
         .toEqual({ ...expected, status: finish ? 'completed' : 'running' });
       const recoverPath = join(dir, 'recover.sqlite');
-      await backupLiveUsage(path, recoverPath);
+      snapshotDatabase(f.store.db, recoverPath);
       const recovered = new Store(recoverPath);
       try {
         new Engine(recovered, () => f.provider).recoverInterruptedJobs();
@@ -649,7 +644,7 @@ it.each<{
       }
       if (!finish) await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
       const copyPath = join(dir, 'cancelled.sqlite');
-      await backupLiveUsage(path, copyPath);
+      snapshotDatabase(f.store.db, copyPath);
       const copy = new DatabaseSync(copyPath, { readOnly: true });
       try {
         expect
@@ -737,7 +732,7 @@ it.each([
     }
     expect(f.store.jobs(f.task.id)[0].status).toBe('completed');
     const copyPath = join(dir, 'copy.sqlite');
-    await backup(f.store.db, copyPath);
+    snapshotDatabase(f.store.db, copyPath);
     const copy = new DatabaseSync(copyPath, { readOnly: true });
     try {
       expect(copy.prepare(query).all(id)).toEqual([
@@ -1544,7 +1539,7 @@ it.each([
         await engine.interruptTask(task.id, 'Review interrupted', 'test.interrupted');
         await second.stop();
         const copyPath = join(dir, 'copy.sqlite');
-        await backup(store.db, copyPath);
+        snapshotDatabase(store.db, copyPath);
         const copy = new DatabaseSync(copyPath, { readOnly: true });
         try {
           expect(copy.prepare(query).get(id)).toMatchObject({

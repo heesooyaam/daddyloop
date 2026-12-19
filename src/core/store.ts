@@ -260,9 +260,22 @@ export class Store {
         at: row.at as string,
       }));
   }
-  enqueue(task: Task, role: Job['role'], kind: Job['kind'], input: string, actionId?: string): Job {
+  jobProfile(task: Task, role: Job['role'], kind: Job['kind']) {
     const group = task.groupId ? this.getGroup(task.groupId) : undefined;
     const defaults = this.setting<AgentProfiles>('agents.defaults');
+    const profile =
+      kind === 'plan'
+        ? (architectProfileFor(task, group) ?? defaults?.daddy)
+        : role === 'reviewer' && group
+          ? group.daddy
+          : (task.agents?.[role === 'author' ? 'worker' : 'daddy'] ??
+            defaults?.[role === 'author' ? 'worker' : 'daddy']);
+    if (!profile)
+      throw new AppError('agent_profile_missing', 'Choose an agent profile before queuing a turn');
+    return profile;
+  }
+  enqueue(task: Task, role: Job['role'], kind: Job['kind'], input: string, actionId?: string): Job {
+    const group = task.groupId ? this.getGroup(task.groupId) : undefined;
     const job: Job = {
       id: randomUUID(),
       taskId: task.id,
@@ -274,13 +287,7 @@ export class Store {
       input,
       status: 'queued',
       createdAt: now(),
-      profile:
-        kind === 'plan'
-          ? (architectProfileFor(task, group) ?? defaults?.daddy)
-          : role === 'reviewer' && group
-            ? group.daddy
-            : (task.agents?.[role === 'author' ? 'worker' : 'daddy'] ??
-              defaults?.[role === 'author' ? 'worker' : 'daddy']),
+      profile: this.jobProfile(task, role, kind),
       groupId: group?.id,
       instructions: structuredClone(
         effectiveInstructions(group?.instructions, role === 'author' ? 'worker' : 'daddy'),
@@ -288,8 +295,6 @@ export class Store {
       groupGeneration: group?.generation,
       actionId,
     };
-    if (!job.profile)
-      throw new AppError('agent_profile_missing', 'Choose an agent profile before queuing a turn');
     this.saveJob(job);
     this.event(task.id, 'job.queued', { role, kind }, job.id);
     return job;
@@ -300,6 +305,10 @@ export class Store {
         'INSERT INTO jobs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data',
       )
       .run(job.id, job.taskId, job.status, JSON.stringify(job));
+  }
+  job(id: string): Job | undefined {
+    const row = this.db.prepare('SELECT data FROM jobs WHERE id=?').get(id);
+    return row && JSON.parse(String(row.data));
   }
   saveTurnUsage(runId: string, usage: RunTurnUsage) {
     const counts = usage.coverage === 'unknown' ? undefined : usage;

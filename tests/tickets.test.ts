@@ -343,6 +343,7 @@ it.each([
         head: remoteHead,
         base: remoteBase,
         start: base,
+        draft: false,
         checks: 'passing',
       }));
     const getPR = mockPR();

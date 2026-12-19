@@ -25,7 +25,11 @@ import { createBackup, restoreBackup } from '../src/ops/backup/snapshot.js';
 import { configSchema } from '../src/ops/config.js';
 import { expect, it, vi } from 'vitest';
 import { fixture } from './helpers.js';
-import { AppError, prRef, type Task } from '../src/core/types.js';
+import { daddyFixture } from './daddy-fixture.js';
+import { ticketInput } from './planning-fixture.js';
+import { TicketWorkflow } from '../src/core/ticket-workflow.js';
+import { TicketReader } from '../src/modules/repositories/tickets.js';
+import { AppError, prRef, type ReviewSnapshot, type Task } from '../src/core/types.js';
 
 const savedHead = 'f'.repeat(40);
 
@@ -54,6 +58,9 @@ it('submits the saved commit when a PR poll overlaps fix finalization', async ()
       pendingAuthorHead: savedHead,
     });
     f.store.saveJob({ ...job, status: 'completed' });
+    await f.engine.action(f.task.id, 'pause');
+    await f.engine.action(f.task.id, 'resume');
+    expect(f.store.getTask(f.task.id).state).toBe('awaiting_push');
     await expect(f.engine.review(f.task.id, true)).rejects.toMatchObject({ code: 'fix_pending' });
     const push = vi.fn(async (_task, head: string) => {
       read.mockResolvedValue({ ...pr, head });
@@ -249,6 +256,152 @@ it('retains a worker message through push confirmation and delivers it once on t
     f.store.close();
   }
 });
+
+it.each([
+  [false, 'none'],
+  [false, 'clean'],
+  [true, 'none'],
+  [true, 'clean'],
+  [true, 'confirmed fix after lost response'],
+])(
+  'reviews the successor of a submitted ticket after pause (restart=%s, prior review=%s)',
+  async (restart, priorReview) => {
+    let f = daddyFixture(true);
+    try {
+      let provider = new DemoProvider(f.store);
+      const input = ticketInput();
+      const group = f.daddy.create({ workspaceId: f.workspace.id });
+      const ticket = await f.engine.createTicket({ ...input, repoPath: f.dir, groupId: group.id });
+      const { id } = ticket;
+      await f.engine.implement(id);
+      vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      const implemented = f.store.getTask(id);
+      expect(implemented.state).toBe('ready_for_review');
+      const implementation = implemented.pendingAuthorHead!;
+      const ref = {
+        ...input.ref,
+        kind: undefined,
+        number: 73,
+        url: 'https://github.com/test/repo/pull/73',
+      };
+      const initial = {
+        ...(await provider.getPR(ref)),
+        branch: implemented.ticketRepository!.branch,
+        head: implementation,
+        draft: false,
+      };
+      f.store.setSetting('demo-pr:73', initial);
+      const reader = new TicketReader(
+        async (url, options) => {
+          if (String(url).endsWith('/user')) return Response.json({ id: 7 });
+          if (options?.method === 'POST')
+            return Response.json({ number: ref.number, html_url: ref.url });
+          throw Error('Unexpected request');
+        },
+        () => '',
+        () => 'fixture-token',
+      );
+      vi.spyOn(f.checkouts, 'pushTicket').mockResolvedValue(undefined);
+      await new TicketWorkflow(f.engine, f.checkouts, reader).submit(id);
+      let previouslySubmitted = implementation;
+      if (priorReview !== 'none') {
+        const lostPushResponse = priorReview === 'confirmed fix after lost response';
+        await f.engine.review(id);
+        if (lostPushResponse) {
+          const [review] = f.store.activeJobs(id);
+          f.agentRuntime.run.mockImplementationOnce(async ({ task, job }) => {
+            await f.engine.broker.call(job, 'add_comment', {
+              key: 'queue',
+              body: 'Check the final consumer',
+            });
+            return { status: 'completed', summary: 'Reviewed', checkedHead: task.revision!.head };
+          });
+          expect(review.kind).toBe('review');
+        }
+        await f.worker.tick();
+        await f.worker.waitForGroup(group.id);
+        await f.engine.publish(id);
+        if (lostPushResponse) {
+          const save = vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue(savedHead);
+          await f.worker.tick();
+          await f.worker.waitForGroup(group.id);
+          expect(save).toHaveBeenCalledOnce();
+          const send = vi.fn(async () => {
+            f.store.setSetting('demo-pr:73', { ...initial, head: savedHead });
+            throw new Error('Lost response after push');
+          });
+          await f.engine.submitSavedFix(id, send);
+          expect(send).toHaveBeenCalledOnce();
+          previouslySubmitted = savedHead;
+          await f.engine.review(id);
+          f.agentRuntime.run.mockImplementationOnce(async ({ task }) => ({
+            status: 'completed',
+            summary: 'Verified the queue',
+            checkedHead: task.revision!.head,
+            verifiedCommentIds: task.feedback!.comments.map((comment) => comment.id),
+          }));
+          await f.worker.tick();
+          await f.worker.waitForGroup(group.id);
+          await f.engine.publish(id);
+        }
+        expect(f.store.getTask(id).state).toBe('complete');
+      }
+      await provider.advance(ref);
+      const newerHead = (await provider.getPR(ref)).head;
+      await f.engine.review(id, true);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'reviewing',
+        revision: { head: newerHead },
+        pendingAuthorHead: previouslySubmitted,
+      });
+      expect(f.store.getTask(id).pendingFix).toBeUndefined();
+      await f.engine.action(id, 'pause');
+      if (restart) {
+        const dir = f.dir;
+        await f.close(true);
+        f = daddyFixture(true, 1, dir);
+        provider = new DemoProvider(f.store);
+        f.engine.recoverInterruptedJobs();
+        vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+      }
+      const push = vi
+        .spyOn(f.checkouts, 'pushSavedFix')
+        .mockRejectedValue(new Error('Non-fast-forward'));
+      f.worker.autoSubmit = (taskId) => f.tickets.pushFixes(taskId);
+      f.agentRuntime.run.mockClear();
+      await f.engine.action(id, 'resume');
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(push).not.toHaveBeenCalled();
+      await f.engine.review(id, true);
+      f.agentRuntime.run.mockImplementationOnce(async ({ job, task }) => ({
+        status: 'completed',
+        summary: 'Reviewed the successor',
+        checkedHead: task.revision!.head,
+        verifiedCommentIds: Object.values(job.reviewFindingIds ?? {}).flat(),
+      }));
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.agentRuntime.run).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          job: expect.objectContaining({ kind: 'review' }),
+          task: expect.objectContaining({ revision: expect.objectContaining({ head: newerHead }) }),
+        }),
+      );
+      await f.engine.publish(id);
+      expect(f.store.getTask(id)).toMatchObject({
+        state: 'complete',
+        revision: { head: newerHead },
+      });
+      expect(push).not.toHaveBeenCalled();
+      expect((await provider.getPR(ref)).head).toBe(newerHead);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it.each([
   'restart onto H1',
@@ -475,16 +628,22 @@ it.each([
       const run = store.claim()!;
       writeFileSync(join(author, 'tracked'), 'corrected\n');
       let h2 = '';
-      const feedback =
-        scenario === 'restart onto H1'
-          ? {
-              status: 'published' as const,
-              body: 'Published review from the worker prompt',
-              comments: [{ id: '11', url: task.ref.url, body: 'Fix tracked file' }],
-              revision: task.revision!,
-              url: task.ref.url,
-            }
-          : undefined;
+      let feedback: ReviewSnapshot | undefined;
+      if (scenario === 'restart onto H1') {
+        const provider = original.engine.provider(prRef(task));
+        const handle = await provider.createReview(prRef(task), task.revision!, 'original-finding');
+        await provider.createComment(
+          prRef(task),
+          handle,
+          'Fix tracked file',
+          'original-finding:comment:11',
+        );
+        await provider.publish(prRef(task), handle);
+        feedback = await provider.getReview(prRef(task), handle);
+        task.review = handle;
+        original.engine.setFeedback(task, feedback, handle);
+        store.saveTask(task);
+      }
       const result = { status: 'completed' as const, summary: 'Saved the fix', checkedHead: h1 };
       await expect(
         original.engine.completeJob(
@@ -545,7 +704,11 @@ it.each([
         run: vi.fn(async (input: Parameters<DemoRuntime['run']>[0]) => {
           expect(input.job.role).toBe('reviewer');
           expect(await git(['rev-parse', 'HEAD'], input.cwd)).toBe(h2);
-          return { ...result, checkedHead: h2 };
+          return {
+            ...result,
+            checkedHead: h2,
+            verifiedCommentIds: Object.values(input.job.reviewFindingIds ?? {}).flat(),
+          };
         }),
       };
       worker = new Worker(
@@ -1000,9 +1163,13 @@ it.each([
   }
 });
 
-it.each([false, true])(
-  'settles an unchanged save once after an interrupted provider read (retargeted=%s)',
-  async (retargeted) => {
+it.each(
+  [false, true].flatMap((retargeted) =>
+    [false, true].map((failureRecorded) => ({ retargeted, failureRecorded })),
+  ),
+)(
+  'settles an unchanged save once after an interrupted provider read (retargeted=$retargeted, failure recorded=$failureRecorded)',
+  async ({ retargeted, failureRecorded }) => {
     const f = await fixture({ state: 'fixing' });
     try {
       const task = f.store.getTask(f.task.id);
@@ -1011,16 +1178,31 @@ it.each([false, true])(
       f.engine.readFixSave = save;
       f.store.enqueue(task, 'author', 'fix', 'Apply feedback');
       const job = f.store.claim()!;
-      vi.spyOn(f.provider, 'getPR').mockRejectedValueOnce(new Error('Interrupted confirmation'));
+      const interruption = new Error('Interrupted confirmation');
+      vi.spyOn(f.provider, 'getPR').mockRejectedValueOnce(interruption);
       await expect(f.engine.completeJob(job, f.result(), save)).rejects.toThrow('Interrupted');
+      if (failureRecorded) {
+        f.engine.failJob(job, interruption);
+        f.store.saveJob({ ...job, status: 'failed' });
+      }
       f.engine.recoverInterruptedJobs();
       if (retargeted) f.store.setSetting('demo-pr:1', { ...task.pr, targetBranch: 'release' });
+      if (!failureRecorded) {
+        const resumed = f.store.claim()!;
+        expect(resumed).toMatchObject({
+          id: job.id,
+          deferredResult: { status: 'completed', checkedHead: head },
+        });
+        await f.engine.completeJob(resumed, resumed.deferredResult!, save);
+        f.store.saveJob({ ...resumed, status: 'completed' });
+      }
       await f.engine.recoverFixSave(task.id);
       await f.engine.recoverFixSave(task.id);
       const outcome = f.store.getTask(task.id);
       expect(outcome.pr?.targetBranch).toBe(task.pr?.targetBranch);
       expect(outcome.state).toBe(retargeted ? 'needs_input' : 'queued');
       expect(f.store.jobs(task.id).filter((j) => j.kind === 'fix')).toHaveLength(1);
+      expect(save).toHaveBeenCalledOnce();
       expect(f.store.events(task.id).filter((e) => e.type === 'author.fixes_saved')).toHaveLength(
         retargeted ? 0 : 1,
       );
@@ -1335,6 +1517,18 @@ it.each([
   const id = f.task.id;
   const task = f.store.getTask(id);
   task.ref.provider = 'gitlab';
+  const createReview = f.provider.createReview.bind(f.provider);
+  vi.spyOn(f.provider, 'createReview').mockImplementation(async (...args) => {
+    const handle = await createReview(...args);
+    const snapshot = await f.provider.getReview(args[0], handle);
+    const authorId = '7';
+    f.store.setSetting('demo-review:' + handle.id, {
+      ...snapshot,
+      authorId,
+      body: 'Review in progress.\n\n' + snapshot.body,
+    });
+    return { ...handle, authorId };
+  });
   const originalReview = await f.provider.createReview(
     prRef(task),
     task.revision!,
@@ -1431,7 +1625,9 @@ it.each([
           f.store.saveTask(current);
         }
         await worker.tick();
-        expect(f.store.getTask(id).state).toBe(headChanged ? 'needs_input' : 'complete');
+        expect(f.store.getTask(id).state, f.store.getTask(id).reason).toBe(
+          headChanged ? 'needs_input' : 'complete',
+        );
       },
       { timeout: 5000 },
     );

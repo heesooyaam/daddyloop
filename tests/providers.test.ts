@@ -2451,7 +2451,7 @@ it.each(
         engine.recoverInterruptedJobs();
         worker = makeWorker(engine);
         run.mockClear();
-        await queue(true);
+        if (!store.busy(task.id)) await queue(true);
         await runQueued();
         expect(run).not.toHaveBeenCalled();
         expect(store.getTask(task.id).state).toBe('needs_input');

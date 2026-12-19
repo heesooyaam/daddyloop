@@ -7,7 +7,11 @@ import {
   type Task,
 } from './types.js';
 
-export function samePullRequestTarget(expected: PullRequest | undefined, current: PullRequest) {
+export function samePullRequestTarget(
+  expected:
+    Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl'> | undefined,
+  current: PullRequest,
+) {
   return (
     !!expected &&
     current.branch === expected.branch &&
@@ -17,7 +21,10 @@ export function samePullRequestTarget(expected: PullRequest | undefined, current
   );
 }
 
-export function sameOpenTarget(expected: PullRequest | undefined, current: PullRequest) {
+export function sameOpenTarget(
+  expected: Parameters<typeof samePullRequestTarget>[0],
+  current: PullRequest,
+) {
   return current.state === 'open' && samePullRequestTarget(expected, current);
 }
 
