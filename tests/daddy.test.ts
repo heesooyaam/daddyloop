@@ -1,3 +1,5 @@
+import { CodexQuota, quotaExhausted } from '../src/core/agent-quota.js';
+import { AppError } from '../src/core/types.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { daddyFixture } from './daddy-fixture.js';
@@ -5,6 +7,560 @@ import type { SessionInput, AgentInput } from '../src/runtime/agent.js';
 import { profiles, ticketInput } from './planning-fixture.js';
 import { taskCard } from '../src/integrations/telegram-tasks.js';
 afterEach(() => vi.restoreAllMocks());
+
+it.each(['resume', 'pause'] as const)(
+  'preserves a coordinator action across quota exhaustion and a restart (%s)',
+  async (scenario) => {
+    const f = daddyFixture(true);
+    let reopened: ReturnType<typeof daddyFixture> | undefined;
+    let closed = false;
+    const ordinary = vi.fn(async () => ({
+      engine: 'codex',
+      name: 'Codex',
+      source: 'fixture',
+      available: true,
+      stale: false,
+      ordinaryUsageAllowed: true,
+      retrievedAt: new Date().toISOString(),
+      buckets: [],
+      resets: { availableCount: null, canUse: false, credits: [] },
+    }));
+    try {
+      f.engine.codexQuota = new CodexQuota(f.store, { read: ordinary });
+      const group = f.daddy.create({ workspaceId: f.workspace.id, message: 'Inspect the queue' });
+      const runAction = (input: SessionInput) =>
+        input.onTool(
+          'create_task',
+          {
+            title: 'Queue report',
+            requirements: 'Report the queue state',
+            reportOnly: true,
+          },
+          'queue-report',
+        );
+      f.runtime.runSession.mockImplementationOnce(async (input) => {
+        await runAction(input);
+        throw new AppError(quotaExhausted, 'Codex quota exhausted');
+      });
+      f.daddy.tick();
+      await vi.waitFor(() => expect(f.store.daddyJobs(group.id)[0]?.status).toBe('failed'));
+      const [failed] = f.store.daddyJobs(group.id);
+      const [created] = f.store.tasks(group.id);
+      expect(f.store.getGroup(group.id).daddyState).toBe('needs_input');
+      // Stop after the side effect, with its operation confirmation undelivered.
+      f.store.db
+        .prepare("UPDATE operations SET status='pending', result=NULL WHERE id=?")
+        .run(created.createdByAction!);
+      if (scenario === 'pause') await f.daddy.pause(group.id);
+      await f.close(true);
+      closed = true;
+      reopened = daddyFixture(true, 1, f.dir);
+      const recovered = reopened;
+      recovered.engine.codexQuota = new CodexQuota(recovered.store, { read: ordinary });
+      recovered.runtime.runSession.mockImplementationOnce(async (input) => {
+        expect(await runAction(input)).toMatchObject({ taskId: created.id });
+        return { status: 'needs_input', question: 'Which queue?', summary: '', checkedHead: '' };
+      });
+      recovered.daddy.tick();
+      expect(recovered.runtime.runSession).not.toHaveBeenCalled();
+      await Promise.resolve();
+      recovered.daddy.tick();
+      if (scenario === 'resume') {
+        await vi.waitFor(() =>
+          expect(recovered.store.daddyJobs(group.id)).toMatchObject([
+            { id: failed.id, status: 'failed' },
+            { firstAttemptId: failed.id, status: 'completed' },
+          ]),
+        );
+        expect(ordinary).toHaveBeenCalledExactlyOnceWith(true);
+      }
+      recovered.daddy.tick();
+      recovered.daddy.tick();
+      expect(recovered.store.tasks(group.id).map(({ id }) => id)).toEqual([created.id]);
+      expect(recovered.store.getGroup(group.id).daddyState).toBe(
+        scenario === 'pause' ? 'paused' : 'needs_input',
+      );
+      expect(recovered.runtime.runSession).toHaveBeenCalledTimes(scenario === 'pause' ? 0 : 1);
+    } finally {
+      await reopened?.close();
+      if (!closed) await f.close();
+    }
+  },
+);
+
+it.each([
+  ['same', 'confirmed'],
+  ['new', 'confirmed'],
+  ['new', 'pending'],
+] as const)(
+  'deduplicates create_task and dispatch with %s call IDs (%s operation)',
+  async (ids, confirmation) => {
+    const f = daddyFixture(true);
+    let current = f;
+    let allowed = false;
+    const quota = (fixture: typeof f) =>
+      new CodexQuota(fixture.store, {
+        read: async () => ({
+          engine: 'codex',
+          name: 'Codex',
+          source: 'fixture',
+          available: true,
+          stale: false,
+          ordinaryUsageAllowed: allowed,
+          retrievedAt: new Date().toISOString(),
+          buckets: [],
+          resets: { availableCount: null, canUse: false, credits: [] },
+        }),
+      });
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const tasks: string[] = [];
+    const run = async (input: SessionInput, suffix: string) => {
+      const task = (await input.onTool(
+        'create_task',
+        {
+          title: 'Queue report',
+          requirements: 'Report the queue state',
+          reportOnly: true,
+        },
+        'create' + suffix,
+      )) as { taskId: string };
+      await input.onTool('dispatch', { taskId: task.taskId }, 'dispatch' + suffix);
+      tasks.push(task.taskId);
+    };
+    const finish = async (id: string) => {
+      await vi.waitFor(async () => {
+        await current.worker.tick();
+        expect(current.store.getTask(id).state).toBe('complete');
+      });
+      expect(current.store.jobs(id).map((job) => job.kind)).toEqual(['implement', 'review']);
+    };
+    try {
+      f.engine.codexQuota = quota(f);
+      f.runtime.runSession.mockImplementationOnce(async (input) => {
+        await run(input, '');
+        throw new AppError(quotaExhausted, 'Codex quota exhausted');
+      });
+      f.daddy.chat(group.id, 'Report once', 'first-request');
+      f.daddy.tick();
+      await vi.waitFor(() => expect(f.store.daddyJobs(group.id)[0]?.status).toBe('failed'));
+      const first = tasks[0];
+      if (confirmation === 'pending')
+        f.store.db
+          .prepare("UPDATE operations SET status='pending', result=NULL WHERE task_id=?")
+          .run(group.id);
+      await f.close(true);
+      current = daddyFixture(true, 1, f.dir);
+      await finish(first);
+      allowed = true;
+      current.engine.codexQuota = quota(current);
+      current.runtime.runSession.mockImplementation(async (input) => {
+        await run(input, ids === 'new' ? '-resumed' : '');
+        return { status: 'completed', checkedHead: '', summary: 'Done' };
+      });
+      await vi.waitFor(() => {
+        current.daddy.tick();
+        expect(tasks).toEqual([first, first]);
+      });
+      expect(current.store.tasks(group.id).map((task) => task.id)).toEqual([first]);
+      expect(current.store.jobs(first).map((job) => job.kind)).toEqual(['implement', 'review']);
+      current.daddy.chat(group.id, 'Report once', 'second-request');
+      await vi.waitFor(() => {
+        current.daddy.tick();
+        expect(tasks).toHaveLength(3);
+      });
+      expect(tasks[2]).not.toBe(first);
+      await finish(tasks[2]);
+      expect(current.agentRuntime.run).toHaveBeenCalledTimes(4);
+    } finally {
+      await current.close();
+    }
+  },
+);
+
+it.each([
+  ['same', 'confirmed'],
+  ['same', 'pending'],
+  ['new', 'confirmed'],
+  ['new', 'pending'],
+  ['new', 'changed goal'],
+  ['new', 'ambiguous'],
+] as const)(
+  'deduplicates create_session with %s call IDs (%s operation)',
+  async (ids, confirmation) => {
+    const f = daddyFixture(true);
+    let current = f;
+    const ordinary = {
+      read: async () => ({
+        engine: 'codex',
+        name: 'Codex',
+        source: 'fixture',
+        available: true,
+        stale: false,
+        ordinaryUsageAllowed: true,
+        retrievedAt: new Date().toISOString(),
+        buckets: [],
+        resets: { availableCount: null, canUse: false, credits: [] },
+      }),
+    };
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const results: string[] = [];
+    const delivered: string[] = [];
+    const instruction = (input: SessionInput) =>
+      (JSON.parse(input.prompt.slice(input.prompt.indexOf('{'))) as { currentInstruction?: string })
+        .currentInstruction;
+    const create = async (input: SessionInput, callId: string, goal = 'Check the queue') => {
+      const reply = (await input.onTool('create_session', { title: 'Queue', goal }, callId)) as {
+        sessionId: string;
+      };
+      results.push(reply.sessionId);
+    };
+    try {
+      f.engine.codexQuota = new CodexQuota(f.store, ordinary);
+      f.runtime.runSession.mockImplementation(async (input) => {
+        if (instruction(input) === 'Check the queue') delivered.push('Check the queue');
+        else if (instruction(input) === 'Create a separate session') {
+          await create(input, 'original');
+          if (confirmation === 'ambiguous') await create(input, 'second-original');
+          throw new AppError(quotaExhausted, 'Codex quota exhausted');
+        }
+        return { status: 'completed', checkedHead: '', summary: 'Done' };
+      });
+      f.daddy.chat(group.id, 'Create a separate session', 'first-request');
+      f.daddy.tick();
+      await vi.waitFor(() => expect(f.store.daddyJobs(group.id)[0]?.status).toBe('failed'));
+      const [first] = results;
+      if (confirmation === 'pending')
+        f.store.db
+          .prepare("UPDATE operations SET status='pending', result=NULL WHERE task_id=?")
+          .run(group.id);
+      await f.close(true);
+      current = daddyFixture(true, 1, f.dir);
+      current.engine.codexQuota = new CodexQuota(current.store, ordinary);
+      const resumed = vi.fn();
+      current.runtime.runSession.mockImplementation(async (input) => {
+        const goal = instruction(input);
+        if (goal === 'Check the queue' || goal === 'Check another queue') delivered.push(goal);
+        else if (goal === 'Create a separate session') {
+          if (confirmation === 'ambiguous')
+            await expect(create(input, 'resumed')).rejects.toMatchObject({
+              code: 'ambiguous_write',
+            });
+          else {
+            await create(input, ids === 'new' ? 'resumed' : 'original');
+            if (confirmation === 'changed goal')
+              await create(input, 'changed', 'Check another queue');
+          }
+          resumed();
+        }
+        return { status: 'completed', checkedHead: '', summary: 'Done' };
+      });
+      const extra = confirmation === 'changed goal' || confirmation === 'ambiguous';
+      await vi.waitFor(() => {
+        current.daddy.tick();
+        expect(resumed).toHaveBeenCalledTimes(1);
+        expect(delivered).toHaveLength(extra ? 2 : 1);
+      });
+      if (extra) {
+        expect(
+          current.daddy.sessions().filter((session) => session.parentGroupId === group.id),
+        ).toHaveLength(2);
+        expect(results).toHaveLength(confirmation === 'ambiguous' ? 2 : 3);
+        expect(delivered.sort()).toEqual(
+          confirmation === 'ambiguous'
+            ? ['Check the queue', 'Check the queue']
+            : ['Check another queue', 'Check the queue'],
+        );
+        return;
+      }
+      expect(results).toEqual([first, first]);
+      expect(
+        current.daddy
+          .sessions()
+          .filter((session) => session.parentGroupId === group.id)
+          .map((session) => session.id),
+      ).toEqual([first]);
+      current.daddy.chat(group.id, 'Create a separate session', 'second-request');
+      await vi.waitFor(() => {
+        current.daddy.tick();
+        expect(results).toHaveLength(3);
+        expect(delivered).toHaveLength(2);
+      });
+      expect(results[2]).not.toBe(first);
+    } finally {
+      await current.close();
+    }
+  },
+);
+
+it.each([
+  ['before', 'completed'],
+  ['after', 'completed'],
+  ['before', 'question'],
+  ['before', 'exception'],
+  ['before', 'settings'],
+  ['before', 'session pause'],
+  ['before', 'session pause with dispute'],
+  ['after', 'question'],
+] as const)(
+  'delivers a new session request received %s Codex quota becomes available (%s)',
+  async (timing, outcome) => {
+    const f = daddyFixture(true);
+    let active = f;
+    let allowed = false;
+    const usage = vi.fn(async () => ({
+      engine: 'codex',
+      name: 'Codex',
+      source: 'fixture',
+      available: true,
+      stale: false,
+      ordinaryUsageAllowed: allowed,
+      retrievedAt: new Date().toISOString(),
+      buckets: [],
+      resets: { availableCount: null, canUse: false, credits: [] },
+    }));
+    const group = f.daddy.create({ workspaceId: f.workspace.id, message: 'Task A' });
+    const workspace = { ...f.workspace, scope: 'report' };
+    const origin = {
+      channel: 'telegram' as const,
+      chatId: 1,
+      replyTo: { messageId: 2, text: 'Quoted ticket' },
+    };
+    const send = () => active.daddy.chat(group.id, 'Task B', 'receipt-b', workspace, origin);
+    try {
+      f.engine.codexQuota = new CodexQuota(f.store, { read: usage });
+      f.runtime.runSession.mockRejectedValueOnce(
+        new AppError(quotaExhausted, 'Codex quota exhausted'),
+      );
+      let released: ReturnType<typeof f.store.daddyJobs>[number] | undefined;
+      f.context.release.mockImplementationOnce(async () => {
+        released = f.store.daddyJobs(group.id)[0];
+      });
+      f.daddy.tick();
+      await vi.waitFor(() => expect(f.context.release).toHaveBeenCalledTimes(1));
+      if (timing === 'after')
+        expect(released).toMatchObject({ status: 'failed', errorCode: quotaExhausted });
+      if (timing === 'before') {
+        send();
+        expect(f.store.daddyJobs(group.id).filter((job) => job.status === 'queued')).toHaveLength(
+          1,
+        );
+        f.daddy.tick();
+        expect(f.runtime.runSession).toHaveBeenCalledTimes(1);
+      }
+      if (outcome === 'settings') {
+        const profile = f.store.getGroup(group.id).daddy;
+        await f.daddy.settings(group.id, {
+          profiles: { daddy: { ...profile, effort: 'medium' } },
+          forceDaddy: true,
+        });
+      }
+      const paused = outcome.startsWith('session pause');
+      const dispute =
+        outcome === 'session pause with dispute'
+          ? await f.daddy.createTask(group.id, {
+              requestId: 'original-dispute',
+              requirements: 'Resolve a different review',
+            })
+          : undefined;
+      if (dispute) {
+        f.store.saveTask({
+          ...dispute,
+          state: 'needs_input',
+          reason: 'Disputed review',
+          inputRequest: {
+            role: 'author',
+            runId: 'original-dispute',
+            generation: dispute.generation,
+            reviewDispute: 'daddy',
+          },
+        });
+      }
+      const pauseKey = 'test:session-pause';
+      const resumeKey = 'test:session-resume';
+      const beforePause = f.store.getGroup(group.id);
+      const failedReceipt = () => {
+        throw new Error('Receipt write failed');
+      };
+      if (paused) {
+        await expect(
+          f.daddy.pause(group.id, beforePause.generation, failedReceipt, pauseKey),
+        ).rejects.toThrow('Receipt write failed');
+        expect(f.store.getGroup(group.id)).toEqual(beforePause);
+        expect(f.store.effectResult(pauseKey)).toBeUndefined();
+      }
+      const pauseReceipt = vi.fn(() => active.store.setSetting('test:pause-receipt', true));
+      const pausedBoard = paused
+        ? await f.daddy.pause(group.id, beforePause.generation, pauseReceipt, pauseKey)
+        : undefined;
+      let resumedBoard: typeof pausedBoard;
+      const replayPause = () =>
+        active.daddy.pause(group.id, beforePause.generation, pauseReceipt, pauseKey);
+      const resumeReceipt = vi.fn(() => active.store.setSetting('test:resume-receipt', true));
+      const replayResume = () =>
+        active.daddy.resume(group.id, pausedBoard?.group.generation, resumeReceipt, resumeKey);
+      await f.close(true);
+      active = daddyFixture(true, 1, f.dir);
+      active.engine.codexQuota = new CodexQuota(active.store, { read: usage });
+      if (paused) {
+        expect(pausedBoard?.group.daddyState).toBe('paused');
+        expect(active.store.setting('test:pause-receipt')).toBe(true);
+        expect(await replayPause()).toEqual(pausedBoard);
+        expect(pauseReceipt).toHaveBeenCalledOnce();
+        active.daddy.tick();
+        expect(active.runtime.runSession).not.toHaveBeenCalled();
+        const beforeResume = active.store.getGroup(group.id);
+        await expect(
+          active.daddy.resume(group.id, beforePause.generation, failedReceipt),
+        ).rejects.toMatchObject({ code: 'stale_session' });
+        await expect(
+          active.daddy.resume(group.id, beforeResume.generation, failedReceipt, resumeKey),
+        ).rejects.toThrow('Receipt write failed');
+        expect(active.store.getGroup(group.id)).toEqual(beforeResume);
+        expect(active.store.effectResult(resumeKey)).toBeUndefined();
+        resumedBoard = await replayResume();
+        expect(resumedBoard?.group.daddyState).toBe('needs_input');
+        expect(active.store.setting('test:resume-receipt')).toBe(true);
+        expect(active.store.getGroup(group.id).daddyState).toBe('needs_input');
+        expect(active.store.getGroup(group.id).quotaResumeRunId).toBe(released?.id);
+        active.daddy.tick();
+        expect(active.runtime.runSession).not.toHaveBeenCalled();
+        expect(await replayResume()).toEqual(resumedBoard);
+        expect(resumeReceipt).toHaveBeenCalledOnce();
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + 61_000);
+      }
+      allowed = true;
+      const seen: unknown[] = [];
+      active.runtime.runSession.mockImplementation(async ({ prompt }) => {
+        const { currentInstruction, workspace, replyTo } = JSON.parse(
+          prompt.slice(prompt.indexOf('{')),
+        );
+        seen.push({ currentInstruction, workspace, replyTo });
+        if (currentInstruction === 'Task A' && outcome === 'question')
+          return { status: 'needs_input', question: 'Which queue?', summary: '', checkedHead: '' };
+        if (currentInstruction === 'Task A' && outcome === 'exception')
+          throw new Error('Coordinator unavailable');
+        return { status: 'completed', summary: 'Ready', checkedHead: '' };
+      });
+      const pass = async () => {
+        active.daddy.tick();
+        await Promise.resolve();
+      };
+      await vi.waitFor(async () => {
+        await pass();
+        expect(seen[0]).toMatchObject({ currentInstruction: 'Task A' });
+      });
+      if (timing === 'after')
+        await vi.waitFor(() =>
+          expect(
+            active.store.daddyJobs(group.id).some((job) => job.firstAttemptId && job.finishedAt),
+          ).toBe(true),
+        );
+      send();
+      send();
+      await vi.waitFor(async () => {
+        await pass();
+        expect(seen[1]).toMatchObject({
+          currentInstruction: 'Task B',
+          workspace: { scope: 'report' },
+          replyTo: origin.replyTo,
+        });
+      });
+      await pass();
+      if (dispute) {
+        await vi.waitFor(async () => {
+          await pass();
+          expect(seen[2]).toMatchObject({
+            currentInstruction: expect.stringContaining(dispute.id),
+          });
+        });
+        expect(active.store.daddyJobs(group.id).filter((job) => job.disputeRunId)).toHaveLength(1);
+      }
+      expect(seen).toHaveLength(dispute ? 3 : 2);
+      if (paused) {
+        expect(await replayPause()).toEqual(pausedBoard);
+        expect(await replayResume()).toEqual(resumedBoard);
+        expect(active.store.getGroup(group.id).daddyState).toBe('active');
+      }
+      if (outcome === 'question')
+        expect(active.store.messages(group.id)).toContainEqual(
+          expect.objectContaining({
+            text: expect.stringContaining('Which queue?'),
+            needsReply: true,
+          }),
+        );
+      expect(active.store.daddyJobs(group.id).filter((job) => job.input === 'Task B')).toHaveLength(
+        1,
+      );
+    } finally {
+      try {
+        await active.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  },
+);
+
+it.each(['same', 'new'] as const)(
+  'deduplicates confirmed worker instructions with a %s call ID after quota recovery',
+  async (callId) => {
+    const f = daddyFixture();
+    try {
+      const group = f.daddy.create({ workspaceId: f.workspace.id });
+      const task = await f.daddy.createTask(group.id, {
+        requirements: 'A report',
+        requestId: 'report',
+      });
+      f.store.saveTask({ ...task, state: 'awaiting_push' });
+      f.engine.codexQuota = new CodexQuota(f.store, {
+        read: async () => ({
+          engine: 'codex',
+          name: 'Codex',
+          source: 'fixture',
+          available: true,
+          stale: false,
+          retrievedAt: new Date().toISOString(),
+          ordinaryUsageAllowed: true,
+          buckets: [],
+          resets: { availableCount: null, canUse: false, credits: [] },
+        }),
+      });
+      const instruct = (input: SessionInput, instruction: string, id: string) =>
+        input.onTool('message_worker', { taskId: task.id, instruction }, id);
+      f.runtime.runSession
+        .mockImplementationOnce(async (input) => {
+          await instruct(input, 'Address A', 'first');
+          throw new AppError(quotaExhausted, 'Codex quota exhausted');
+        })
+        .mockImplementationOnce(async (input) => {
+          await instruct(input, 'Address A', callId === 'same' ? 'first' : 'different');
+          await instruct(input, 'Address B', 'new-instruction');
+          return { status: 'completed', summary: 'Ready', checkedHead: '' };
+        })
+        .mockImplementationOnce(async (input) => {
+          await instruct(input, 'Address A', 'first');
+          return { status: 'completed', summary: 'Ready', checkedHead: '' };
+        });
+      f.daddy.chat(group.id, 'Address A', 'first-request');
+      await vi.waitFor(() => {
+        f.daddy.tick();
+        expect(
+          f.store.getTask(task.id).deferredWorkerInstructions?.map(({ text }) => text),
+        ).toEqual(['Address A', 'Address B']);
+      });
+      f.daddy.chat(group.id, 'Address A', 'new-request');
+      await vi.waitFor(() => {
+        f.daddy.tick();
+        expect(
+          f.store.getTask(task.id).deferredWorkerInstructions?.map(({ text }) => text),
+        ).toEqual(['Address A', 'Address B', 'Address A']);
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('imports the declared sub-issue and keeps unrelated links as references', async () => {
   const f = daddyFixture();

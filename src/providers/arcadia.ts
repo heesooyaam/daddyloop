@@ -298,6 +298,7 @@ export class ArcadiaProvider implements ReviewProvider {
         : notes.some((n) => !n.is_draft));
     return {
       status: partial ? 'partial' : !summary ? 'missing' : summary.is_draft ? 'draft' : 'published',
+      authorId: summary?.author?.name,
       ...(partial && {
         publishedCommentIds: published.map(({ id }) => id),
       }),

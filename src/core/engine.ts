@@ -1,3 +1,9 @@
+import {
+  codexQuotaFailure,
+  quotaExhausted,
+  quotaWaitReason,
+  type CodexQuota,
+} from './agent-quota.js';
 import { findingVersion } from './review-decisions.js';
 import { sameTicketRequirements } from './ticket-workflow.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
@@ -5,6 +11,8 @@ import {
   cancelledReviewPlan,
   ciFixReason,
   feedbackFingerprint,
+  publishedFixFeedback,
+  publishedFeedbackForFingerprint,
   conflictReviewHandle,
   legacyConflictFeedback,
   recordedRecheckPublication,
@@ -21,7 +29,7 @@ import {
   repeatedReviewFindings,
   completedArchitectPlan,
 } from './review-recovery.js';
-import { nativeReviewInstruction } from './instructions.js';
+import { effectiveInstructions, nativeReviewInstruction } from './instructions.js';
 import {
   nextPrAction,
   needsReviewChecks,
@@ -61,7 +69,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomUUID, createHash } from 'node:crypto';
 import { Store } from './store.js';
 import { assertReviewNotDismissed, reviewFindingDigest } from './review-evidence.js';
-import { Broker, isReviewWrite, type PublishedFindingObserver } from './broker.js';
+import {
+  Broker,
+  draftFingerprint,
+  isReviewWrite,
+  markedDraftFingerprint,
+  type PublishedFindingObserver,
+} from './broker.js';
 import { autoMergeEnabled, autoMergeRequested, pendingMerge } from './auto-merge.js';
 import {
   AppError,
@@ -99,6 +113,7 @@ import {
 } from './types.js';
 import { tag, type ReviewProvider } from '../providers/provider.js';
 import { matchesRecordedReplyText, redact, redactEvent } from './security.js';
+import { resultSchema } from '../runtime/agent.js';
 import { inheritedProfiles } from './agents.js';
 
 const isDraftStartRetry = (error: unknown) =>
@@ -108,6 +123,9 @@ const isDraftStartRetry = (error: unknown) =>
       error.code,
     ));
 
+const conflictFeedbackChanged =
+  'The PR or published review changed. Inspect the current evidence before resuming the preserved conflict repair.';
+const quotaReviewChanged = 'The PR or review changed after Codex quota recovered.';
 const interruptedSubmission =
   'PR submission was interrupted. Submit again to reconcile its native result before retrying.';
 const reviewRetryInstruction =
@@ -171,6 +189,10 @@ export function confirmedSupersededDraft(task: Task) {
   );
 }
 
+function savedFixToSubmit(task: Task) {
+  const head = task.pendingAuthorHead;
+  return task.revision && head && task.revision.head !== head ? head : undefined;
+}
 type FindingEvidence = Pick<
   Job,
   | 'kind'
@@ -186,6 +208,7 @@ type RecheckAdmission = { review: ReviewHandle; comments: ReviewComment[]; reche
 
 export class Engine {
   readonly broker: Broker;
+  codexQuota?: CodexQuota;
   private locks = new Map<string, Promise<unknown>>();
   readFixSave?: (task: Task, save: FixSave) => Promise<string>;
   onCancel: (id: string) => void = () => {};
@@ -441,7 +464,7 @@ export class Engine {
         throw new AppError('task_busy', 'Wait for the active session or pause it first');
       if (task.state === 'paused')
         throw new AppError('task_paused', 'Resume this task before starting a review');
-      if (this.reviewWaitingForResources(task)) return task;
+      if (this.quotaStoppedJob(task) || this.reviewWaitingForResources(task)) return task;
       if (task.draftStart && !this.currentReviewStart(task)) return task;
       if (task.partialReview && task.state === 'awaiting_publication')
         throw new AppError('publication_pending', 'The recorded findings are being published.');
@@ -454,6 +477,11 @@ export class Engine {
         throw new AppError(
           'review_clarification_required',
           'Read the actual question in read_task.blocker and supply the clarification before repeating this review.',
+        );
+      if (this.ciFixQuestionRunId(task))
+        throw new AppError(
+          'fix_clarification_required',
+          'Send the answer to the CI worker before retrying.',
         );
       if (isTicket(task)) {
         if (
@@ -853,8 +881,7 @@ export class Engine {
     this.store.transaction(() => {
       const parked =
         task.reviewAfterChecks ??
-        (task.reviewChecksJob &&
-          this.store.jobs(task.id).find((job) => job.id === task.reviewChecksJob));
+        (task.reviewChecksJob ? this.store.job(task.reviewChecksJob) : undefined);
       delete task.ciRepairRevision;
       delete task.draftStart;
       delete task.mergeVerificationRequest;
@@ -873,6 +900,12 @@ export class Engine {
         input,
         freshContextRetry: parked ? parked.freshContextRetry : undefined,
         timeoutRetry: parked ? parked.timeoutRetry : undefined,
+        instructions: parked?.instructions,
+        useCurrentInstructions: task.reviewAfterChecks?.useCurrentInstructions,
+        admittedPR: parked?.admittedPR,
+        quotaReview: parked?.quotaReview,
+        quotaStoppedAt: parked?.quotaStoppedAt,
+        firstAttemptId: parked?.firstAttemptId,
       });
     });
     return task;
@@ -926,6 +959,11 @@ export class Engine {
         input: job.input,
         freshContextRetry: job.freshContextRetry,
         timeoutRetry: job.timeoutRetry,
+        instructions: job.instructions,
+        admittedPR: job.admittedPR,
+        quotaReview: job.quotaReview,
+        quotaStoppedAt: job.quotaStoppedAt,
+        firstAttemptId: job.firstAttemptId,
       };
       if (beforeFeedback && needsFeedbackRecheck(task, pr))
         this.store.event(
@@ -1177,6 +1215,7 @@ export class Engine {
         task.review = undefined;
         task.snapshot = undefined;
         task.draftRecheck = undefined;
+        delete task.reviewAfterChecks;
       }
       this.store.transaction(() => {
         if (source) {
@@ -1789,59 +1828,71 @@ export class Engine {
       group?.daddyState !== 'archived'
     );
   }
-  private knownDraftSummary(taskId: string, handle: ReviewHandle, body: string) {
+  private knownDraftSummary(taskId: string, handle: ReviewHandle, body: string, runId?: string) {
     const suffix = `\n\n<!-- ${handle.marker} -->`;
     const digest = createHash('sha256')
       .update(JSON.stringify({ body: body.slice(0, -suffix.length) }))
       .digest('hex');
     return (
-      body === 'Review in progress.' + suffix ||
+      (!runId && body === 'Review in progress.' + suffix) ||
       (body.endsWith(suffix) &&
         this.store.db
           .prepare(
             "SELECT 1 FROM operations WHERE task_id=? AND id GLOB ? AND request=? AND status='done'",
           )
-          .get(taskId, handle.marker + ':*:set_summary:*', digest))
+          .get(taskId, `${handle.marker}:${runId ?? '*'}:set_summary:*`, digest))
     );
   }
-  private recordedDraft(task: Task, draft: ReviewSnapshot) {
+  private recordedDraft(task: Task, draft: ReviewSnapshot, summaryRunId?: string) {
     const handle = task.review!;
     if (
       !handle.authorId ||
       draft.authorId !== handle.authorId ||
-      !this.knownDraftSummary(task.id, handle, draft.body)
+      !this.knownDraftSummary(task.id, handle, draft.body, summaryRunId)
     )
       return false;
     const receipt = this.store.db.prepare(
       "SELECT 1 FROM operations WHERE task_id=? AND (id GLOB ? OR id GLOB ?) AND status='done' AND json_extract(result,'$.id')=? AND json_extract(result,'$.body')=?",
     );
-    return draft.comments.every((comment) =>
-      receipt.get(
-        task.id,
-        handle.marker + ':comment:*',
-        handle.marker + ':*:edit_comment:*',
-        comment.id,
-        comment.body,
-      ),
+    return (
+      !!this.draftWriteJournal(task, draft, true) &&
+      draft.comments.every((comment) =>
+        receipt.get(
+          task.id,
+          handle.marker + ':comment:*',
+          handle.marker + ':*:edit_comment:*',
+          comment.id,
+          comment.body,
+        ),
+      )
     );
   }
-  private matchesLatestDraftWrites(task: Task, draft: ReviewSnapshot) {
+  private draftWriteJournal(task: Task, draft: ReviewSnapshot, onlyObserved = false) {
     const handle = task.review!;
-    if (!handle.authorId || draft.authorId !== handle.authorId) return false;
+    const observations = this.store.db
+      .prepare(
+        `SELECT id, data FROM events WHERE task_id=? AND type='review.write_order'
+         AND json_extract(data,'$.marker')=? ORDER BY id`,
+      )
+      .all(task.id, handle.marker);
+    if (onlyObserved && !observations.length) return [];
+    if (!handle.authorId || draft.authorId !== handle.authorId) return;
     const prefix = handle.marker + ':';
     const writes = this.store.db
       .prepare(
-        `WITH confirmations AS MATERIALIZED (
-           SELECT json_extract(data,'$.operationId') AS operation_id, MAX(id) AS confirmed
+        `WITH write_events AS MATERIALIZED (
+           SELECT json_extract(data,'$.operationId') AS operation_id,
+                  MAX(CASE WHEN type='operation.started' THEN id END) AS started,
+                  MAX(CASE WHEN type IN ('operation.completed','operation.recovered') THEN id END) AS confirmed
            FROM events
-           WHERE task_id=? AND type IN ('operation.completed','operation.recovered')
+           WHERE task_id=? AND type IN ('operation.started','operation.completed','operation.recovered')
            GROUP BY operation_id
          )
-         SELECT o.id, o.request, o.result, c.confirmed
-         FROM operations o LEFT JOIN confirmations c ON c.operation_id=o.id
+         SELECT o.id, o.request, o.result, e.started, e.confirmed
+         FROM operations o LEFT JOIN write_events e ON e.operation_id=o.id
          WHERE o.task_id=? AND o.status='done' AND
            (o.id GLOB ? OR o.id GLOB ? OR o.id GLOB ? OR o.id GLOB ?)
-         ORDER BY c.confirmed`,
+         ORDER BY e.confirmed`,
       )
       .all(
         task.id,
@@ -1851,7 +1902,77 @@ export class Engine {
         prefix + '*:remove_comment:*',
         prefix + '*:set_summary:*',
       );
-    const comments = new Map<string, string>();
+    const byField = new Map<string, { id: number; operationId?: string; settled?: boolean }>();
+    for (const row of observations) {
+      const { field, operationId, settled } = JSON.parse(String(row.data)) as {
+        field: string;
+        operationId?: string;
+        settled?: boolean;
+      };
+      byField.set(field, { id: Number(row.id), operationId, settled });
+    }
+    const summary = this.draftSummaryRequest(handle, draft.body);
+    for (const [field, observed] of byField) {
+      const fieldWrites = writes.filter((write) => {
+        if (!field) return String(write.id).slice(prefix.length).split(':')[1] === 'set_summary';
+        return JSON.parse(String(write.result))?.id === field;
+      });
+      if (!observed.settled) return;
+      const observedWrite = fieldWrites.find((write) => write.id === observed.operationId);
+      // The settled read confirms the exact done operation even if its completion event is missing.
+      // A different write with no reliable order may have superseded that read.
+      if (
+        fieldWrites.some(
+          (write) =>
+            write !== observedWrite &&
+            write.confirmed == null &&
+            (write.started == null || Number(write.started) > observed.id),
+        )
+      )
+        return;
+      const next = fieldWrites.filter((write) => Number(write.confirmed) > observed.id).at(-1);
+      // A successful deletion is terminal for this native ID, even if an earlier
+      // edit's response arrives later. Absence alone is never a deletion receipt.
+      const removal = field
+        ? fieldWrites.find(
+            (write) =>
+              String(write.id).slice(prefix.length).split(':')[1] === 'remove_comment' &&
+              (write.confirmed != null || write === observedWrite) &&
+              JSON.parse(String(write.result))?.confirmed === true,
+          )
+        : undefined;
+      const latest = removal ?? next ?? observedWrite;
+      if (!latest) return;
+      if (
+        removal
+          ? draft.comments.some((comment) => comment.id === field)
+          : field
+            ? draft.comments.find((comment) => comment.id === field)?.body !==
+              JSON.parse(String(latest.result)).body
+            : summary !== latest.request
+      )
+        return;
+      if (observedWrite && (!next || observedWrite.confirmed == null))
+        observedWrite.confirmed = observed.id;
+    }
+    return writes.sort((a, b) => Number(a.confirmed) - Number(b.confirmed));
+  }
+
+  private draftSummaryRequest(handle: ReviewHandle, body: string) {
+    const suffix = `\n\n<!-- ${handle.marker} -->`;
+    if (body.endsWith(suffix))
+      return createHash('sha256')
+        .update(JSON.stringify({ body: body.slice(0, -suffix.length) }))
+        .digest('hex');
+  }
+
+  private matchesLatestDraftWrites(task: Task, draft: ReviewSnapshot) {
+    const writes = this.draftWriteJournal(task, draft);
+    if (!writes) return false;
+    const handle = task.review!;
+    const prefix = handle.marker + ':';
+    const comments = new Map<string, { body: string; location?: ReviewComment['location'] }>();
+    const removed = new Set<string>();
     let summaryRequest: string | undefined;
     let legacyRemovals: Map<string, string> | undefined;
     for (const write of writes) {
@@ -1861,20 +1982,41 @@ export class Engine {
         summaryRequest = String(write.request);
         continue;
       }
-      const result = JSON.parse(String(write.result)) as { id: string; body?: string } | null;
+      const result = JSON.parse(String(write.result)) as
+        (Partial<ReviewComment> & { confirmed?: boolean }) | null;
       if (scope !== 'comment' && tool === 'remove_comment') {
         // Older removal receipts only stored null. Match the confirmed request to its decision.
-        legacyRemovals ??= legacyRemovalIds(this.store, task.id);
-        const id = result?.id ?? legacyRemovals.get(String(write.request));
-        if (!id || !comments.delete(id)) return false;
+        if (result === null) legacyRemovals ??= legacyRemovalIds(this.store, task.id);
+        const id =
+          result === null
+            ? legacyRemovals?.get(String(write.request))
+            : result.confirmed === true
+              ? result.id
+              : undefined;
+        if (!id || removed.has(id)) return false;
+        removed.add(id);
       } else {
         if (!result?.id || typeof result.body !== 'string') return false;
         if (comments.has(result.id) !== (scope !== 'comment')) return false;
-        comments.set(result.id, result.body);
+        comments.set(result.id, {
+          body: result.body,
+          location: scope === 'comment' ? result.location : comments.get(result.id)?.location,
+        });
       }
     }
-    for (const { id, body } of draft.comments) {
-      if (comments.get(id) !== body) return false;
+    for (const id of removed) if (!comments.delete(id)) return false;
+    for (const { id, body, location } of draft.comments) {
+      const expected = comments.get(id);
+      if (expected?.body !== body) return false;
+      // GitLab's draft create/read API exposes the same position, including renames.
+      if (
+        task.ref.provider === 'gitlab' &&
+        (expected.location?.path !== location?.path ||
+          expected.location?.oldPath !== location?.oldPath ||
+          expected.location?.line !== location?.line ||
+          expected.location?.side !== location?.side)
+      )
+        return false;
       comments.delete(id);
     }
     if (comments.size) return false;
@@ -1882,12 +2024,7 @@ export class Engine {
 
 <!-- ${handle.marker} -->`;
     if (!summaryRequest) return draft.body === 'Review in progress.' + suffix;
-    return (
-      draft.body.endsWith(suffix) &&
-      createHash('sha256')
-        .update(JSON.stringify({ body: draft.body.slice(0, -suffix.length) }))
-        .digest('hex') === summaryRequest
-    );
+    return this.draftSummaryRequest(handle, draft.body) === summaryRequest;
   }
 
   private draftRechecked(task: Task, runId: string, snapshot: ReviewSnapshot) {
@@ -1913,7 +2050,7 @@ export class Engine {
     pr: PullRequest,
     snapshot: ReviewSnapshot,
     runId: string,
-    publishing = false,
+    { publishing = false, liveRecheck = false } = {},
   ) {
     const handle = task.review!;
     if (
@@ -1934,7 +2071,21 @@ export class Engine {
         'The PR changed before its recorded findings could be published.',
       );
     this.broker.reconcileDraftEdits(task, snapshot);
-    if (!this.recordedDraft(task, snapshot))
+    const failed = this.store.job(runId);
+    const accepted = task.quotaReviewPublication;
+    // A live recheck confirms the visible findings anew. Receipt order can differ
+    // from provider write order, and older removed findings may lack journal entries.
+    const confirmed = accepted
+      ? accepted.reviewId === handle.id && accepted.fingerprint === draftFingerprint(snapshot)
+      : liveRecheck
+        ? this.recordedDraft(task, snapshot, runId)
+        : this.matchesLatestDraftWrites(task, snapshot);
+    if (
+      !confirmed ||
+      (failed &&
+        (failed.quotaReview || codexQuotaFailure(failed)) &&
+        !sameRevision(pr, handle.revision))
+    )
       throw new AppError('draft_changed', draftInspectionRequired);
     for (const row of this.store.pendingReviewWrites(task.id, handle.marker)) {
       const key = String(row.id);
@@ -1969,11 +2120,22 @@ export class Engine {
     )
       return false;
     const action = this.prAction(task, pr, { ...evidence, nativeReview: snapshot });
-    if (action.kind === 'repair')
+    if (action.kind === 'repair' && !job.quotaReview && !codexQuotaFailure(job))
       return this.applyRepair(task, pr, action, { snapshot, finishingRun: true });
-    if (action.kind !== 'publish-findings') return false;
+    if (
+      action.kind !== 'publish-findings' ||
+      (job.nativeReviewMarker && job.nativeReviewMarker !== task.review.marker)
+    )
+      return false;
     try {
-      await this.verifyPartialDraft(task, pr, snapshot, job.id);
+      const liveRecheck =
+        task.ref.provider === 'github' &&
+        !!(task.draftRecheck || task.feedbackRecheck) &&
+        job.status === 'running' &&
+        !job.deferredResult &&
+        !job.quotaReview &&
+        !job.quotaStoppedAt;
+      await this.verifyPartialDraft(task, pr, snapshot, job.id, { liveRecheck });
     } catch (error) {
       if (
         error instanceof AppError &&
@@ -1996,6 +2158,7 @@ export class Engine {
       limitation: result.summary,
     };
     task.snapshot = snapshot;
+    task.quotaReviewPublication = this.reviewPublicationEvidence(task, snapshot);
     task.resumeState = 'reviewing';
     this.state(
       task,
@@ -2009,17 +2172,17 @@ export class Engine {
     const partial = task.partialReview!;
     if (task.review?.id !== partial.reviewId)
       throw new AppError('stale_review', 'The draft review changed before publication.');
-    const snapshot = await this.broker.publish(task, (pr, native) =>
-      this.verifyPartialDraft(task, pr, native, partial.runId, true),
-    );
-    const pr = await this.broker.readReviewPR(task, this.provider(prRef(task)));
+    const verify = async (pr: PullRequest, native: ReviewSnapshot) =>
+      this.verifyPartialDraft(task, pr, native, partial.runId, { publishing: true });
+    const snapshot = await this.broker.publish(task, verify);
+    const pr = await this.broker.readReviewPR(task);
     this.broker.assertOpenReview(task);
     if (snapshot.status !== 'published')
       throw new AppError(
         'publication_unconfirmed',
         'Waiting for GitHub to confirm publication of the review findings.',
       );
-    await this.verifyPartialDraft(task, pr, snapshot, partial.runId);
+    await verify(pr, snapshot);
     task.snapshot = snapshot;
     this.setFeedback(task, snapshot);
     if (partial.question)
@@ -2172,6 +2335,19 @@ export class Engine {
     };
   }
 
+  ciFixQuestionRunId(task: Task) {
+    if (
+      task.state === 'needs_input' &&
+      task.resumeState === 'fixing' &&
+      !task.fixingMergeConflict &&
+      sameRevision(task.ciRepairRevision, task.revision) &&
+      task.reason !== disputedFindings &&
+      task.inputRequest?.role === 'author' &&
+      task.inputRequest.generation === task.generation
+    )
+      return task.inputRequest.runId;
+  }
+
   coordinationBlocker(task: Task) {
     if (
       task.state === 'needs_input' &&
@@ -2249,6 +2425,12 @@ export class Engine {
         return { reason: redact(task.reason) };
       return { step: 'review', head: task.revision?.head };
     }
+    if (this.ciFixQuestionRunId(task))
+      return {
+        question: redact(task.reason),
+        head: task.revision?.head,
+        runId: task.inputRequest?.runId,
+      };
     const reply = this.recordedInputReply(task, job);
     const result = reply?.result;
     if (
@@ -2384,6 +2566,10 @@ export class Engine {
     delete task.reviewLessonProof;
     delete task.publicationRetry;
     task.partialReview = undefined;
+    delete task.quotaReviewPublication;
+    delete task.quotaResumeRunId;
+    delete task.quotaResumeWithCurrentInstructions;
+    delete task.quotaPause;
     task.draftRecheck = undefined;
     task.snapshot = undefined;
     task.approvedAt = undefined;
@@ -2424,6 +2610,7 @@ export class Engine {
   ) {
     if (sameRevision(task.revision, pr)) task.pr = pr;
     delete task.reviewChecksJob;
+    delete task.quotaReviewPublication;
     if (needsReviewChecks(task, pr)) {
       task.reviewAfterChecks = turn;
       this.state(task, 'awaiting_review_checks', 'Waiting for CI results before review');
@@ -2432,11 +2619,20 @@ export class Engine {
     delete task.reviewAfterChecks;
     this.state(task, 'reviewing', reason);
     const job = this.store.enqueue(task, 'reviewer', 'review', turn.input);
-    if (turn.freshContextRetry || turn.timeoutRetry) {
-      job.freshContextRetry = turn.freshContextRetry;
-      job.timeoutRetry = turn.timeoutRetry;
-      this.store.saveJob(job);
-    }
+    if (turn.quotaStoppedAt || turn.freshContextRetry || turn.timeoutRetry)
+      this.store.saveJob({
+        ...job,
+        freshContextRetry: turn.freshContextRetry,
+        timeoutRetry: turn.timeoutRetry,
+        instructions:
+          turn.quotaStoppedAt && !turn.useCurrentInstructions
+            ? turn.instructions
+            : job.instructions,
+        admittedPR: turn.admittedPR,
+        quotaReview: turn.quotaReview,
+        quotaStoppedAt: turn.quotaStoppedAt,
+        firstAttemptId: turn.firstAttemptId,
+      });
   }
   private hasFullReviewForCorrection(task: Task) {
     const feedback = task.feedback;
@@ -2758,9 +2954,278 @@ export class Engine {
     });
     return true;
   }
+  quotaStoppedJob(task: Task) {
+    if (task.state !== 'needs_input' || task.inputRequest || this.store.busy(task.id)) return;
+    const job = task.quotaResumeRunId
+      ? this.store.job(task.quotaResumeRunId)
+      : this.store.jobs(task.id).at(-1);
+    if (
+      job?.taskId === task.id &&
+      (job.generation === task.generation || job.id === task.quotaResumeRunId) &&
+      (job.error === task.reason || task.reason === quotaWaitReason) &&
+      codexQuotaFailure(job)
+    )
+      return job;
+  }
+
+  async recoverQuotaJob(id: string) {
+    return this.lock(id, async () => {
+      const task = this.store.getTask(id);
+      const job = this.quotaStoppedJob(task);
+      if (!job || !this.codexQuota || !task.resumeState || task.pendingFix) return;
+      const stoppedAt = job.finishedAt ?? job.createdAt;
+      const eligibleGroup = () => {
+        const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+        return (
+          !group?.deletedAt &&
+          !group?.deletion &&
+          group?.daddyState !== 'paused' &&
+          group?.daddyState !== 'archived'
+        );
+      };
+      if (!eligibleGroup()) return;
+      if (this.codexQuota.waiting(job.profile, stoppedAt)) {
+        if (task.reason !== quotaWaitReason) this.state(task, 'needs_input', quotaWaitReason);
+        return;
+      }
+
+      const actionId = job.actionId;
+      let step = job;
+      let input = job.input;
+      let resumeState = task.resumeState;
+      if (job.kind === 'chat' && task.resumeState === 'needs_input') {
+        const history = this.store.jobs(id);
+        const instructions: string[] = [];
+        const directRequest = this.store.db.prepare(
+          'SELECT 1 FROM operations WHERE id=? AND task_id=? AND request=?',
+        );
+        let index = history.findIndex((attempt) => attempt.id === job.id);
+        for (; index >= 0; index--) {
+          const chat = history[index];
+          if (
+            chat.generation !== job.generation ||
+            chat.kind !== 'chat' ||
+            !codexQuotaFailure(chat) ||
+            !chat.actionId?.startsWith('daddy:')
+          )
+            break;
+          const request = createHash('sha256')
+            .update(
+              JSON.stringify({
+                name: 'message_worker',
+                input: { taskId: id, instruction: chat.input },
+              }),
+            )
+            .digest('hex');
+          if (!directRequest.get(chat.actionId, task.groupId ?? id, request)) break;
+          instructions.unshift(chat.input);
+        }
+        const earlier = history[index];
+        // The older writer sent addressed instructions as conversations over the interrupted fix.
+        if (
+          instructions.length &&
+          earlier?.kind === 'fix' &&
+          earlier.generation === job.generation &&
+          codexQuotaFailure(earlier)
+        ) {
+          step = earlier;
+          input = [earlier.input, ...instructions].filter(Boolean).join('\n\n');
+          resumeState = 'fixing';
+        }
+      }
+      let quotaReview: Job['quotaReview'];
+      if (!isTicket(task)) {
+        const ref = prRef(task),
+          provider = this.provider(ref);
+        const pr = await this.broker.readReviewPR(task, provider);
+        const stale = () => {
+          delete task.quotaResumeRunId;
+          delete task.quotaResumeWithCurrentInstructions;
+          task.resumeState = resumeState;
+          this.state(
+            task,
+            'needs_input',
+            'The PR or review changed while waiting for Codex quota. Inspect the current evidence before resuming.',
+          );
+        };
+        if (!this.quotaTargetMatches(task, step, pr)) {
+          stale();
+          return;
+        }
+        const conflictFeedback =
+          step.kind === 'fix' && task.fixingMergeConflict
+            ? (this.releasedFixFeedback(step) ?? publishedFixFeedback(task, step))
+            : undefined;
+        if (conflictFeedback) {
+          const proof = await this.readConflictFeedback(task, conflictFeedback);
+          if (!proof) {
+            stale();
+            return;
+          }
+          quotaReview = {
+            id: proof.handle.id,
+            revision: revisionOf(pr),
+            publicationRevision: sameRevision(proof.handle.revision, pr)
+              ? undefined
+              : revisionOf(proof.handle.revision),
+            fingerprint: feedbackFingerprint(proof.snapshot),
+          };
+        }
+        const handle = task.review;
+        const usesPublishedFindings =
+          (step.kind === 'fix' &&
+            !task.fixingMergeConflict &&
+            !sameRevision(task.ciRepairRevision, task.revision)) ||
+          (step.kind === 'plan' && !!task.reviewRecovery);
+        if (step.kind === 'review' || usesPublishedFindings) {
+          if (
+            !handle ||
+            handle.revision.head !== pr.head ||
+            (step.kind === 'review' &&
+              (!sameRevision(handle.revision, pr) || step.nativeReviewMarker !== handle.marker))
+          ) {
+            stale();
+            return;
+          }
+          const snapshot = await this.broker.observeReview(task, handle, provider);
+          if (!sameRevision(snapshot.revision, handle.revision)) {
+            stale();
+            return;
+          }
+          if (step.kind === 'review') {
+            if (snapshot.status !== 'draft' || (await this.draftCarryProblem(task, pr, snapshot))) {
+              stale();
+              return;
+            }
+            if (handle.authorId && !this.matchesLatestDraftWrites(task, snapshot)) {
+              stale();
+              return;
+            }
+            const result = {
+              status: 'incomplete' as const,
+              checkedHead: pr.head,
+              summary: quotaWaitReason,
+            };
+            // Release recorded findings through the ordinary publication path.
+            if (
+              eligibleGroup() &&
+              !this.codexQuota.waiting(job.profile, stoppedAt) &&
+              (await this.stageReviewFindings(task, job, result, pr))
+            )
+              return;
+          } else {
+            const recorded = step.kind === 'fix' ? this.releasedFixFeedback(step) : undefined;
+            const recovery = task.reviewRecovery;
+            const expected =
+              step.kind === 'plan'
+                ? recovery?.reviewId === handle.id &&
+                  sameRevision(recovery.revision, handle.revision) &&
+                  recovery.branch === pr.branch &&
+                  recovery.targetBranch === pr.targetBranch &&
+                  recovery.fingerprint
+                : recorded &&
+                  recorded.status === 'published' &&
+                  sameRevision(recorded.revision, handle.revision) &&
+                  feedbackFingerprint(recorded);
+            if (
+              !hasReleasedReview(task) ||
+              snapshot.status !== 'published' ||
+              !expected ||
+              !publishedFeedbackForFingerprint(task, snapshot, expected) ||
+              this.broker.hasUnsettledPublishedWrites(task, handle, snapshot)
+            ) {
+              stale();
+              return;
+            }
+          }
+          quotaReview = {
+            id: handle.id,
+            revision: revisionOf(pr),
+            publicationRevision: sameRevision(handle.revision, pr)
+              ? undefined
+              : revisionOf(handle.revision),
+            fingerprint: feedbackFingerprint(snapshot),
+          };
+        }
+      }
+      if (!eligibleGroup() || this.codexQuota.waiting(job.profile, stoppedAt)) return;
+      this.store.transaction(() => {
+        const useCurrentInstructions = task.quotaResumeWithCurrentInstructions;
+        delete task.quotaResumeRunId;
+        delete task.quotaResumeWithCurrentInstructions;
+        if (step.kind === 'fix' && task.deferredWorkerInstructions?.length) {
+          input = [input, ...task.deferredWorkerInstructions.map((instruction) => instruction.text)]
+            .filter(Boolean)
+            .join('\n\n');
+          delete task.deferredWorkerInstructions;
+        }
+        task.resumeState = resumeState;
+        this.state(
+          task,
+          resumeState,
+          'Continuing the interrupted step after Codex quota recovered',
+        );
+        const retry = this.store.enqueue(task, step.role, step.kind, input, actionId);
+        retry.firstAttemptId = step.firstAttemptId ?? step.id;
+        retry.admittedPR = step.admittedPR;
+        retry.initialConflictBase = step.initialConflictBase;
+        if (!useCurrentInstructions) retry.instructions = step.instructions;
+        retry.freshContextRetry = step.freshContextRetry;
+        retry.timeoutRetry = step.timeoutRetry;
+        retry.quotaReview = quotaReview;
+        retry.quotaStoppedAt = stoppedAt;
+        this.store.saveJob(retry);
+        this.store.event(task.id, 'job.quota_resumed', { previousRun: job.id }, retry.id);
+      });
+    });
+  }
+
+  quotaTargetMatches(task: Task, job: Job, pr: PullRequest) {
+    const target = job.admittedPR ?? task.pr;
+    if (!sameRevision(job.admittedPR ?? task.revision, pr)) return false;
+    if (target?.targetCloneUrl !== pr.targetCloneUrl) return false;
+    if (job.kind === 'verify_merge')
+      return (
+        pr.state === 'merged' &&
+        !!pr.mergeCommit &&
+        pr.mergeCommit === target?.mergeCommit &&
+        sameOpenTarget(target, { ...pr, state: 'open' })
+      );
+    if (!sameOpenTarget(target, pr)) return false;
+    // The usual step admission still runs. Readiness is required for merge repair.
+    if (pr.draft === true)
+      return target?.draft === true && !(job.kind === 'fix' && task.fixingMergeConflict);
+    return task.ref.provider !== 'github' || pr.draft === false;
+  }
+
+  async checkQuotaReview(task: Task, job: Job, pr: PullRequest, observed?: ReviewSnapshot) {
+    const expected = job.quotaReview;
+    if (!expected) return;
+    if (job.kind === 'fix' && task.fixingMergeConflict) return this.checkConflictFix(task, job, pr);
+    const handle = task.review;
+    if (
+      handle?.id === expected.id &&
+      sameRevision(handle.revision, expected.publicationRevision ?? expected.revision) &&
+      sameRevision(expected.revision, pr) &&
+      this.quotaTargetMatches(task, job, pr)
+    ) {
+      const snapshot =
+        observed ?? (await this.broker.observeReview(task, handle, this.provider(prRef(task))));
+      if (
+        snapshot.status === (job.kind === 'review' ? 'draft' : 'published') &&
+        sameRevision(snapshot.revision, handle.revision) &&
+        feedbackFingerprint(snapshot) === expected.fingerprint &&
+        (job.kind === 'review' || !this.broker.hasUnsettledPublishedWrites(task, handle, snapshot))
+      )
+        return;
+    }
+    throw new AppError('stale_revision', quotaReviewChanged);
+  }
+
   async retryInterruptedStep(id: string) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
+      if (this.quotaStoppedJob(task)) return;
       if (
         task.state !== 'needs_input' ||
         !task.groupId ||
@@ -4575,11 +5040,18 @@ export class Engine {
     pr: PullRequest,
     job: Job,
     checkpoint: (task: Task, save?: FixSave) => Promise<string>,
+    feedback?: ReviewSnapshot | null,
   ) {
     const action = this.prAction(task, pr, { report: { kind: 'fix', result } });
     if (action.kind !== 'repair' || action.preparation !== 'checkpoint') return false;
+    if (feedback && !(await this.matchesPublishedFixFeedback(task, feedback)))
+      throw new AppError(
+        'stale_revision',
+        'The published review changed before saving the checkpoint.',
+      );
     return this.applyRepair(task, pr, action, {
       checkpoint: (current) => this.writeFixSave(current, job, result.summary, checkpoint, pr),
+      snapshot: feedback ?? task.feedback,
       finishingRun: true,
     });
   }
@@ -4659,14 +5131,14 @@ export class Engine {
     });
     return fresh;
   }
-  private async targetAdvancedForFix(task: Task, pr: PullRequest) {
+  private async targetAdvancedForFix(task: Task, pr: PullRequest, allowDraft = false) {
     const pinned = task.revision;
     return (
       task.ref.provider === 'github' &&
       !!pinned &&
       !task.pendingFix &&
       (!task.pendingAuthorHead || task.pendingAuthorHead === pinned.head) &&
-      pr.draft === false &&
+      (pr.draft === false || (allowDraft && pr.draft === true)) &&
       pr.head === pinned.head &&
       pr.base !== pinned.base &&
       sameOpenTarget(task.pr, pr) &&
@@ -4686,7 +5158,7 @@ export class Engine {
       !this.hasPublishedFixFeedback(task, pr)
     )
       return false;
-    return this.targetAdvancedForFix(task, pr);
+    return this.targetAdvancedForFix(task, pr, !task.fixingMergeConflict);
   }
 
   private recordedAgentResult(taskId: string, runId: string): AgentResult | undefined {
@@ -5123,13 +5595,20 @@ export class Engine {
         result.checkedHead !== task.revision?.head
       )
         return;
-      await this.handOffIncompleteFix(
-        task,
-        result,
-        await this.broker.readReviewPR(task),
-        job,
-        checkpoint,
-      );
+      const feedback = this.releasedFixFeedback(job);
+      try {
+        await this.handOffIncompleteFix(
+          task,
+          result,
+          await this.broker.readReviewPR(task),
+          job,
+          checkpoint,
+          feedback,
+        );
+      } catch (error) {
+        if (!(error instanceof AppError) || error.code !== 'stale_revision') throw error;
+        this.state(task, 'needs_input', error.message);
+      }
     });
   }
 
@@ -5344,12 +5823,7 @@ export class Engine {
         !this.matchesReviewLimitRevision(task, pr, task.reviewLimitResume.revision))
     )
       return this.holdMovedReviewLimit(task, pr, provider);
-    if (
-      task.pendingFix ||
-      (task.state === 'awaiting_push' &&
-        !!task.pendingAuthorHead &&
-        task.pendingAuthorHead !== task.revision?.head)
-    ) {
+    if (task.pendingFix || (task.state === 'awaiting_push' && savedFixToSubmit(task))) {
       await this.checkSavedFix(task, pr);
       return task;
     }
@@ -5495,6 +5969,14 @@ export class Engine {
         current: snapshot,
       });
     if (
+      task.state === 'awaiting_publication' &&
+      snapshot.status === 'published' &&
+      sameRevision(snapshot.revision, task.revision)
+    ) {
+      await this.advancePublishedReview(task, pr, snapshot);
+      return this.store.getTask(id);
+    }
+    if (
       !task.reviewedDraft &&
       task.reviewFinished &&
       this.broker.hasReviewObservation(task, task.review)
@@ -5515,20 +5997,21 @@ export class Engine {
       );
       return task;
     }
-    if (task.state === 'awaiting_publication' && snapshot.status === 'published') {
-      await this.advancePublishedReview(task, pr, snapshot);
-    } else if (task.state === 'awaiting_merge' && !autoMergeRequested(this.store, task)) {
-      if (snapshot.status === 'published' && task.reviewFinished && !snapshot.comments.length)
-        await this.finish(task);
-      else
-        this.state(
-          task,
-          'needs_input',
-          'The reviewed revision needs verification before completion',
-        );
-    } else if (task.state === 'awaiting_checks' || task.state === 'awaiting_plan_approval')
-      await this.finish(task);
-    else this.store.saveTask(task);
+    if (
+      task.state === 'awaiting_merge' ||
+      task.state === 'awaiting_checks' ||
+      task.state === 'awaiting_plan_approval'
+    ) {
+      if (await this.confirmReviewCompletion(task, pr, snapshot)) {
+        task.snapshot = snapshot;
+        if (task.state === 'awaiting_merge' && autoMergeRequested(this.store, task))
+          this.store.saveTask(task);
+        else await this.finish(task);
+      }
+    } else {
+      task.snapshot = snapshot;
+      this.store.saveTask(task);
+    }
     return this.store.getTask(id);
   }
   // Keep the original PR identity pinned until the provider confirms the saved head.
@@ -5550,7 +6033,7 @@ export class Engine {
       task.pendingFix = { revision: original };
       this.store.saveTask(task);
     }
-    const sameTarget = sameOpenTarget(task.pr, pr) && !pr.draft;
+    const sameTarget = sameOpenTarget(task.pr, pr) && (!pr.draft || !task.fixingMergeConflict);
     if (task.revision?.head === head) {
       if (sameTarget && sameRevision(task.revision, pr)) {
         if (resume) this.state(task, 'queued', 'New revision is ready for review');
@@ -5689,6 +6172,19 @@ export class Engine {
           task,
           'needs_input',
           'Auto-merge is disabled. The saved conflict resolution is waiting for submission.',
+        );
+        return;
+      }
+      const feedback = this.savedFixFeedback(task, head);
+      if (
+        feedback === null ||
+        (feedback && !(await this.matchesPublishedFixFeedback(task, feedback)))
+      ) {
+        task.resumeState = 'awaiting_push';
+        this.state(
+          task,
+          'needs_input',
+          `Saved fix ${head} is preserved. The published review changed before submission.`,
         );
         return;
       }
@@ -6513,12 +7009,22 @@ export class Engine {
         }
       }
       // The merge can have a newer base than the publication the architect reads.
+      let admittedFeedback = snapshot;
+      if (
+        recovery &&
+        task.review?.id === recovery.reviewId &&
+        sameRevision(task.review.revision, recovery.revision) &&
+        sameRevision(snapshot.revision, recovery.revision)
+      ) {
+        const matched = publishedFeedbackForFingerprint(task, snapshot, recovery.fingerprint);
+        if (matched) admittedFeedback = matched;
+      }
       if (
         (job.kind === 'plan' && !sameRevision(recovery?.revision, snapshot.revision)) ||
         (recovery &&
           task.review?.id === recovery.reviewId &&
           sameRevision(task.review.revision, recovery.revision) &&
-          !matchesRecoveryPublication(snapshot, recovery))
+          !matchesRecoveryPublication(admittedFeedback, recovery))
       ) {
         this.recheckChangedFeedback(task, pr, snapshot);
         return false;
@@ -6571,7 +7077,7 @@ export class Engine {
         this.store.event(
           task.id,
           'author.feedback_snapshot',
-          { ...snapshot, reviewId: handle?.id },
+          { ...admittedFeedback, reviewId: handle?.id },
           job.id,
         );
       return true;
@@ -6695,14 +7201,27 @@ export class Engine {
         this.broker.assertPublishedFindings(task, binding.review, native);
       }
 
+      const replayingResult =
+        job.quotaStoppedAt ||
+        this.store
+          .jobs(task.id)
+          .some(
+            (previous) =>
+              previous.generation === job.generation &&
+              previous.kind === 'fix' &&
+              previous.status === 'failed' &&
+              previous.errorCode === 'stale_revision' &&
+              (previous.error?.includes(conflictFeedbackChanged) ||
+                (previous.quotaReview && previous.error?.includes(quotaReviewChanged))),
+          );
       const changedFeedback =
         feedback &&
         binding &&
         native &&
         (native.status !== 'published' ||
           !sameRevision(native.revision, feedback.snapshot.revision) ||
-          feedbackFingerprint(native, prepared) !==
-            feedbackFingerprint(feedback.snapshot, prepared) ||
+          feedbackFingerprint(native, prepared || !!replayingResult) !==
+            feedbackFingerprint(feedback.snapshot, prepared || !!replayingResult) ||
           (recovery?.reviewId === binding.review.id &&
             !matchesRecoveryPublication(native, recovery)));
       const findingCheckpoint = this.broker.findingCheckpoint(task.id);
@@ -6726,6 +7245,7 @@ export class Engine {
       if (feedback && binding && native) {
         const { review, complete } = binding;
         if (changedFeedback) {
+          if (replayingResult) throw new AppError('stale_revision', conflictFeedbackChanged);
           this.recheckChangedFeedback(task, current, native, undefined, review);
           return false;
         }
@@ -6737,7 +7257,11 @@ export class Engine {
           this.scheduleReviewRecovery(task, native, job, { pr: task.pr!, review })
         )
           return false;
-        feedback = { reviewId: review.id, snapshot: native, marker: review.marker };
+        feedback = {
+          reviewId: review.id,
+          snapshot: prepared ? native : feedback.snapshot,
+          marker: review.marker,
+        };
       }
       this.store.transaction(() => {
         task.conflictFeedback = binding ? (feedback ?? null) : null;
@@ -7110,6 +7634,7 @@ export class Engine {
     }
     const native = await this.broker.readObservedReview(task, task.review);
     const confirmed = await this.broker.readReviewPR(task);
+    await this.checkQuotaReview(task, job, confirmed, native);
     if (!(await this.canContinueReviewPlan(task, confirmed))) {
       await this.reconcileLocked(task.id);
       return;
@@ -7117,7 +7642,7 @@ export class Engine {
     if (
       native.status !== 'published' ||
       !sameRevision(native.revision, recovery.revision) ||
-      feedbackFingerprint(native) !== recovery.fingerprint
+      !publishedFeedbackForFingerprint(task, native, recovery.fingerprint)
     ) {
       if (native.status === 'published') {
         this.recheckChangedFeedback(task, confirmed, native);
@@ -7238,12 +7763,75 @@ export class Engine {
       pr = checked;
     }
     if (!(await this.confirmCompletedReview(task))) return true;
+    const accepted = task.snapshot?.status === 'published' ? task.feedback : undefined;
+    if (!(await this.acceptPublication(task, snapshot, pr, accepted))) return true;
     task.snapshot = snapshot;
     this.setFeedback(task, snapshot);
     if (sameRevision(task.revision, pr)) task.pr = pr;
     await this.afterPublishedReview(task, pr, snapshot);
     return true;
   }
+  private async acceptPublication(
+    task: Task,
+    snapshot: ReviewSnapshot,
+    pr: PullRequest,
+    accepted?: ReviewSnapshot,
+  ) {
+    try {
+      if (task.quotaReviewPublication) this.verifyDeliveredPublication(task, pr, snapshot);
+      if (
+        accepted?.status === 'published' &&
+        sameRevision(accepted.revision, snapshot.revision) &&
+        draftFingerprint(snapshot) !== draftFingerprint(accepted)
+      )
+        throw new AppError('draft_changed', draftInspectionRequired);
+      await this.broker.confirmPublishedWrite(task, task.review!, snapshot);
+      return true;
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== 'draft_changed') throw error;
+      return this.holdReviewPublication(task);
+    }
+  }
+  async confirmReviewCompletion(
+    task: Task,
+    pr: PullRequest,
+    observed?: ReviewSnapshot,
+    recheck?: () => void,
+  ) {
+    // When verification was assigned after an external merge, the merged result is the evidence.
+    if (
+      pr.state === 'merged' &&
+      sameRevision(task.verifiedMerge, pr) &&
+      task.verifiedMerge?.mergeCommit === pr.mergeCommit
+    )
+      return true;
+    const review = task.review;
+    const snapshot =
+      observed ??
+      (review && (await this.broker.observeReview(task, review, this.provider(prRef(task)))));
+    recheck?.();
+    if (
+      !review ||
+      !task.reviewFinished ||
+      !sameOpenTarget(task.pr, pr) ||
+      !sameRevision(task.revision, pr) ||
+      !sameRevision(review.revision, pr) ||
+      snapshot?.status !== 'published' ||
+      !sameRevision(snapshot.revision, pr) ||
+      snapshot.comments.length ||
+      (!!review.authorId && review.authorId !== snapshot.authorId)
+    ) {
+      return this.holdReviewPublication(task);
+    }
+    return this.acceptPublication(task, snapshot, pr, task.feedback);
+  }
+
+  private holdReviewPublication(task: Task) {
+    task.resumeState = 'needs_input';
+    this.state(task, 'needs_input', draftInspectionRequired);
+    return false;
+  }
+
   private async afterPublishedReview(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
     delete task.publicationRetry;
     delete task.feedbackRecheck;
@@ -7473,6 +8061,36 @@ export class Engine {
       this.queuePublishedFix(task, 'Continuing against the saved published findings');
     }
   }
+  private reviewPublicationEvidence(task: Task, snapshot: ReviewSnapshot) {
+    return {
+      reviewId: task.review!.id,
+      fingerprint: draftFingerprint(snapshot),
+      markedFingerprint:
+        task.ref.provider === 'gitlab'
+          ? markedDraftFingerprint(snapshot, task.review!.marker)
+          : undefined,
+    };
+  }
+  private verifyDeliveredPublication(task: Task, pr: PullRequest, snapshot: ReviewSnapshot) {
+    const expected = task.quotaReviewPublication!;
+    const matches =
+      snapshot.status === 'published' && task.ref.provider === 'gitlab'
+        ? !!expected.markedFingerprint &&
+          markedDraftFingerprint(snapshot, task.review!.marker) === expected.markedFingerprint
+        : expected.fingerprint === draftFingerprint(snapshot);
+    if (
+      task.review?.id !== expected.reviewId ||
+      !sameOpenTarget(task.pr, pr) ||
+      !sameRevision(task.review.revision, pr) ||
+      !sameRevision(task.review.revision, snapshot.revision) ||
+      !matches ||
+      this.broker.hasUnsettledDraftWrites(task, snapshot, {
+        publishing: true,
+        confirmedContent: true,
+      })
+    )
+      throw new AppError('draft_changed', draftInspectionRequired);
+  }
   async publish(id: string, expected?: ExpectedTask) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
@@ -7504,7 +8122,9 @@ export class Engine {
         const review = this.completedReviewJob(task);
         const publication = await this.broker.publish(
           task,
-          undefined,
+          task.quotaReviewPublication
+            ? async (pr, snapshot) => this.verifyDeliveredPublication(task, pr, snapshot)
+            : undefined,
           (handle, comments, missingId) => {
             const ids = review?.reviewFindingIds?.[handle.id];
             if (
@@ -7632,12 +8252,20 @@ export class Engine {
     text: string,
     actionId?: string,
     deferUntilPublished = false,
+    ciAnswerRunId?: string,
   ) {
     return this.lock(id, async () => {
       const task = this.store.getTask(id);
+      if (ciAnswerRunId && (this.ciFixQuestionRunId(task) !== ciAnswerRunId || this.store.busy(id)))
+        throw new AppError('stale_task', 'The CI worker is no longer waiting for this answer.');
+      const quotaStop = this.quotaStoppedJob(task);
       if (
         role === 'author' &&
-        (deferUntilPublished || task.fixSave || task.pendingFix || task.state === 'awaiting_push')
+        ((actionId && quotaStop?.kind === 'fix') ||
+          deferUntilPublished ||
+          task.fixSave ||
+          task.pendingFix ||
+          task.state === 'awaiting_push')
       ) {
         const key = actionId ?? randomUUID();
         this.store.transaction(() => {
@@ -7654,6 +8282,7 @@ export class Engine {
         });
         return task;
       }
+      if (quotaStop) throw new AppError(quotaExhausted, quotaWaitReason);
       if (task.fixSave || task.pendingFix || task.state === 'awaiting_push')
         throw new AppError(
           'fix_pending',
@@ -7688,6 +8317,10 @@ export class Engine {
         ) {
           this.rememberClarification(task, text);
           this.queueImplementation(task, actionId);
+          return;
+        }
+        if (role === 'author' && this.ciFixQuestionRunId(task)) {
+          this.queueAnsweredFix(task, text, actionId);
           return;
         }
         if (
@@ -7769,6 +8402,10 @@ export class Engine {
     const save = task.fixSave;
     if (!save || !this.readFixSave) return;
     const job = this.store.jobs(task.id).find((job) => job.id === save.runId);
+    const recorded = this.store.db
+      .prepare("SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.fixes_saved'")
+      .all(task.id, save.runId)
+      .map((event) => JSON.parse(String(event.data)) as { head: string; revision?: Revision });
     let head: string;
     try {
       if (
@@ -7783,17 +8420,15 @@ export class Engine {
         !samePullRequestTarget(save.pr, task.pr)
       )
         throw new Error('The original fix run or target changed.');
-      head = savedHead ?? (await this.readFixSave(task, save));
+      head =
+        savedHead ??
+        (save.confirmedUnchanged ? save.revision.head : await this.readFixSave(task, save));
     } catch (error) {
       const reason = `Could not confirm local save for run ${save.runId}. The author copy was preserved. ${redact(String(error))}`;
       if (task.reason !== reason) this.state(task, 'needs_input', reason);
       return;
     }
 
-    const recorded = this.store.db
-      .prepare("SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.fixes_saved'")
-      .all(task.id, save.runId)
-      .map((event) => JSON.parse(String(event.data)) as { head: string; revision?: Revision });
     const previous = task.pendingAuthorHead;
     if (
       recorded.some(
@@ -7836,6 +8471,10 @@ export class Engine {
         },
       );
     } else if (head === save.revision.head && !task.pendingFix) {
+      if (!save.confirmedUnchanged) {
+        save.confirmedUnchanged = true;
+        this.store.saveTask(task);
+      }
       const pr = await this.provider(prRef(task)).getPR(prRef(task));
       if (
         task.reviewLimitResume &&
@@ -7849,7 +8488,7 @@ export class Engine {
         await this.holdMovedReviewLimit(task, pr, this.provider(prRef(task)));
         return;
       }
-      if (!sameRevision(pr, save.revision) || !sameOpenTarget(save.pr, pr) || pr.draft) {
+      if (!sameRevision(pr, save.revision) || !sameOpenTarget(save.pr, pr)) {
         this.state(task, 'needs_input', 'The PR changed after the worker saved no code changes.');
         return;
       }
@@ -7886,6 +8525,7 @@ export class Engine {
     head: string,
     alreadyRecorded = false,
     feedback?: Pick<FixSave, 'feedbackHead' | 'feedbackFingerprint' | 'feedbackRevision'>,
+    resultRunId = runId,
   ) {
     const save = task.fixSave;
     delete task.fixSave;
@@ -7899,6 +8539,7 @@ export class Engine {
           'author.fixes_saved',
           {
             head,
+            resultRunId,
             revision: task.revision,
             reviewId: conflictFeedback?.reviewId ?? task.review?.id,
             feedbackRevision: evidence?.feedbackRevision ?? conflictFeedback?.snapshot.revision,
@@ -7966,11 +8607,78 @@ export class Engine {
   ) {
     return this.lock(job.taskId, async () => {
       const task = this.store.getTask(job.taskId);
-      if (task.generation !== job.generation || task.state === 'paused') {
+      if (
+        task.generation !== job.generation ||
+        task.state === 'paused' ||
+        codexQuotaFailure(this.store.job(job.id) ?? job)
+      ) {
         this.store.event(task.id, 'job.stale_result', { generation: job.generation }, job.id);
         return;
       }
+      if (job.kind === 'fix' && task.fixSave) {
+        await this.settleFixSave(task);
+        return;
+      }
+      const saved =
+        job.deferredResult &&
+        job.kind === 'fix' &&
+        this.store.db
+          .prepare(
+            `SELECT 1 FROM events WHERE task_id=? AND type='author.fixes_saved'
+             AND coalesce(json_extract(data,'$.resultRunId'), run_id)=?`,
+          )
+          .get(task.id, job.deferredResultRunId ?? job.id);
+      const conflictDelivery = job.kind === 'fix' && task.fixingMergeConflict;
+      const ciDelivery =
+        job.kind === 'fix' &&
+        !conflictDelivery &&
+        !!task.ciRepairRevision &&
+        !isTicket(task) &&
+        task.ref.provider !== 'demo';
+      let ciDeliveryPR: PullRequest | undefined;
+      if (ciDelivery && !saved && !task.pendingFix) {
+        const pr = await this.broker.readReviewPR(task);
+        if (pr.state === 'merged') {
+          this.state(
+            task,
+            'needs_input',
+            'GitHub already reported a merge. Verify the merged revision.',
+          );
+          return;
+        }
+        const compatible = job.quotaStoppedAt
+          ? this.quotaTargetMatches(task, job, pr)
+          : sameOpenTarget(task.pr, pr) &&
+            (sameRevision(task.ciRepairRevision, pr) ||
+              (!task.reviewLimitResume && (await this.fixCanContinueOnAdvancedBase(task, pr))));
+        if (!sameRevision(task.ciRepairRevision, task.revision) || !compatible) {
+          if (task.reviewLimitResume) {
+            await this.holdMovedReviewLimit(task, pr, this.provider(prRef(task)));
+            return;
+          }
+          throw new AppError(
+            'stale_revision',
+            'The PR changed during the CI fix. Check the current revision.',
+          );
+        }
+        ciDeliveryPR = pr;
+      }
+      if (!saved && job.quotaReview && job.kind === 'fix' && !conflictDelivery)
+        await this.checkQuotaReview(task, job, await this.provider(prRef(task)).getPR(prRef(task)));
       if (
+        !saved &&
+        !ciDelivery &&
+        job.kind === 'fix' &&
+        !isTicket(task) &&
+        task.ref.provider !== 'demo' &&
+        (conflictDelivery ||
+          (!job.quotaReview &&
+            ((job.deferredResult && result.status !== 'incomplete') ||
+              (fixFeedback && saveFix && result.status === 'completed'))))
+      )
+        await this.checkFixDelivery(task, job, fixFeedback);
+      if (
+        !saved &&
         saveFix &&
         job.kind === 'fix' &&
         result.status === 'completed' &&
@@ -7979,6 +8687,16 @@ export class Engine {
         !result.disputedCommentIds?.length
       ) {
         const feedback = fixFeedback === undefined ? task.feedback : fixFeedback;
+        if (
+          job.quotaReview &&
+          feedback?.status === 'published' &&
+          sameRevision(
+            feedback.revision,
+            job.quotaReview.publicationRevision ?? job.quotaReview.revision,
+          ) &&
+          feedbackFingerprint(feedback) === job.quotaReview.fingerprint
+        )
+          task.feedback = feedback;
         const feedbackEvidence = {
           feedbackHead: feedback?.status === 'published' ? feedback.revision.head : null,
           feedbackRevision:
@@ -8005,15 +8723,19 @@ export class Engine {
             if (task.fixSave || head === result.checkedHead) return;
           } else {
             this.store.transaction(() => {
-              this.recordFixSave(task, job.id, head, false, feedbackEvidence);
+              this.recordFixSave(
+                task,
+                job.id,
+                head,
+                false,
+                feedbackEvidence,
+                job.deferredResultRunId,
+              );
               // Keep the report with the saved commit even if the PR read fails.
               this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
             });
           }
         }
-      } else if (job.kind === 'fix' && task.fixSave) {
-        await this.settleFixSave(task);
-        return;
       }
       if (isTicket(task)) {
         if (
@@ -8107,7 +8829,10 @@ export class Engine {
         });
         return;
       }
-      const pr = await this.broker.readReviewPR(task, this.provider(prRef(task)));
+      const pr =
+        (task.pendingFix ? undefined : ciDeliveryPR) ?? (await this.broker.readReviewPR(task));
+      if (job.quotaStoppedAt && !task.pendingFix && !this.quotaTargetMatches(task, job, pr))
+        throw new AppError('stale_revision', quotaReviewChanged);
       if (
         (job.kind === 'review' || (job.kind === 'fix' && task.ciRepairRevision)) &&
         pr.state === 'open' &&
@@ -8130,23 +8855,6 @@ export class Engine {
           task.resumeState = 'awaiting_push';
           this.state(task, 'awaiting_push', 'Author saved the fixes; sending them to the PR');
         }
-        return;
-      }
-      if (
-        job.kind === 'fix' &&
-        task.ref.provider !== 'demo' &&
-        task.ciRepairRevision &&
-        (!sameRevision(task.ciRepairRevision, pr) || !sameOpenTarget(task.pr, pr))
-      ) {
-        this.store.message(task.id, job.role, 'agent', result.summary, job.id, job.id);
-        if (task.reviewLimitResume)
-          await this.holdMovedReviewLimit(task, pr, this.provider(prRef(task)));
-        else
-          this.state(
-            task,
-            'needs_input',
-            'The PR changed during the CI fix. Check the current revision.',
-          );
         return;
       }
       if (job.kind === 'verify_merge') {
@@ -8309,7 +9017,7 @@ export class Engine {
       if (
         job.kind === 'fix' &&
         saveFix &&
-        (await this.handOffIncompleteFix(task, result, pr, job, saveFix))
+        (await this.handOffIncompleteFix(task, result, pr, job, saveFix, fixFeedback))
       )
         return;
       if (
@@ -8353,6 +9061,36 @@ export class Engine {
         let snapshot = await readSnapshot();
         if (!snapshot) return;
         const observed = this.broker.findingCheckpoint(task.id);
+        const verifyDraft = (snapshot: ReviewSnapshot) => {
+          const observedWrites = this.draftWriteJournal(task, snapshot, true);
+          if (!observedWrites) throw new AppError('draft_changed', draftInspectionRequired);
+          const validateDraft =
+            observedWrites.length > 0 ||
+            job.quotaReview ||
+            (job.deferredResult && task.ref.provider !== 'demo');
+          if (
+            validateDraft &&
+            (!(job.quotaReview
+              ? this.quotaTargetMatches(task, job, pr)
+              : sameRevision(task.revision, pr) && sameOpenTarget(task.pr, pr)) ||
+              !sameRevision(task.review?.revision, snapshot.revision) ||
+              (job.nativeReviewMarker && job.nativeReviewMarker !== task.review?.marker) ||
+              (job.quotaReview &&
+                (task.review?.id !== job.quotaReview.id ||
+                  !sameRevision(job.quotaReview.revision, snapshot.revision))) ||
+              ((task.review?.authorId || !job.quotaReview) &&
+                (((!tracked || !this.broker.matchesCheckedDraft(task, job, snapshot)) &&
+                  !this.matchesLatestDraftWrites(task, snapshot)) ||
+                  this.broker.hasUnsettledDraftWrites(task, snapshot, { confirmedContent: true }))))
+          )
+            throw new AppError(
+              'stale_revision',
+              job.quotaReview
+                ? quotaReviewChanged
+                : 'The PR or review changed before review delivery.',
+            );
+          return validateDraft;
+        };
         const verified = new Set(result.verifiedCommentIds ?? []);
         const evidence = await this.currentFindingEvidence(task, job, true).catch(
           (error: unknown) => {
@@ -8379,6 +9117,7 @@ export class Engine {
             return;
           }
         }
+        const validateDraft = verifyDraft(snapshot);
         if (
           !evidence ||
           (!snapshot.comments.length && this.hasUnverifiedFindings(task, verified, evidence))
@@ -8445,6 +9184,9 @@ export class Engine {
         task.reviewLessonProof = lesson;
         task.reviewFinished = true;
         if (tracked) task.reviewedDraft = snapshot;
+        task.quotaReviewPublication = validateDraft
+          ? this.reviewPublicationEvidence(task, snapshot)
+          : undefined;
         task.completedReview = {
           runId: job.id,
           reviewId: task.review!.id,
@@ -8585,6 +9327,12 @@ export class Engine {
         return this.queueMergeVerification(task, pr);
       }
       if (action === 'pause') {
+        const quota =
+          this.quotaStoppedJob(task) ??
+          this.store
+            .activeJobs(id)
+            .find((job) => job.generation === task.generation && job.quotaStoppedAt);
+        const quotaResumeState = task.resumeState;
         this.preserveReviewQuestion(task);
         if (
           task.mergeVerificationRequest?.kind !== 'resume' ||
@@ -8598,10 +9346,18 @@ export class Engine {
           task.state === 'needs_input' && task.inputRequest?.generation === task.generation
             ? { ...task.inputRequest, pausedQuestion: task.reason }
             : undefined;
-        task.generation++;
-        this.store.cancelJobs(id);
-        this.onCancel(id);
         this.store.transaction(() => {
+          if (task.reviewAfterChecks?.quotaStoppedAt)
+            task.reviewAfterChecks.useCurrentInstructions = true;
+          if (quota)
+            task.quotaPause = {
+              state: task.state,
+              reason: task.reason,
+              resumeState: codexQuotaFailure(quota) ? quotaResumeState : task.resumeState,
+              jobId: quota.id,
+            };
+          task.generation++;
+          this.store.cancelJobs(id);
           this.state(
             task,
             'paused',
@@ -8611,6 +9367,7 @@ export class Engine {
             request && { ...request, generation: task.generation },
           );
         });
+        this.onCancel(id);
       } else if (
         action === 'resume-review-limit' ||
         (action === 'resume' && !task.groupId && task.reason === reviewLimitReason)
@@ -8735,6 +9492,43 @@ export class Engine {
           !reason?.trim()
         )
           return task;
+        if (this.ciFixQuestionRunId(task))
+          throw new AppError(
+            'fix_clarification_required',
+            'Send the answer to the CI worker before resuming.',
+          );
+        if (this.quotaStoppedJob(task)) return task;
+        if (task.state === 'paused' && task.quotaPause) {
+          const paused = task.quotaPause;
+          const job = this.store.job(paused.jobId);
+          this.store.transaction(() => {
+            delete task.quotaPause;
+            task.resumeState = paused.resumeState;
+            if (job?.taskId === id && codexQuotaFailure(job)) {
+              task.quotaResumeRunId = job.id;
+              task.quotaResumeWithCurrentInstructions = true;
+            } else if (job?.taskId === id && job.status === 'cancelled' && job.quotaStoppedAt)
+              this.store.saveJob({
+                ...job,
+                id: randomUUID(),
+                firstAttemptId: job.firstAttemptId ?? job.id,
+                generation: task.generation,
+                profile: this.store.jobProfile(task, job.role, job.kind),
+                instructions: effectiveInstructions(
+                  task.groupId ? this.store.getGroup(task.groupId).instructions : undefined,
+                  job.role === 'author' ? 'worker' : 'daddy',
+                ),
+                groupGeneration: task.groupId
+                  ? this.store.getGroup(task.groupId).generation
+                  : undefined,
+                status: 'queued',
+                startedAt: undefined,
+                finishedAt: undefined,
+              });
+            this.state(task, paused.state, paused.reason);
+          });
+          return task;
+        }
         if (
           task.state === 'needs_input' &&
           task.openReviewQuestion?.runId &&
@@ -8765,7 +9559,7 @@ export class Engine {
           this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
           return task;
         }
-        if (task.pendingFix && task.pendingAuthorHead) {
+        if (!isTicket(task) && task.pendingFix && task.pendingAuthorHead) {
           if (await this.checkSavedFix(task, await this.broker.readReviewPR(task), true)) {
             task.pendingFix.attempted = false;
             this.state(task, 'awaiting_push', 'Resuming submission of the saved fix');
@@ -8789,6 +9583,13 @@ export class Engine {
             );
           return task;
         }
+        if (
+          task.state === 'needs_input' &&
+          task.reason === draftInspectionRequired &&
+          task.reviewFinished &&
+          task.snapshot?.status === 'published'
+        )
+          return task;
         if (
           task.reviewRecovery &&
           !task.reviewRecovery.plan &&
@@ -8816,6 +9617,13 @@ export class Engine {
             'awaiting_merge',
             'Review complete. Waiting for GitHub to merge the PR.',
           );
+          return task;
+        }
+        if (
+          task.resumeState === 'awaiting_checks' ||
+          task.resumeState === 'awaiting_plan_approval'
+        ) {
+          this.state(task, task.resumeState, resumedProviderState);
           return task;
         }
         const interruptedFix = this.interruptedFixJob(task);
@@ -8882,11 +9690,9 @@ export class Engine {
           return task;
         }
         const target = task.review
-          ? !task.reviewFinished
-            ? 'needs_input'
-            : task.snapshot?.status === 'published'
-              ? 'awaiting_push'
-              : 'awaiting_publication'
+          ? task.reviewFinished && task.snapshot?.status !== 'published'
+            ? 'awaiting_publication'
+            : 'needs_input'
           : 'queued';
         if (resourcePaused) {
           this.store.transaction(() => {
@@ -8936,6 +9742,12 @@ export class Engine {
               ? await this.confirmOpenReviewSources(task, current)
               : current;
           if (!checked) return task;
+          if (
+            (checked.state === 'open' || !tracked) &&
+            (!(await this.confirmReviewCompletion(task, checked, undefined, check)) ||
+              !(await this.confirmCompletedReview(task)))
+          )
+            return task;
           check?.();
           task.pr = checked;
           if (task.policy.requireChecks && !task.checksWaivedAt && checked.checks !== 'passing') {
@@ -8980,7 +9792,8 @@ export class Engine {
         if (
           task.state === 'awaiting_checks' &&
           current.state === 'open' &&
-          !(await this.confirmOpenReviewSources(task, current))
+          (!(await this.confirmOpenReviewSources(task, current)) ||
+            !(await this.confirmReviewCompletion(task, current, undefined, check)))
         )
           return task;
         check?.();
@@ -9276,19 +10089,68 @@ export class Engine {
           ['reviewing', 'fixing'].includes(this.store.getTask(job.taskId).state))
       ) {
         const pending = this.store.getTask(job.taskId);
+        const deliveryStep =
+          job.kind === 'fix' ? 'fixing' : job.kind === 'review' ? 'reviewing' : undefined;
+        if (job.status === 'running' && deliveryStep) {
+          const sameGeneration = pending.generation === job.generation;
+          if (this.restoreDeliveryFailure(job)) continue;
+          if (sameGeneration && pending.state === deliveryStep && !job.deferredResult) {
+            if (job.kind === 'fix') job.deferredResult = this.savedFixReply(pending, job);
+            if (!job.deferredResult) Object.assign(job, this.runtimeDelivery(pending, job));
+          }
+          if (job.deferredResult && (!sameGeneration || pending.state !== deliveryStep)) {
+            // Delivery left the active step, or a more recent generation took over.
+            job.status = sameGeneration ? 'completed' : 'cancelled';
+            delete job.deferredResult;
+            delete job.deferredResultRunId;
+            delete job.deferredFixFeedback;
+            job.finishedAt = now();
+            this.store.transaction(() => {
+              this.store.saveJob(job);
+              this.store.event(job.taskId, `job.${job.status}`, { kind: job.kind }, job.id);
+            });
+            continue;
+          }
+          if (
+            sameGeneration &&
+            pending.state === deliveryStep &&
+            (job.deferredResult ||
+              (job.kind === 'fix' &&
+                job.preparingCIFix &&
+                sameRevision(pending.ciRepairRevision, pending.revision)))
+          ) {
+            // Continue result delivery or CI admission without replaying the model.
+            job.status = 'queued';
+            delete job.startedAt;
+            delete job.finishedAt;
+            this.store.saveJob(job);
+            continue;
+          }
+        }
         if (
           job.status === 'running' &&
-          job.kind === 'fix' &&
-          job.preparingCIFix &&
-          pending.state === 'fixing' &&
-          pending.generation === job.generation &&
-          sameRevision(pending.ciRepairRevision, pending.revision)
+          pending.state === 'needs_input' &&
+          !pending.inputRequest &&
+          job.generation === pending.generation
         ) {
-          job.status = 'queued';
-          delete job.startedAt;
-          delete job.finishedAt;
-          this.store.saveJob(job);
-          continue;
+          const refusal = this.store.db
+            .prepare(
+              "SELECT at,json_extract(data,'$.error') AS error FROM events WHERE task_id=? AND run_id=? AND type='job.failed' ORDER BY id DESC LIMIT 1",
+            )
+            .get(job.taskId, job.id);
+          // Match the exact failed run of the older service, even before its final job save.
+          if (refusal && refusal.error === pending.reason) {
+            const stopped = {
+              ...job,
+              status: 'failed' as const,
+              error: pending.reason,
+              finishedAt: String(refusal.at),
+            };
+            if (codexQuotaFailure(stopped)) {
+              this.store.saveJob(stopped);
+              continue;
+            }
+          }
         }
         if (
           job.kind === 'plan' &&
@@ -9353,6 +10215,288 @@ export class Engine {
           this.store.event(task.id, 'job.interrupted', {}, job.id);
         });
       }
+  }
+  private restoreDeliveryFailure(job: Job) {
+    const failure = this.store.db
+      .prepare(
+        `SELECT at,data FROM events WHERE task_id=? AND run_id=? AND type='job.failed'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(job.taskId, job.id);
+    if (!failure) return false;
+    const { error, errorCode } = JSON.parse(String(failure.data));
+    this.store.saveJob({
+      ...job,
+      status: 'failed',
+      error,
+      errorCode: errorCode ?? job.errorCode,
+      finishedAt: String(failure.at),
+    });
+    return true;
+  }
+
+  private releasedFixFeedback(job: Job) {
+    return this.fixFeedbackForRun(job.taskId, job.deferredResultRunId ?? job.id);
+  }
+
+  private fixFeedbackForRun(taskId: string, runId: string) {
+    const row = this.store.db
+      .prepare(
+        `SELECT CASE type WHEN 'author.conflict_feedback' THEN json_extract(data,'$.snapshot')
+            ELSE data END AS data
+         FROM events WHERE task_id=? AND run_id=?
+         AND type IN ('author.feedback_snapshot','author.conflict_feedback')
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(taskId, runId);
+    return typeof row?.data === 'string' ? (JSON.parse(row.data) as ReviewSnapshot) : undefined;
+  }
+
+  hasAcceptedNativeResult(job: Job) {
+    if (job.kind !== 'fix' && job.kind !== 'review') return false;
+    const persisted = this.store.job(job.id);
+    if (!persisted || persisted.status !== 'running') return false;
+    if (persisted.deferredResult) return true;
+    const task = this.store.getTask(job.taskId);
+    return (
+      task.generation === persisted.generation &&
+      task.state === (job.kind === 'fix' ? 'fixing' : 'reviewing') &&
+      !!this.runtimeDelivery(task, persisted)
+    );
+  }
+
+  private runtimeDelivery(task: Task, job: Job) {
+    if (
+      job.profile?.engine !== 'codex' ||
+      isTicket(task) ||
+      task.ref.provider === 'demo' ||
+      (job.kind === 'review' && !task.review) ||
+      (job.nativeReviewMarker && job.nativeReviewMarker !== task.review?.marker) ||
+      (job.groupId && job.groupGeneration !== this.store.getGroup(job.groupId).generation)
+    )
+      return;
+    const feedback = job.kind === 'fix' ? this.releasedFixFeedback(job) : undefined;
+    if (
+      job.kind === 'fix' &&
+      task.review &&
+      this.store.pendingReviewWrites(task.id, task.review.marker).length
+    ) {
+      // Older draft operations may belong to a confirmed publication that the
+      // author already received. The delivery path will recheck it at the provider.
+      if (
+        feedback?.status !== 'published' ||
+        !sameRevision(feedback.revision, task.review.revision) ||
+        this.broker.hasUnsettledPublishedWrites(task, task.review, feedback)
+      )
+        return;
+    }
+    // Only the adapter's validated final result, after the tool chain settled, is deliverable.
+    const reply = this.store.recordedAgentReply(task.id, job.id, Number.MAX_SAFE_INTEGER);
+    if (!reply?.structured) return;
+    if (job.kind === 'review') {
+      const delivery = this.store.db
+        .prepare(
+          `SELECT type FROM events WHERE task_id=? AND run_id=? AND id>?
+           AND type IN ('job.result_delivery_ready','job.result_delivery_blocked') ORDER BY id LIMIT 1`,
+        )
+        .get(task.id, job.id, reply.eventId);
+      if (delivery?.type === 'job.result_delivery_blocked') return;
+      if (
+        !delivery &&
+        task.review &&
+        this.store.pendingReviewWrites(task.id, task.review.marker).length
+      )
+        return;
+      // Older workers recorded the tool name without a call ID on failure.
+      // A later tool success alone cannot establish that the same write was confirmed.
+      if (
+        !delivery &&
+        this.store.db
+          .prepare(
+            `SELECT 1 FROM events WHERE task_id=? AND run_id=? AND id<?
+             AND type='tool.failed' AND json_extract(data,'$.tool')
+             IN ('add_comment','edit_comment','remove_comment','set_summary','record_decision') LIMIT 1`,
+          )
+          .get(task.id, job.id, reply.eventId)
+      )
+        return;
+    }
+    const decoded = resultSchema.safeParse(reply.result);
+    if (!decoded.success || decoded.data.checkedHead !== task.revision?.head) return;
+    const result = { ...decoded.data, question: decoded.data.question ?? undefined };
+    if (
+      result.status !== 'completed' &&
+      !requestsHumanInput(result) &&
+      !(job.kind === 'review' && result.status === 'incomplete')
+    )
+      return;
+    if (
+      job.kind === 'fix' &&
+      !feedback &&
+      !sameRevision(task.ciRepairRevision, task.revision) &&
+      !task.fixingMergeConflict
+    )
+      return;
+    return {
+      deferredResult: result,
+      deferredResultRunId: job.id,
+      deferredFixFeedback:
+        feedback ?? (task.fixingMergeConflict ? publishedFixFeedback(task, job) : undefined),
+    };
+  }
+
+  private async readConflictFeedback(task: Task, expected: ReviewSnapshot) {
+    const feedback =
+      task.conflictFeedback === undefined
+        ? legacyConflictFeedback(this.store, task)
+        : task.conflictFeedback;
+    if (
+      !feedback ||
+      !sameRevision(expected.revision, feedback.snapshot.revision) ||
+      feedbackFingerprint(expected) !== feedbackFingerprint(feedback.snapshot)
+    )
+      return;
+    const handle = this.boundConflictReview(task, feedback)?.review;
+    if (!handle) return;
+    const snapshot = await this.provider(prRef(task)).getReview(prRef(task), handle);
+    // The pinned publication can have a markerless summary. Read it by native ID
+    // and require the exact contents, including the summary and author.
+    if (
+      expected.status === 'published' &&
+      snapshot.status === 'published' &&
+      (!handle.authorId || snapshot.authorId === handle.authorId) &&
+      sameRevision(expected.revision, handle.revision) &&
+      sameRevision(snapshot.revision, expected.revision) &&
+      feedbackFingerprint(snapshot) === feedbackFingerprint(expected) &&
+      !this.broker.hasUnsettledPublishedWrites(task, handle, snapshot)
+    )
+      return { handle, snapshot };
+  }
+
+  async checkConflictFix(
+    task: Task,
+    job: Job,
+    pr: PullRequest,
+    feedback = publishedFixFeedback(task, job),
+    delivering = false,
+  ) {
+    const quota = job.quotaReview;
+    if (
+      this.quotaTargetMatches(task, job, pr) ||
+      (!quota &&
+        (await this.fixCanContinueOnAdvancedBase(task, pr, delivering || job.timeoutRetry)))
+    ) {
+      if (!feedback && !quota) return;
+      const proof = feedback && (await this.readConflictFeedback(task, feedback));
+      if (
+        proof &&
+        (!quota ||
+          (proof.handle.id === quota.id &&
+            sameRevision(proof.handle.revision, quota.publicationRevision ?? quota.revision) &&
+            sameRevision(pr, quota.revision) &&
+            feedbackFingerprint(proof.snapshot) === quota.fingerprint))
+      )
+        return;
+    }
+    throw new AppError('stale_revision', quota ? quotaReviewChanged : conflictFeedbackChanged);
+  }
+
+  private savedFixFeedback(task: Task, head: string): ReviewSnapshot | null | undefined {
+    const pinned = task.pendingFix?.revision ?? task.revision;
+    if (!pinned || sameRevision(task.ciRepairRevision, pinned)) return;
+    const receipt = this.store.db
+      .prepare(
+        `SELECT data,coalesce(json_extract(data,'$.resultRunId'),run_id) AS run_id
+         FROM events WHERE task_id=? AND type='author.fixes_saved'
+         AND json_extract(data,'$.head')=? AND json_extract(data,'$.revision.head')=?
+         AND json_extract(data,'$.branch')=? AND json_extract(data,'$.targetBranch')=?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, head, pinned.head, task.pr?.branch ?? '', task.pr?.targetBranch ?? '');
+    if (!receipt) return;
+    const saved = JSON.parse(String(receipt.data)) as {
+      revision: Revision;
+      feedbackHead?: string | null;
+      feedbackFingerprint?: string;
+    };
+    if (!saved.feedbackFingerprint || !sameRevision(saved.revision, pinned)) return;
+    const observed = this.fixFeedbackForRun(task.id, String(receipt.run_id));
+    return (
+      [observed, task.feedback].find(
+        (candidate) =>
+          candidate?.status === 'published' &&
+          candidate.revision.head === saved.feedbackHead &&
+          feedbackFingerprint(candidate) === saved.feedbackFingerprint,
+      ) ?? null
+    );
+  }
+
+  private async matchesPublishedFixFeedback(task: Task, expected: ReviewSnapshot) {
+    if (task.fixingMergeConflict) return !!(await this.readConflictFeedback(task, expected));
+    const review = task.review;
+    if (
+      expected.status !== 'published' ||
+      !review ||
+      !sameRevision(expected.revision, review.revision)
+    )
+      return false;
+    const provider = this.provider(prRef(task));
+    const observed = await provider.getReview(prRef(task), review);
+    return (
+      observed.status === 'published' &&
+      sameRevision(observed.revision, expected.revision) &&
+      !!publishedFeedbackForFingerprint(task, observed, feedbackFingerprint(expected)) &&
+      !this.broker.hasUnsettledPublishedWrites(task, review, observed)
+    );
+  }
+
+  private async checkFixDelivery(task: Task, job: Job, feedback?: ReviewSnapshot | null) {
+    const pr = await this.provider(prRef(task)).getPR(prRef(task));
+    if (task.fixingMergeConflict)
+      return this.checkConflictFix(
+        task,
+        job,
+        pr,
+        feedback ?? this.releasedFixFeedback(job) ?? publishedFixFeedback(task, job),
+        true,
+      );
+
+    const sameTarget = sameRevision(task.revision, pr) && sameOpenTarget(task.pr, pr);
+    if (sameTarget || (await this.fixCanContinueOnAdvancedBase(task, pr))) {
+      const expected = feedback ?? this.releasedFixFeedback(job);
+      if (expected && (await this.matchesPublishedFixFeedback(task, expected))) return;
+    }
+    throw new AppError('stale_revision', 'The PR or published review changed before fix delivery.');
+  }
+
+  private savedFixReply(task: Task, job: Job): AgentResult | undefined {
+    const save = task.fixSave;
+    if (
+      save?.confirmedUnchanged &&
+      save.runId === job.id &&
+      save.generation === job.generation &&
+      sameRevision(save.revision, task.revision)
+    )
+      return { status: 'completed', checkedHead: save.revision.head, summary: save.summary };
+    const receipt = this.store.db
+      .prepare(
+        `SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.fixes_saved'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(task.id, job.id);
+    if (!receipt || !task.revision || task.pendingAuthorHead !== task.revision.head) return;
+    const saved = JSON.parse(String(receipt.data));
+    const message = this.store.messageById(task.id, job.id);
+    // Older writers committed the response summary and the save receipt together.
+    if (
+      saved.head === task.pendingAuthorHead &&
+      sameRevision(saved.revision, task.revision) &&
+      (saved.resultRunId === undefined || saved.resultRunId === job.id) &&
+      message?.runId === job.id &&
+      message.sender === 'agent' &&
+      message.role === 'author'
+    )
+      return { status: 'completed', checkedHead: task.revision.head, summary: message.text };
   }
   async preserveUnstartedCIFix(job: Job) {
     return this.lock(job.taskId, async () => {
@@ -9504,21 +10648,35 @@ export class Engine {
     );
   }
   failJob(job: Job, error: unknown) {
+    if (codexQuotaFailure(job)) {
+      this.store.transaction(() => {
+        job.finishedAt = now();
+        this.store.saveJob(job);
+        this.codexQuota?.hold();
+        this.recordJobFailure(job, error, true);
+      });
+    } else {
+      const task = this.store.getTask(job.taskId);
+      if (!task.fixSave && task.state === 'fixing' && this.queueConflictContinuation(task, job))
+        return;
+      this.store.transaction(() => this.recordJobFailure(job, error, false));
+    }
+  }
+  private recordJobFailure(job: Job, error: unknown, quota: boolean) {
     const task = this.store.getTask(job.taskId);
     if (task.generation !== job.generation || task.state === 'paused') return;
     if (
-      job.kind === 'chat' &&
       task.state === 'needs_input' &&
-      this.coordinationBlocker(task)?.question
+      ((quota && task.inputRequest) ||
+        (job.kind === 'chat' && this.coordinationBlocker(task)?.question))
     ) {
       this.store.event(task.id, 'job.failed', { error: redact(String(error)) }, job.id);
       return;
     }
     task.resumeState = task.state;
+    if (quota) task.quotaResumeRunId = job.id;
     if (job.role === 'reviewer') task.reviewFinished = false;
     const reason = redact(String(error));
-    if (!task.fixSave && task.state === 'fixing' && this.queueConflictContinuation(task, job))
-      return;
     if (job.kind === 'fix' && task.pendingFix && task.pendingAuthorHead) {
       task.resumeState = 'awaiting_push';
       this.state(
@@ -9527,9 +10685,14 @@ export class Engine {
         `Saved fix ${task.pendingAuthorHead} is preserved. ${reason}`,
       );
     } else {
-      this.state(task, 'needs_input', reason);
+      this.state(task, 'needs_input', quota ? quotaWaitReason : reason);
     }
-    this.store.event(task.id, 'job.failed', { error: redact(String(error)) }, job.id);
+    this.store.event(
+      task.id,
+      'job.failed',
+      { error: redact(String(error)), errorCode: job.errorCode },
+      job.id,
+    );
   }
   defaultAgents(): AgentProfiles {
     return this.store.setting<AgentProfiles>('agents.defaults') ?? inheritedProfiles();
@@ -9690,6 +10853,8 @@ export class Engine {
               }
               task.agents = { ...agents, daddy: profile };
             }
+            const stopped = this.quotaStoppedJob(task);
+            if (stopped) task.quotaResumeRunId = stopped.id;
             task.contextVersion++;
             this.advanceProfileGeneration(task);
             this.store.saveTask(task);

@@ -7,10 +7,11 @@ import {
 } from './pr-routing.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { ReviewProvider } from '../providers/provider.js';
+import { tag, type ReviewProvider } from '../providers/provider.js';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import { matchesRecordedReplyText as matchesReplyText } from './security.js';
 import type { Store } from './store.js';
+import { codexQuotaFailure } from './agent-quota.js';
 import {
   isTicket,
   requestsHumanInput,
@@ -34,6 +35,15 @@ export function findingKey(taskId: string, finding: ReviewComment) {
   return match?.[1] === taskId ? match[2] : undefined;
 }
 
+export function publishedFixFeedback(task: Task, job: Job) {
+  if (job.kind !== 'fix') return;
+  const feedback =
+    task.fixingMergeConflict && task.conflictFeedback !== undefined
+      ? task.conflictFeedback?.snapshot
+      : task.feedback;
+  if (feedback?.status === 'published') return feedback;
+}
+
 export function feedbackFingerprint(snapshot: ReviewSnapshot, includeSummary = true) {
   return createHash('sha256')
     .update(
@@ -46,6 +56,28 @@ export function feedbackFingerprint(snapshot: ReviewSnapshot, includeSummary = t
       ]),
     )
     .digest('hex');
+}
+
+export function publishedFeedbackForFingerprint(
+  task: Task,
+  snapshot: ReviewSnapshot,
+  fingerprint: string,
+): ReviewSnapshot | undefined {
+  if (feedbackFingerprint(snapshot) === fingerprint) return snapshot;
+  const handle = task.review;
+  // The older adapters already scoped published notes to the handle's owner.
+  // Check that binding before comparing the snapshot in their stored format.
+  if (
+    (task.ref.provider === 'gitlab' || task.ref.provider === 'arcadia') &&
+    handle?.authorId &&
+    snapshot.authorId === handle.authorId &&
+    snapshot.status === 'published' &&
+    sameRevision(snapshot.revision, handle.revision) &&
+    snapshot.body.includes(tag(handle.marker))
+  ) {
+    const legacy = { ...snapshot, authorId: undefined };
+    if (feedbackFingerprint(legacy) === fingerprint) return legacy;
+  }
 }
 
 export function reviewTarget(task: Task) {
@@ -255,13 +287,34 @@ export function savedCorrectionRun(
         conflict?: boolean;
       };
       if (saved.target !== undefined && saved.target !== reviewTarget(task)) return false;
-      if (saved.feedbackHead !== undefined) {
-        if (saved.feedbackHead !== reviewed.head || saved.feedbackFingerprint !== fingerprint)
+      if (typeof saved.feedbackHead === 'string') {
+        if (
+          saved.feedbackHead !== reviewed.head ||
+          (saved.feedbackRevision && !sameRevision(saved.feedbackRevision, reviewed)) ||
+          saved.feedbackFingerprint !== fingerprint
+        )
           return false;
         if (!conflictOnly || saved.conflict) return true;
       }
 
       const eventId = Number(edge.id);
+      // A pure conflict repair can report its merge to the next reviewer.
+      // It cannot claim to have resolved findings from a different review.
+      if (saved.feedbackHead === null) {
+        if (!saved.conflict) return false;
+        if (saved.revision.head === reviewed.head) {
+          const publication = priorPublication.get(task.id, eventId);
+          if (publication?.type !== 'review.published' || typeof publication.data !== 'string')
+            return false;
+          const { snapshot } = JSON.parse(publication.data) as { snapshot?: ReviewSnapshot };
+          return (
+            snapshot?.status === 'published' &&
+            !snapshot.comments.length &&
+            sameRevision(snapshot.revision, reviewed) &&
+            feedbackFingerprint(snapshot) === fingerprint
+          );
+        }
+      }
       if (saved.revision.head === reviewed.head) {
         if (conflictOnly && !saved.conflict) return false;
         const published =
@@ -2868,15 +2921,35 @@ function confirmedCIRepair(
   saved: number,
   before: number,
 ) {
+  const completed = store.job(attempt.runId);
+  if (
+    completed?.taskId !== taskId ||
+    completed.kind !== 'fix' ||
+    completed.role !== 'author' ||
+    completed.status !== 'completed'
+  )
+    return false;
+  const original =
+    completed.quotaStoppedAt && completed.firstAttemptId
+      ? store.job(completed.firstAttemptId)
+      : undefined;
+  // The quota retry has its own save and push, but its assignment belongs to the original run.
+  const assigned =
+    original?.taskId === taskId &&
+    original.kind === 'fix' &&
+    original.role === 'author' &&
+    codexQuotaFailure(original)
+      ? original
+      : completed;
   const assignment = store.db
     .prepare(
       `SELECT s.data, json_extract(j.data,'$.generation') AS generation
        FROM jobs j JOIN events q ON q.run_id=j.id AND q.task_id=j.task_id
        JOIN events s ON s.id=(SELECT max(id) FROM events WHERE task_id=j.task_id AND id<q.id)
-       WHERE j.task_id=? AND j.id=? AND j.status='completed' AND json_extract(j.data,'$.role')='author'
+       WHERE j.task_id=? AND j.id=?
          AND q.type='job.queued' AND q.id<? AND s.type='task.state'`,
     )
-    .get(taskId, attempt.runId, saved);
+    .get(taskId, assigned.id, saved);
   if (!assignment) return false;
   const state = JSON.parse(String(assignment.data));
   if (
@@ -2935,7 +3008,7 @@ export function repeatedReviewFindings(
     sameRevision(last.revision, snapshot.revision) &&
     last.branch === task.pr.branch &&
     last.targetBranch === task.pr.targetBranch &&
-    last.fingerprint === feedbackFingerprint(snapshot)
+    publishedFeedbackForFingerprint(task, snapshot, last.fingerprint)
   )
     return;
   let keys = [

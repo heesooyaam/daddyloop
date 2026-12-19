@@ -106,22 +106,32 @@ export function executionInstructions(input: SessionInput) {
 
 function regressionTestInstructions({ task, job }: AgentInput) {
   if (task.kind !== 'code' || task.reportOnly) return '';
+  const outcomes =
+    ' Trace branching changes through supported callers to the final result. For each distinct action in scope (e.g. edit or remove), identify the expected outcome and a passing control. For races, distinguish request, application and reply and list ordering constraints.';
   if (job.kind === 'plan')
-    return ' For branching behavior, list the values of two or three independent conditions and the expected outcome across them. Include a passing control. For example, cross conflict present or cleared with uninterrupted or resumed execution. Who gets the work, and how many times?';
+    return (
+      outcomes +
+      ' Where independent conditions interact, sketch their values and expected outcomes. Who gets the work, and how many times? Keep single-path checks simple.'
+    );
   const combinations =
-    ' When the table is small and fast, cover all reachable combinations of those values. Reuse existing tests and generate missing cases in a temporary loop. For expensive cases, prioritize risky pairs. Count only cases that reached the behavior and report gaps.' +
-    ' For deferred work, advance to the next eligible retry or resume. Compare the outcome and write count with the ordinary path and the contract, even after an initial refusal.';
+    ' For small, fast tables, cover all reachable combinations. Reuse tests and generate missing cases temporarily. For event orders, extend only valid prefixes with eligible events. For costly checks, group equivalent inputs and prioritize risky pairs per outcome. Count only cases reaching the final check and report gaps.' +
+    ' Follow deferred work through retry or resume, even after refusal. Compare the outcome and write count with normal execution and the contract.';
   if (job.role === 'author' && (job.kind === 'implement' || job.kind === 'fix'))
     return (
-      ' For each behavior-changing issue and behavioral finding you fix, add, extend or reuse a permanent automated regression test at the real entry point. For branching behavior, run a small table crossing two or three independent conditions such as operation, fault timing and state change. Include the normal path.' +
+      ' For each behavior-changing issue and behavioral finding you fix, add, extend or reuse a permanent automated regression test at the real entry point.' +
+      outcomes +
+      ' Where independent conditions interact, run a small table crossing two or three per outcome. Include the normal path.' +
       combinations +
-      ' Compare the same inputs before and after the fix in isolation. Find the first divergence, fix the shared cause and check other callers in your diff. Keep the smallest permanent cases that distinguish the failures. Lead your report with issue or finding IDs, test path, command, conditions and observed results before and after. For work with no behavior change, describe the appropriate verification.'
+      ' Assert the final outcome before editing. Compare identical inputs and passing controls before and after in isolation. Fix the shared cause at the first divergence, then rerun past the first failure. Fix related downstream failures in this turn. Check affected callers and retain minimal distinguishing cases. Lead with issue or finding IDs, test path, command, conditions and observed results before and after. For unchanged behavior describe the relevant checks.'
     );
   if (job.role === 'reviewer' && job.kind === 'review' && task.ref.kind !== 'ticket')
     return (
-      ' Check every promised outcome. For branching behavior, derive values for two or three independent conditions from the contract and code. Look for a reachable combination the worker missed and probe related gaps together.' +
+      ' Check every promised outcome.' +
+      outcomes +
+      ' Derive independent conditions from the contract and code. Look for a reachable combination the worker missed. Probe related gaps together.' +
       combinations +
-      ' Isolate each failing condition and group related cases in this pass. Before accepting a behavior change or verifying a published finding, independently locate the permanent repository test, run it on the pinned revision, and reproduce the expected failure on the pre-fix code in isolation. One test can cover related failures. If a required test is missing or would also pass on the broken code, leave one blocking native finding per criterion with the input, expected result and passing control. The worker owns the fix and tests. Report unavailable checks. For documentation-only changes, review the documentation and relevant checks.'
+      ' If a failure hides later steps, try them via a reachable control. Identify the last step reached and the remaining check in the same finding. Mark untested outcomes unverified.' +
+      ' Before accepting a behavior change or verifying a published finding, independently locate the permanent repository test, run it on the pinned revision, and reproduce the expected failure on pre-fix code in isolation. For a required test that is missing or would also pass on the broken code, leave one blocking native finding per criterion with input, expected result and passing control. The worker owns fixes and tests. For documentation-only changes verify the text and relevant checks.'
     );
   return '';
 }

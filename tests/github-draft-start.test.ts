@@ -781,9 +781,11 @@ it.each(
       expect(f.store.getTask(id).review?.id).toBe('123');
       if (sawReady) {
         expect.soft(f.reviews[0].state).toBe('PENDING');
-        expect.soft(f.comments).toMatchObject(
-          tool === 'add_comment' ? [] : [{ id: 457, body: expect.stringContaining(note.body) }],
-        );
+        expect
+          .soft(f.comments)
+          .toMatchObject(
+            tool === 'add_comment' ? [] : [{ id: 457, body: expect.stringContaining(note.body) }],
+          );
         expect(f.writeAttempts).toEqual(['POST', ...(tool === 'add_comment' ? [] : ['POST'])]);
       } else {
         expect(f.reviews[0].state).toBe('COMMENTED');
@@ -3054,7 +3056,9 @@ it.each(['completion', 'publication'] as const)(
           await worker.tick();
         }
         await vi.waitFor(() =>
-          expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+          expect(f.store.getTask(f.task.id).state, f.store.getTask(f.task.id).reason).toBe(
+            'awaiting_publication',
+          ),
         );
         if (phase === 'publication') {
           f.options.incompleteComments = true;
@@ -4883,7 +4887,7 @@ it.each([
         return;
       }
       if (!scope.startsWith('direct retry'))
-        expect(saved.state).toBe(
+        expect(saved.state, saved.reason).toBe(
           ['unchanged', 'merged unchanged'].includes(scope) ? 'complete' : 'needs_input',
         );
       if (scope === 'current' || scope === 'single')
@@ -7172,7 +7176,12 @@ it.each([
                   {
                     id: '457',
                     body: f.comments[0].body,
-                    location: { path: 'a.ts', line: 4, side: 'RIGHT', ...(range ? { startLine: 3 } : {}) },
+                    location: {
+                      path: 'a.ts',
+                      line: 4,
+                      side: 'RIGHT',
+                      ...(range ? { startLine: 3 } : {}),
+                    },
                   },
                 ],
               },
@@ -7242,20 +7251,32 @@ it.each(['visible', 'missing after retry read'] as const)(
   },
 );
 
-it.each(
-  (['add', 'edit', 'remove', 'summary'] as const).flatMap((action) =>
+it.each([
+  ...(['add', 'edit', 'remove', 'summary'] as const).flatMap((action) =>
     (['sequential', 'header', 'comments', 'final PR', 'late receipt', 'equal receipt'] as const)
       .filter((order) => order !== 'final PR' || action !== 'summary')
       .filter((order) => order !== 'equal receipt' || action === 'summary')
       .flatMap((order) =>
         (order === 'late receipt' || order === 'equal receipt' ? [false, true] : [false]).map(
-          (direct) => ({ action, order, direct }),
+          (direct) => ({ action, order, direct, deferred: false }),
         ),
       ),
   ),
-)(
-  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct)',
-  async ({ action, order, direct }) => {
+  { action: 'add', order: 'late receipt', direct: false, deferred: true } as const,
+  { action: 'summary', order: 'equal receipt', direct: true, deferred: true } as const,
+  ...(['unchanged', 'owner edit'] as const).map((nativeResult) => ({
+    action: 'add' as const,
+    order: 'header' as const,
+    direct: false,
+    deferred: false,
+    nativeResult,
+  })),
+])(
+  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult)',
+  async (scenario) => {
+    const { action, order, direct, deferred } = scenario;
+    const nativeResult = 'nativeResult' in scenario ? scenario.nativeResult : undefined;
+    const ownerEdit = nativeResult === 'owner edit';
     const f = await reviewFixture();
     const { id } = f.task;
     const note = { key: 'note', body: 'Original', path: 'a.ts', line: 4, side: 'RIGHT' };
@@ -7359,8 +7380,7 @@ it.each(
                   else {
                     release.resolve();
                     const response = await read;
-                    if (action !== 'summary')
-                      expect(response).toBeInstanceOf(Error);
+                    if (action !== 'summary') expect(response).toBeInstanceOf(Error);
                   }
                 } finally {
                   receipt.resolve();
@@ -7380,7 +7400,37 @@ it.each(
           throw error;
         }
       };
-      first.run.mockImplementationOnce((input) => {
+      let nativeCheckpoint: string | undefined;
+      first.run.mockImplementationOnce(async (input) => {
+        if (nativeResult) {
+          expect(input.job.profile?.engine).toBe('codex');
+          await exercise((name, args) => input.onTool(name, args));
+          const adapter = new CodexRuntime({
+            executable: process.execPath,
+            args: [
+              resolve('tests/fixtures/fake-codex.mjs'),
+              'reply-json',
+              JSON.stringify({
+                ...report(),
+                question: null,
+                verifiedCommentIds: [],
+                disputedCommentIds: [],
+              }),
+            ],
+            timeoutMs: 5000,
+          });
+          return adapter.run({
+            ...input,
+            tools: [],
+            onEvent(type, data) {
+              input.onEvent(type, data);
+              if (type === 'runtime.result') {
+                expect(f.store.job(input.job.id)?.deferredResult).toBeUndefined();
+                nativeCheckpoint = f.capture();
+              }
+            },
+          });
+        }
         const connect: ClaudeQuery = ({ options }) => {
           const messages = (async function* () {
             const server = options?.mcpServers?.daddyloop;
@@ -7429,6 +7479,22 @@ it.each(
           profile: { engine: 'claude', model: 'sonnet', effort: 'medium' },
         });
       });
+      const readPR = vi.mocked(f.github.getPR).getMockImplementation()!;
+      let deliveryInterrupted = false;
+      if (deferred)
+        vi.mocked(f.github.getPR).mockImplementation(async (...args) => {
+          if (!deliveryInterrupted && f.store.activeJobs(id).some((job) => job.deferredResult)) {
+            deliveryInterrupted = true;
+            throw new GitHubRetryError(
+              'github_read_unavailable',
+              '503 while delivering the completed review',
+              Date.now() + 1000,
+              false,
+              503,
+            );
+          }
+          return readPR(...args);
+        });
       try {
         await first.worker.tick();
         await outcome;
@@ -7438,7 +7504,22 @@ it.each(
       } finally {
         await first.worker.stop();
       }
-      if (!direct) f.restart();
+      if (deferred) {
+        expect(deliveryInterrupted).toBe(true);
+        expect(f.store.activeJobs(id)).toMatchObject([
+          { status: 'queued', deferredResult: report(), checkedDraft: { reviewId: '123' } },
+        ]);
+        expect(f.reviews[0]).toMatchObject({ id: 123, state: 'PENDING' });
+        vi.mocked(f.github.getPR).mockImplementation(readPR);
+      }
+      if (nativeResult) {
+        expect(nativeCheckpoint).toBeDefined();
+        f.restart(nativeCheckpoint);
+        expect(f.store.activeJobs(id)).toMatchObject([
+          { status: 'queued', deferredResult: report(), checkedDraft: { reviewId: '123' } },
+        ]);
+      } else if (!direct || deferred) f.restart();
+      if (ownerEdit) f.comments[0].body = 'Owner **note**';
       const next = reviewer(f);
       next.run.mockImplementation(async ({ job }) =>
         job.kind === 'review' ? report() : { ...report(), status: 'incomplete' },
@@ -7461,14 +7542,19 @@ it.each(
       expect(
         f.reviews[0],
         JSON.stringify({ reason: f.store.getTask(id).reason, outcome: String(await outcome) }),
-      ).toMatchObject({ id: 123, state: 'COMMENTED' });
+      ).toMatchObject({ id: 123, state: ownerEdit ? 'PENDING' : 'COMMENTED' });
       expect(f.writeAttempts).toEqual([
         'POST',
         'PUT',
         'POST',
         ...(action === 'add' ? [] : [action === 'summary' ? 'PUT' : 'POST']),
-        'POST',
+        ...(ownerEdit ? [] : ['POST']),
       ]);
+      if (ownerEdit) {
+        expect(f.comments).toMatchObject([{ id: 457, body: 'Owner **note**' }]);
+        expect(next.run).not.toHaveBeenCalled();
+        return;
+      }
       const comments =
         action === 'remove'
           ? []
@@ -10176,7 +10262,7 @@ it.each(['gitlab', 'arcadia'] as const)(
       const provider = kind === 'gitlab' ? gitlab : new ArcadiaProvider(bridge);
       vi.spyOn(provider, 'getPR').mockResolvedValue(f.remote);
       task.snapshot = task.feedback = await provider.getReview(prRef(task), task.review);
-      expect(task.feedback.authorId).toBeUndefined();
+      expect(task.feedback.authorId).toBe('7');
       f.store.saveTask(task);
       f.store.enqueue(task, 'author', 'fix', 'Address published feedback');
       const { worker, prepare, run } = reviewer(f, new Engine(f.store, () => provider));

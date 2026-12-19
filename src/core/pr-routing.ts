@@ -19,7 +19,7 @@ function sameBranchTarget(expected: BranchTarget | undefined, current: BranchTar
   );
 }
 
-export function samePullRequestTarget(expected: PullRequest | undefined, current: PullRequest) {
+export function samePullRequestTarget(expected: BranchTarget | undefined, current: BranchTarget) {
   return sameBranchTarget(expected, current);
 }
 

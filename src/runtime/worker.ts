@@ -29,12 +29,22 @@ import type {
   ReviewSnapshot,
   Task,
 } from '../core/types.js';
-import { AppError, now, sameRevision, sameAgentProfile, prRef, isTicket } from '../core/types.js';
+import {
+  AppError,
+  now,
+  sameRevision,
+  revisionOf,
+  sameAgentProfile,
+  prRef,
+  isTicket,
+  requestsHumanInput,
+} from '../core/types.js';
 import { redact, redactEvent } from '../core/security.js';
 import type { AgentRuntime, RuntimeTool } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
 import { DemoProvider } from '../providers/demo.js';
-import { buildContext, publishedFixFeedback } from './context.js';
+import { buildContext } from './context.js';
+import { publishedFixFeedback } from '../core/review-recovery.js';
 import { readSourceReview, sourcePublications, sourceReviewTool } from './review-sources.js';
 import { workspaceScope } from '../core/workspace-registry.js';
 import { realpathSync } from 'node:fs';
@@ -365,6 +375,17 @@ export class Worker {
           }
         }
       }
+      if (resources.ok && this.engine.codexQuota) {
+        for (const task of store.tasks()) {
+          if (!this.engine.quotaStoppedJob(task) || githubWait(store, task.ref)) continue;
+          try {
+            await this.engine.recoverQuotaJob(task.id);
+          } catch (error) {
+            store.event(task.id, 'job.quota_recovery_failed', { error: redact(String(error)) });
+          }
+          if (this.stopped) return;
+        }
+      }
       if (this.stopped) return;
       if (this.autoSubmit && resources.ok)
         for (const task of store.tasks()) {
@@ -488,6 +509,8 @@ export class Worker {
         const job = store.claim(
           (candidate) =>
             !this.active.has(candidate.taskId) &&
+            (!!candidate.deferredResult ||
+              !this.engine.codexQuota?.waiting(candidate.profile, candidate.quotaStoppedAt)) &&
             !githubWait(store, store.getTask(candidate.taskId).ref) &&
             !awaitingMerge(candidate) &&
             (!candidate.groupId ||
@@ -646,18 +669,27 @@ export class Worker {
             job,
             job.deferredResult,
             job.kind === 'fix' &&
-              job.deferredResult.status === 'incomplete' &&
-              !task.fixingMergeConflict
+              ((job.deferredResult.status === 'incomplete' && !task.fixingMergeConflict) ||
+                (job.deferredResult.status === 'completed' && task.ref.provider !== 'demo'))
               ? (t, save) =>
                   this.workspaces.commitFix(
                     t,
-                    'Preserve review fixes before conflict resolution',
+                    job.deferredResult?.status === 'completed'
+                      ? t.fixingMergeConflict
+                        ? 'Resolve conflict with the target branch'
+                        : sameRevision(t.ciRepairRevision, t.revision)
+                          ? 'Fix failing CI'
+                          : `Address review feedback (round ${t.round})`
+                      : 'Preserve review fixes before conflict resolution',
                     abort.signal,
                     save,
                   )
               : undefined,
+            job.deferredFixFeedback,
           )) === true;
         delete job.deferredResult;
+        delete job.deferredResultRunId;
+        delete job.deferredFixFeedback;
         job.status = 'completed';
         return;
       }
@@ -667,7 +699,7 @@ export class Worker {
         if (
           sameOpenTarget(task.pr, confirmed) &&
           sameRevision(before, confirmed) &&
-          confirmed.draft === false
+          confirmed.draft === before.draft
         )
           return confirmed;
       };
@@ -739,6 +771,12 @@ export class Worker {
           'repair_target_changed',
           'The PR branches, repository or open state changed before the queued fix started. The author copy was preserved.',
         );
+      if (
+        startingPR &&
+        job.quotaStoppedAt &&
+        !this.engine.quotaTargetMatches(task, job, startingPR)
+      )
+        throw new AppError('stale_revision', 'The PR changed after Codex quota recovered.');
       if (
         startingPR &&
         task.pendingAuthorHead &&
@@ -960,6 +998,7 @@ export class Worker {
           );
         startingPR = live;
       }
+      let executionPR = job.quotaReview ? await this.engine.broker.readReviewPR(task) : startingPR;
       let preservedCopy: string | undefined;
 
       if (repairingConflict) {
@@ -1005,6 +1044,8 @@ export class Worker {
         task = store.getTask(job.taskId);
         if (task.generation !== job.generation || abort.signal.aborted)
           throw new AppError('run_cancelled', 'Task changed while feedback was being read');
+        if (job.quotaReview && executionPR)
+          await this.engine.checkQuotaReview(task, job, executionPR, actual.snapshot);
         return actual;
       };
       const readDispatchEvidence = async () => {
@@ -1263,8 +1304,7 @@ export class Worker {
             if (advanced) current = advanced;
             if (
               !sameOpenTarget(task.pr, current) ||
-              ((repairingConflict || !sameRevision(task.revision, current)) &&
-                current.draft !== false) ||
+              (repairingConflict && current.draft !== false) ||
               (!samePreparedRevision && !advanced)
             )
               throw new AppError(
@@ -1279,6 +1319,7 @@ export class Worker {
             await this.workspaces.assertReviewerReady(task, cwd, abort.signal);
           if (store.getTask(task.id).generation !== job.generation || abort.signal.aborted)
             throw new AppError('run_cancelled', 'Task changed before the agent started');
+          if (!job.quotaStoppedAt) executionPR = current;
         }
         const admissionPR = checkedFixPR ?? startingPR;
         if (repairingCI && admissionPR) {
@@ -1407,6 +1448,17 @@ export class Worker {
           ? sourcePublications(task, job)
           : [];
 
+      if (
+        job.quotaReview &&
+        executionPR &&
+        !repairingConflict &&
+        !(needsFixFeedback || revisingPlan)
+      )
+        await this.engine.checkQuotaReview(task, job, executionPR);
+      if (this.engine.codexQuota?.waiting(job.profile, job.quotaStoppedAt)) {
+        job.status = 'queued';
+        return;
+      }
       if (publishedReviews?.length) tools.push(publishedReviewTool);
       if (publications.length) tools.push(sourceReviewTool);
       if (job.preparingCIFix) {
@@ -1422,6 +1474,44 @@ export class Worker {
       }
       if (job.kind === 'review' && !isTicket(task)) this.engine.broker.assertOpenReview(task);
       const fixFeedback = structuredClone(publishedFixFeedback(task, job)) ?? null;
+      if (repairingConflict) {
+        const pr = await this.engine.broker.readReviewPR(task);
+        await this.engine.checkConflictFix(task, job, pr, fixFeedback ?? undefined);
+        if (!job.quotaStoppedAt) executionPR = pr;
+        if (
+          abort.signal.aborted ||
+          store.getTask(task.id).generation !== job.generation ||
+          (job.groupId && store.getGroup(job.groupId).generation !== job.groupGeneration)
+        )
+          throw new AppError(
+            'run_cancelled',
+            'Task changed while the published review was being read',
+          );
+      }
+      if (job.quotaStoppedAt && executionPR && !repairingConflict) {
+        const live = await this.engine.broker.readReviewPR(task);
+        if (!this.engine.quotaTargetMatches(task, job, live))
+          throw new AppError('stale_revision', 'The PR changed after Codex quota recovered.');
+      }
+      if (
+        abort.signal.aborted ||
+        store.getTask(task.id).generation !== job.generation ||
+        (job.groupId && store.getGroup(job.groupId).generation !== job.groupGeneration)
+      )
+        throw new AppError('run_cancelled', 'Task changed before the model started');
+      if (executionPR && job.profile?.engine === 'codex' && !job.quotaStoppedAt) {
+        const { branch, targetBranch, cloneUrl, targetCloneUrl, draft, mergeCommit } = executionPR;
+        job.admittedPR = {
+          ...revisionOf(executionPR),
+          branch,
+          targetBranch,
+          cloneUrl,
+          targetCloneUrl,
+          draft,
+          mergeCommit,
+        };
+        store.saveJob(job);
+      }
       if (
         job.kind === 'review' &&
         task.review &&
@@ -1525,7 +1615,21 @@ export class Worker {
             job.id,
           );
         },
-        onEvent: (type, data) => store.event(job.taskId, type, redactEvent(data), job.id),
+        onEvent: (type, data) => {
+          const record = () => store.event(job.taskId, type, redactEvent(data), job.id);
+          if (type !== 'runtime.result' || job.kind !== 'review') return record();
+          store.transaction(() => {
+            record();
+            if (!unconfirmedTools.length && toolJob.checkedDraft)
+              store.saveJob({ ...job, checkedDraft: toolJob.checkedDraft });
+            store.event(
+              job.taskId,
+              unconfirmedTools.length ? 'job.result_delivery_blocked' : 'job.result_delivery_ready',
+              {},
+              job.id,
+            );
+          });
+        },
         onTool: async (name, args, callId) => {
           try {
             if (abort.signal.aborted)
@@ -1642,6 +1746,21 @@ export class Worker {
                   save,
                 )
             : undefined;
+        if (
+          !isTicket(task) &&
+          (job.kind === 'review' ||
+            (job.kind === 'fix' &&
+              saveFix &&
+              (result.status === 'completed' || requestsHumanInput(result))))
+        ) {
+          // Persist the accepted response before delivery can read or write anything.
+          store.saveJob({
+            ...job,
+            deferredResult: result,
+            deferredResultRunId: job.id,
+            deferredFixFeedback: fixFeedback,
+          });
+        }
         try {
           completionSaved =
             (await this.engine.completeJob(job, result, saveFix, fixFeedback)) === true;
@@ -1649,8 +1768,11 @@ export class Worker {
           if (
             error instanceof GitHubRetryError ||
             (error instanceof AppError && error.code === 'diff_unavailable')
-          )
+          ) {
             job.deferredResult = result;
+            job.deferredResultRunId = job.id;
+            job.deferredFixFeedback = fixFeedback;
+          }
           throw error;
         }
       }
@@ -1700,7 +1822,7 @@ export class Worker {
         }
       }
       if (!completionSaved) {
-        job.finishedAt = now();
+        job.finishedAt ??= now();
         store.transaction(() => {
           store.saveJob(job);
           store.event(
@@ -1727,11 +1849,11 @@ export class Worker {
   async stop() {
     this.stopped = true;
     clearInterval(this.timer);
-    // Let a read-only admission finish and park its original job. A later
-    // phase may already have written files, started an agent or sent a result.
     for (const [id, abort] of this.active) {
       if (this.readingBeforeStart.has(id)) continue;
       const job = this.runningJobs.get(id);
+      // An admission read parks its original job. Let accepted responses finish delivery.
+      if (job && this.engine.hasAcceptedNativeResult(job)) continue;
       if (job?.preparingCIFix && (await this.engine.preserveUnstartedCIFix(job))) {
         this.active.get(id)?.abort();
         continue;

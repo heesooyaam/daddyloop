@@ -560,7 +560,7 @@ let historyConfig;
 let expectToolSuccess = true;
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const m = JSON.parse(line);
-  if (process.argv[3] && mode !== 'reply-json')
+  if (process.argv[3] && !mode.startsWith('reply-json'))
     appendFileSync(
       process.argv[3],
       JSON.stringify(m, (key, value) => (key === 'http_headers' ? '[redacted]' : value)) + '\n',
@@ -1100,11 +1100,29 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       });
       return;
     }
+    if (mode === 'usage-limit' || mode === 'usage-limit-in-message') {
+      send({ id: m.id, result: { turn: { id: turnId } } });
+      send({
+        method: 'turn/completed',
+        params: {
+          threadId,
+          turn: {
+            id: turnId,
+            status: 'failed',
+            error: {
+              message: 'usageLimitExceeded',
+              codexErrorInfo: mode === 'usage-limit' ? 'usageLimitExceeded' : 'other',
+            },
+          },
+        },
+      });
+      return;
+    }
     if (mode === 'exit') {
       process.exit(2);
     }
     if (mode === 'question') result = process.argv[4];
-    if (mode === 'reply-json') result = process.argv[3];
+    if (mode.startsWith('reply-json')) result = process.argv[3];
     if (mode === 'malformed') result = 'Agent said done, but no valid structured result';
     if (mode === 'review-history' || mode === 'published-review-history') {
       try {
@@ -1222,8 +1240,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         method: 'item/tool/requestUserInput',
         params: { threadId, turnId, questions: [] },
       });
-    } else if (mode === 'tool' || mode === 'tool-grants') {
-      expectToolSuccess = mode !== 'tool-grants' || m.params.sandboxPolicy.type !== 'readOnly';
+    } else if (mode === 'tool' || mode === 'tool-grants' || mode === 'reply-json-refused-write') {
+      const refusedWrite = mode === 'reply-json-refused-write';
+      expectToolSuccess =
+        !refusedWrite && (mode !== 'tool-grants' || m.params.sandboxPolicy.type !== 'readOnly');
       send({ id: m.id, result: { turn: { id: turnId } } });
       send({
         id: 'tool-1',
@@ -1233,8 +1253,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           turnId,
           callId: 'call-1',
           namespace: null,
-          tool: 'read_review',
-          arguments: {},
+          tool: refusedWrite ? 'set_summary' : 'read_review',
+          arguments: refusedWrite ? { body: 'Unconfirmed' } : {},
         },
       });
     } else {

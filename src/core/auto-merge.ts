@@ -282,7 +282,11 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         const acceptMerge = async (merged: PullRequest) => {
           const confirmed = tracked
             ? (await engine.acceptObservedMerge(task, merged))
-              ? { pr: task.pr, checkpoint: engine.broker.findingCheckpoint(task.id), reason: undefined }
+              ? {
+                  pr: task.pr,
+                  checkpoint: engine.broker.findingCheckpoint(task.id),
+                  reason: undefined,
+                }
               : undefined
             : await engine.recheckReviewedMerge(task, merged);
           if (!confirmed) return;
@@ -358,17 +362,19 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
         if (!checked) return;
         const final = await observe(checked, review);
         if (final !== 'merge') return final === 'refresh';
+        if (!(await engine.confirmReviewCompletion(task, fresh, review))) return;
         if (!(await engine.completedReviewFindingsCurrent(task)))
           return record('waiting', 'Published findings changed. Retry review before merging.');
         const confirmed = await engine.broker.readReviewPR(task, provider);
-        if (
-          confirmed.state === 'merged' &&
-          !(await engine.conflictingObservedMerge(task, confirmed))
-        )
-          return await acceptMerge(confirmed);
-        const ready = await observe(confirmed, review);
+        if (await engine.conflictingObservedMerge(task, confirmed)) return;
+        if (confirmed.state === 'merged') return await acceptMerge(confirmed);
+        const finalReview = await engine.broker.readCurrentReview(task, [], provider);
+        const ready = await observe(confirmed, finalReview);
+
         if (ready !== 'merge') return ready === 'refresh';
+        if (!(await engine.confirmReviewCompletion(task, confirmed, finalReview))) return;
         engine.broker.assertFindingCheckpoint(task.id, checkpoint);
+        if (stopping() || !enabled(store, store.getTask(task.id))) return;
         const commit = await engine.broker.outbox.perform(
           task.id,
           key,
