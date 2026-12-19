@@ -10101,9 +10101,13 @@ it.each<RoutedRetryCase>([
       if (checks) {
         f.remote.checkDetails = [{ name: 'OLD CHECK', status: 'failure' }];
         const read = f.github.getReview.bind(f.github);
+        let checksChanged = false;
         vi.spyOn(f.github, 'getReview').mockImplementation(async (...args) => {
           const snapshot = await read(...args);
-          if (args[1].id === '123') {
+          if (args[1].id === '123' && !checksChanged) {
+            // Model a CI transition during the first source read. Later reads
+            // of the same publication must leave the new CI results in place.
+            checksChanged = true;
             f.remote.checks = checks === 'new failure' ? 'failing' : checks;
             f.remote.checkDetails =
               checks === 'new failure' ? [{ name: 'NEW CHECK', status: 'failure' }] : [];
@@ -11262,7 +11266,7 @@ it.each([
           if (change === 'changed during node lookup') {
             const read = f.github.getReview.bind(f.github);
             vi.spyOn(f.github, 'getReview').mockImplementation((...args) => {
-              if (!args[2]) {
+              if (args[2]?.beforeCommentWrite) {
                 f.comments[0].node_id = 'PRRC_456';
                 f.comments[0].body = 'Owner **finding**';
               }

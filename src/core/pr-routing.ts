@@ -7,14 +7,35 @@ import {
   type Task,
 } from './types.js';
 
-type BranchTarget = Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl'>;
+type BranchTarget = Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl'>;
 
 function sameBranchTarget(expected: BranchTarget | undefined, current: PullRequest) {
   return (
     !!expected &&
     current.branch === expected.branch &&
     current.targetBranch === expected.targetBranch &&
-    current.cloneUrl === expected.cloneUrl
+    current.cloneUrl === expected.cloneUrl &&
+    (!expected.targetCloneUrl || current.targetCloneUrl === expected.targetCloneUrl)
+  );
+}
+
+export function samePullRequestTarget(expected: PullRequest | undefined, current: PullRequest) {
+  return sameBranchTarget(expected, current);
+}
+
+export function canVerifyMerge(task: Pick<Task, 'state' | 'pr'>) {
+  return (
+    task.state === 'needs_input' || (task.state === 'awaiting_merge' && task.pr?.state === 'merged')
+  );
+}
+
+export function sameMergedRevision(expected: PullRequest, current: PullRequest) {
+  return (
+    expected.state === 'merged' &&
+    current.state === 'merged' &&
+    current.mergeCommit === expected.mergeCommit &&
+    samePullRequestTarget(expected, current) &&
+    sameRevision(expected, current)
   );
 }
 

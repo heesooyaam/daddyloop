@@ -10,7 +10,7 @@ import { reviewDecisionContext } from '../core/review-decisions.js';
 import { codexInputLimit } from './agent.js';
 import { sourcePublications, sourceReviewIndex } from './review-sources.js';
 import type { Store } from '../core/store.js';
-import { AppError, sameRevision, type Task, type Job } from '../core/types.js';
+import { AppError, sameRevision, type Task, type Job, type ReviewSnapshot } from '../core/types.js';
 
 function submittedWorkerReport(store: Store, task: Task, job: Job): string | undefined {
   if (
@@ -65,6 +65,7 @@ export function buildContext(
   task: Task,
   job: Job,
   additions: (string | false | undefined)[] = [],
+  publishedReviews?: ReviewSnapshot[],
 ): string {
   const group = task.groupId ? store.getGroup(task.groupId) : undefined;
   const siblings = group ? store.tasks(group.id) : [];
@@ -95,6 +96,9 @@ export function buildContext(
     : undefined;
   if (reportReview && !report)
     throw new AppError('report_missing', 'The saved worker report could not be loaded');
+  const earlierPublishedReviews = publishedReviews?.filter(
+    (review) => review.comments.length && review !== task.feedback && review !== task.snapshot,
+  );
   const submittedReport = !ticket ? submittedWorkerReport(store, task, job) : undefined;
   const recovery = task.reviewRecovery;
   const revisingPlan = job.kind === 'plan' && !ticket && recovery;
@@ -129,6 +133,15 @@ export function buildContext(
       round: task.round,
     },
     approvedPlan: task.approvedPlan,
+    conflictChecksToReproduce:
+      job.role === 'author' &&
+      job.kind === 'fix' &&
+      job.taskId === task.id &&
+      job.generation === task.generation &&
+      task.fixingMergeConflict &&
+      sameRevision(job.fixChecks?.revision, task.revision)
+        ? job.fixChecks
+        : undefined,
     architecturePlan: task.planning?.result,
     relatedPlans:
       job.kind === 'plan' && group ? relatedArchitecturePlans(task, siblings) : undefined,
@@ -193,6 +206,9 @@ export function buildContext(
           nativeReview: task.snapshot,
           previousPublishedFeedback: task.feedback,
           earlierPublishedFeedback: task.earlierPublishedFeedback,
+          earlierPublishedReviews: earlierPublishedReviews?.length
+            ? earlierPublishedReviews
+            : undefined,
         }
       : {
           ...(task.fixingMergeConflict && !task.conflictFeedback
@@ -247,39 +263,60 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
           ]
         : []),
     ].join('\n\n');
-  const remainingBudget = () =>
-    limit - render({ ...material, decisions: [], moreDecisions: false }).length;
-  let remaining = remainingBudget();
+  const budget = (context: object) =>
+    limit - render({ ...context, decisions: [], moreDecisions: false }).length;
+  let context: object = material;
+  let remaining = budget(context);
   if (remaining < 0 && applyingPlan) {
     // Older examples are supplemental. Keep the current published review and plan intact.
-    material.repeatedReviewCriteria = undefined;
-    remaining = remainingBudget();
+    context = { ...context, repeatedReviewCriteria: undefined };
+    remaining = budget(context);
   }
   if (remaining < 0 && submittedReport) {
-    material.workerReport = undefined;
-    remaining = remainingBudget();
+    context = { ...context, workerReport: undefined };
+    remaining = budget(context);
   }
-  if (remaining < 0 && ['review', 'verify_merge', 'fix'].includes(job.kind)) {
+  const compactPublishedHistory =
+    remaining < 0 && job.role === 'reviewer' && !!publishedReviews?.length;
+  if (compactPublishedHistory) {
+    context = {
+      ...context,
+      nativeReview: task.snapshot?.status === 'published' ? undefined : task.snapshot,
+      previousPublishedFeedback: undefined,
+      earlierPublishedFeedback: undefined,
+      earlierPublishedReviews: undefined,
+      publishedReviewHistory: {
+        publicationCount: publishedReviews!.length,
+        instruction:
+          'Use read_published_review for publications 0 through publicationCount - 1. Read every published finding needed for verification and report its native ID.',
+      },
+    };
+    remaining = budget(context);
+  }
+  if (
+    (remaining < 0 || compactPublishedHistory) &&
+    ['review', 'verify_merge', 'fix'].includes(job.kind)
+  ) {
     const publications = sourcePublications(task, job);
     if (publications.length) {
-      material = {
-        ...material,
+      context = {
+        ...context,
         nativeReview: task.snapshot?.status === 'published' ? undefined : task.snapshot,
         previousPublishedFeedback: undefined,
         earlierPublishedFeedback: undefined,
         publishedFeedback: undefined,
         sourceReviews: sourceReviewIndex(publications),
       };
-      remaining = remainingBudget();
+      remaining = budget(context);
       if (remaining < 0) {
-        material.sourceReviews = sourceReviewIndex(publications, false);
-        remaining = remainingBudget();
+        context = { ...context, sourceReviews: sourceReviewIndex(publications, false) };
+        remaining = budget(context);
       }
     }
   }
-  if (remaining < 0) return render(material) + suffix;
+  if (remaining < 0) return render(context) + suffix;
   const prompt = render({
-    ...material,
+    ...context,
     ...reviewDecisionContext(store, task, job.role, remaining),
   });
   const detailed = material.repeatedReviewCriteria?.current.findings.map(({ key }) => key);

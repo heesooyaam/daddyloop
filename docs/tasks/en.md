@@ -55,6 +55,8 @@ When a dependent task already has a PR, its corrective architect and worker wait
 
 Rechecking the same commit, a new unrelated finding, and an unconfirmed local change do not count as failed corrections. The task keeps its worker slot during planning. A pause or restart preserves the pending step. The configured task architect applies to these turns even when initial planning was skipped.
 
+When a worker stops partway through resolving a GitHub merge conflict, daddy can pass along failures it reproduced. For example, a test may pass on the target branch and fail after combining the branches. The coordinator supplies a short description and the last incomplete fix run ID in `resume_task.fixChecks`. The worker gets the cases with its resumed assignment on the same revision. A pending question or a manual pause still needs its usual resolution. CI and independent review remain required.
+
 ## Architecture before implementation
 
 **Queue task** and Telegram `/task DESCRIPTION` start with a read-only planning turn. Send an issue URL to include its description and comments. The planner inspects the repository, validates an existing design or writes a concise one, identifies the acceptance checks, and hands the saved plan to implementation. A material open question waits for an answer. The implementation and independent reviewer receive the same plan.

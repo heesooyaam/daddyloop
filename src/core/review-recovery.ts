@@ -119,16 +119,14 @@ export async function readHistoricalPublication(
       store.setSetting(key, true);
   };
   let published = false;
-  const snapshot = await provider.getReview(
-    prRef(task),
-    handle,
-    (header) => {
+  const snapshot = await provider.getReview(prRef(task), handle, {
+    observeHeader: (header) => {
       published = observeHeader(header);
     },
-    (comments) => {
+    observeComments: (comments) => {
       if (published) observeComments(comments);
     },
-  );
+  });
   if (!observeHeader(snapshot)) return;
   observeComments(snapshot.comments);
   if (store.setting(key) === true) return;
@@ -140,8 +138,13 @@ export async function readHistoricalPublication(
   return snapshot;
 }
 
-export function savedCorrectionPublication(store: Store, task: Task, feedback: ReviewSnapshot) {
-  if (!savedCorrectionRun(store, { ...task, feedback }, true)) return;
+export function savedCorrectionPublication(
+  store: Store,
+  task: Task,
+  feedback: ReviewSnapshot,
+  conflictOnly = false,
+) {
+  if (!savedCorrectionRun(store, { ...task, feedback }, true, conflictOnly)) return;
   return identifyPublishedFeedback(store, task, feedback);
 }
 
@@ -197,7 +200,12 @@ export function identifyPublishedFeedback(store: Store, task: Task, feedback: Re
     };
 }
 
-export function savedCorrectionRun(store: Store, task: Task, includeConfirmedAncestor = false) {
+export function savedCorrectionRun(
+  store: Store,
+  task: Task,
+  includeConfirmedAncestor = false,
+  conflictOnly = false,
+) {
   const { feedback, revision, pr } = task;
   if (feedback?.status !== 'published' || !revision || !pr) return;
   const fingerprint = feedbackFingerprint(feedback);
@@ -247,11 +255,15 @@ export function savedCorrectionRun(store: Store, task: Task, includeConfirmedAnc
         conflict?: boolean;
       };
       if (saved.target !== undefined && saved.target !== reviewTarget(task)) return false;
-      if (saved.feedbackHead !== undefined)
-        return saved.feedbackHead === reviewed.head && saved.feedbackFingerprint === fingerprint;
+      if (saved.feedbackHead !== undefined) {
+        if (saved.feedbackHead !== reviewed.head || saved.feedbackFingerprint !== fingerprint)
+          return false;
+        if (!conflictOnly || saved.conflict) return true;
+      }
 
       const eventId = Number(edge.id);
       if (saved.revision.head === reviewed.head) {
+        if (conflictOnly && !saved.conflict) return false;
         const published =
           releasedFeedback(
             store,
@@ -1300,7 +1312,20 @@ export function conflictReviewHandle(
     body?.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const marker =
     feedback.marker || reviewMarker(complete ? evidence.snapshot?.body : snapshot.body);
-  const ownMarker = marker?.startsWith('daddyloop:' + task.id + ':') ? marker : '';
+  const markerOwner =
+    task.ref.provider === 'github' && marker
+      ? store.db
+          .prepare(
+            `SELECT json_extract(result,'$.id') AS id FROM operations
+             WHERE task_id=? AND id=? AND status='done' AND json_extract(result,'$.marker')=id`,
+          )
+          .get(task.id, marker)?.id
+      : undefined;
+  const ownMarker =
+    marker?.startsWith('daddyloop:' + task.id + ':') &&
+    (markerOwner === undefined || markerOwner === reviewId)
+      ? marker
+      : '';
   const keyedFinding =
     complete && snapshot.comments.find((comment) => findingKey(task.id, comment));
   const findingMarker = keyedFinding && (reviewMarker(keyedFinding.body) ?? keyedFinding.marker);
@@ -1977,7 +2002,12 @@ export async function recordedRecheckPublication(
       ? { review: recovered.review }
       : conflictReviewHandle(store, task, {
           reviewId,
-          snapshot,
+          // A cached summary can contain a marker copied from another review.
+          // On GitHub a publication row can bind the original ID without it.
+          snapshot:
+            !ownMarker && !recorded && task.ref.provider === 'github'
+              ? { ...snapshot, body: '' }
+              : snapshot,
           marker: ownMarker ? marker : undefined,
         });
     if (binding) {

@@ -202,42 +202,48 @@ for (const exit of [
     const title = `Voice before limits through ${exit}`;
     const newSession = page.getByRole('dialog', { name: 'New daddy session', exact: true });
     await page.getByLabel('Session name (optional)').fill(title);
-    let releaseSessionList: (() => void) | undefined;
+    const message = page.getByLabel('Message daddy');
+    let releaseRefresh: (() => void) | undefined;
+    let refreshingWorkspaces = false;
     if (delayPermission) {
-      // The new heading can render before the session-list refresh finishes
-      // and the dialog and mobile sidebar release the composer.
+      // The selected session must be usable while the session and workspace lists refresh.
       let created = false;
-      const sessionList = new Promise<void>((resolve) => {
-        releaseSessionList = resolve;
+      const refresh = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
       });
       await page.route('**/api/daddy/sessions', async (route) => {
         if (route.request().method() === 'POST') {
           const response = await route.fetch();
-          created = true;
+          created = response.ok();
           return route.fulfill({ response });
         }
-        if (created) await sessionList;
+        if (created) await refresh;
+        await route.continue();
+      });
+      await page.route('**/api/workspaces', async (route) => {
+        if (created) {
+          refreshingWorkspaces = true;
+          await refresh;
+        }
         await route.continue();
       });
     }
     try {
       await newSession.getByRole('button', { name: 'Start session', exact: true }).click();
-      if (releaseSessionList) {
-        await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
-        await expect(newSession).toBeVisible();
-        releaseSessionList();
-      }
       await waitForVoiceSession(page, title);
-      if (delayPermission)
+      if (delayPermission) {
+        await expect.poll(() => refreshingWorkspaces).toBe(true);
         await expect(page.getByRole('button', { name: 'Sessions', exact: true })).toHaveAttribute(
           'aria-expanded',
           'false',
         );
+      }
+      await message.fill('Preserved text');
+      await expect(message).toHaveValue('Preserved text');
     } finally {
-      releaseSessionList?.();
+      releaseRefresh?.();
     }
     const sessionId = new URL(page.url()).hash.slice('#session/'.length);
-    const message = page.getByLabel('Message daddy');
     const back = page.getByRole('link', { name: 'Back to workspace', exact: true });
     const visitLimitsFromHeader = async () => {
       await page.getByRole('button', { name: 'Agent limits', exact: true }).click();

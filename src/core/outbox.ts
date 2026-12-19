@@ -30,7 +30,7 @@ export class Outbox {
     taskId: string,
     id: string,
     input: unknown,
-    write: () => Promise<T>,
+    write: (() => Promise<T>) | { prepare: () => Promise<() => Promise<T>> },
     recover: () => Promise<{ found: true; value: T } | { found: false }>,
     refused?: (error: unknown) => boolean,
     confirm?: (value: T) => void,
@@ -63,14 +63,24 @@ export class Outbox {
         this.store.event(taskId, 'operation.recovered', { operationId: id });
         return result.value;
       }
-      this.store.transaction(() => {
+      // A prepared write has only side-effect-free checks before this point.
+      // An interrupted check must not leave a pending provider write.
+      const send = typeof write === 'function' ? write : await write.prepare();
+      const start = () =>
         this.store.db
           .prepare('INSERT INTO operations VALUES(?,?,?,?,NULL)')
           .run(id, taskId, 'pending', request);
-        this.store.event(taskId, 'operation.started', { operationId: id, draftWrite });
-      });
+      if (draftWrite) {
+        this.store.transaction(() => {
+          start();
+          this.store.event(taskId, 'operation.started', { operationId: id, draftWrite });
+        });
+      } else {
+        start();
+        this.store.event(taskId, 'operation.started', { operationId: id });
+      }
       try {
-        const result = await write();
+        const result = await send();
         this.complete(id, result, confirm);
         this.store.event(taskId, 'operation.completed', { operationId: id });
         return result;
