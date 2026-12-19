@@ -23,7 +23,7 @@ import {
   reviewCommentDigest,
   reviewFindingDigest,
 } from './review-evidence.js';
-import { sameOpenTarget, sameReviewTarget } from './pr-routing.js';
+import { draftBlocksReview, sameOpenTarget, sameReviewTarget } from './pr-routing.js';
 import { GitHubRetryError } from '../providers/github-quota.js';
 import { findingVersion, readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
@@ -1741,7 +1741,7 @@ export class Broker {
         !sameReviewTarget(task.pr, pr) ||
         !sameRevision(task.revision, pr) ||
         pr.state !== 'open' ||
-        pr.draft ||
+        draftBlocksReview(task.pr, pr) ||
         (!sameRevision(handle.revision, pr) &&
           !(
             handle.revision.head === pr.head &&
@@ -1771,7 +1771,7 @@ export class Broker {
         !sameReviewTarget(pr, latest) ||
         !sameRevision(pr, latest) ||
         latest.state !== 'open' ||
-        latest.draft ||
+        draftBlocksReview(pr, latest) ||
         !runIsCurrent()
       )
         throw new AppError(
@@ -3379,7 +3379,7 @@ export class Broker {
       const pr = await this.readReviewPR(task, provider);
       if (
         !sameOpenTarget(task.pr, pr) ||
-        (original && (!sameReviewTarget(task.pr, pr) || pr.draft)) ||
+        (original && (!sameReviewTarget(task.pr, pr) || draftBlocksReview(task.pr, pr))) ||
         pr.head !== handle.revision.head ||
         (!verifyFindings && !sameRevision(pr, handle.revision))
       )
@@ -3406,7 +3406,7 @@ export class Broker {
           !sameOpenTarget(pr, fresh) ||
           !sameReviewTarget(pr, fresh) ||
           !sameRevision(pr, fresh) ||
-          fresh.draft ||
+          draftBlocksReview(pr, fresh) ||
           this.store.getTask(task.id).generation !== task.generation
         )
           throw new AppError(

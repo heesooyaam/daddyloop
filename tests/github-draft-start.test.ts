@@ -284,6 +284,8 @@ async function reviewFixture() {
       };
       if (posts.length === 1 ? options.firstPostAccepted : options.secondPostAccepted)
         reviews.push(review);
+      if (posts.length === 1 && options.firstPostStatus === 201)
+        return Response.json(review, { status: 201 });
       if (posts.length === 1)
         return new Response('Create failed', { status: options.firstPostStatus });
       if (options.secondPostStatus !== 200)
@@ -443,6 +445,85 @@ function reviewer(f: Awaited<ReturnType<typeof reviewFixture>>, engine = f.engin
   const worker = new Worker(engine, workspaces, runtime, runtime, () => resources, 0);
   return { worker, workspaces, prepare, prepareConflict, resources, run: runtime.run };
 }
+
+it.each([
+  [201, 'draft without findings'],
+  [502, 'draft'],
+  [502, 'ready'],
+  [502, 'before admission'],
+  [502, 'before edit'],
+  [502, 'before publication'],
+] as const)(
+  'reviews an unchanged draft PR without ignoring a transition to draft (%i, %s)',
+  async (status, mode) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    f.remote.draft = mode.startsWith('draft');
+    f.store.saveTask({ ...f.task, pr: { ...f.remote } });
+    f.options.firstPostStatus = status;
+    f.options.hidden = status === 502;
+    try {
+      await f.engine.review(id);
+      if (status === 502) {
+        f.restart();
+        f.options.hidden = false;
+        f.due();
+        await f.engine.review(id);
+      }
+      expect(f.posts).toHaveLength(1);
+      if (mode === 'before admission') f.remote.draft = true;
+      const { worker, run } = reviewer(f);
+      run.mockImplementationOnce(async ({ onTool }) => {
+        if (mode === 'before edit') f.remote.draft = true;
+        await onTool('set_summary', { body: 'Reviewed' }, 'summary');
+        if (mode !== 'draft without findings')
+          await onTool(
+            'add_comment',
+            { key: 'queue', body: 'Fix the queue', path: 'a.ts', line: 4 },
+            'note',
+          );
+        return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(id).some((j) => j.status === 'running')).toBe(false),
+        );
+      } finally {
+        await worker.stop();
+      }
+      expect(run).toHaveBeenCalledTimes(mode === 'before admission' ? 0 : 1);
+      if (mode === 'before admission' || mode === 'before edit') {
+        expect(f.writeAttempts).toEqual(['POST']);
+        expect(f.store.getTask(id).state).toBe('needs_input');
+        return;
+      }
+      expect(f.store.getTask(id).state).toBe('awaiting_publication');
+      if (mode === 'before publication') {
+        f.remote.draft = true;
+        await expect(f.engine.publish(id)).rejects.toMatchObject({ code: 'draft_changed' });
+        expect(f.reviews[0].state).toBe('PENDING');
+        expect(f.writeAttempts).toEqual(['POST', 'PUT', 'POST']);
+        expect(f.store.activeJobs(id)).toHaveLength(0);
+        return;
+      }
+      await f.engine.publish(id);
+      expect(f.posts).toHaveLength(1);
+      expect(f.reviews[0]).toMatchObject({ id: 123, state: 'COMMENTED' });
+      if (mode === 'draft without findings') {
+        expect(f.store.getTask(id)).toMatchObject({
+          state: 'complete',
+          pr: { draft: true, state: 'open' },
+        });
+        return;
+      }
+      expect(f.store.getTask(id).feedback?.comments.map(({ id }) => id)).toEqual(['457']);
+      expect(f.store.activeJobs(id)).toMatchObject([{ kind: 'fix' }]);
+    } finally {
+      f.close();
+    }
+  },
+);
 
 async function prepareTwoPublications(f: Awaited<ReturnType<typeof reviewFixture>>) {
   await holdEarlyPublication(f);

@@ -50,6 +50,12 @@ export function sameReviewTarget(
   return sameBranchTarget(expected, current) && expected?.targetCloneUrl === current.targetCloneUrl;
 }
 
+// An open PR submitted for review as a draft can stay a draft. An owner
+// moving a ready PR back to draft must stop the current review.
+export function draftBlocksReview(previous: PullRequest | undefined, current: PullRequest) {
+  return current.draft === true && (current.state !== 'open' || previous?.draft !== true);
+}
+
 export function hasReleasedReview(task: Task) {
   return (
     task.reviewFinished ||
