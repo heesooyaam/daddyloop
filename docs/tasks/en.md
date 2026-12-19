@@ -26,6 +26,8 @@ The worker adds or extends a repository test for each behavior-changing issue an
 
 On the first review, the reviewer checks all promised outcomes and affected entry points and reports confirmed blockers together. On later reviews, the reviewer independently runs the relevant tests on the pinned revision and checks that they detect the pre-fix behavior. A missing or ineffective regression test is a blocking review finding for the worker. Plans, research reports and documentation use their own acceptance checks.
 
+Suppose Telegram rejects a reset before saving the setting. The reviewer tries the reset in the web panel and reloads the profile. The same finding records where Telegram stopped and which result remains unverified. The worker adds a check of the reloaded value before changing the code, fixes the failure and reruns both paths through reload.
+
 First trace every supported action in scope to the final result. For example, a reviewer may edit a comment or remove it. Testing every reply order for edits still misses a late reply that brings back a removed comment. The architect identifies both outcomes. The worker checks what gets published in each case, including an ordinary run. The reviewer independently checks for missing actions and related failures.
 
 For two or three conditions with a small set of fast checks, reuse existing tests and generate the remaining reachable combinations in a temporary loop. For expensive checks, prioritize the pairs most likely to interact. Report which cases reached the behavior and which remain unverified. Keep a regression test for each confirmed failure.
