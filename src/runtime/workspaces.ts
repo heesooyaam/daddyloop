@@ -524,7 +524,10 @@ export class Workspaces {
         await this.verifyCopy(checkpointCopy, bare, signal);
         const signature = await this.conflictSignature(checkpointCopy, signal);
         checkpointPreserved =
-          !signature.merging && (signature.head === checkpoint || !!task.fixingMergeConflict);
+          !signature.merging &&
+          (signature.head === checkpoint ||
+            (!!task.fixingMergeConflict &&
+              !(await this.localFixMerge(checkpointCopy, checkpoint!, [], signature, signal))));
         if (!checkpointPreserved)
           throw new AppError(
             'workspace_diverged',
@@ -677,12 +680,14 @@ export class Workspaces {
     const preserved = join(root, 'author-before-conflict-' + head);
     if (existsSync(preserved)) await this.verifyCopy(preserved, bare, signal);
     await run(['merge-base', '--is-ancestor', task.revision.head, head]);
-    const current = await run(['rev-parse', 'HEAD']);
-    const merging = await run(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => undefined);
-    if (!merging && current !== head && (await this.savedConflictMerge(cwd, head, base, signal)))
+    const signature = await this.conflictSignature(cwd, signal);
+    const { head: current, merging } = signature;
+    if (!merging && signature.matches({ revision: task.revision, checkpoint: head }))
       return existsSync(preserved) ? preserved : undefined;
     if (
-      (current !== head && (!task.conflictCheckpoint || merging)) ||
+      (current !== head &&
+        (!task.conflictCheckpoint ||
+          (await this.localFixMerge(cwd, head, [], signature, signal)))) ||
       (merging && merging !== base)
     )
       throw new AppError(

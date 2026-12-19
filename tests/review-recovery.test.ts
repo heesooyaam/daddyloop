@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { registerDaddy } from '../src/server/daddy.js';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { git } from '../src/runtime/git.js';
 import { join, resolve } from 'node:path';
@@ -37,6 +37,8 @@ import { codexInputLimit } from '../src/runtime/agent.js';
 import { Worker } from '../src/runtime/worker.js';
 import { catalogue, healthy } from './planning-fixture.js';
 import { GitHubQuotaError } from '../src/providers/github-quota.js';
+
+afterEach(() => vi.restoreAllMocks());
 
 async function scenario() {
   const f = daddyFixture(true);
@@ -6263,6 +6265,15 @@ it.each([
             return;
           }
           if (checkAccountability) {
+            if (reviewUnavailable) {
+              expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2);
+              expect(f.store.jobs(task.id).at(-1)?.status).toBe('completed');
+              const native = await new DemoProvider(f.store).getReview(
+                prRef(current()),
+                current().review!,
+              );
+              expect(native.status).toBe('draft');
+            }
             if (
               verifyLegacyFinding &&
               !variant.includes('confirming earlier ID') &&

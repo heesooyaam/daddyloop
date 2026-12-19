@@ -5791,7 +5791,18 @@ export class Engine {
         if (!snapshot) return;
         const observed = this.broker.findingCheckpoint(task.id);
         const verified = new Set(result.verifiedCommentIds ?? []);
-        const evidence = await this.currentFindingEvidence(task, job, true);
+        const evidence = await this.currentFindingEvidence(task, job, true).catch(
+          (error: unknown) => {
+            if (!(error instanceof AppError) || error.code !== 'feedback_unconfirmed') throw error;
+            this.state(
+              task,
+              'needs_input',
+              `Could not verify previously published findings. ${error.message}`,
+            );
+            return null;
+          },
+        );
+        if (evidence === null) return;
         const checkpoint = this.broker.findingCheckpoint(task.id);
         if (evidence && checkpoint !== observed) {
           snapshot = await readSnapshot();

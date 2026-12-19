@@ -2201,9 +2201,13 @@ describe('opt-in GitHub merging', () => {
     }
   });
 
-  it.each(['ordinary', 'restart after moving the copy'])(
-    'uses the exact Git checkpoint for conflict repair even when the author copy advances (%s)',
-    async (interruption) => {
+  it.each(
+    ['ordinary', 'restart after moving the copy'].flatMap((interruption) =>
+      ['linear advance', 'unverified merge'].map((history) => ({ interruption, history })),
+    ),
+  )(
+    'uses the exact Git checkpoint for conflict repair even when the author copy advances ($interruption, $history)',
+    async ({ interruption, history }) => {
       const fixture = daddyFixture(true);
       try {
         const repo = join(fixture.dir, 'source');
@@ -2251,6 +2255,28 @@ describe('opt-in GitHub merging', () => {
             writeFileSync(join(author, 'file'), 'H3\n');
             await commit(author, 'H3');
             h3 = await git(['rev-parse', 'HEAD'], author);
+            if (history === 'unverified merge') {
+              await git(['fetch', repo, target], author);
+              const tree = await git(['rev-parse', 'HEAD^{tree}'], author);
+              h3 = await git(
+                [
+                  '-c',
+                  'user.name=Test',
+                  '-c',
+                  'user.email=test@local',
+                  'commit-tree',
+                  tree,
+                  '-p',
+                  h3,
+                  '-p',
+                  target,
+                  '-m',
+                  'Merge with a different first parent',
+                ],
+                author,
+              );
+              await git(['update-ref', '--no-deref', 'HEAD', h3], author);
+            }
             writeFileSync(join(author, 'staged.txt'), 'keep in index');
             await git(['add', 'staged.txt'], author);
             writeFileSync(join(author, 'untracked.txt'), 'keep untracked');
@@ -2278,6 +2304,19 @@ describe('opt-in GitHub merging', () => {
           } finally {
             reopened.close();
           }
+        }
+        if (history === 'unverified merge') {
+          const retained = interruption === 'ordinary' ? author : preserved;
+          await f.worker.tick();
+          await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe('needs_input'));
+          expect(f.agentRuntime.run).not.toHaveBeenCalled();
+          expect(f.store.jobs(task.id).at(-1)?.errorCode).toBe('workspace_diverged');
+          expect(f.store.getTask(task.id).pendingFix).toBeUndefined();
+          expect(await git(['rev-parse', 'HEAD'], retained)).toBe(h3);
+          expect(await git(['show', ':staged.txt'], retained)).toBe('keep in index');
+          expect(readFileSync(join(retained, 'untracked.txt'), 'utf8')).toBe('keep untracked');
+          expect(await git(['rev-parse', 'refs/heads/feature'], remote)).toBe(head);
+          return;
         }
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
           expect(input.job.role).toBe('author');
