@@ -38,8 +38,13 @@ export interface ReviewPublishOptions extends ReviewReadOptions {
   onPublishPreflightFailure?: (error: unknown) => void;
 }
 
+export type PullRequestIdentity = Pick<
+  PullRequest,
+  'head' | 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl' | 'state' | 'draft'
+>;
+
 export interface ReviewProvider {
-  getPR(ref: PRRef): Promise<PullRequest>;
+  getPR(ref: PRRef, observe?: (pr: PullRequestIdentity) => void): Promise<PullRequest>;
   reviewSteps?(
     ref: PRRef,
     pr: PullRequest,

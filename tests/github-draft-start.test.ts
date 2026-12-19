@@ -108,12 +108,36 @@ async function reviewFixture() {
     publication: undefined as 'accepted' | 'not accepted' | undefined,
     owner: 12,
     failAccountAfterOriginalComments: false,
+    failPRFollowUp: undefined as string | undefined,
   };
   let failAccount = false;
   const github = new GitHubProvider('github.com', 'test', async (url, init) => {
     const endpoint = new URL(String(url));
     const { pathname } = endpoint;
     if (init?.method !== 'GET') writeAttempts.push(init?.method ?? 'GET');
+    if (pathname === '/repos/test/repo/pulls/38')
+      return Response.json({
+        title: remote.title,
+        body: remote.body,
+        draft: remote.draft,
+        state: remote.state,
+        head: { sha: remote.head, ref: remote.branch, repo: { clone_url: remote.cloneUrl } },
+        base: {
+          sha: remote.base,
+          ref: remote.targetBranch,
+          repo: { clone_url: remote.targetCloneUrl },
+        },
+      });
+    if (options.failPRFollowUp && pathname.includes(options.failPRFollowUp))
+      return new Response(null, { status: 503 });
+    if (pathname.endsWith('/status'))
+      return Response.json({ statuses: [{ context: 'CI', state: 'success' }] });
+    if (pathname.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+    if (pathname.includes('/git/ref/heads/'))
+      return Response.json({
+        ref: 'refs/heads/' + remote.targetBranch,
+        object: { type: 'commit', sha: remote.base },
+      });
     if (pathname.endsWith('/user')) {
       if (failAccount) {
         failAccount = false;
@@ -590,6 +614,309 @@ it.each(
     if (!blocked)
       expect(f.store.getTask(id).feedback?.comments.map(({ id }) => id)).toEqual(['457']);
     else expect(next.run.mock.calls.every(([input]) => input.job.kind !== 'fix')).toBe(true);
+  } finally {
+    f.close();
+  }
+});
+
+it.each(
+  ['/status', '/check-runs', '/git/ref/heads/'].flatMap((endpoint) =>
+    ['remains draft', 'remains ready', 'returns to draft'].flatMap((state) =>
+      ['poll', 'publish'].map((consumer) => ({ endpoint, state, consumer })),
+    ),
+  ),
+)(
+  'retains a PR response after a failed follow-up ($endpoint, $state, $consumer)',
+  async ({ endpoint, state, consumer }) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    f.remote.draft = true;
+    f.store.saveTask({ ...f.task, pr: { ...f.remote } });
+    try {
+      await f.engine.review(id);
+      f.restart();
+      f.options.hidden = false;
+      f.options.pageTwo = true;
+      f.due();
+      await f.engine.review(id);
+      const first = reviewer(f);
+      first.run.mockImplementationOnce(async ({ onTool }) => {
+        await onTool('set_summary', { body: 'Reviewed' });
+        await onTool('add_comment', {
+          key: 'note',
+          body: 'Original **note**',
+          path: 'a.ts',
+          line: 4,
+        });
+        return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+      });
+      try {
+        await first.worker.tick();
+        await vi.waitFor(() => expect(f.store.getTask(id).state).toBe('awaiting_publication'));
+      } finally {
+        await first.worker.stop();
+      }
+      vi.mocked(f.github.getPR).mockRestore();
+      f.remote.draft = state === 'remains draft';
+      f.options.failPRFollowUp = endpoint;
+      await f.engine.publish(id);
+      expect(f.store.getTask(id).publicationRetry).toBeDefined();
+      f.options.failPRFollowUp = undefined;
+      const blocked = state === 'returns to draft';
+      f.remote.draft = state !== 'remains ready';
+      f.restart();
+      const pending = f.store.getTask(id);
+      f.store.saveTask({
+        ...pending,
+        publicationRetry: { ...pending.publicationRetry!, retryAt: 0 },
+      });
+      const next = reviewer(f);
+      try {
+        if (consumer === 'publish' && blocked)
+          await expect.soft(f.engine.publish(id)).rejects.toMatchObject({ code: 'draft_changed' });
+        else if (consumer === 'publish') await f.engine.publish(id);
+        // A refused explicit publish must also remain blocked during polling.
+        await next.worker.tick();
+      } finally {
+        await next.worker.stop();
+      }
+      expect(f.posts).toHaveLength(1);
+      expect(f.store.getTask(id).review?.id).toBe('123');
+      expect(f.comments[0]).toMatchObject({
+        id: 457,
+        body: expect.stringContaining('Original **note**'),
+      });
+      expect.soft(f.writeAttempts).toEqual(['POST', 'PUT', 'POST', ...(blocked ? [] : ['POST'])]);
+      expect.soft(f.reviews[0].state).toBe(blocked ? 'PENDING' : 'COMMENTED');
+      expect(f.store.getTask(id).feedback?.comments.map(({ id }) => id)).toEqual(
+        blocked ? undefined : ['457'],
+      );
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(
+  (['set_summary', 'add_comment', 'edit_comment', 'remove_comment'] as const).flatMap((tool) =>
+    [true, false].map((sawReady) => ({ tool, sawReady })),
+  ),
+)(
+  'uses the PR response before the CI reply when guarding $tool (ready=$sawReady)',
+  async ({ tool, sawReady }) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    const note = { key: 'note', body: 'Original **text**', path: 'a.ts', line: 4 };
+    f.remote.draft = true;
+    f.store.saveTask({ ...f.task, pr: { ...f.remote } });
+    f.options.firstPostStatus = 201;
+    f.options.hidden = false;
+    vi.mocked(f.github.getPR).mockRestore();
+    try {
+      await f.engine.review(id);
+      const review = reviewer(f);
+      const exercised = pendingResponse<void>();
+      const outcome = exercised.promise.catch((error: unknown) => error);
+      review.run.mockImplementationOnce(async ({ onTool }) => {
+        if (tool !== 'add_comment') await onTool('add_comment', note);
+        f.remote.draft = !sawReady;
+        const request = f.github.http.request.bind(f.github.http);
+        const arrived = pendingResponse<void>();
+        const release = pendingResponse<void>();
+        let held = false;
+        const spy = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
+          if (!held && args[1].includes('/status?')) {
+            held = true;
+            arrived.resolve();
+            await release.promise;
+          }
+          return request(...args);
+        });
+        const read = onTool('read_review', {}).catch((error: unknown) => error);
+        try {
+          await Promise.race([
+            arrived.promise,
+            read.then((result) => {
+              throw new Error('Review read did not reach CI', { cause: result });
+            }),
+          ]);
+          f.remote.draft = true;
+          const inputs = {
+            set_summary: { body: 'Final' },
+            add_comment: { ...note, key: 'second', body: 'Second' },
+            edit_comment: { id: '457', body: 'Edited' },
+            remove_comment: { id: '457', outcome: 'withdrawn', reason: 'Corrected' },
+          };
+          const write = onTool(tool, inputs[tool], 'during-ci-read');
+          if (sawReady) await expect.soft(write).rejects.toMatchObject({ code: 'draft_changed' });
+          else await write;
+          exercised.resolve();
+        } catch (error) {
+          exercised.reject(error as Error);
+        } finally {
+          release.resolve();
+          await read;
+          spy.mockRestore();
+        }
+        return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+      });
+      try {
+        await review.worker.tick();
+        const error = await outcome;
+        if (error) throw error;
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(id).some((j) => j.status === 'running')).toBe(false),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      f.restart();
+      const worker = reviewer(f);
+      try {
+        await worker.worker.tick();
+      } finally {
+        await worker.worker.stop();
+      }
+      expect(f.posts).toHaveLength(1);
+      expect(f.store.getTask(id).review?.id).toBe('123');
+      if (sawReady) {
+        expect.soft(f.reviews[0].state).toBe('PENDING');
+        expect.soft(f.comments).toMatchObject(
+          tool === 'add_comment' ? [] : [{ id: 457, body: expect.stringContaining(note.body) }],
+        );
+        expect(f.writeAttempts).toEqual(['POST', ...(tool === 'add_comment' ? [] : ['POST'])]);
+      } else {
+        expect(f.reviews[0].state).toBe('COMMENTED');
+        expect(f.writeAttempts).toEqual([
+          'POST',
+          ...(tool === 'add_comment' ? [] : ['POST']),
+          tool === 'set_summary' ? 'PUT' : 'POST',
+          'POST',
+        ]);
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([true, false])(
+  'uses the PR response before failed CI when retrying creation (ready=%s)',
+  async (sawReady) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    f.remote.draft = true;
+    f.store.saveTask({ ...f.task, pr: { ...f.remote } });
+    f.options.firstPostStatus = 201;
+    f.options.hidden = false;
+    vi.mocked(f.github.getPR).mockRestore();
+    try {
+      const inspect = f.github.inspectReviewStart.bind(f.github);
+      vi.spyOn(f.github, 'inspectReviewStart').mockImplementationOnce(async (...args) => {
+        const result = await inspect(...args);
+        f.remote.draft = !sawReady;
+        f.options.failPRFollowUp = '/status';
+        return result;
+      });
+      await f.engine.review(id);
+      expect(f.posts).toHaveLength(0);
+      f.remote.draft = true;
+      f.options.failPRFollowUp = undefined;
+      f.restart();
+      f.due();
+      const next = reviewer(f);
+      next.run.mockResolvedValue({
+        status: 'completed',
+        checkedHead: f.remote.head,
+        summary: 'Reviewed',
+      });
+      try {
+        await next.worker.tick();
+        if (!sawReady) await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(1));
+      } finally {
+        await next.worker.stop();
+      }
+      expect.soft(next.run).toHaveBeenCalledTimes(sawReady ? 0 : 1);
+      expect.soft(f.posts).toHaveLength(sawReady ? 0 : 1);
+      expect(f.store.getTask(id).review?.id).toBe(sawReady ? undefined : '123');
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it('waits for a complete ready PR read before lifting a draft write stop', async () => {
+  const f = await reviewFixture();
+  const id = f.task.id;
+  f.options.firstPostStatus = 201;
+  f.options.hidden = false;
+  vi.mocked(f.github.getPR).mockRestore();
+  try {
+    await f.engine.review(id);
+    const review = reviewer(f);
+    const exercised = pendingResponse<void>();
+    const outcome = exercised.promise.catch((error: unknown) => error);
+    review.run.mockImplementationOnce(async ({ onTool }) => {
+      const request = f.github.http.request.bind(f.github.http);
+      const arrived = pendingResponse<void>();
+      const release = pendingResponse<void>();
+      let nativeReads = 0;
+      const spy = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
+        const response = await request(...args);
+        if (args[0] === 'GET' && args[1].endsWith('/reviews/123') && ++nativeReads === 2) {
+          arrived.resolve();
+          await release.promise;
+        }
+        return response;
+      });
+      const summary = onTool('set_summary', { body: 'Reviewed' }, 'first');
+      const settled = summary.catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          arrived.promise,
+          settled.then((result) => {
+            throw new Error('Summary did not reach its last draft read', { cause: result });
+          }),
+        ]);
+        f.remote.draft = true;
+        await f.engine.broker.readReviewPR(f.store.getTask(id));
+        f.remote.draft = false;
+        f.options.failPRFollowUp = '/status';
+        await expect(f.engine.broker.readReviewPR(f.store.getTask(id))).rejects.toMatchObject({
+          code: 'provider_503',
+        });
+        f.options.failPRFollowUp = undefined;
+        release.resolve();
+        expect(await settled).toMatchObject({ code: 'draft_changed' });
+        expect(f.writeAttempts).toEqual(['POST']);
+        await onTool('set_summary', { body: 'Reviewed' }, 'first');
+        exercised.resolve();
+      } catch (error) {
+        exercised.reject(error as Error);
+      } finally {
+        release.resolve();
+        await settled;
+        spy.mockRestore();
+      }
+      return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+    });
+    try {
+      await review.worker.tick();
+      const error = await outcome;
+      if (error) throw error;
+      await vi.waitFor(() =>
+        expect(f.store.activeJobs(id).some((j) => j.status === 'running')).toBe(false),
+      );
+    } finally {
+      await review.worker.stop();
+    }
+    await f.engine.publish(id);
+    expect(f.reviews[0]).toMatchObject({
+      id: 123,
+      state: 'COMMENTED',
+      body: expect.stringContaining('Reviewed'),
+    });
+    expect(f.writeAttempts).toEqual(['POST', 'PUT', 'POST']);
   } finally {
     f.close();
   }
@@ -6917,13 +7244,18 @@ it.each(['visible', 'missing after retry read'] as const)(
 
 it.each(
   (['add', 'edit', 'remove', 'summary'] as const).flatMap((action) =>
-    (['sequential', 'header', 'comments', 'final PR'] as const)
+    (['sequential', 'header', 'comments', 'final PR', 'late receipt', 'equal receipt'] as const)
       .filter((order) => order !== 'final PR' || action !== 'summary')
-      .map((order) => ({ action, order })),
+      .filter((order) => order !== 'equal receipt' || action === 'summary')
+      .flatMap((order) =>
+        (order === 'late receipt' || order === 'equal receipt' ? [false, true] : [false]).map(
+          (direct) => ({ action, order, direct }),
+        ),
+      ),
   ),
 )(
-  'settles an overlapping confirmed reviewer write before handoff ($action, $order)',
-  async ({ action, order }) => {
+  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct)',
+  async ({ action, order, direct }) => {
     const f = await reviewFixture();
     const { id } = f.task;
     const note = { key: 'note', body: 'Original', path: 'a.ts', line: 4, side: 'RIGHT' };
@@ -6970,7 +7302,9 @@ it.each(
           } else {
             const arrived = pendingResponse<void>();
             const release = pendingResponse<void>();
-            const request = f.github.http.request.bind(f.github.http);
+            // GraphQL mutations use their own HTTP instance.
+            const http = Object.getPrototypeOf(f.github.http) as typeof f.github.http;
+            const request = http.request;
             let held = false;
             const path = '/reviews/123' + (order === 'comments' ? '/comments' : '');
             const hold = async () => {
@@ -6985,8 +7319,18 @@ it.each(
               if (order === 'final PR' && !held && ++prReads === 2) await hold();
               return response;
             });
-            const spy = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
-              const response = await request(...args);
+            const applied = pendingResponse<void>();
+            const receipt = pendingResponse<void>();
+            const holdReceipt = order === 'late receipt' || order === 'equal receipt';
+            const spy = vi.spyOn(http, 'request').mockImplementation(async function (
+              this: typeof http,
+              ...args
+            ) {
+              const response = await request.apply(this, args);
+              if (holdReceipt && (args[0] === 'PUT' || args[1].endsWith('/graphql'))) {
+                applied.resolve();
+                await receipt.promise;
+              }
               if (
                 order !== 'final PR' &&
                 !held &&
@@ -7004,7 +7348,25 @@ it.each(
                   throw new Error('Review read did not reach the barrier', { cause: value });
                 }),
               ]);
-              await write();
+              if (holdReceipt) {
+                const writing = write();
+                try {
+                  await Promise.race([applied.promise, writing]);
+                  if (order === 'equal receipt')
+                    expect(await onTool('read_review', {})).toMatchObject({
+                      body: expect.stringContaining('Final **summary**'),
+                    });
+                  else {
+                    release.resolve();
+                    const response = await read;
+                    if (action !== 'summary')
+                      expect(response).toBeInstanceOf(Error);
+                  }
+                } finally {
+                  receipt.resolve();
+                  await writing;
+                }
+              } else await write();
             } finally {
               release.resolve();
               const value = await read;
@@ -7076,13 +7438,15 @@ it.each(
       } finally {
         await first.worker.stop();
       }
-      f.restart();
+      if (!direct) f.restart();
       const next = reviewer(f);
       next.run.mockImplementation(async ({ job }) =>
         job.kind === 'review' ? report() : { ...report(), status: 'incomplete' },
       );
       try {
         for (let attempt = 0; attempt < 3; attempt++) {
+          if (direct && f.store.getTask(id).state === 'awaiting_publication')
+            await f.engine.publish(id);
           for (const job of f.store.activeJobs(id))
             if (job.status === 'queued') f.store.saveJob({ ...job, notBefore: undefined });
           await next.worker.tick();
@@ -7120,10 +7484,11 @@ it.each(
       expect
         .soft(next.run.mock.calls.filter(([input]) => input.job.kind === 'review'))
         .toHaveLength(0);
-      expect(await outcome).toMatchObject({
-        comments,
-        body: expect.stringContaining(action === 'summary' ? 'Final **summary**' : 'Initial'),
-      });
+      if (order !== 'late receipt' && order !== 'equal receipt')
+        expect(await outcome).toMatchObject({
+          comments,
+          body: expect.stringContaining(action === 'summary' ? 'Final **summary**' : 'Initial'),
+        });
     } finally {
       f.close();
     }

@@ -9,7 +9,7 @@ import {
 
 type BranchTarget = Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl'>;
 
-function sameBranchTarget(expected: BranchTarget | undefined, current: PullRequest) {
+function sameBranchTarget(expected: BranchTarget | undefined, current: BranchTarget) {
   return (
     !!expected &&
     current.branch === expected.branch &&
@@ -43,10 +43,7 @@ export function sameOpenTarget(expected: BranchTarget | undefined, current: Pull
   return current.state === 'open' && sameBranchTarget(expected, current);
 }
 
-export function sameReviewTarget(
-  expected: (BranchTarget & Pick<PullRequest, 'targetCloneUrl'>) | undefined,
-  current: PullRequest,
-) {
+export function sameReviewTarget(expected: BranchTarget | undefined, current: BranchTarget) {
   return sameBranchTarget(expected, current) && expected?.targetCloneUrl === current.targetCloneUrl;
 }
 

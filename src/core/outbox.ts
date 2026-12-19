@@ -33,7 +33,7 @@ export class Outbox {
     write: (() => Promise<T>) | { prepare: () => Promise<() => Promise<T>> },
     recover: () => Promise<{ found: true; value: T } | { found: false }>,
     refused?: (error: unknown) => boolean,
-    confirm?: (value: T) => void,
+    confirm?: (value: T, newlyConfirmed: boolean) => void,
     draftWrite?: { element: string; before?: string; after: string },
   ): Promise<T> {
     if (this.active.has(id))
@@ -49,7 +49,7 @@ export class Outbox {
         );
       if (existing?.status === 'done') {
         const value = JSON.parse(existing.result as string) as T;
-        if (confirm) this.store.transaction(() => confirm(value));
+        if (confirm) this.store.transaction(() => confirm(value, false));
         return value;
       }
       if (existing) {
@@ -101,12 +101,12 @@ export class Outbox {
       this.active.delete(id);
     }
   }
-  private complete<T>(id: string, value: T, confirm?: (value: T) => void) {
+  private complete<T>(id: string, value: T, confirm?: (value: T, newlyConfirmed: boolean) => void) {
     this.store.transaction(() => {
       this.store.db
         .prepare("UPDATE operations SET status='done',result=? WHERE id=?")
         .run(JSON.stringify(value ?? null), id);
-      confirm?.(value);
+      confirm?.(value, true);
     });
   }
 }

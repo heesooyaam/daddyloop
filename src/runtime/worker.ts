@@ -1582,7 +1582,17 @@ export class Worker {
       job.checkedDraft = toolJob.checkedDraft && structuredClone(toolJob.checkedDraft);
       // The model may already have retried the exact operation during this turn.
       const pendingRetry = unconfirmedTools.at(-1);
-      if (pendingRetry) throw pendingRetry.error;
+      if (
+        pendingRetry &&
+        (abort.signal.aborted ||
+          result.status !== 'completed' ||
+          result.checkedHead !== task.revision?.head ||
+          !(await this.engine.broker.reconcileDraftReads(
+            toolJob,
+            unconfirmedTools.map(({ error }) => error),
+          )))
+      )
+        throw pendingRetry.error;
       // Finish recording any saved commit before considering a forced model switch.
       if (job.role === 'author') this.finalizing.add(job.id);
       task = store.getTask(job.taskId);

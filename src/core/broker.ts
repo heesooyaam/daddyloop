@@ -31,6 +31,7 @@ import {
   assertDraft,
   findingMarker,
   tag,
+  type PullRequestIdentity,
   type ReviewProvider,
   type ReviewReadOptions,
 } from '../providers/provider.js';
@@ -215,7 +216,8 @@ export function isReviewWrite(review: ReviewHandle, key: string, request: string
 
 export class Broker {
   readonly outbox: Outbox;
-  private draftWriteVersions = new WeakMap<Job, number>();
+  private draftReceiptVersions = new WeakMap<Job, number>();
+  private overlappingDraftReads = new WeakMap<GitHubRetryError, { job: Job; version: number }>();
   private reviewPRReads = new Map<
     string,
     {
@@ -233,7 +235,7 @@ export class Broker {
     this.outbox = new Outbox(store);
   }
 
-  private reviewReadinessKey(task: Task, pr: PullRequest) {
+  private reviewReadinessKey(task: Task, pr: PullRequestIdentity) {
     const { host, repo, number } = prRef(task);
     return (
       'review.readiness:' +
@@ -254,11 +256,15 @@ export class Broker {
   private observeReviewReadiness(
     task: Task,
     key: string,
-    pr: PullRequest,
+    pr: PullRequestIdentity,
     returnedToDraft: boolean,
+    complete = false,
   ) {
     const status = returnedToDraft ? 'draft' : pr.draft ? 'draft' : 'ready';
     const previous = this.store.setting<'ready' | 'draft'>(key);
+    // A raw ready response is evidence for detecting a later draft. Clearing a
+    // write stop also requires the rest of the PR read to succeed.
+    if (previous === 'draft' && status === 'ready' && !complete) return;
     const pinnedReady =
       task.pr?.state === 'open' &&
       task.pr.draft === false &&
@@ -307,17 +313,27 @@ export class Broker {
     this.reviewPRReads.set(task.id, reads);
     reads.pending++;
     const started = ++reads.sequence;
-    try {
-      const pr = await provider.getPR(ref);
-      if (pr.state === 'merged' && !options?.deferMerge) await this.observeMerge?.(task, pr);
-      if (pr.state !== 'open' || pr.draft === undefined) return pr;
+    const sawNewerDraft = (key: string) => (reads.drafts.get(key) ?? 0) > started;
+    let observed = false;
+    const observe = (pr: PullRequestIdentity) => {
+      observed = true;
+      if (pr.state !== 'open' || pr.draft === undefined) return;
       const key = this.reviewReadinessKey(task, pr);
       if (pr.draft) reads.drafts.set(key, ++reads.sequence);
+      // Record the PR response even if reading CI or the target ref fails.
+      this.observeReviewReadiness(task, key, pr, !pr.draft && sawNewerDraft(key));
+    };
+    try {
+      const pr = await provider.getPR(ref, observe);
+      if (!observed) observe(pr);
+      if (pr.state === 'merged' && !options?.deferMerge) await this.observeMerge?.(task, pr);
+      if (pr.state !== 'open' || pr.draft !== false) return pr;
+      const key = this.reviewReadinessKey(task, pr);
       // A ready reply cannot undo a draft observation that arrived during
       // its request. A new read started after that observation can clear it.
-      const returnedToDraft = !pr.draft && (reads.drafts.get(key) ?? 0) > started;
-      this.observeReviewReadiness(task, key, pr, returnedToDraft);
-      return returnedToDraft ? { ...pr, draft: true } : pr;
+      if (sawNewerDraft(key)) return { ...pr, draft: true };
+      this.observeReviewReadiness(task, key, pr, false, true);
+      return pr;
     } finally {
       if (--reads.pending === 0) this.reviewPRReads.delete(task.id);
     }
@@ -851,7 +867,10 @@ export class Broker {
     replaySummary?: string,
     receiptOnly = false,
     options: ReviewReadOptions = {},
-    retryAfterDraftWrite?: () => boolean,
+    concurrentRead?: {
+      retry?: () => boolean;
+      failed: (error: GitHubRetryError) => void;
+    },
   ): Promise<ReviewSnapshot> {
     const ref = prRef(task);
     const attachment = (current: Task) =>
@@ -1259,16 +1278,20 @@ export class Broker {
     if (observation.error) {
       // The current run may have changed the draft between reading its header
       // and its comments. Reconcile only the read against the same journal.
-      if (snapshot.status === 'draft' && retryAfterDraftWrite?.())
-        return this.readReviewObservation(
-          task,
-          handle,
-          previous,
-          provider,
-          replaySummary,
-          receiptOnly,
-          options,
-        );
+      if (snapshot.status === 'draft' && concurrentRead) {
+        if (concurrentRead.retry?.())
+          return this.readReviewObservation(
+            task,
+            handle,
+            previous,
+            provider,
+            replaySummary,
+            receiptOnly,
+            options,
+            { failed: concurrentRead.failed },
+          );
+        concurrentRead.failed(observation.error);
+      }
       if (options.publishedEvidence && snapshot.status === 'published')
         throw new AppError(
           'feedback_unconfirmed',
@@ -1579,11 +1602,38 @@ export class Broker {
     this.assertReviewHistoryAccess(job, pinned);
     return readReviewDecisions(this.store, pinned, job.role, reviewDecisionQuery.parse(input));
   }
+  async reconcileDraftReads(job: Job, errors: GitHubRetryError[]) {
+    const version = this.draftReceiptVersions.get(job) ?? 0;
+    if (
+      !errors.every((error) => {
+        const read = this.overlappingDraftReads.get(error);
+        return read?.job === job && read.version < version;
+      })
+    )
+      return false;
+    try {
+      // Check the completed run against its admitted content and receipts.
+      // This internal reread cannot credit the reviewer with unseen owner edits.
+      const snapshot = (await this.call(job, 'read_review', {}, undefined, true)) as ReviewSnapshot;
+      const task = this.store.getTask(job.taskId);
+      return (
+        !!task.review &&
+        task.generation === job.generation &&
+        this.matchesCheckedDraft(task, job, snapshot) &&
+        !this.hasUnsettledDraftWrites(task, snapshot)
+      );
+    } catch (error) {
+      if (error instanceof AppError) return false;
+      throw error;
+    }
+  }
+
   async call(
     job: Job,
     tool: string,
     input: unknown,
     callId: string = randomUUID(),
+    reconcileOnly = false,
   ): Promise<unknown> {
     const task = this.store.getTask(job.taskId);
     if (task.generation !== job.generation || task.state === 'paused')
@@ -1644,17 +1694,12 @@ export class Broker {
       if (current?.reviewId === handle.id && current.marker === handle.marker)
         job.checkedDraft = update(current);
     };
-    const draftWriteVersion = () => this.draftWriteVersions.get(job) ?? 0;
-    const confirmDraftWrite = (
-      update: (draft: NonNullable<Job['checkedDraft']>) => Job['checkedDraft'],
-    ) => {
-      const current = job.checkedDraft;
-      updateCheckedDraft(update);
-      if (!isDeepStrictEqual(job.checkedDraft, current))
-        this.draftWriteVersions.set(job, draftWriteVersion() + 1);
+    const draftReceiptVersion = () => this.draftReceiptVersions.get(job) ?? 0;
+    const noteDraftReceipt = (newlyConfirmed: boolean) => {
+      if (newlyConfirmed) this.draftReceiptVersions.set(job, draftReceiptVersion() + 1);
     };
     const confirmCheckedComment = (comment: ReviewComment) => {
-      confirmDraftWrite((draft) => ({
+      updateCheckedDraft((draft) => ({
         ...draft,
         comments: { ...draft.comments, [comment.id]: reviewFindingDigest(comment) },
       }));
@@ -1874,7 +1919,7 @@ export class Broker {
         );
       await this.confirmReviewAccount(task, handle, provider);
       const readOriginal = () => {
-        const version = draftWriteVersion();
+        const version = draftReceiptVersion();
         return this.readReviewObservation(
           task,
           handle,
@@ -1883,8 +1928,11 @@ export class Broker {
           replaySummary,
           legacySummaryReceipt,
           undefined,
-          readOnly && job.role === 'reviewer'
-            ? () => runIsCurrent() && draftWriteVersion() !== version
+          readOnly && job.role === 'reviewer' && !reconcileOnly
+            ? {
+                retry: () => runIsCurrent() && draftReceiptVersion() !== version,
+                failed: (error) => this.overlappingDraftReads.set(error, { job, version }),
+              }
             : undefined,
         );
       };
@@ -1909,12 +1957,12 @@ export class Broker {
         await confirmTarget();
         return draft;
       };
-      const version = draftWriteVersion();
+      const version = draftReceiptVersion();
       snapshot = await readAndConfirmTarget();
       if (
         readOnly &&
         snapshot.status === 'draft' &&
-        draftWriteVersion() !== version &&
+        draftReceiptVersion() !== version &&
         !isDeepStrictEqual(
           job.checkedDraft?.comments,
           this.checkedDraft(handle, snapshot)?.comments,
@@ -1950,6 +1998,7 @@ export class Broker {
     if (readOnly) {
       if (job.role === 'author' && snapshot.status !== 'published')
         throw new AppError('draft_private', 'Draft feedback has not been published', 403);
+      if (reconcileOnly) return snapshot;
       // A read exposes owner edits but does not authorize replacing the admitted summary.
       const admitted =
         original && job.role === 'reviewer'
@@ -2099,7 +2148,8 @@ export class Broker {
         },
         refusedCommentWrite,
         original
-          ? (added) => {
+          ? (added, newlyConfirmed) => {
+              noteDraftReceipt(newlyConfirmed);
               const commentsKey = 'review.comments:' + this.reviewObservationKey(task, handle);
               const comments = new Map(
                 this.store.setting<[string, CommentEvidence][]>(commentsKey),
@@ -2201,7 +2251,8 @@ export class Broker {
         },
         refusedCommentWrite,
         original
-          ? (updated) => {
+          ? (updated, newlyConfirmed) => {
+              noteDraftReceipt(newlyConfirmed && (old.body !== next || replay));
               const written = { ...old, ...updated };
               const digest = reviewFindingDigest(written);
               const commentsKey = 'review.comments:' + this.reviewObservationKey(task, handle);
@@ -2280,8 +2331,9 @@ export class Broker {
           };
         },
         refusedCommentWrite,
+        original ? (_, newlyConfirmed) => noteDraftReceipt(newlyConfirmed) : undefined,
       );
-      confirmDraftWrite(({ comments, ...draft }) => {
+      updateCheckedDraft(({ comments, ...draft }) => {
         const { [data.id]: removed, ...remaining } = comments;
         return { ...draft, comments: remaining };
       });
@@ -2350,7 +2402,8 @@ export class Broker {
       },
       refusedCommentWrite,
       original
-        ? () => {
+        ? (_, newlyConfirmed) => {
+            noteDraftReceipt(newlyConfirmed);
             const current = reviewHeader() ?? {};
             const superseded = new Set(current.superseded);
             const written = reviewCommentDigest(next);
@@ -2377,7 +2430,7 @@ export class Broker {
               superseded: [...superseded],
               observedAfter: this.observationSequence(task.id),
             });
-            confirmDraftWrite((draft) => ({ ...draft, bodyDigest: written }));
+            updateCheckedDraft((draft) => ({ ...draft, bodyDigest: written }));
             const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
             if (lastSeen) this.store.setSetting(seenKey, { ...lastSeen, body: next });
           }

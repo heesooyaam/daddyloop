@@ -13,6 +13,7 @@ import type {
 import { AppError } from '../core/types.js';
 import { findingVersion } from '../core/review-decisions.js';
 import {
+  type PullRequestIdentity,
   type ReviewReadOptions,
   type ReviewPublishOptions,
   type ReviewProvider,
@@ -121,7 +122,7 @@ export class GitHubProvider implements ReviewProvider {
   reviewSteps(ref: PRRef, pr: PullRequest, root: string, signal: AbortSignal) {
     return githubReviewSteps(this.http, ref, pr, root, signal);
   }
-  async getPR(ref: PRRef): Promise<PullRequest> {
+  async getPR(ref: PRRef, observe?: (pr: PullRequestIdentity) => void): Promise<PullRequest> {
     const pr = await this.http.request<{
       title: string;
       body: string;
@@ -134,6 +135,16 @@ export class GitHubProvider implements ReviewProvider {
       mergeable_state?: string;
       merge_commit_sha?: string;
     }>('GET', path(ref));
+    const identity: PullRequestIdentity = {
+      head: pr.head.sha,
+      branch: pr.head.ref,
+      targetBranch: pr.base.ref,
+      cloneUrl: pr.head.repo?.clone_url ?? '',
+      targetCloneUrl: pr.base.repo?.clone_url,
+      state: pr.merged ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
+      draft: pr.draft,
+    };
+    observe?.(identity);
     const [status, checks, base] = await Promise.all([
       this.http.request<{
         statuses: { context: string; state: string; target_url?: string }[];
@@ -172,20 +183,14 @@ export class GitHubProvider implements ReviewProvider {
     const passing = new Set(['success', 'neutral', 'skipped']);
     const pending = new Set(['pending', 'queued', 'in_progress', 'waiting', 'requested']);
     return {
-      head: pr.head.sha,
-      draft: pr.draft,
+      ...identity,
       mergeable: pr.mergeable == null ? null : pr.mergeable && pr.mergeable_state === 'clean',
       mergeConflict: pr.mergeable === false && pr.mergeable_state === 'dirty',
-      targetCloneUrl: pr.base.repo?.clone_url,
       mergeCommit: pr.merged ? pr.merge_commit_sha : undefined,
       base,
       start: base,
       title: pr.title,
       body: pr.body ?? '',
-      branch: pr.head.ref,
-      targetBranch: pr.base.ref,
-      cloneUrl: pr.head.repo?.clone_url ?? '',
-      state: pr.merged ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
       checkDetails: details,
       checks: !details.length
         ? 'missing'
