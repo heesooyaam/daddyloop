@@ -88,7 +88,7 @@ type ReviewObservation = {
 
 type ReviewHeaderEvidence = {
   draftBody?: string;
-  draftBodyFromReceipt?: boolean;
+  concurrentDraftBodies?: string[];
   observedAfter?: number;
   publishedBody?: string;
   supersededPublished?: string[];
@@ -429,6 +429,7 @@ export class Broker {
     return (
       !header?.terminalState &&
       !observed?.terminalState &&
+      !header?.concurrentDraftBodies?.length &&
       (header?.draftBody === undefined || header.draftBody === draft.body) &&
       [...comments.keys(), ...(observed?.encountered ?? []).map((comment) => comment.id)].every(
         (id) => removed.has(id) || listed.has(id),
@@ -579,16 +580,17 @@ export class Broker {
     const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
     // A read can see an applied write before its receipt. Its intended text
     // cannot displace a different version already observed during that write.
-    const supersededPendingWrite = (
+    const matchesDraftWrite = (
       element: string,
       body: string,
       previous: string | undefined,
+      observation?: { after: number; through: number },
     ) => {
       if (previous === undefined || previous === body) return false;
       return !!this.store.db
         .prepare(
           `SELECT 1 FROM operations op
-           WHERE op.task_id=? AND op.status='pending' AND op.id GLOB ?
+           WHERE op.task_id=? AND op.id GLOB ? AND (? IS NOT NULL OR op.status='pending')
            AND EXISTS (
              SELECT 1 FROM events e WHERE e.id=(
                SELECT id FROM events WHERE task_id=op.task_id AND type='operation.started'
@@ -596,15 +598,20 @@ export class Broker {
              )
              AND json_extract(e.data,'$.draftWrite.element')=?
              AND json_extract(e.data,'$.draftWrite.after')=?
-             AND json_extract(e.data,'$.draftWrite.before') IS NOT ?
+             AND json_extract(e.data,'$.draftWrite.before') IS ${observation ? '' : 'NOT '}?
+             AND (? IS NULL OR e.id BETWEEN ? AND ?)
            ) LIMIT 1`,
         )
         .get(
           task.id,
           handle.marker + ':*',
+          observation?.through ?? null,
           element,
           reviewCommentDigest(body),
           reviewCommentDigest(previous),
+          observation?.through ?? null,
+          observation?.after ?? null,
+          observation?.through ?? null,
         );
     };
     // A validated response about this review is still evidence after the caller
@@ -646,21 +653,37 @@ export class Broker {
         const old = new Set(current.superseded);
         if (
           header.body !== lastBody &&
-          !supersededPendingWrite('summary', header.body, lastBody) &&
-          // A receipt confirms the submitted text was accepted. It does not order
-          // a different remote version seen by a GET that was already in flight.
-          (current.draftBody === initialHeader?.draftBody ||
-            current.draftBody === undefined ||
-            current.draftBodyFromReceipt) &&
+          !matchesDraftWrite('summary', header.body, lastBody) &&
           (!old.has(reviewCommentDigest(header.body)) || header.body === replaySummary) &&
           !(lastBody !== undefined && lastBody !== placeholder && header.body === placeholder)
         ) {
-          if (lastBody !== undefined) old.add(reviewCommentDigest(lastBody));
-          old.delete(reviewCommentDigest(header.body));
-          current.draftBody = header.body;
-          delete current.draftBodyFromReceipt;
-          current.observedAfter = this.observationSequence(task.id);
-          current.superseded = [...old];
+          const concurrent =
+            current.draftBody !== initialHeader?.draftBody ||
+            !isDeepStrictEqual(current.concurrentDraftBodies, initialHeader?.concurrentDraftBodies);
+          // GitHub can serve the submitted body before the PUT returns. Treat
+          // that body the same way whether a GET or the receipt recorded it.
+          const submitted =
+            concurrent &&
+            !current.concurrentDraftBodies?.length &&
+            current.draftBody !== undefined &&
+            current.observedAfter !== undefined &&
+            matchesDraftWrite('summary', current.draftBody, initialHeader?.draftBody, {
+              after: (initialHeader?.observedAfter ?? 0) + 1,
+              through: current.observedAfter,
+            });
+          const alternatives = new Set(current.concurrentDraftBodies);
+          if ((concurrent && !submitted) || alternatives.has(header.body)) {
+            alternatives.add(header.body);
+            current.concurrentDraftBodies = [...alternatives];
+          } else {
+            for (const body of alternatives) old.add(reviewCommentDigest(body));
+            if (lastBody !== undefined) old.add(reviewCommentDigest(lastBody));
+            old.delete(reviewCommentDigest(header.body));
+            current.draftBody = header.body;
+            delete current.concurrentDraftBodies;
+            current.observedAfter = this.observationSequence(task.id);
+            current.superseded = [...old];
+          }
         } else current.draftBody = lastBody;
       }
       this.store.setSetting(headerKey, current);
@@ -684,8 +707,8 @@ export class Broker {
     const supersededPendingComment = (comment: ReviewComment, previous?: string) => {
       const addition = comment.body.match(/<!-- (daddyloop:[^>]+:comment:[^>]+) -->/)?.[1];
       return (
-        supersededPendingWrite(comment.id, comment.body, previous) ||
-        (!!addition && supersededPendingWrite(addition, comment.body, previous))
+        matchesDraftWrite(comment.id, comment.body, previous) ||
+        (!!addition && matchesDraftWrite(addition, comment.body, previous))
       );
     };
 
@@ -812,9 +835,10 @@ export class Broker {
           assertConsistentReview(prior && { ...prior, comments: [] }, snapshot, placeholder);
         if (
           (snapshot.status === 'draft' &&
-            header?.draftBody !== undefined &&
-            snapshot.body !== header.draftBody &&
-            !(receiptOnly && snapshot.body === replaySummary)) ||
+            (header?.concurrentDraftBodies?.length ||
+              (header?.draftBody !== undefined &&
+                snapshot.body !== header.draftBody &&
+                !(receiptOnly && snapshot.body === replaySummary)))) ||
           (snapshot.status === 'published' &&
             header?.publishedBody !== undefined &&
             snapshot.body !== header.publishedBody) ||
@@ -849,7 +873,18 @@ export class Broker {
         incomplete = error;
       }
       const version = (current?.version ?? 0) + 1;
-      if (incomplete || current?.version !== observed?.version) {
+      const readConcurrently = current?.version !== observed?.version;
+      // Another reader of the same complete draft need not make this read fail.
+      // A newer comment page can still invalidate both snapshots.
+      const compatibleRead =
+        readConcurrently &&
+        snapshot.status === 'draft' &&
+        isDeepStrictEqual(current?.snapshot, snapshot) &&
+        snapshot.comments.every((comment) => {
+          const latest = required.get(comment.id);
+          return !latest || reviewFindingDigest(latest) === reviewFindingDigest(comment);
+        });
+      if (incomplete || (readConcurrently && !compatibleRead)) {
         // Ignore missing reviews and stale draft states for display, keeping
         // their independently validated comment IDs for the next reconciliation.
         for (const comment of snapshot.comments)
@@ -1005,7 +1040,6 @@ export class Broker {
           superseded.add(reviewCommentDigest(previous));
           evidence.observedAfter = this.observationSequence(task.id);
         }
-        if (evidence.draftBody !== handle.observedBody) delete evidence.draftBodyFromReceipt;
         evidence.superseded = [...superseded];
         evidence.draftBody = handle.observedBody;
       }
@@ -1521,9 +1555,24 @@ export class Broker {
       if (job.role === 'author' && snapshot.status !== 'published')
         throw new AppError('draft_private', 'Draft feedback has not been published', 403);
       // A read exposes owner edits but does not authorize replacing the admitted summary.
-      if (original && job.role === 'reviewer' && seen)
-        this.store.setSetting(seenKey, { ...snapshot, body: seen.body });
-      updateCheckedDraft(() => this.checkedDraft(handle, snapshot));
+      const admitted =
+        original && job.role === 'reviewer'
+          ? (this.store.setting<ReviewSnapshot>(seenKey) ?? seen)
+          : undefined;
+      if (admitted) this.store.setSetting(seenKey, { ...snapshot, body: admitted.body });
+      updateCheckedDraft((current) => {
+        const checked = this.checkedDraft(handle, snapshot);
+        // A summary receipt may have arrived after the GET and before the
+        // final PR check. The reviewer has already received that confirmation.
+        if (
+          checked &&
+          admitted &&
+          reviewHeader()?.draftBody === admitted.body &&
+          current.bodyDigest === reviewCommentDigest(admitted.body)
+        )
+          checked.bodyDigest = current.bodyDigest;
+        return checked;
+      });
       return snapshot;
     }
     if (tool === 'record_decision') {
@@ -1565,7 +1614,11 @@ export class Broker {
     }
     const assertMayEdit = () => {
       this.assertOpenReview(task);
-      if (original && (!runIsCurrent() || reviewHeader()?.terminalState))
+      const current = original ? reviewHeader() : undefined;
+      if (
+        original &&
+        (!runIsCurrent() || current?.terminalState || current?.concurrentDraftBodies?.length)
+      )
         throw new AppError('draft_changed', 'The original GitHub review changed before editing.');
     };
     assertMayEdit();
@@ -1868,6 +1921,7 @@ export class Broker {
     if (original && receipt && snapshot.body !== next)
       throw new AppError('draft_changed', 'The summary changed after the recorded edit.');
     const beforeWrite = original ? reviewHeader() : undefined;
+    const admitted = original ? (this.store.setting<ReviewSnapshot>(seenKey) ?? seen) : seen;
     const matchesReceipt =
       replaySummary === snapshot.body &&
       header?.draftBody === beforeWrite?.draftBody &&
@@ -1875,10 +1929,11 @@ export class Broker {
     if (
       original &&
       (beforeWrite?.terminalState ||
+        beforeWrite?.concurrentDraftBodies?.length ||
         (beforeWrite?.draftBody !== undefined &&
           beforeWrite.draftBody !== snapshot.body &&
           !matchesReceipt) ||
-        (!replay && seen?.body !== snapshot.body))
+        (!replay && admitted?.body !== snapshot.body))
     )
       throw new AppError('draft_changed', 'The draft summary changed during this review run.');
     await this.outbox.perform(
@@ -1902,6 +1957,7 @@ export class Broker {
             // The write receipt must not replace a newer observation made while it was in flight.
             if (
               current.terminalState ||
+              current.concurrentDraftBodies?.length ||
               (current.draftBody !== next &&
                 (current.draftBody !== beforeWrite?.draftBody ||
                   current.observedAfter !== beforeWrite?.observedAfter))
@@ -1918,7 +1974,6 @@ export class Broker {
             this.store.setSetting(headerKey, {
               ...current,
               draftBody: next,
-              draftBodyFromReceipt: true,
               superseded: [...superseded],
               observedAfter: this.observationSequence(task.id),
             });

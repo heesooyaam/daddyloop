@@ -5976,7 +5976,14 @@ it.each([
   },
 );
 
-it.each(['before', 'stale before', 'after', 'at operation.completed'] as const)(
+it.each([
+  'before',
+  'stale before',
+  'after',
+  'before receipt survives restart',
+  'before operation.completed',
+  'at operation.completed',
+] as const)(
   'does not let a summary receipt supersede an owner observation %s the PUT response',
   async (timing) => {
     const f = await reviewFixture();
@@ -5989,15 +5996,18 @@ it.each(['before', 'stale before', 'after', 'at operation.completed'] as const)(
       let file: string | undefined;
       let job: Parameters<typeof f.engine.broker.call>[0] | undefined;
       const event = f.store.event.bind(f.store);
-      if (timing === 'at operation.completed') {
+      if (timing.endsWith('operation.completed')) {
         vi.spyOn(f.store, 'event').mockImplementation((...args) => {
-          const result = event(...args);
           if (
             args[1] === 'operation.completed' &&
             String((args[2] as { operationId?: string }).operationId).includes(':set_summary:')
-          )
-            file = f.capture();
-          return result;
+          ) {
+            if (timing === 'before operation.completed') file = f.capture();
+            const result = event(...args);
+            if (timing === 'at operation.completed') file = f.capture();
+            return result;
+          }
+          return event(...args);
         });
       }
       const sent = pendingResponse<void>();
@@ -6019,6 +6029,7 @@ it.each(['before', 'stale before', 'after', 'at operation.completed'] as const)(
         try {
           f.reviews[0].body = 'Owner **B**\n\n' + tag(input.task.review!.marker);
           await input.onTool('read_review', {}, 'owner');
+          if (timing === 'before receipt survives restart') file = f.capture();
           if (timing === 'stale before') {
             f.options.directBody = 'A\n\n' + tag(input.task.review!.marker);
             await input.onTool('read_review', {}, 'replica').catch((error: unknown) => {
@@ -6029,7 +6040,7 @@ it.each(['before', 'stale before', 'after', 'at operation.completed'] as const)(
           response.resolve();
         }
         await write;
-        if (timing !== 'at operation.completed') file = f.capture();
+        if (!file) file = f.capture();
         return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Checked owner note' };
       });
       try {
@@ -6061,18 +6072,67 @@ it.each(['before', 'stale before', 'after', 'at operation.completed'] as const)(
   },
 );
 
-const summaryHandoffCases = (['before', 'across', 'after'] as const).flatMap((order) =>
-  ([false, true] as const).flatMap((ownerEdit) =>
-    (['set_summary', 'worker publication', 'direct publication'] as const).map((consumer) => ({
-      order,
+const summaryConsumers = ['set_summary', 'worker publication', 'direct publication'] as const;
+const summaryHandoffCases = [
+  { order: 'before', steps: ['start coordinator', 'coordinator', 'receipt'] },
+  { order: 'across', steps: ['start coordinator', 'receipt', 'coordinator'] },
+  { order: 'after', steps: ['receipt', 'start coordinator', 'coordinator'] },
+  {
+    order: 'both reads before receipt',
+    steps: ['start reviewer', 'start coordinator', 'reviewer', 'coordinator', 'receipt'],
+  },
+  {
+    order: 'reviewer finishes after receipt',
+    steps: ['start reviewer', 'start coordinator', 'receipt', 'reviewer', 'coordinator'],
+  },
+  {
+    order: 'coordinator finishes first',
+    steps: ['start reviewer', 'start coordinator', 'coordinator', 'reviewer', 'receipt'],
+  },
+  {
+    order: 'comment read fails after the coordinator receives the header',
+    steps: ['start reviewer', 'start coordinator', 'reviewer', 'coordinator', 'receipt'],
+    failComments: true,
+  },
+].flatMap((schedule) =>
+  [false, true].flatMap((ownerEdit) =>
+    summaryConsumers.map((consumer) => ({
+      ...schedule,
       ownerEdit,
       consumer,
+      bothReadOwnerEdits: false,
+      receiptDuringSourceCheck: false,
     })),
   ),
 );
+summaryHandoffCases.push(
+  ...(['worker publication', 'direct publication'] as const).map((consumer) => ({
+    order: 'two different owner edits in overlapping reads',
+    steps: ['start reviewer', 'start coordinator', 'reviewer', 'coordinator', 'receipt'],
+    bothReadOwnerEdits: true,
+    receiptDuringSourceCheck: false,
+    ownerEdit: true,
+    consumer,
+  })),
+  ...(['worker publication', 'direct publication'] as const).map((consumer) => ({
+    order: 'receipt during the final PR check of read_review',
+    steps: ['start reviewer', 'reviewer', 'receipt', 'start coordinator', 'coordinator'],
+    bothReadOwnerEdits: false,
+    receiptDuringSourceCheck: true,
+    ownerEdit: false,
+    consumer,
+  })),
+);
 it.each(summaryHandoffCases)(
   'preserves a summary observation across a receipt ($order, owner edit=$ownerEdit, $consumer)',
-  async ({ order, ownerEdit, consumer }) => {
+  async ({
+    steps,
+    failComments,
+    ownerEdit,
+    consumer,
+    bothReadOwnerEdits,
+    receiptDuringSourceCheck,
+  }) => {
     const f = await reviewFixture();
     try {
       f.enableAutoMerge();
@@ -6095,8 +6155,6 @@ it.each(summaryHandoffCases)(
       );
       const sent = pendingResponse<void>();
       const receipt = pendingResponse<void>();
-      const received = pendingResponse<void>();
-      const response = pendingResponse<void>();
       const finished = pendingResponse<void>();
       const update = f.github.updateSummary.bind(f.github);
       vi.spyOn(f.github, 'updateSummary').mockImplementationOnce(async (...args) => {
@@ -6115,70 +6173,137 @@ it.each(summaryHandoffCases)(
         createdAt: group.createdAt,
       };
       review.run.mockImplementationOnce(async ({ onTool }) => {
+        const template = f.reviews[0].body;
         const write = onTool('set_summary', { body: 'A' });
         try {
           await Promise.race([sent.promise, write]);
           const textA = f.reviews[0].body;
-          if (ownerEdit) f.reviews[0].body = textA.replace(/^A/, 'Human **B**');
-          if (order === 'after') {
-            receipt.resolve();
-            await write;
-          }
+          const textB = textA.replace(/^A/, 'Human **B**');
+          const ownerBody = bothReadOwnerEdits ? textA.replace(/^A/, 'Human **newer**') : textB;
+          type PendingRead = {
+            arrived: ReturnType<typeof pendingResponse<void>>;
+            release: ReturnType<typeof pendingResponse<void>>;
+          };
+          const reads = new Map<string, PendingRead & { result: Promise<unknown> }>();
+          const prCheck = { arrived: pendingResponse<void>(), release: pendingResponse<void>() };
+          let nextRead: PendingRead | undefined;
           const get = f.github.http.request.bind(f.github.http);
-          let blocked = false;
           const spy = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
             const result = await get(...args);
-            if (!blocked && args[0] === 'GET' && args[1].endsWith('/reviews/123')) {
-              blocked = true;
-              received.resolve();
-              await response.promise;
+            if (nextRead && args[0] === 'GET' && args[1].endsWith('/reviews/123')) {
+              const pending = nextRead;
+              nextRead = undefined;
+              pending.arrived.resolve();
+              await pending.release.promise;
             }
             return result;
           });
-          const read = daddy
-            .call(
-              coordinator,
-              'read_task',
-              { taskId: f.task.id },
-              'read',
-              new AbortController().signal,
-            )
-            .catch((error: unknown) => error);
+
           try {
-            await Promise.race([
-              received.promise,
-              read.then(() => {
-                throw new Error('Coordinator did not read the draft header');
-              }),
-            ]);
-            if (order === 'across') {
-              receipt.resolve();
-              await write;
+            for (const step of steps) {
+              if (step === 'receipt') {
+                receipt.resolve();
+                await write;
+                if (receiptDuringSourceCheck) {
+                  prCheck.release.resolve();
+                  expect(await reads.get('reviewer')!.result).toMatchObject({ body: template });
+                }
+              } else if (step.startsWith('start ')) {
+                const reader = step.slice('start '.length);
+                if (reader === 'reviewer' && bothReadOwnerEdits) f.reviews[0].body = textB;
+                if (reader === 'coordinator' && ownerEdit) f.reviews[0].body = ownerBody;
+                if (reader === 'reviewer' && receiptDuringSourceCheck)
+                  f.options.directBody = template;
+                const pending = {
+                  arrived: pendingResponse<void>(),
+                  release: pendingResponse<void>(),
+                };
+                nextRead = pending;
+                const read =
+                  reader === 'reviewer'
+                    ? onTool('read_review', {}, 'reviewer-read')
+                    : daddy.call(
+                        coordinator,
+                        'read_task',
+                        { taskId: f.task.id },
+                        'coordinator-read',
+                        new AbortController().signal,
+                      );
+                const result = read.catch((error: unknown) => error);
+                reads.set(reader, { ...pending, result });
+                await Promise.race([
+                  pending.arrived.promise,
+                  result.then(() => {
+                    throw new Error(`${reader} did not read the draft header`);
+                  }),
+                ]);
+                f.options.directBody = undefined;
+              } else {
+                const pending = reads.get(step)!;
+                if (step === 'reviewer' && receiptDuringSourceCheck) {
+                  const getPR = vi.mocked(f.github.getPR);
+                  const readPR = getPR.getMockImplementation()!;
+                  getPR.mockImplementationOnce(async (...args) => {
+                    prCheck.arrived.resolve();
+                    await prCheck.release.promise;
+                    return readPR(...args);
+                  });
+                  pending.release.resolve();
+                  await Promise.race([
+                    prCheck.arrived.promise,
+                    pending.result.then((result) => {
+                      throw new Error('Review read did not reach the final PR check', {
+                        cause: result,
+                      });
+                    }),
+                  ]);
+                  continue;
+                }
+                if (step === 'coordinator' && failComments) f.options.commentsStatus = 503;
+                pending.release.resolve();
+                const result = await pending.result;
+                f.options.commentsStatus = 200;
+                if (step === 'coordinator') {
+                  expect(JSON.stringify(result)).not.toContain('Human **B**');
+                  expect(JSON.stringify(result)).not.toContain('Human **newer**');
+                  if (failComments) expect(result).toBeInstanceOf(Error);
+                  if (!(result instanceof Error))
+                    expect(result).toMatchObject({
+                      task: { review: { status: 'private_review' } },
+                    });
+                }
+              }
             }
-            response.resolve();
-            const result = await read;
-            expect(JSON.stringify(result)).not.toContain('Human **B**');
-            // A concurrent reconciliation may require a fresh read but must record the header.
-            if (result instanceof Error)
-              expect(result).toMatchObject({ code: 'github_read_unavailable' });
-            else expect(result).toMatchObject({ task: { review: { status: 'private_review' } } });
           } finally {
-            response.resolve();
-            await read;
+            receipt.resolve();
+            prCheck.release.resolve();
+            for (const pending of reads.values()) pending.release.resolve();
+            await Promise.allSettled([write, ...[...reads.values()].map(({ result }) => result)]);
             spy.mockRestore();
           }
-          receipt.resolve();
-          await write;
-          if (ownerEdit) f.options.directBody = textA;
+
+          if (ownerEdit) {
+            f.options.directBody = bothReadOwnerEdits ? textB : textA;
+            // Another read of the same replica must leave the owner's evidence intact.
+            await daddy
+              .call(
+                coordinator,
+                'read_task',
+                { taskId: f.task.id },
+                'replica-read',
+                new AbortController().signal,
+              )
+              .catch(() => undefined);
+          }
           if (consumer === 'set_summary') {
-            const second = onTool('set_summary', { body: 'C' }, 'second');
-            if (ownerEdit)
-              await second.catch((error: unknown) =>
-                expect(error).toMatchObject({
+            const updateSummary = () => onTool('set_summary', { body: 'C' }, 'second');
+            for (let attempt = 0; attempt < 2; attempt++) {
+              if (ownerEdit)
+                await expect(updateSummary()).rejects.toMatchObject({
                   code: 'github_read_unavailable',
-                }),
-              );
-            else await second;
+                });
+              else await expect(updateSummary()).resolves.toEqual({ summaryUpdated: true });
+            }
           }
           finished.resolve();
         } catch (error) {
@@ -6236,7 +6361,8 @@ it.each(summaryHandoffCases)(
         'PUT',
         ...(ownerEdit ? [] : [consumer === 'set_summary' ? 'PUT' : 'POST']),
       ]);
-      if (ownerEdit) expect(f.reviews[0].body).toContain('Human **B**');
+      if (ownerEdit)
+        expect(f.reviews[0].body).toContain(bothReadOwnerEdits ? 'Human **newer**' : 'Human **B**');
     } finally {
       f.close();
     }
