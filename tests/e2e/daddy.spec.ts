@@ -2162,6 +2162,7 @@ test('an open task report follows live confirmation stages', async ({ page }) =>
   let state = task.state;
   let deleting = false;
   let unavailable = false;
+  let merged = false;
   let stage = 0;
   await page.route('**' + session, (route) =>
     unavailable
@@ -2175,6 +2176,8 @@ test('an open task report follows live confirmation stages', async ({ page }) =>
                 ? {
                     ...task,
                     state,
+                    canVerifyMerge:
+                      state === 'needs_input' || (state === 'awaiting_merge' && merged),
                     generation: task.generation + stage,
                     statusLabel: 'Test stage ' + stage,
                     revision,
@@ -2235,8 +2238,10 @@ test('an open task report follows live confirmation stages', async ({ page }) =>
   await expect(report.getByText('Read-only worker reports')).toBeVisible();
   let triedWaiver = false;
   const actions = ['Verify merge', 'Waive CI checks', 'Approve plan'];
-  for (const [next, action] of [
+  for (const [next, action, mergedPR] of [
     ['needs_input', actions[0]],
+    ['awaiting_merge', undefined, false],
+    ['awaiting_merge', actions[0], true],
     ['awaiting_checks', actions[1]],
     ['awaiting_review_checks', actions[1]],
     ['awaiting_plan_approval', actions[2]],
@@ -2252,6 +2257,7 @@ test('an open task report follows live confirmation stages', async ({ page }) =>
       detailsWaiting = resolve;
     });
     state = next;
+    merged = mergedPR ?? false;
     intermediate = next === 'awaiting_plan_approval';
     stage++;
     try {

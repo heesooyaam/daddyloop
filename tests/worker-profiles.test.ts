@@ -2077,7 +2077,7 @@ it.each(
           });
         }
         vi.spyOn(f.engine, 'provider').mockReturnValue(
-          Object.assign(native, { discardSupersededDraft: discard }),
+          Object.assign(native, { prepareDiscardSupersededDraft: async () => discard }),
         );
         const changeProvider = () => {
           f.store.setSetting(
@@ -2201,8 +2201,8 @@ it.each(
               });
             }
             if (change.endsWith('before return')) {
-              vi.spyOn(f.engine, 'admitCIFix').mockImplementation(async (job) => {
-                const result = await admit(job);
+              vi.spyOn(f.engine, 'admitCIFix').mockImplementation(async (...args) => {
+                const result = await admit(...args);
                 if (f.daddy.group(group.id).daddyState === 'needs_input') {
                   captured = copyState();
                   await captured;
@@ -2359,6 +2359,20 @@ it.each(
           f.store.setSetting('demo-pr:42', changed);
           f.store.setSetting('demo-review:' + handle.id, { ...snapshot, status: 'missing' });
           await f.engine.action(task.id, 'resume');
+          if (field === 'github-comment') {
+            expect(f.store.getTask(task.id)).toMatchObject({
+              state: 'needs_input',
+              round: 15,
+              review: { id: handle.id },
+            });
+            expect(f.store.activeJobs(task.id)).toHaveLength(0);
+            f.store.setSetting(reviewKey, {
+              ...snapshot,
+              status: 'published',
+              comments: [ownerComment],
+            });
+            await f.engine.action(task.id, 'resume');
+          }
           expect(f.store.getTask(task.id)).toMatchObject({ state: 'paused', round: 15 });
           await (
             await prepare()
@@ -2370,6 +2384,7 @@ it.each(
       await vi.waitFor(() => expect(f.agentRuntime.run).toHaveBeenCalledOnce());
       const consumed = f.agentRuntime.run.mock.calls[0]![0];
       if (!late) expect(consumed.job.id).toBe(jobs[0]!.id);
+      if (field === 'github-comment') expect(consumed.prompt).toContain('Owner comment');
       expect(consumed.task.round).toBe(16);
       expect(consumed.task.revision).toMatchObject({
         head:

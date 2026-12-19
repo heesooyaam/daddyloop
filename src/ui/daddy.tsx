@@ -1,3 +1,4 @@
+import { canVerifyMerge } from '../core/pr-routing.js';
 import { workerSlotProfiles, workerTaskProfiles } from '../core/worker-pool.js';
 import { VoiceInput, appendDictation } from './voice-input.js';
 import { sameAgentProfile, sameRevision } from '../core/types.js';
@@ -1073,13 +1074,14 @@ export function DaddyWorkspace({ api }: { api: DaddyApi }) {
             onDraft={setNewDraft}
             api={model.api}
             onCreate={async (workspaceId, message, title, repository, instructions) => {
-              const id = await model.create(workspaceId, message, title, repository, instructions, {
+              await model.create(workspaceId, message, title, repository, instructions, {
                 onCreated: () => setNewDraft((draft) => (draft === newDraft ? {} : draft)),
                 selectOnSuccess: isCurrentForm,
+                onSelected: (id) => {
+                  setModal(null);
+                  openChat(id);
+                },
               });
-              if (!id || !isCurrentForm(id)) return;
-              setModal(null);
-              openChat(id);
             }}
           />
         </Dialog>
@@ -2206,15 +2208,18 @@ function TaskReport({
               <ArrowUpRight size={15} />
             </a>
           )}
-          {canAct && prUrl && live?.revision && live.state === 'needs_input' && (
-            <button
-              className="daddy-button outline"
-              disabled={busy}
-              onClick={() => void action('verify-merge')}
-            >
-              {t('Verify merge')}
-            </button>
-          )}
+          {canAct &&
+            prUrl &&
+            live?.revision &&
+            (live.canVerifyMerge ?? canVerifyMerge(value.task)) && (
+              <button
+                className="daddy-button outline"
+                disabled={busy}
+                onClick={() => void action('verify-merge')}
+              >
+                {t('Verify merge')}
+              </button>
+            )}
           {canAct && live?.revision && canWaiveChecks(live.state) && (
             <form
               onSubmit={(event) => {

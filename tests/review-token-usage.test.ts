@@ -25,6 +25,17 @@ const query = `
   ORDER BY u.thread_id, u.turn_id
 `;
 
+async function backupLiveUsage(source: string, destination: string) {
+  // Use the same separate read connection as the service backup. The worker
+  // can be writing to its own connection while the snapshot is copied.
+  const reader = new DatabaseSync(source, { readOnly: true });
+  try {
+    await backup(reader, destination);
+  } finally {
+    reader.close();
+  }
+}
+
 const runtime = (mode: string, usageStore?: Store, resumeFile?: string) =>
   new CodexRuntime({
     executable: process.execPath,
@@ -229,9 +240,9 @@ it.each([
     };
     const checkRecoveredUsage = async (label: string, expected: object) => {
       if (!/:five-(boundary|exact)-/.test(order)) return;
-      const path = join(dir, label + '.sqlite');
-      await backup(f.store.db, path);
-      const reopened = new Store(path);
+      const copyPath = join(dir, label + '.sqlite');
+      await backupLiveUsage(path, copyPath);
+      const reopened = new Store(copyPath);
       try {
         new Engine(reopened, () => f.provider).recoverInterruptedJobs();
         expect.soft(reopened.db.prepare(query).get(id)).toMatchObject(expected);
@@ -277,7 +288,7 @@ it.each([
     await f.engine.interruptTask(f.task.id, 'Review interrupted', 'test.interrupted');
     await worker.stop();
     const copyPath = join(dir, 'copy.sqlite');
-    await backup(f.store.db, copyPath);
+    await backupLiveUsage(path, copyPath);
     const copy = new DatabaseSync(copyPath, { readOnly: true });
     try {
       expect(copy.prepare(query).get(id)).toMatchObject({ ...expected, status: 'cancelled' });
@@ -523,7 +534,8 @@ it.each<{
   'attributes the first review usage ($history, $kind, repeat $repeat, finish $finish, truncated $truncated)',
   async ({ history, kind, repeat, total, finish, truncated }) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-first-review-usage-'));
-    const f = await fixture({}, new Store(join(dir, 'live.sqlite')));
+    const path = join(dir, 'live.sqlite');
+    const f = await fixture({}, new Store(path));
     const group = {
       id: 'shared',
       rootTaskId: f.task.id,
@@ -627,7 +639,7 @@ it.each<{
         .soft(f.store.db.prepare(query).get(second.id))
         .toEqual({ ...expected, status: finish ? 'completed' : 'running' });
       const recoverPath = join(dir, 'recover.sqlite');
-      await backup(f.store.db, recoverPath);
+      await backupLiveUsage(path, recoverPath);
       const recovered = new Store(recoverPath);
       try {
         new Engine(recovered, () => f.provider).recoverInterruptedJobs();
@@ -637,7 +649,7 @@ it.each<{
       }
       if (!finish) await f.engine.interruptTask(child.id, 'Review interrupted', 'test.interrupted');
       const copyPath = join(dir, 'cancelled.sqlite');
-      await backup(f.store.db, copyPath);
+      await backupLiveUsage(path, copyPath);
       const copy = new DatabaseSync(copyPath, { readOnly: true });
       try {
         expect
