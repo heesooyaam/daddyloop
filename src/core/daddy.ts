@@ -2259,6 +2259,7 @@ export class Daddy {
           taskId: string;
           instruction?: string;
           clarification?: string;
+          fixChecks?: { runId: string; summary: string };
           validatePlan?: boolean;
           architectProfile?: AgentProfile;
           reason?: string;
@@ -2339,7 +2340,25 @@ export class Daddy {
             await this.resumeAfterReviewLimit(group.id, task.id, options.reviewLimit, () =>
               this.active(job, signal),
             );
-          else if (['paused', 'needs_input'].includes(task.state))
+          else if (options.fixChecks) {
+            await this.engine.action(
+              task.id,
+              'resume',
+              '',
+              {
+                groupId: group.id,
+                generation: task.generation,
+                head: task.revision?.head ?? '',
+                revision: task.revision,
+                fixChecks: {
+                  runId: options.fixChecks.runId,
+                  summary: redact(options.fixChecks.summary),
+                  actionId,
+                },
+              },
+              () => this.active(job, signal),
+            );
+          } else if (['paused', 'needs_input'].includes(task.state))
             await this.engine.action(task.id, 'resume');
         } else if (name === 'submit_task') {
           await this.tickets.submit(task.id);

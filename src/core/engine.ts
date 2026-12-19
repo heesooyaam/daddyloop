@@ -120,6 +120,12 @@ function confirmationDeadline() {
   return new Date(Date.now() + 120_000).toISOString();
 }
 
+interface ConflictChecks {
+  runId: string;
+  summary: string;
+  actionId: string;
+}
+
 const interruptedByRestart =
   'Server restarted during this run. Its external effects must be reconciled before retry.';
 function restartInterrupted(task: Task, job: Job) {
@@ -2210,6 +2216,7 @@ export class Engine {
       publication?: NonNullable<Task['conflictFeedback']>;
       resumeUnstarted?: Job;
       carry?: Job;
+      fixChecks?: ConflictChecks;
     } = {},
   ) {
     if (
@@ -2285,11 +2292,21 @@ export class Engine {
           (action.preparation !== 'preserve-checkpoint' || options.finishingRun))
           ? pr.base
           : undefined;
-      this.queueConflictRepair(task, (options.replace ?? options.resumeUnstarted)?.input, {
-        replace: options.replace,
-        initialConflictBase,
-        carry: options.carry,
-      });
+      const queued = this.queueConflictRepair(
+        task,
+        (options.replace ?? options.resumeUnstarted)?.input,
+        {
+          replace: options.replace,
+          initialConflictBase,
+          carry: options.carry,
+        },
+      );
+      if (options.fixChecks) {
+        const { runId, summary, actionId } = options.fixChecks;
+        queued.fixChecks = { runId, summary, revision: revisionOf(pr) };
+        queued.actionId = actionId;
+        this.store.saveJob(queued);
+      }
       if (action.preparation === 'checkpoint')
         this.store.event(task.id, 'author.conflict_checkpoint', {
           head: checkpoint,
@@ -2314,6 +2331,36 @@ export class Engine {
     if (carry) queued.instructions = carry.instructions;
     if (initialConflictBase) queued.initialConflictBase = initialConflictBase;
     if (initialConflictBase || carry) this.store.saveJob(queued);
+    return queued;
+  }
+
+  private matchesStoppedConflict(task: Task, runId: string) {
+    if (
+      task.state !== 'needs_input' ||
+      task.resumeState !== 'fixing' ||
+      !task.fixingMergeConflict ||
+      task.inputRequest ||
+      task.pendingFix ||
+      !task.revision ||
+      task.ref.provider !== 'github' ||
+      isTicket(task)
+    )
+      return false;
+    const last = this.store.jobs(task.id).at(-1);
+    if (
+      last?.id !== runId ||
+      last.kind !== 'fix' ||
+      last.role !== 'author' ||
+      last.status !== 'completed' ||
+      last.generation !== task.generation
+    )
+      return false;
+    const result = this.store.recordedAgentResult(task.id, runId);
+    return (
+      result?.status === 'incomplete' &&
+      result.checkedHead === task.revision.head &&
+      !result.question
+    );
   }
 
   private async handOffIncompleteFix(
@@ -4939,7 +4986,7 @@ export class Engine {
       | 'verify-merge'
       | 'resume-review-limit',
     reason = '',
-    expected?: ExpectedTask,
+    expected?: ExpectedTask & { fixChecks?: ConflictChecks },
     check?: () => void,
     onCommit?: () => void,
   ) {
@@ -5064,6 +5111,12 @@ export class Engine {
         });
         return task;
       } else if (action === 'resume') {
+        const checks = expected?.fixChecks;
+        if (checks && !this.matchesStoppedConflict(task, checks.runId))
+          throw new AppError(
+            'stale_task',
+            'Read the current interrupted conflict before sending checks.',
+          );
         if (task.reason === reviewLimitReason)
           throw new AppError(
             'review_limit_held',
@@ -5188,7 +5241,7 @@ export class Engine {
                   ? action.reason
                   : 'The PR changed during conflict resolution. Inspect the preserved worker copy.',
               );
-            await this.applyRepair(task, pr, action);
+            await this.applyRepair(task, pr, action, { fixChecks: checks });
             return task;
           }
           if (
