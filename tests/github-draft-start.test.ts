@@ -6369,6 +6369,211 @@ it.each(summaryHandoffCases)(
   },
 );
 
+// a/A and b/B are request/response pairs. p confirms the already applied edit.
+it.each([
+  ['a b B p A', 'worker', false, false],
+  ['a b A B p', 'direct', false, false],
+  ['p a A b B', 'worker', false, false],
+  ['a b B p A', 'direct', true, false],
+  ['p a b A B', 'summary', false, false],
+  ['p a b A B', 'summary', false, true],
+] as const)(
+  'settles overlapping native finding reads before handoff (%s, %s, range=%s, owner edit=%s)',
+  async (order, consumer, range, ownerEdit) => {
+    const f = await reviewFixture();
+    try {
+      await f.engine.review(f.task.id);
+      f.restart();
+      f.options.hidden = false;
+      f.options.pageTwo = true;
+      f.due();
+      await f.engine.review(f.task.id);
+      const review = reviewer(f);
+      const applied = pendingResponse<void>();
+      const receipt = pendingResponse<void>();
+      const update = f.github.updateComment.bind(f.github);
+      vi.spyOn(f.github, 'updateComment').mockImplementationOnce(async (...args) => {
+        const response = await update(...args);
+        applied.resolve();
+        await receipt.promise;
+        return response;
+      });
+      const toolResults: unknown[] = [];
+      const execution = pendingResponse<void>();
+      const rerun = () => ({
+        status: 'completed' as const,
+        checkedHead: f.remote.head,
+        summary: 'Reviewed',
+      });
+      review.run.mockImplementationOnce(async ({ onTool }) => {
+        try {
+          await onTool('set_summary', { body: 'Reviewed' });
+          await onTool('add_comment', {
+            key: 'note',
+            body: 'Original',
+            path: 'a.ts',
+            line: 4,
+            ...(range ? { startLine: 3 } : {}),
+          });
+          await onTool('read_review', {}, 'baseline');
+          const write = onTool('edit_comment', { id: '457', body: 'A' }).catch(
+            (error: unknown) => error,
+          );
+          await Promise.race([
+            applied.promise,
+            write.then((result) => {
+              throw new Error('Expected to apply the edit', { cause: result });
+            }),
+          ]);
+          Object.assign(f.comments[0], { user: { login: 'reviewer' } });
+          const original = { ...f.comments[0] };
+          const steps = ['a', 'b'].map(() => ({
+            arrived: pendingResponse<void>(),
+            release: pendingResponse<void>(),
+          }));
+          let next: (typeof steps)[number] | undefined;
+          const request = f.github.http.request.bind(f.github.http);
+          const pause = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
+            const result = await request(...args);
+            if (
+              next &&
+              args[0] === 'GET' &&
+              args[1].split('?')[0].endsWith('/reviews/123/comments')
+            ) {
+              const pending = next;
+              next = undefined;
+              pending.arrived.resolve();
+              await pending.release.promise;
+            }
+            return result;
+          });
+          const reads: Promise<unknown>[] = [];
+          try {
+            for (const step of order.split(' ')) {
+              if (step === 'a' || step === 'b') {
+                const index = step === 'a' ? 0 : 1;
+                if (index && ownerEdit)
+                  f.comments[0].body = original.body.replace(/^A/, 'Human **B**');
+                next = steps[index];
+                const read =
+                  index && consumer === 'summary'
+                    ? onTool('set_summary', { body: 'Final' }, 'final')
+                    : onTool('read_review', {}, step);
+                reads[index] = read.catch((error: unknown) => error);
+                await Promise.race([
+                  steps[index].arrived.promise,
+                  reads[index].then((result) => {
+                    throw new Error('Expected to reach the comments GET', { cause: result });
+                  }),
+                ]);
+              } else if (step === 'p') {
+                receipt.resolve();
+                toolResults.push(await write);
+              } else {
+                const index = step === 'A' ? 0 : 1;
+                steps[index].release.resolve();
+                toolResults.push(await reads[index]);
+              }
+            }
+          } finally {
+            receipt.resolve();
+            steps.forEach(({ release }) => release.resolve());
+            await Promise.allSettled([write, ...reads]);
+            pause.mockRestore();
+          }
+          if (ownerEdit) {
+            f.options.directComments = [original];
+            await expect
+              .soft(onTool('edit_comment', { id: '457', body: 'C' }, 'owner-retry'))
+              .rejects.toMatchObject({ code: 'draft_changed' });
+          }
+          execution.resolve();
+        } catch (error) {
+          execution.reject(error as Error);
+        }
+        return rerun();
+      });
+      review.run.mockImplementation(async ({ job }) =>
+        job.kind === 'review' ? rerun() : { ...rerun(), status: 'incomplete' },
+      );
+      const outcome = execution.promise.catch((error: unknown) => error);
+      try {
+        await review.worker.tick();
+        const failure = await outcome;
+        if (failure) throw failure;
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(f.task.id).some((job) => job.status === 'running')).toBe(false),
+        );
+      } finally {
+        await review.worker.stop();
+      }
+      if (consumer === 'worker') f.restart();
+      const next = reviewer(f);
+      next.run.mockImplementation(async ({ job }) =>
+        job.kind === 'review' ? rerun() : { ...rerun(), status: 'incomplete' },
+      );
+      try {
+        // Follow a spurious retry through completion as well as the normal publication.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const task = f.store.getTask(f.task.id);
+          if (consumer === 'direct' && task.state === 'awaiting_publication')
+            await f.engine.publish(f.task.id);
+          for (const job of f.store.activeJobs(f.task.id))
+            if (job.status === 'queued') f.store.saveJob({ ...job, notBefore: undefined });
+          await next.worker.tick();
+          await vi.waitFor(() =>
+            expect(f.store.activeJobs(f.task.id).some((job) => job.status === 'running')).toBe(
+              false,
+            ),
+          );
+        }
+      } finally {
+        await next.worker.stop();
+      }
+      const invocations = [...review.run.mock.calls, ...next.run.mock.calls].map(
+        ([input]) => input,
+      );
+      expect(f.posts).toHaveLength(1);
+      expect(f.store.getTask(f.task.id).review?.id).toBe('123');
+      if (ownerEdit) {
+        expect(f.reviews[0].state).toBe('PENDING');
+        expect(f.comments[0].body).toContain('Human **B**');
+        expect(f.writeAttempts).toEqual(['POST', 'PUT', 'POST', 'POST']);
+        expect(toolResults.some((result) => result instanceof AppError)).toBe(true);
+      } else {
+        expect(f.reviews[0].state).toBe('COMMENTED');
+        expect(invocations.filter(({ job }) => job.kind === 'fix')).toMatchObject([
+          {
+            task: {
+              feedback: {
+                comments: [
+                  {
+                    id: '457',
+                    body: f.comments[0].body,
+                    location: { path: 'a.ts', line: 4, side: 'RIGHT', ...(range ? { startLine: 3 } : {}) },
+                  },
+                ],
+              },
+            },
+          },
+        ]);
+        expect.soft(invocations.filter(({ job }) => job.kind === 'review')).toHaveLength(1);
+        expect.soft(toolResults.filter((result) => result instanceof Error)).toEqual([]);
+        expect(f.writeAttempts).toEqual([
+          'POST',
+          'PUT',
+          'POST',
+          'POST',
+          ...(consumer === 'summary' ? ['PUT'] : []),
+          'POST',
+        ]);
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it.each(['visible', 'missing after retry read'] as const)(
   'preserves an observed draft finding before retiring a draft for failing CI (%s)',
   async (visibility) => {

@@ -1111,7 +1111,8 @@ export class Broker {
       const compatibleRead =
         readConcurrently &&
         snapshot.status === 'draft' &&
-        isDeepStrictEqual(current?.snapshot, snapshot) &&
+        // SQLite omits undefined optional fields, including a single line's startLine.
+        isDeepStrictEqual(current?.snapshot, JSON.parse(JSON.stringify(snapshot))) &&
         snapshot.comments.every((comment) => {
           const latest = required.get(comment.id);
           return !latest || reviewFindingDigest(latest) === reviewFindingDigest(comment);
