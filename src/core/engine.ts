@@ -1047,17 +1047,19 @@ export class Engine {
     const prefix = handle.marker + ':';
     const writes = this.store.db
       .prepare(
-        `WITH confirmations AS MATERIALIZED (
-           SELECT json_extract(data,'$.operationId') AS operation_id, MAX(id) AS confirmed
+        `WITH write_events AS MATERIALIZED (
+           SELECT json_extract(data,'$.operationId') AS operation_id,
+                  MAX(CASE WHEN type='operation.started' THEN id END) AS started,
+                  MAX(CASE WHEN type IN ('operation.completed','operation.recovered') THEN id END) AS confirmed
            FROM events
-           WHERE task_id=? AND type IN ('operation.completed','operation.recovered')
+           WHERE task_id=? AND type IN ('operation.started','operation.completed','operation.recovered')
            GROUP BY operation_id
          )
-         SELECT o.id, o.request, o.result, c.confirmed
-         FROM operations o LEFT JOIN confirmations c ON c.operation_id=o.id
+         SELECT o.id, o.request, o.result, e.started, e.confirmed
+         FROM operations o LEFT JOIN write_events e ON e.operation_id=o.id
          WHERE o.task_id=? AND o.status='done' AND
            (o.id GLOB ? OR o.id GLOB ? OR o.id GLOB ? OR o.id GLOB ?)
-         ORDER BY c.confirmed`,
+         ORDER BY e.confirmed`,
       )
       .all(
         task.id,
@@ -1083,9 +1085,21 @@ export class Engine {
         return JSON.parse(String(write.result))?.id === field;
       });
       if (!observed.settled) return;
+      const observedWrite = fieldWrites.find((write) => write.id === observed.operationId);
+      // The settled read confirms the exact done operation even if its completion event is missing.
+      // A different write with no reliable order may have superseded that read.
+      if (
+        fieldWrites.some(
+          (write) =>
+            write !== observedWrite &&
+            write.confirmed == null &&
+            (write.started == null || Number(write.started) > observed.id),
+        )
+      )
+        return;
       const next = fieldWrites.filter((write) => Number(write.confirmed) > observed.id).at(-1);
-      const latest = next ?? fieldWrites.find((write) => write.id === observed.operationId);
-      if (!latest || latest.confirmed == null) return;
+      const latest = next ?? observedWrite;
+      if (!latest) return;
       if (
         field
           ? draft.comments.find((comment) => comment.id === field)?.body !==
@@ -1093,7 +1107,8 @@ export class Engine {
           : summary !== latest.request
       )
         return;
-      if (!next) latest.confirmed = observed.id;
+      if (observedWrite && (!next || observedWrite.confirmed == null))
+        observedWrite.confirmed = observed.id;
     }
     return writes.sort((a, b) => Number(a.confirmed) - Number(b.confirmed));
   }

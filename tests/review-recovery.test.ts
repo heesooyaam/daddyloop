@@ -1970,6 +1970,7 @@ it.each([
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint',
   'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition delayed response',
   'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition missing completion',
+  'modern queued partial recheck with unrelated base and legacy publication at size 11 with overlapping edition later missing completion',
   'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition delayed response',
   'modern queued partial recheck with unrelated base and legacy publication at size 100 with overlapping edition missing completion',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition delayed response',
@@ -2827,10 +2828,13 @@ it.each([
     const overlappingCount = Number(variant.match(/(12|13) overlaps/)?.[1] ?? 0);
     const wrongHandleAfterRetry = variant.includes('wrong handle after 503');
     const freshSummary = variant.endsWith('fresh summary and recorded operations');
-    const missingEditCompletion = variant.endsWith('missing completion') && overlappingEdition;
+    const laterMissingEditCompletion = variant.endsWith('later missing completion');
+    const missingEditCompletion =
+      overlappingEdition && variant.endsWith('missing completion') && !laterMissingEditCompletion;
     const delayedResponse =
       variant.endsWith('delayed response') ||
       missingEditCompletion ||
+      laterMissingEditCompletion ||
       variant.includes('matching response ordering');
     const wrongHandleAfterCI = variant.endsWith('wrong handle after CI');
     const draftOnlyAfterCI = variant.includes('only draft after CI');
@@ -4972,6 +4976,24 @@ it.each([
                 id,
                 body: 'Initial temporary text',
               });
+              const laterEdit = () =>
+                f.engine.broker.call(
+                  input.job,
+                  'edit_comment',
+                  { id, body: 'Later text' },
+                  'later-edit',
+                );
+              if (laterMissingEditCompletion) {
+                const refusal = new GitHubRetryError('github_rate_limit', '429', 0, true, 429);
+                const refused = vi
+                  .spyOn(DemoProvider.prototype, 'updateComment')
+                  .mockRejectedValueOnce(refusal);
+                try {
+                  await expect(laterEdit()).rejects.toThrow('429');
+                } finally {
+                  refused.mockRestore();
+                }
+              }
               let release!: () => void;
               let started!: () => void;
               const wait = new Promise<void>((resolve) => {
@@ -5057,6 +5079,25 @@ it.each([
                   .run(task.id, '*:' + input.job.id + ':edit_comment:temporary:*');
                 expect(removed.changes).toBe(1);
               }
+              if (laterMissingEditCompletion) {
+                await laterEdit();
+                const removed = f.store.db
+                  .prepare(
+                    "DELETE FROM events WHERE task_id=? AND type='operation.completed' AND json_extract(data,'$.operationId') GLOB ?",
+                  )
+                  .run(task.id, '*:' + input.job.id + ':edit_comment:later-edit:*');
+                expect(removed.changes).toBe(1);
+                const handle = current().review!;
+                const comment = (await provider.getReview(ref, handle)).comments.find(
+                  (entry) => entry.id === id,
+                )!;
+                await provider.updateComment(
+                  ref,
+                  handle,
+                  id,
+                  comment.body.replace('Later text', finalText),
+                );
+              }
               const native = await provider.getReview(ref, current().review!);
               expect(native.comments.find((comment) => comment.id === id)?.body).toContain(
                 finalText,
@@ -5124,6 +5165,17 @@ it.each([
       );
       expect(input.prompt).not.toContain('Revised plan for the same worker');
       expect(admissions()).toBe(previousAdmissions);
+      if (laterMissingEditCompletion) {
+        expect(current()).toMatchObject({ state: 'needs_input', reviewFinished: false });
+        await expect(f.engine.publish(task.id)).rejects.toMatchObject({
+          code: 'publication_unavailable',
+        });
+        await runWorkerTurn();
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+        const handle = current().review!;
+        expect((await provider.getReview(ref, handle)).status).toBe('draft');
+        return;
+      }
       if (partialAfterRecheck) {
         expect(current().state).toBe('awaiting_publication');
         if (frozenInstructions)

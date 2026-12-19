@@ -128,6 +128,20 @@ describe('opt-in GitHub merging', () => {
             ownerEdit: true,
             status: 'completed',
           },
+          {
+            field,
+            reverse: true,
+            boundary: 'missing completion event',
+            ownerEdit: false,
+            status: 'completed',
+          },
+          {
+            field,
+            reverse: true,
+            boundary: 'unconfirmed later write',
+            ownerEdit: false,
+            status: 'completed',
+          },
         ] as const,
     ),
   )(
@@ -141,6 +155,7 @@ describe('opt-in GitHub merging', () => {
         await f.engine.review(id, true);
         const task = f.store.getTask(id);
         const handle = { ...task.review!, authorId: 'owner' };
+        const deferred = boundary === 'read 503' || boundary === 'unconfirmed later write';
         f.store.saveTask({ ...task, review: handle });
         f.store.setSetting('demo-review:' + handle.id, {
           ...(await f.provider.getReview(ref, handle)),
@@ -238,7 +253,38 @@ describe('opt-in GitHub merging', () => {
               confirmationRead?.();
             }
           }
-          if (boundary === 'read 503')
+          if (boundary === 'missing completion event') {
+            const tool = field === 'comment' ? 'edit_comment' : 'set_summary';
+            const operation = f.store.db
+              .prepare(
+                `SELECT json_extract(data,'$.operationId') AS id FROM events
+                 WHERE task_id=? AND type='review.write_order' AND json_extract(data,'$.operationId') GLOB ?
+                 ORDER BY id DESC LIMIT 1`,
+              )
+              .get(id, `${handle.marker}:${input.job.id}:${tool}:*`);
+            expect(operation?.id).toBeTruthy();
+            expect(
+              f.store.db
+                .prepare(
+                  "DELETE FROM events WHERE task_id=? AND type='operation.completed' AND json_extract(data,'$.operationId')=?",
+                )
+                .run(id, operation!.id).changes,
+            ).toBe(1);
+          }
+          if (boundary === 'unconfirmed later write') {
+            const error = new Error('Connection lost before provider confirmation');
+            const providerWrite =
+              field === 'comment'
+                ? vi.spyOn(DemoProvider.prototype, 'updateComment').mockRejectedValueOnce(error)
+                : vi.spyOn(DemoProvider.prototype, 'updateSummary').mockRejectedValueOnce(error);
+            try {
+              await expect(write('Unconfirmed wording')).rejects.toThrow(error.message);
+              expect(f.store.pendingReviewWrites(id, handle.marker)).toHaveLength(1);
+            } finally {
+              providerWrite.mockRestore();
+            }
+          }
+          if (deferred)
             f.getPR.mockRejectedValueOnce(
               new GitHubRetryError(
                 'github_read_unavailable',
@@ -283,8 +329,8 @@ describe('opt-in GitHub merging', () => {
 
         let next: ReturnType<typeof daddyFixture> = f;
         let provider = f.provider;
-        if (boundary === 'read 503' || boundary === 'runtime result') {
-          if (boundary === 'read 503')
+        if (deferred || boundary === 'runtime result') {
+          if (deferred)
             expect(f.store.jobs(id).at(-1)).toMatchObject({
               status: 'queued',
               deferredResult: { status },
@@ -335,7 +381,11 @@ describe('opt-in GitHub merging', () => {
           await next.worker.waitForGroup(f.group.id);
           expect(received).not.toHaveBeenCalled();
         }
-        if (ownerEdit || boundary === 'confirmation read 503') {
+        if (
+          ownerEdit ||
+          boundary === 'confirmation read 503' ||
+          boundary === 'unconfirmed later write'
+        ) {
           await expect(next.engine.publish(id)).rejects.toBeInstanceOf(AppError);
           expect(next.store.getTask(id).state).toBe(
             reopened || boundary === 'confirmation read 503'
