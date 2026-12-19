@@ -186,6 +186,11 @@ export interface PullRequest extends Revision {
   checks: 'passing' | 'pending' | 'failing' | 'missing';
   checkDetails: { name: string; status: string; url?: string }[];
 }
+export type AdmittedPR = Revision &
+  Pick<
+    PullRequest,
+    'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl' | 'draft' | 'mergeCommit'
+  >;
 export interface Location {
   path: string;
   line: number;
@@ -281,11 +286,14 @@ export interface Task {
     | 'input'
     | 'freshContextRetry'
     | 'timeoutRetry'
+    | 'instructions'
+    | 'admittedPR'
     | 'quotaReview'
     | 'quotaStoppedAt'
     | 'firstAttemptId'
   >;
   quotaResumeRunId?: string;
+  quotaResumeWithCurrentInstructions?: true;
   quotaPause?: { state: State; reason: string; resumeState?: State; jobId: string };
   quotaReviewPublication?: { reviewId: string; fingerprint: string; markedFingerprint?: string };
   reviewLimitResume?: { revision: Revision; previousRound: number };
@@ -455,7 +463,14 @@ export interface Job {
   generation: number;
   role: Role;
   kind: 'review' | 'fix' | 'chat' | 'plan' | 'implement' | 'verify_merge';
-  quotaReview?: { id: string; revision: Revision; fingerprint: string };
+  /** Live comparison confirmed by normal admission before calling the runtime. */
+  admittedPR?: AdmittedPR;
+  quotaReview?: {
+    id: string;
+    revision: Revision;
+    publicationRevision?: Revision;
+    fingerprint: string;
+  };
   quotaStoppedAt?: string;
   nativeReviewMarker?: string;
   freshContextRetry?: boolean;

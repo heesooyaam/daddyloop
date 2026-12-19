@@ -279,6 +279,182 @@ const githubQuotaStages = (['plan', 'chat'] as const).flatMap((stage) =>
   ].map((condition) => ({ provider: 'github' as const, stage, legacy: false, ...condition })),
 );
 
+const quotaAdmissionCases = [
+  { stage: 'plan', target: 'same', pause: 'session' },
+  { stage: 'plan', target: 'before', pause: 'session' },
+  { stage: 'plan', target: 'before', pause: 'task' },
+  { stage: 'plan', target: 'after', pause: 'session' },
+  { stage: 'plan', target: 'edited', pause: 'session' },
+  { stage: 'fix', target: 'before', pause: 'session' },
+  { stage: 'fix', target: 'after', pause: 'session' },
+] as const;
+
+it.each(quotaAdmissionCases)(
+  'replays the admitted quota step ($stage, target=$target, pause=$pause)',
+  async ({ stage, target, pause }) => {
+    const { f, group, remote, task, peer, current, reachArchitect, review } = await scenario({
+      provider: 'github',
+      draft: true,
+      authorId: 'owner',
+      legacy: false,
+    });
+    let restarted: ReturnType<typeof daddyFixture> | undefined;
+    let closed = false;
+    const settings = (prompt: string) => ({
+      instructions: { daddy: { prompt }, worker: { prompt } },
+    });
+    try {
+      f.store.saveTask({ ...peer, state: 'paused' });
+      await f.daddy.settings(group.id, settings('Instructions for this step'));
+      if (stage === 'plan') await reachArchitect();
+      else await review('deliver', 'The final consumer still lost the text');
+
+      const ref = prRef(current());
+      const pin = current().revision!;
+      const advanced = 'e'.repeat(40);
+      const ancestry = async (_ref: unknown, from: string, to: string) =>
+        from === pin.base && to === advanced;
+      Object.assign(remote, { targetAdvanced: ancestry });
+      const advance = async () =>
+        f.store.setSetting('demo-pr:147', {
+          ...(await remote.getPR(ref)),
+          base: advanced,
+          start: advanced,
+        });
+      if (target === 'before' || target === 'edited') await advance();
+      await f.daddy.pause(group.id);
+      await f.daddy.settings(group.id, settings('Instructions for later jobs'));
+      await f.daddy.resume(group.id);
+      const [assigned] = f.store.activeJobs(task.id);
+      expect(assigned.kind).toBe(stage);
+
+      const denied = new CodexRuntime({
+        executable: process.execPath,
+        args: [resolve('tests/fixtures/fake-codex.mjs'), 'usage-limit'],
+        timeoutMs: 5000,
+      });
+      f.agentRuntime.run.mockImplementationOnce((input) => {
+        expect(taskSession(input).instructions).toContain('Instructions for this step');
+        return denied.run({ ...input, tools: [] });
+      });
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.store.job(assigned.id)).toMatchObject({
+        status: 'failed',
+        errorCode: 'agent_quota_exhausted',
+      });
+      if (target === 'after') await advance();
+      if (target === 'edited') await remote.updateSummary(ref, current().review!, 'Owner edit');
+      if (pause === 'task') await f.engine.action(task.id, 'pause');
+      await f.close(true);
+      closed = true;
+
+      let provider: DemoProvider;
+      const next = (restarted = daddyFixture(true, 1, f.dir, () => provider));
+      provider = Object.assign(new DemoProvider(next.store), { targetAdvanced: ancestry });
+      const getReview = provider.getReview.bind(provider);
+      vi.spyOn(provider, 'getReview').mockImplementation(async (...args) => ({
+        ...(await getReview(...args)),
+        authorId: 'owner',
+      }));
+      next.engine.codexQuota = new CodexQuota(next.store, {
+        read: async () => ({
+          engine: 'codex',
+          name: 'Codex',
+          source: 'fixture',
+          available: true,
+          stale: false,
+          ordinaryUsageAllowed: true,
+          retrievedAt: new Date().toISOString(),
+          buckets: [],
+          resets: { availableCount: null, canUse: false, credits: [] },
+        }),
+      });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 65_000);
+      next.engine.recoverInterruptedJobs();
+      if (pause === 'task') await next.engine.action(task.id, 'resume');
+      vi.spyOn(next.checkouts, 'prepare').mockResolvedValue(f.dir);
+      const saved = 'f'.repeat(40);
+      const commit = vi.spyOn(next.checkouts, 'commitFix').mockResolvedValue(saved);
+      const received = vi.fn();
+      next.agentRuntime.run.mockImplementationOnce(async (input) => {
+        received(input.job.kind, input.job.input, taskSession(input).instructions);
+        return {
+          status: 'completed',
+          checkedHead: pin.head,
+          summary: 'Exercise the final consumer',
+        };
+      });
+      const expectStale = target === 'after' || target === 'edited';
+      await vi.waitFor(async () => {
+        await next.worker.tick();
+        await next.worker.waitForGroup(group.id);
+        const live = next.store.getTask(task.id);
+        if (expectStale) expect(live.reason).toContain('changed while waiting');
+        else
+          expect(
+            next.store
+              .jobs(task.id)
+              .some(
+                (j) =>
+                  j.firstAttemptId === (assigned.firstAttemptId ?? assigned.id) &&
+                  j.status === 'completed',
+              ),
+            live.reason,
+          ).toBe(true);
+      });
+      expect(next.store.job(assigned.id)?.status).toBe('failed');
+      expect(next.store.events(task.id).filter((e) => e.type === 'job.quota_resumed')).toHaveLength(
+        expectStale ? 0 : 1,
+      );
+      expect(received).toHaveBeenCalledTimes(expectStale ? 0 : 1);
+      if (expectStale) {
+        expect(commit).not.toHaveBeenCalled();
+      } else {
+        expect(received).toHaveBeenCalledWith(
+          stage,
+          assigned.input,
+          expect.stringContaining(
+            pause === 'task' ? 'Instructions for later jobs' : 'Instructions for this step',
+          ),
+        );
+        if (stage === 'plan') {
+          expect(next.store.getTask(task.id).reviewRecovery?.plan).toBe(
+            'Exercise the final consumer',
+          );
+          expect(next.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+        } else {
+          expect(commit).toHaveBeenCalledOnce();
+          const push = vi.fn(async (_task: Task, head: string) => {
+            next.store.setSetting('demo-pr:147', { ...(await provider.getPR(ref)), head });
+          });
+          await next.engine.submitSavedFix(task.id, push);
+          await next.engine.submitSavedFix(task.id, push);
+          expect(push).toHaveBeenCalledOnce();
+          const reviewHead = vi.fn();
+          next.agentRuntime.run.mockImplementationOnce(async (input) => {
+            reviewHead(input.job.kind, input.task.revision?.head);
+            return {
+              status: 'completed',
+              checkedHead: saved,
+              summary: 'Independent check',
+              verifiedCommentIds: input.task.feedback?.comments.map((comment) => comment.id),
+            };
+          });
+          await next.worker.tick();
+          await next.worker.waitForGroup(group.id);
+          expect(reviewHead).toHaveBeenCalledExactlyOnceWith('review', saved);
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+      if (restarted) await restarted.close();
+      else if (!closed) await f.close();
+    }
+  },
+);
+
 it.each([
   ...(['gitlab', 'arcadia'] as const).flatMap((provider) =>
     recoveryStages.map((stage) => ({ provider, draft: undefined, ...stage })),
@@ -301,6 +477,11 @@ it.each([
     try {
       f.store.saveTask({ ...peer, state: 'paused' });
       const instruction = 'Check the implementation';
+      const keepInstructions = provider === 'github' && draft && quotaFailure && change === 'none';
+      const initialInstructions = 'Instructions for the interrupted turn';
+      const setInstructions = (prompt: string) =>
+        f.daddy.settings(group.id, { instructions: { daddy: { prompt }, worker: { prompt } } });
+      if (keepInstructions) await setInstructions(initialInstructions);
       if (stage === 'chat') {
         await review(undefined, 'Reviewed', true);
         expect(current().state).toBe('awaiting_checks');
@@ -328,6 +509,11 @@ it.each([
         finish(job);
         expect(current().reviewRecovery?.plan).toBe(plan);
       }
+      if (keepInstructions) {
+        await f.daddy.pause(group.id);
+        await setInstructions('Instructions for future turns');
+        await f.daddy.resume(group.id);
+      }
       const [assigned] = f.store.activeJobs(task.id);
       expect(assigned.kind).toBe(stage);
       expect(current().feedback?.authorId).toBe(legacy ? undefined : authorId);
@@ -338,7 +524,11 @@ it.each([
             args: [resolve('tests/fixtures/fake-codex.mjs'), 'usage-limit'],
             timeoutMs: 5000,
           });
-          f.agentRuntime.run.mockImplementationOnce((input) => denied.run({ ...input, tools: [] }));
+          f.agentRuntime.run.mockImplementationOnce((input) => {
+            if (keepInstructions)
+              expect(taskSession(input).instructions).toContain(initialInstructions);
+            return denied.run({ ...input, tools: [] });
+          });
         } else {
           f.agentRuntime.run.mockRejectedValueOnce(
             new AppError(
@@ -411,6 +601,10 @@ it.each([
         }
         expect(input.job.kind).toBe(stage);
         expect(input.job.input).toBe(assigned.input);
+        if (keepInstructions) {
+          expect(taskSession(input).instructions).toContain(initialInstructions);
+          expect(taskSession(input).instructions).not.toContain('Instructions for future turns');
+        }
         if (stage === 'fix') expect(input.prompt).toContain(plan);
         if (change === 'during plan')
           await providerOnRestart.updateSummary(
@@ -457,7 +651,8 @@ it.each([
                 (job) =>
                   job.kind === stage &&
                   job.status === 'completed' &&
-                  (job.id === assigned.id || job.firstAttemptId === assigned.id),
+                  (job.id === assigned.id ||
+                    job.firstAttemptId === (assigned.firstAttemptId ?? assigned.id)),
               ),
           ).toBe(true);
         }
@@ -1949,6 +2144,8 @@ it.each([
     'started task pause',
   ].map((event) => `conflict at third publication / queued fix base advances after ${event}`),
   'conflict with base advancing at publication / queued fix base advances after session pause',
+  'conflict with base advancing at publication / quota stops the architect',
+  'conflict at third publication / queued fix base advances after session pause / clean before quota',
   'conflict with base advancing at publication / queued fix base advances after read 503 with edited review',
   ...[
     ['new conflict during the architect runs', 'session pause', 'clean'],
@@ -3833,12 +4030,62 @@ it.each([
       await f.daddy.settings(group.id, {
         instructions: { daddy: {}, worker: { prompt: 'Instructions for this queued fix' } },
       });
+    const repeatAfterQuota = async (engine: Engine, original: Job) => {
+      const stopped = new CodexRuntime({
+        executable: process.execPath,
+        args: [resolve('tests/fixtures/fake-codex.mjs'), 'usage-limit'],
+        timeoutMs: 5000,
+      });
+      f.agentRuntime.run.mockImplementationOnce((input) => stopped.run({ ...input, tools: [] }));
+      await runWorkerTurn();
+      expect(f.store.job(original.id)).toMatchObject({
+        status: 'failed',
+        errorCode: 'agent_quota_exhausted',
+      });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.advanceTimersByTime(65_000);
+      try {
+        engine.recoverInterruptedJobs();
+        engine.codexQuota = new CodexQuota(engine.store, {
+          read: async () => ({
+            engine: 'codex',
+            name: 'Codex',
+            source: 'fixture',
+            available: true,
+            stale: false,
+            ordinaryUsageAllowed: true,
+            retrievedAt: new Date().toISOString(),
+            buckets: [],
+            resets: { availableCount: null, canUse: false, credits: [] },
+          }),
+        });
+        await vi.waitFor(async () => {
+          await engine.recoverQuotaJob(task.id);
+          expect(engine.store.activeJobs(task.id), current().reason).toHaveLength(1);
+        });
+        await engine.recoverQuotaJob(task.id);
+      } finally {
+        vi.useRealTimers();
+      }
+      const [retry] = engine.store.activeJobs(task.id);
+      expect(retry, current().reason).toMatchObject({
+        kind: original.kind,
+        input: original.input,
+        firstAttemptId: original.firstAttemptId ?? original.id,
+      });
+      expect(
+        engine.store.events(task.id).filter((event) => event.type === 'job.quota_resumed'),
+      ).toHaveLength(1);
+      return retry;
+    };
     const restarted = new Store(join(f.dir, 'state.sqlite'));
     try {
       const engine = new Engine(restarted, () => localProvider(restarted));
       if (!newConflict || variant.endsWith('after restart')) engine.recoverInterruptedJobs();
-      const [planner] = restarted.activeJobs(task.id);
+      let [planner] = restarted.activeJobs(task.id);
       expect(planner.kind).toBe('plan');
+      if (interruption === 'quota stops the architect')
+        planner = await repeatAfterQuota(engine, planner);
       const planResult = {
         status: 'completed',
         checkedHead: b,
@@ -6760,6 +7007,15 @@ it.each([
     let third: string | undefined;
     if (finalConflict || newConflict) {
       expect(current().conflictFeedback?.snapshot.comments[0]?.body).toContain('third failure');
+      if (advancedOutcome === 'clean before quota') {
+        const [original] = f.store.activeJobs(task.id);
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          await repeatAfterQuota(new Engine(reopened, () => localProvider(reopened)), original);
+        } finally {
+          reopened.close();
+        }
+      }
       const call = f.agentRuntime.run.mock.calls.length;
       if (stopStage) {
         const [original] = f.store.activeJobs(task.id);

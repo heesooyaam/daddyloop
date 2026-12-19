@@ -91,6 +91,276 @@ async function setup(f = daddyFixture(), initial: Partial<PullRequest> = {}, rep
 }
 
 describe('opt-in GitHub merging', () => {
+  it.each(
+    (['comment', 'summary'] as const).flatMap(
+      (field) =>
+        [
+          { field, reverse: false, boundary: 'read 503', ownerEdit: false, status: 'completed' },
+          { field, reverse: true, boundary: 'direct', ownerEdit: false, status: 'incomplete' },
+          { field, reverse: true, boundary: 'read 503', ownerEdit: false, status: 'completed' },
+          { field, reverse: true, boundary: 'read 503', ownerEdit: true, status: 'completed' },
+          {
+            field,
+            reverse: true,
+            boundary: 'confirmation read 503',
+            ownerEdit: false,
+            status: 'completed',
+          },
+          {
+            field,
+            reverse: true,
+            boundary: 'runtime result',
+            ownerEdit: false,
+            status: 'completed',
+          },
+          {
+            field,
+            reverse: true,
+            boundary: 'before publish',
+            ownerEdit: true,
+            status: 'completed',
+          },
+        ] as const,
+    ),
+  )(
+    'delivers the observed draft after overlapping writes ($field $reverse $boundary edited=$ownerEdit $status)',
+    async ({ field, reverse, boundary, ownerEdit, status }) => {
+      const f = await setup(daddyFixture(true));
+      let reopened: ReturnType<typeof daddyFixture> | undefined;
+      try {
+        const { id } = f.task;
+        const ref = prRef(f.task);
+        await f.engine.review(id, true);
+        const task = f.store.getTask(id);
+        const handle = { ...task.review!, authorId: 'owner' };
+        f.store.saveTask({ ...task, review: handle });
+        f.store.setSetting('demo-review:' + handle.id, {
+          ...(await f.provider.getReview(ref, handle)),
+          authorId: handle.authorId,
+        });
+        vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+        const gate = () => {
+          let open!: () => void;
+          const promise = new Promise<void>((resolve) => (open = resolve));
+          return { promise, open };
+        };
+        const firstApplied = gate();
+        const releaseFirst = gate();
+        const lastApplied = gate();
+        const releaseLast = gate();
+        let commentId: string;
+        let writes = 0;
+        const delayResponse = async (body: string) => {
+          writes++;
+          if (body.startsWith('Intermediate')) {
+            firstApplied.open();
+            await releaseFirst.promise;
+          } else {
+            lastApplied.open();
+            await releaseLast.promise;
+          }
+        };
+        const runtimeCheckpoint = join(f.dir, 'review-runtime.sqlite');
+        f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          const { onTool } = input;
+          await onTool('set_summary', { body: 'Reviewed' }, 'summary');
+          const comment = (await onTool(
+            'add_comment',
+            {
+              key: 'root',
+              body: field === 'comment' ? 'Initial' : 'Fix the queue',
+            },
+            'finding',
+          )) as { id: string };
+          commentId = comment.id;
+          const originalComment = DemoProvider.prototype.updateComment;
+          const originalSummary = DemoProvider.prototype.updateSummary;
+          const delayed =
+            field === 'comment'
+              ? vi
+                  .spyOn(DemoProvider.prototype, 'updateComment')
+                  .mockImplementation(async function (this: DemoProvider, ...args) {
+                    const result = await originalComment.apply(this, args);
+                    await delayResponse(args[3]);
+                    return result;
+                  })
+              : vi
+                  .spyOn(DemoProvider.prototype, 'updateSummary')
+                  .mockImplementation(async function (this: DemoProvider, ...args) {
+                    await originalSummary.apply(this, args);
+                    await delayResponse(args[2]);
+                  });
+          const write = (body: string) =>
+            field === 'comment'
+              ? onTool('edit_comment', { id: commentId, body }, body)
+              : onTool('set_summary', { body }, body);
+          const first = write('Intermediate');
+          let last: Promise<unknown> | undefined;
+          let confirmationRead: (() => void) | undefined;
+          try {
+            await Promise.race([firstApplied.promise, first]);
+            last = write('Fix the queue');
+            await Promise.race([lastApplied.promise, last]);
+            if (reverse) {
+              releaseLast.open();
+              await last;
+            } else {
+              releaseFirst.open();
+              await first;
+            }
+            if (boundary === 'confirmation read 503')
+              confirmationRead = vi
+                .spyOn(DemoProvider.prototype, 'getReview')
+                .mockRejectedValueOnce(
+                  new GitHubRetryError(
+                    'github_read_unavailable',
+                    '503',
+                    Date.now() + 1_000,
+                    false,
+                    503,
+                  ),
+                ).mockRestore;
+          } finally {
+            releaseFirst.open();
+            releaseLast.open();
+            delayed.mockRestore();
+            try {
+              await Promise.all([first, last]);
+            } finally {
+              confirmationRead?.();
+            }
+          }
+          if (boundary === 'read 503')
+            f.getPR.mockRejectedValueOnce(
+              new GitHubRetryError(
+                'github_read_unavailable',
+                '503',
+                Date.now() + 1_000,
+                false,
+                503,
+              ),
+            );
+          const answer = {
+            status,
+            checkedHead: task.revision!.head,
+            summary: 'Finished checking the queue',
+            verifiedCommentIds: [],
+            disputedCommentIds: [],
+          };
+          if (boundary !== 'runtime result') return answer;
+          const codex = new CodexRuntime({
+            executable: process.execPath,
+            args: [
+              resolve('tests/fixtures/fake-codex.mjs'),
+              'reply-json',
+              JSON.stringify({ ...answer, question: null }),
+            ],
+            timeoutMs: 5000,
+          });
+          return codex.run({
+            ...input,
+            tools: [],
+            onEvent(type, data) {
+              input.onEvent(type, data);
+              if (type === 'runtime.result') {
+                expect(f.store.job(input.job.id)?.deferredResult).toBeUndefined();
+                f.store.db.prepare('VACUUM INTO ?').run(runtimeCheckpoint);
+              }
+            },
+          });
+        });
+        await f.worker.tick();
+        await f.worker.waitForGroup(f.group.id);
+        expect(writes, f.store.jobs(id).at(-1)?.error ?? f.store.getTask(id).reason).toBe(2);
+
+        let next: ReturnType<typeof daddyFixture> = f;
+        let provider = f.provider;
+        if (boundary === 'read 503' || boundary === 'runtime result') {
+          if (boundary === 'read 503')
+            expect(f.store.jobs(id).at(-1)).toMatchObject({
+              status: 'queued',
+              deferredResult: { status },
+            });
+          if (boundary === 'runtime result')
+            expect(
+              existsSync(runtimeCheckpoint),
+              f.store.job(f.store.jobs(id).at(-1)!.id)?.error,
+            ).toBe(true);
+          await f.close(true);
+          if (boundary === 'runtime result')
+            renameSync(runtimeCheckpoint, join(f.dir, 'state.sqlite'));
+          next = reopened = daddyFixture(true, 1, f.dir);
+          provider = new DemoProvider(next.store);
+          vi.spyOn(next.engine, 'provider').mockReturnValue(provider);
+          vi.spyOn(next.checkouts, 'prepare').mockResolvedValue(f.dir);
+          next.engine.recoverInterruptedJobs();
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.advanceTimersByTime(65_000);
+        }
+        if (ownerEdit) {
+          if (field === 'comment') {
+            const current = (await provider.getReview(ref, handle)).comments[0];
+            await provider.updateComment(
+              ref,
+              handle,
+              commentId!,
+              current.body.replace('Fix the queue', 'Intermediate'),
+            );
+          } else await provider.updateSummary(ref, handle, 'Intermediate');
+        }
+        const publish = vi.spyOn(DemoProvider.prototype, 'publish').mockClear();
+        const received = vi.fn();
+        next.agentRuntime.run.mockImplementationOnce(async (input) => {
+          received(
+            input.job.kind,
+            input.task.feedback?.body,
+            input.task.feedback?.comments[0].body,
+          );
+          return {
+            status: 'completed',
+            checkedHead: task.revision!.head,
+            summary: 'Fixed the queue',
+          };
+        });
+        if (reopened) {
+          await next.worker.tick();
+          await next.worker.waitForGroup(f.group.id);
+          expect(received).not.toHaveBeenCalled();
+        }
+        if (ownerEdit || boundary === 'confirmation read 503') {
+          await expect(next.engine.publish(id)).rejects.toBeInstanceOf(AppError);
+          expect(next.store.getTask(id).state).toBe(
+            reopened || boundary === 'confirmation read 503'
+              ? 'needs_input'
+              : 'awaiting_publication',
+          );
+          await next.worker.tick();
+          await next.worker.waitForGroup(f.group.id);
+          expect(publish).not.toHaveBeenCalled();
+          expect(received).not.toHaveBeenCalled();
+          return;
+        }
+        await next.engine.publish(id);
+        vi.spyOn(next.checkouts, 'commitFix').mockResolvedValue('d'.repeat(40));
+        await next.worker.tick();
+        await next.worker.waitForGroup(f.group.id);
+        expect(publish).toHaveBeenCalledOnce();
+        expect(received).toHaveBeenCalledExactlyOnceWith(
+          'fix',
+          expect.stringContaining(field === 'summary' ? 'Fix the queue' : 'Reviewed'),
+          expect.stringContaining('Fix the queue'),
+        );
+        expect(next.store.getTask(id).state).toBe('awaiting_push');
+      } finally {
+        vi.useRealTimers();
+        if (vi.isMockFunction(DemoProvider.prototype.publish))
+          vi.mocked(DemoProvider.prototype.publish).mockRestore();
+        if (reopened) await reopened.close();
+        else await f.close();
+      }
+    },
+  );
+
   it.each([
     ['poll after write', false, false],
     ['poll after write', true, false],

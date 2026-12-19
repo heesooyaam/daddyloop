@@ -176,6 +176,8 @@ export function restoreSessionWork(store: Store, group: ReviewGroup, legacyOnly 
           input: job.input,
           freshContextRetry: job.freshContextRetry,
           timeoutRetry: job.timeoutRetry,
+          instructions: job.instructions,
+          admittedPR: job.admittedPR,
           quotaReview: job.quotaReview,
           quotaStoppedAt: job.quotaStoppedAt,
           firstAttemptId: job.firstAttemptId ?? job.id,

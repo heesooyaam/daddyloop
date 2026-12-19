@@ -122,7 +122,14 @@ export function isReviewWrite(review: ReviewHandle, key: string, request: string
   );
 }
 
+interface DraftWriteBatch {
+  active: Set<string>;
+  written: Map<string, (draft: ReviewSnapshot) => boolean>;
+  version: number;
+}
+
 export class Broker {
+  private draftWrites = new Map<string, DraftWriteBatch>();
   readonly outbox: Outbox;
   constructor(
     private store: Store,
@@ -286,6 +293,70 @@ export class Broker {
       );
     return readReviewDecisions(this.store, pinned, job.role, reviewDecisionQuery.parse(input));
   }
+  // Provider writes may take effect in a different order than their responses.
+  // Observe the field once all overlapping calls settle, before releasing the last receipt.
+  private async observeDraftWrite<T>(
+    task: Task,
+    operationId: string,
+    field: string,
+    refresh: () => Promise<ReviewSnapshot>,
+    write: () => Promise<T>,
+    matches: (draft: ReviewSnapshot, result: T) => boolean,
+  ): Promise<T> {
+    const handle = task.review!;
+    const existing = this.store.db
+      .prepare('SELECT status FROM operations WHERE id=?')
+      .get(operationId);
+    if (existing?.status === 'done') return write();
+
+    const key = JSON.stringify([handle.marker, field]);
+    const batch = this.draftWrites.get(key) ?? {
+      active: new Set<string>(),
+      written: new Map<string, (draft: ReviewSnapshot) => boolean>(),
+      version: 0,
+    };
+    if (batch.active.has(operationId)) return write();
+    this.draftWrites.set(key, batch);
+    batch.active.add(operationId);
+    const version = ++batch.version;
+    if (version > 1)
+      this.store.event(task.id, 'review.write_order', { marker: handle.marker, field });
+    try {
+      const result = await write();
+      batch.written.set(operationId, (draft) => matches(draft, result));
+      return result;
+    } finally {
+      batch.active.delete(operationId);
+      if (!batch.active.size) {
+        const settledVersion = batch.version;
+        let latest: string | undefined;
+        if (settledVersion > 1) {
+          try {
+            const draft = await refresh();
+            if (
+              draft.status === 'draft' &&
+              draft.authorId === handle.authorId &&
+              sameRevision(draft.revision, handle.revision)
+            )
+              latest = [...batch.written].find(([_, match]) => match(draft))?.[0];
+          } catch {
+            // The write is already confirmed. Keep the ordering unconfirmed without retrying it.
+          }
+        }
+        if (batch.version === settledVersion) {
+          if (settledVersion > 1)
+            this.store.event(task.id, 'review.write_order', {
+              marker: handle.marker,
+              field,
+              settled: true,
+              operationId: latest,
+            });
+          this.draftWrites.delete(key);
+        }
+      }
+    }
+  }
+
   async call(
     job: Job,
     tool: string,
@@ -402,18 +473,29 @@ export class Broker {
       if (!old) throw new AppError('comment_not_owned', 'Comment is not part of this review', 404);
       const marker = old.body.match(/<!-- daddyloop:[^>]+ -->/)?.[0];
       const next = data.body + (marker ? `\n\n${marker}` : '');
-      return this.outbox.perform(
-        task.id,
+      return this.observeDraftWrite(
+        task,
         key,
-        data,
-        async () =>
-          old.body === next
-            ? old
-            : provider.updateComment(prRef(task), task.review!, data.id, next, old),
-        async () => {
-          const found = (await refresh()).comments.find((c) => c.id === data.id && c.body === next);
-          return found ? { found: true, value: found } : { found: false };
-        },
+        data.id,
+        refresh,
+        () =>
+          this.outbox.perform(
+            task.id,
+            key,
+            data,
+            async () =>
+              old.body === next
+                ? old
+                : provider.updateComment(prRef(task), task.review!, data.id, next, old),
+            async () => {
+              const found = (await refresh()).comments.find(
+                (c) => c.id === data.id && c.body === next,
+              );
+              return found ? { found: true, value: found } : { found: false };
+            },
+          ),
+        (draft, result) =>
+          !!result && draft.comments.some((c) => c.id === data.id && c.body === result.body),
       );
     }
     if (tool === 'remove_comment') {
@@ -444,20 +526,28 @@ export class Broker {
     const data = schemas.set_summary.parse(input);
     if (!data.body.trim())
       throw new AppError('empty_summary', 'Write the review summary before saving it.');
-    await this.outbox.perform(
-      task.id,
+    const matchesSummary = (draft: ReviewSnapshot) =>
+      draft.body ===
+      `${data.body}
+
+${tag(task.review!.marker)}`;
+    await this.observeDraftWrite(
+      task,
       key,
-      data,
-      async () => {
-        await provider.updateSummary(prRef(task), task.review!, data.body);
-        return null;
-      },
-      async () => {
-        const s = await refresh();
-        return s.body === `${data.body}\n\n${tag(task.review!.marker)}`
-          ? { found: true, value: null }
-          : { found: false };
-      },
+      '',
+      refresh,
+      () =>
+        this.outbox.perform(
+          task.id,
+          key,
+          data,
+          async () => {
+            await provider.updateSummary(prRef(task), task.review!, data.body);
+            return null;
+          },
+          async () => ({ found: matchesSummary(await refresh()), value: null }),
+        ),
+      matchesSummary,
     );
     return { summaryUpdated: true };
   }

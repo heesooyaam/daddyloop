@@ -12,6 +12,7 @@ import {
   AppError,
   now,
   sameRevision,
+  revisionOf,
   sameAgentProfile,
   prRef,
   isTicket,
@@ -998,6 +999,31 @@ export class Worker {
             'run_cancelled',
             'Task changed while the published review was being read',
           );
+      }
+      if (job.quotaStoppedAt && executionPR && !repairingConflict) {
+        const ref = prRef(task);
+        const live = await this.engine.provider(ref).getPR(ref);
+        if (!this.engine.quotaTargetMatches(task, job, live))
+          throw new AppError('stale_revision', 'The PR changed after Codex quota recovered.');
+      }
+      if (
+        abort.signal.aborted ||
+        store.getTask(task.id).generation !== job.generation ||
+        (job.groupId && store.getGroup(job.groupId).generation !== job.groupGeneration)
+      )
+        throw new AppError('run_cancelled', 'Task changed before the model started');
+      if (executionPR && job.profile?.engine === 'codex' && !job.quotaStoppedAt) {
+        const { branch, targetBranch, cloneUrl, targetCloneUrl, draft, mergeCommit } = executionPR;
+        job.admittedPR = {
+          ...revisionOf(executionPR),
+          branch,
+          targetBranch,
+          cloneUrl,
+          targetCloneUrl,
+          draft,
+          mergeCommit,
+        };
+        store.saveJob(job);
       }
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,

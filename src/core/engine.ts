@@ -25,7 +25,7 @@ import {
   repeatedReviewFindings,
   completedArchitectPlan,
 } from './review-recovery.js';
-import { nativeReviewInstruction } from './instructions.js';
+import { effectiveInstructions, nativeReviewInstruction } from './instructions.js';
 import {
   nextPrAction,
   needsReviewChecks,
@@ -592,6 +592,8 @@ export class Engine {
           input,
           freshContextRetry: parked ? parked.freshContextRetry : undefined,
           timeoutRetry: parked ? parked.timeoutRetry : undefined,
+          instructions: parked?.instructions,
+          admittedPR: parked?.admittedPR,
           quotaReview: parked?.quotaReview,
           quotaStoppedAt: parked?.quotaStoppedAt,
           firstAttemptId: parked?.firstAttemptId,
@@ -650,6 +652,8 @@ export class Engine {
         input: job.input,
         freshContextRetry: job.freshContextRetry,
         timeoutRetry: job.timeoutRetry,
+        instructions: job.instructions,
+        admittedPR: job.admittedPR,
         quotaReview: job.quotaReview,
         quotaStoppedAt: job.quotaStoppedAt,
         firstAttemptId: job.firstAttemptId,
@@ -947,19 +951,29 @@ export class Engine {
     const receipt = this.store.db.prepare(
       "SELECT 1 FROM operations WHERE task_id=? AND (id GLOB ? OR id GLOB ?) AND status='done' AND json_extract(result,'$.id')=? AND json_extract(result,'$.body')=?",
     );
-    return draft.comments.every((comment) =>
-      receipt.get(
-        task.id,
-        handle.marker + ':comment:*',
-        handle.marker + ':*:edit_comment:*',
-        comment.id,
-        comment.body,
-      ),
+    return (
+      !!this.draftWriteJournal(task, draft, true) &&
+      draft.comments.every((comment) =>
+        receipt.get(
+          task.id,
+          handle.marker + ':comment:*',
+          handle.marker + ':*:edit_comment:*',
+          comment.id,
+          comment.body,
+        ),
+      )
     );
   }
-  private matchesLatestDraftWrites(task: Task, draft: ReviewSnapshot) {
+  private draftWriteJournal(task: Task, draft: ReviewSnapshot, onlyObserved = false) {
     const handle = task.review!;
-    if (!handle.authorId || draft.authorId !== handle.authorId) return false;
+    const observations = this.store.db
+      .prepare(
+        `SELECT id, data FROM events WHERE task_id=? AND type='review.write_order'
+         AND json_extract(data,'$.marker')=? ORDER BY id`,
+      )
+      .all(task.id, handle.marker);
+    if (onlyObserved && !observations.length) return [];
+    if (!handle.authorId || draft.authorId !== handle.authorId) return;
     const prefix = handle.marker + ':';
     const writes = this.store.db
       .prepare(
@@ -983,6 +997,50 @@ export class Engine {
         prefix + '*:remove_comment:*',
         prefix + '*:set_summary:*',
       );
+    const byField = new Map<string, { id: number; operationId?: string; settled?: boolean }>();
+    for (const row of observations) {
+      const { field, operationId, settled } = JSON.parse(String(row.data)) as {
+        field: string;
+        operationId?: string;
+        settled?: boolean;
+      };
+      byField.set(field, { id: Number(row.id), operationId, settled });
+    }
+    const summary = this.draftSummaryRequest(handle, draft.body);
+    for (const [field, observed] of byField) {
+      const fieldWrites = writes.filter((write) => {
+        if (!field) return String(write.id).slice(prefix.length).split(':')[1] === 'set_summary';
+        return JSON.parse(String(write.result))?.id === field;
+      });
+      if (!observed.settled) return;
+      const next = fieldWrites.filter((write) => Number(write.confirmed) > observed.id).at(-1);
+      const latest = next ?? fieldWrites.find((write) => write.id === observed.operationId);
+      if (!latest || latest.confirmed == null) return;
+      if (
+        field
+          ? draft.comments.find((comment) => comment.id === field)?.body !==
+            JSON.parse(String(latest.result)).body
+          : summary !== latest.request
+      )
+        return;
+      if (!next) latest.confirmed = observed.id;
+    }
+    return writes.sort((a, b) => Number(a.confirmed) - Number(b.confirmed));
+  }
+
+  private draftSummaryRequest(handle: ReviewHandle, body: string) {
+    const suffix = `\n\n<!-- ${handle.marker} -->`;
+    if (body.endsWith(suffix))
+      return createHash('sha256')
+        .update(JSON.stringify({ body: body.slice(0, -suffix.length) }))
+        .digest('hex');
+  }
+
+  private matchesLatestDraftWrites(task: Task, draft: ReviewSnapshot) {
+    const writes = this.draftWriteJournal(task, draft);
+    if (!writes) return false;
+    const handle = task.review!;
+    const prefix = handle.marker + ':';
     const comments = new Map<string, { body: string; location?: ReviewComment['location'] }>();
     let summaryRequest: string | undefined;
     let legacyRemovals: Map<string, string> | undefined;
@@ -1027,12 +1085,7 @@ export class Engine {
 
 <!-- ${handle.marker} -->`;
     if (!summaryRequest) return draft.body === 'Review in progress.' + suffix;
-    return (
-      draft.body.endsWith(suffix) &&
-      createHash('sha256')
-        .update(JSON.stringify({ body: draft.body.slice(0, -suffix.length) }))
-        .digest('hex') === summaryRequest
-    );
+    return this.draftSummaryRequest(handle, draft.body) === summaryRequest;
   }
 
   private draftRechecked(task: Task, runId: string, snapshot: ReviewSnapshot) {
@@ -1347,6 +1400,7 @@ export class Engine {
     task.partialReview = undefined;
     delete task.quotaReviewPublication;
     delete task.quotaResumeRunId;
+    delete task.quotaResumeWithCurrentInstructions;
     delete task.quotaPause;
     task.draftRecheck = undefined;
     task.snapshot = undefined;
@@ -1401,6 +1455,8 @@ export class Engine {
         ...job,
         freshContextRetry: turn.freshContextRetry,
         timeoutRetry: turn.timeoutRetry,
+        instructions: turn.quotaStoppedAt ? turn.instructions : job.instructions,
+        admittedPR: turn.admittedPR,
         quotaReview: turn.quotaReview,
         quotaStoppedAt: turn.quotaStoppedAt,
         firstAttemptId: turn.firstAttemptId,
@@ -1799,6 +1855,7 @@ export class Engine {
         const pr = await provider.getPR(ref);
         const stale = () => {
           delete task.quotaResumeRunId;
+          delete task.quotaResumeWithCurrentInstructions;
           task.resumeState = resumeState;
           this.state(
             task,
@@ -1823,6 +1880,9 @@ export class Engine {
           quotaReview = {
             id: proof.handle.id,
             revision: revisionOf(pr),
+            publicationRevision: sameRevision(proof.handle.revision, pr)
+              ? undefined
+              : revisionOf(proof.handle.revision),
             fingerprint: feedbackFingerprint(proof.snapshot),
           };
         }
@@ -1835,14 +1895,15 @@ export class Engine {
         if (step.kind === 'review' || usesPublishedFindings) {
           if (
             !handle ||
-            !sameRevision(handle.revision, pr) ||
-            (step.kind === 'review' && step.nativeReviewMarker !== handle.marker)
+            handle.revision.head !== pr.head ||
+            (step.kind === 'review' &&
+              (!sameRevision(handle.revision, pr) || step.nativeReviewMarker !== handle.marker))
           ) {
             stale();
             return;
           }
           const snapshot = await provider.getReview(ref, handle);
-          if (!sameRevision(snapshot.revision, pr)) {
+          if (!sameRevision(snapshot.revision, handle.revision)) {
             stale();
             return;
           }
@@ -1868,14 +1929,7 @@ export class Engine {
             )
               return;
           } else {
-            const own =
-              step.kind === 'fix' &&
-              this.store.db
-                .prepare(
-                  "SELECT data FROM events WHERE task_id=? AND run_id=? AND type='author.feedback_snapshot' ORDER BY id DESC LIMIT 1",
-                )
-                .get(task.id, step.id);
-            const recorded = own && (JSON.parse(String(own.data)) as ReviewSnapshot);
+            const recorded = step.kind === 'fix' ? this.releasedFixFeedback(step) : undefined;
             const recovery = task.reviewRecovery;
             const expected =
               step.kind === 'plan'
@@ -1902,13 +1956,18 @@ export class Engine {
           quotaReview = {
             id: handle.id,
             revision: revisionOf(pr),
+            publicationRevision: sameRevision(handle.revision, pr)
+              ? undefined
+              : revisionOf(handle.revision),
             fingerprint: feedbackFingerprint(snapshot),
           };
         }
       }
       if (!eligibleGroup() || this.codexQuota.waiting(job.profile, stoppedAt)) return;
       this.store.transaction(() => {
+        const useCurrentInstructions = task.quotaResumeWithCurrentInstructions;
         delete task.quotaResumeRunId;
+        delete task.quotaResumeWithCurrentInstructions;
         if (step.kind === 'fix' && task.deferredWorkerInstructions?.length) {
           input = [input, ...task.deferredWorkerInstructions.map((instruction) => instruction.text)]
             .filter(Boolean)
@@ -1923,6 +1982,9 @@ export class Engine {
         );
         const retry = this.store.enqueue(task, step.role, step.kind, input, actionId);
         retry.firstAttemptId = step.firstAttemptId ?? step.id;
+        retry.admittedPR = step.admittedPR;
+        retry.initialConflictBase = step.initialConflictBase;
+        if (!useCurrentInstructions) retry.instructions = step.instructions;
         retry.freshContextRetry = step.freshContextRetry;
         retry.timeoutRetry = step.timeoutRetry;
         retry.quotaReview = quotaReview;
@@ -1934,18 +1996,20 @@ export class Engine {
   }
 
   quotaTargetMatches(task: Task, job: Job, pr: PullRequest) {
-    if (!sameRevision(task.revision, pr)) return false;
+    const target = job.admittedPR ?? task.pr;
+    if (!sameRevision(job.admittedPR ?? task.revision, pr)) return false;
+    if (target?.targetCloneUrl !== pr.targetCloneUrl) return false;
     if (job.kind === 'verify_merge')
       return (
         pr.state === 'merged' &&
         !!pr.mergeCommit &&
-        pr.mergeCommit === task.pr?.mergeCommit &&
-        sameOpenTarget(task.pr, { ...pr, state: 'open' })
+        pr.mergeCommit === target?.mergeCommit &&
+        sameOpenTarget(target, { ...pr, state: 'open' })
       );
-    if (!sameOpenTarget(task.pr, pr)) return false;
+    if (!sameOpenTarget(target, pr)) return false;
     // The usual step admission still runs. Readiness is required for merge repair.
     if (pr.draft === true)
-      return task.pr?.draft === true && !(job.kind === 'fix' && task.fixingMergeConflict);
+      return target?.draft === true && !(job.kind === 'fix' && task.fixingMergeConflict);
     return task.ref.provider !== 'github' || pr.draft === false;
   }
 
@@ -1956,6 +2020,7 @@ export class Engine {
     const handle = task.review;
     if (
       handle?.id === expected.id &&
+      sameRevision(handle.revision, expected.publicationRevision ?? expected.revision) &&
       sameRevision(expected.revision, pr) &&
       this.quotaTargetMatches(task, job, pr)
     ) {
@@ -1963,7 +2028,7 @@ export class Engine {
         observed ?? (await this.provider(prRef(task)).getReview(prRef(task), handle));
       if (
         snapshot.status === (job.kind === 'review' ? 'draft' : 'published') &&
-        sameRevision(snapshot.revision, pr) &&
+        sameRevision(snapshot.revision, handle.revision) &&
         feedbackFingerprint(snapshot) === expected.fingerprint &&
         (job.kind === 'review' || !this.broker.hasUnsettledPublishedWrites(task, handle, snapshot))
       )
@@ -4378,6 +4443,7 @@ export class Engine {
     }
     const native = await this.provider(prRef(task)).getReview(prRef(task), task.review);
     const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
+    await this.checkQuotaReview(task, job, confirmed, native);
     if (!(await this.canContinueReviewPlan(task, confirmed))) {
       await this.reconcileLocked(task.id);
       return;
@@ -5058,7 +5124,7 @@ export class Engine {
         }
         ciDeliveryPR = pr;
       }
-      if (!saved && job.quotaReview && job.kind !== 'review' && !conflictDelivery)
+      if (!saved && job.quotaReview && job.kind === 'fix' && !conflictDelivery)
         await this.checkQuotaReview(task, job, await this.provider(prRef(task)).getPR(prRef(task)));
       if (
         !saved &&
@@ -5090,7 +5156,10 @@ export class Engine {
           if (
             job.quotaReview &&
             feedback?.status === 'published' &&
-            sameRevision(feedback.revision, job.quotaReview.revision) &&
+            sameRevision(
+              feedback.revision,
+              job.quotaReview.publicationRevision ?? job.quotaReview.revision,
+            ) &&
             feedbackFingerprint(feedback) === job.quotaReview.fingerprint
           )
             task.feedback = feedback;
@@ -5222,6 +5291,8 @@ export class Engine {
       const pr =
         (task.pendingFix ? undefined : ciDeliveryPR) ??
         (await this.provider(prRef(task)).getPR(prRef(task)));
+      if (job.quotaStoppedAt && !task.pendingFix && !this.quotaTargetMatches(task, job, pr))
+        throw new AppError('stale_revision', quotaReviewChanged);
       if (job.kind === 'plan') {
         return this.finishReviewRecovery(task, job, result, pr);
       }
@@ -5376,8 +5447,12 @@ export class Engine {
           return;
         }
         const snapshot = await this.provider(prRef(task)).getReview(prRef(task), task.review!);
+        const observedWrites = this.draftWriteJournal(task, snapshot, true);
+        if (!observedWrites) throw new AppError('draft_changed', draftInspectionRequired);
         const validateDraft =
-          job.quotaReview || (job.deferredResult && task.ref.provider !== 'demo');
+          observedWrites.length > 0 ||
+          job.quotaReview ||
+          (job.deferredResult && task.ref.provider !== 'demo');
         if (
           validateDraft &&
           (!(job.quotaReview
@@ -5550,6 +5625,7 @@ export class Engine {
           this.store
             .activeJobs(id)
             .find((job) => job.generation === task.generation && job.quotaStoppedAt);
+        const quotaResumeState = task.resumeState;
         task.resumeState =
           task.state === 'needs_input' && canResumeInterruptedReviewWait(this.store, task)
             ? 'awaiting_review_checks'
@@ -5563,7 +5639,7 @@ export class Engine {
             task.quotaPause = {
               state: task.state,
               reason: task.reason,
-              resumeState: task.resumeState,
+              resumeState: codexQuotaFailure(quota) ? quotaResumeState : task.resumeState,
               jobId: quota.id,
             };
           task.generation++;
@@ -5703,14 +5779,20 @@ export class Engine {
           this.store.transaction(() => {
             delete task.quotaPause;
             task.resumeState = paused.resumeState;
-            if (job?.taskId === id && codexQuotaFailure(job)) task.quotaResumeRunId = job.id;
-            else if (job?.taskId === id && job.status === 'cancelled' && job.quotaStoppedAt)
+            if (job?.taskId === id && codexQuotaFailure(job)) {
+              task.quotaResumeRunId = job.id;
+              task.quotaResumeWithCurrentInstructions = true;
+            } else if (job?.taskId === id && job.status === 'cancelled' && job.quotaStoppedAt)
               this.store.saveJob({
                 ...job,
                 id: randomUUID(),
                 firstAttemptId: job.firstAttemptId ?? job.id,
                 generation: task.generation,
                 profile: this.store.jobProfile(task, job.role, job.kind),
+                instructions: effectiveInstructions(
+                  task.groupId ? this.store.getGroup(task.groupId).instructions : undefined,
+                  job.role === 'author' ? 'worker' : 'daddy',
+                ),
                 groupGeneration: task.groupId
                   ? this.store.getGroup(task.groupId).generation
                   : undefined,
@@ -6482,6 +6564,7 @@ export class Engine {
         proof &&
         (!quota ||
           (proof.handle.id === quota.id &&
+            sameRevision(proof.handle.revision, quota.publicationRevision ?? quota.revision) &&
             sameRevision(pr, quota.revision) &&
             feedbackFingerprint(proof.snapshot) === quota.fingerprint))
       )
