@@ -1,3 +1,4 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import { allRepositories } from '../modules/repositories/index.js';
 import {
   AppError,
@@ -10,6 +11,30 @@ import {
   type Revision,
 } from '../core/types.js';
 
+export interface ReviewReadOptions {
+  previousPublications?: readonly PublishedReviewRead[];
+  publishedEvidence?: boolean;
+  onPublicationConfirmed?: () => void;
+  onPublishedFindings?: (comments: ReviewComment[], matchMarkers?: boolean | 'same-kind') => void;
+  onPublishedList?: (comments: ReviewComment[], scope: 'all' | 'pr' | 'diff') => void;
+  // Evidence for invalidating a prior read. It does not establish publication.
+  onUnconfirmedFindings?: (findings: readonly { id: string; version: string }[]) => void;
+  expectedDraftIds?: readonly string[];
+  onDraftCreated?: (id: string) => void;
+  knownCommentIds?: readonly string[];
+}
+
+export interface PublishedReviewRead {
+  handle: ReviewHandle;
+  options: ReviewReadOptions;
+}
+
+export interface ReviewPublishOptions extends ReviewReadOptions {
+  beforePublish?: () => void;
+  /** Report a failure known to precede every publication write. */
+  onPublishPreflightFailure?: (error: unknown) => void;
+}
+
 export interface ReviewProvider {
   getPR(ref: PRRef): Promise<PullRequest>;
   reviewSteps?(
@@ -20,25 +45,32 @@ export interface ReviewProvider {
   ): Promise<ReviewSteps | undefined>;
   targetAdvanced?(ref: PRRef, before: string, after: string): Promise<boolean>;
   prepareMerge?(ref: PRRef): Promise<(expectedHead: string) => Promise<string>>;
-  findReview(ref: PRRef, marker: string): Promise<ReviewHandle | undefined>;
+  findReview(
+    ref: PRRef,
+    marker: string,
+    publications?: readonly PublishedReviewRead[],
+  ): Promise<ReviewHandle | undefined>;
   createReview(
     ref: PRRef,
     revision: Revision,
     marker: string,
     confirmOwner?: (owner: string) => Promise<void>,
+    publications?: readonly PublishedReviewRead[],
   ): Promise<ReviewHandle>;
-  getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot>;
-  discardSupersededDraft?(
+  getReview(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions): Promise<ReviewSnapshot>;
+  prepareDiscardSupersededDraft?(
     ref: PRRef,
     review: ReviewHandle,
     snapshot: ReviewSnapshot,
-  ): Promise<void>;
+    options?: ReviewReadOptions,
+  ): Promise<() => Promise<void>>;
   createComment(
     ref: PRRef,
     review: ReviewHandle,
     body: string,
     marker: string,
     location?: Location,
+    options?: ReviewReadOptions,
   ): Promise<ReviewComment>;
   updateComment(
     ref: PRRef,
@@ -46,17 +78,37 @@ export interface ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ): Promise<ReviewComment>;
   deleteComment(
     ref: PRRef,
     review: ReviewHandle,
     id: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ): Promise<void>;
   updateSummary(ref: PRRef, review: ReviewHandle, body: string): Promise<void>;
-  publish(ref: PRRef, review: ReviewHandle): Promise<void>;
+  publish(ref: PRRef, review: ReviewHandle, options?: ReviewPublishOptions): Promise<void>;
 }
 export const tag = (marker: string) => `<!-- ${marker} -->`;
+export function findingMarker(marker: string, body: string | undefined) {
+  if (!marker || !body?.includes(`<!-- ${marker}:comment:`)) return;
+  const markerPattern = /^<!-- [^<>\s]+:comment:[a-zA-Z0-9_-]+ -->$/;
+  let last: string | undefined;
+  // Only top-level HTML comments carry identity. Markdown quotes and code can
+  // contain copies of earlier findings, and later prose can follow our marker.
+  for (const block of fromMarkdown(body).children) {
+    for (const node of block.type === 'paragraph' ? block.children : [block]) {
+      if (node.type !== 'html') continue;
+      const value = node.value.trim();
+      // An HTML block can include prose after its closing delimiter.
+      const end = value.indexOf('-->');
+      const comment = end < 0 ? '' : value.slice(0, end + 3);
+      if (markerPattern.test(comment)) last = comment;
+    }
+  }
+  if (last?.startsWith(`<!-- ${marker}:comment:`)) return last;
+}
 export function parsePR(url: string, provider?: string): PRRef {
   let parsed: URL;
   try {
@@ -79,7 +131,6 @@ export function parsePR(url: string, provider?: string): PRRef {
     );
   return allRepositories().parse(parsed, provider);
 }
-
 
 export interface ReviewSteps {
   head: string;

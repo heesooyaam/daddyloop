@@ -529,7 +529,8 @@ it.each<{
   'attributes the first review usage ($history, $kind, repeat $repeat, finish $finish, truncated $truncated)',
   async ({ history, kind, repeat, total, finish, truncated }) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-first-review-usage-'));
-    const f = await fixture({}, new Store(join(dir, 'live.sqlite')));
+    const path = join(dir, 'live.sqlite');
+    const f = await fixture({}, new Store(path));
     const group = {
       id: 'shared',
       rootTaskId: f.task.id,

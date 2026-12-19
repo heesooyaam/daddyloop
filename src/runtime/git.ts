@@ -7,6 +7,7 @@ export async function git(
   cwd: string,
   env: NodeJS.ProcessEnv = {},
   signal?: AbortSignal,
+  keepRecord?: (record: string) => boolean,
 ): Promise<string> {
   return new Promise((resolveResult, reject) => {
     const child = spawn(
@@ -20,11 +21,18 @@ export async function git(
       },
     );
     let output = '',
-      error = '';
+      error = '',
+      pending = '';
+    // Keep NUL-delimited records byte-exact until the caller interprets them.
+    child.stdout.setEncoding(keepRecord ? 'latin1' : 'utf8');
     const timer = setTimeout(() => child.kill('SIGTERM'), 120000);
     child.stdout.on('data', (chunk) => {
-      output += chunk.toString();
-      if (output.length > 8_000_000) child.kill('SIGTERM');
+      if (keepRecord) {
+        const records = (pending + chunk).split('\0');
+        pending = records.pop()!;
+        for (const record of records) if (keepRecord(record)) output += record + '\0';
+      } else output += chunk;
+      if (output.length + pending.length > 8_000_000) child.kill('SIGTERM');
     });
     child.stderr.on('data', (chunk) => {
       if (error.length < 16000) error += chunk.toString();

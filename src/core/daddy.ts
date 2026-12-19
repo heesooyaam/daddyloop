@@ -1,4 +1,5 @@
 import { codexQuotaFailure, quotaStoppedTurn, quotaWaitReason } from './agent-quota.js';
+import { canVerifyMerge } from './pr-routing.js';
 import type { WorkerSlot } from './types.js';
 import { assertSetting, mergeSetting } from './settings-edit.js';
 import { pauseSessionWork, restoreSessionWork } from './session-pause.js';
@@ -275,6 +276,7 @@ export class Daddy {
           id: task.id,
           title: task.title,
           state: task.state,
+          canVerifyMerge: canVerifyMerge(task),
           statusLabel: activityStatus({
             ...item,
             mergeStatus: githubActivityStatus(
@@ -2017,7 +2019,11 @@ export class Daddy {
       const task = this.task(group.id, (input as { taskId: string }).taskId);
       const review =
         task.ref.kind !== 'ticket' && task.review
-          ? await this.engine.provider(prRef(task)).getReview(prRef(task), task.review)
+          ? await this.engine.broker.observeReview(
+              task,
+              task.review,
+              this.engine.provider(prRef(task)),
+            )
           : undefined;
       this.active(job, signal);
       return {
@@ -2387,6 +2393,7 @@ export class Daddy {
           taskId: string;
           instruction?: string;
           clarification?: string;
+          fixChecks?: { runId: string; summary: string };
           validatePlan?: boolean;
           architectProfile?: AgentProfile;
           reason?: string;
@@ -2444,9 +2451,11 @@ export class Daddy {
                 'review_pending',
                 'Wait for the pinned review before sending more instructions to this worker',
               );
-            const review = await this.engine
-              .provider(prRef(task))
-              .getReview(prRef(task), task.review);
+            const review = await this.engine.broker.observeReview(
+              task,
+              task.review,
+              this.engine.provider(prRef(task)),
+            );
             this.active(job, signal);
             const latest = this.task(group.id, task.id);
             if (
@@ -2475,7 +2484,25 @@ export class Daddy {
             await this.resumeAfterReviewLimit(group.id, task.id, options.reviewLimit, () =>
               this.active(job, signal),
             );
-          else if (['paused', 'needs_input'].includes(task.state))
+          else if (options.fixChecks) {
+            await this.engine.action(
+              task.id,
+              'resume',
+              '',
+              {
+                groupId: group.id,
+                generation: task.generation,
+                head: task.revision?.head ?? '',
+                revision: task.revision,
+                fixChecks: {
+                  runId: options.fixChecks.runId,
+                  summary: redact(options.fixChecks.summary),
+                  actionId,
+                },
+              },
+              () => this.active(job, signal),
+            );
+          } else if (['paused', 'needs_input'].includes(task.state))
             await this.engine.action(task.id, 'resume');
         } else if (name === 'submit_task') {
           await this.tickets.submit(task.id);

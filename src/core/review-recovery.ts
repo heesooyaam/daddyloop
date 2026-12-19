@@ -1196,7 +1196,20 @@ export function conflictReviewHandle(
     body?.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const marker =
     feedback.marker || reviewMarker(complete ? evidence.snapshot?.body : snapshot.body);
-  const ownMarker = marker?.startsWith('daddyloop:' + task.id + ':') ? marker : '';
+  const markerOwner =
+    task.ref.provider === 'github' && marker
+      ? store.db
+          .prepare(
+            `SELECT json_extract(result,'$.id') AS id FROM operations
+             WHERE task_id=? AND id=? AND status='done' AND json_extract(result,'$.marker')=id`,
+          )
+          .get(task.id, marker)?.id
+      : undefined;
+  const ownMarker =
+    marker?.startsWith('daddyloop:' + task.id + ':') &&
+    (markerOwner === undefined || markerOwner === reviewId)
+      ? marker
+      : '';
   const keyedFinding =
     complete && snapshot.comments.find((comment) => findingKey(task.id, comment));
   const findingMarker = keyedFinding && (reviewMarker(keyedFinding.body) ?? keyedFinding.marker);
@@ -1873,7 +1886,12 @@ export async function recordedRecheckPublication(
       ? { review: recovered.review }
       : conflictReviewHandle(store, task, {
           reviewId,
-          snapshot,
+          // A cached summary can contain a marker copied from another review.
+          // On GitHub a publication row can bind the original ID without it.
+          snapshot:
+            !ownMarker && !recorded && task.ref.provider === 'github'
+              ? { ...snapshot, body: '' }
+              : snapshot,
           marker: ownMarker ? marker : undefined,
         });
     if (binding) {

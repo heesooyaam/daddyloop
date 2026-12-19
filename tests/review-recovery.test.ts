@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { registerDaddy } from '../src/server/daddy.js';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { git } from '../src/runtime/git.js';
 import { join, resolve } from 'node:path';
@@ -34,9 +34,20 @@ import {
 import { buildContext } from '../src/runtime/context.js';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { CodexQuota, quotaWaitReason } from '../src/core/agent-quota.js';
+import { codexInputLimit } from '../src/runtime/agent.js';
 import { Worker } from '../src/runtime/worker.js';
 import { catalogue, healthy } from './planning-fixture.js';
 import { GitHubQuotaError } from '../src/providers/github-quota.js';
+
+afterEach(() => vi.restoreAllMocks());
+
+function withCurrentArcDiff(provider: DemoProvider) {
+  const getPR = provider.getPR.bind(provider);
+  vi.spyOn(provider, 'getPR').mockImplementation(async (ref) => {
+    const current = await getPR(ref);
+    return { ...current, diffHead: current.head, revisionId: current.head };
+  });
+}
 
 async function scenario(native?: {
   provider: 'gitlab' | 'arcadia' | 'github';
@@ -66,6 +77,7 @@ async function scenario(native?: {
     number: 147,
     url: 'https://fixture.local/test/repo/pull/147',
   };
+  if (native?.provider === 'arcadia') withCurrentArcDiff(remote);
   if (native?.provider === 'github')
     f.store.setSetting(`demo-pr:${ref.number}`, {
       ...(await remote.getPR(ref)),
@@ -87,6 +99,7 @@ async function scenario(native?: {
   f.store.saveTask(peer);
   const architect = { engine: 'codex', model: 'architect-test' };
   await f.daddy.taskArchitect(group.id, task.id, architect);
+  vi.spyOn(f.checkouts, 'assertReviewerReady').mockResolvedValue();
   const prepared = vi.spyOn(f.checkouts, 'prepare').mockImplementation(async (t, role) => {
     if (role === 'reviewer') t.reviewerWorktree = f.dir;
     else t.authorWorktree = f.dir;
@@ -100,6 +113,9 @@ async function scenario(native?: {
     await f.engine.review(task.id);
     const t = current(),
       job = claimed();
+    const evidence = await f.engine.refreshFindingEvidence(t, job);
+    f.store.saveTask(t);
+    f.store.saveJob(job);
     await f.engine.broker.call(job, 'set_summary', {
       body: 'Published evidence on the pinned revision. ' + text,
     });
@@ -114,7 +130,9 @@ async function scenario(native?: {
       status: 'completed',
       checkedHead: t.revision!.head,
       summary: text || 'Verified with the regression test',
-      verifiedCommentIds: key ? [] : t.feedback?.comments.map((c) => c.id),
+      verifiedCommentIds: key
+        ? []
+        : evidence.flatMap((snapshot) => snapshot.comments.map((c) => c.id)),
     });
     finish(job);
     if (waitForCI) f.store.setSetting(`demo-pr:${ref.number}`, { ...t.pr, checks: 'missing' });
@@ -559,6 +577,7 @@ it.each([
       let providerOnRestart: DemoProvider;
       restarted = daddyFixture(true, 1, f.dir, () => providerOnRestart);
       providerOnRestart = new DemoProvider(restarted.store);
+      if (provider === 'arcadia') withCurrentArcDiff(providerOnRestart);
       const getReview = providerOnRestart.getReview.bind(providerOnRestart);
       vi.spyOn(providerOnRestart, 'getReview').mockImplementation(async (...args) => ({
         ...(await getReview(...args)),
@@ -789,6 +808,13 @@ it.each(['current provider', 'GitLab upgrade', 'Arcanum upgrade'] as const)(
       const firstHandoff = buildContext(f.store, current(), worker);
       expect(firstHandoff).toContain('First counterexample');
       expect(firstHandoff).toContain('Changed wording on a different source line');
+      const instructions = 'x'.repeat(codexInputLimit - firstHandoff.length + 100);
+      const tightHandoff = buildContext(f.store, current(), worker, [instructions]);
+      expect(tightHandoff.length).toBeLessThanOrEqual(codexInputLimit);
+      expect(tightHandoff.endsWith(instructions)).toBe(true);
+      expect(tightHandoff).not.toContain('"repeatedReviewCriteria"');
+      expect(tightHandoff).toContain(summary);
+      expect(tightHandoff).toContain(JSON.stringify(earlier.feedback!.comments[0].body));
       const changed = current();
       changed.review!.id = 'a different publication';
       expect(buildContext(f.store, changed, worker)).not.toContain('First counterexample');
@@ -1121,10 +1147,12 @@ it.each([
         expect(input.task.revision).toEqual(pinned);
         if (change === 'running') move();
         if (change === 'late push') {
-          const read = remote.getReview.bind(remote);
-          vi.spyOn(remote, 'getReview').mockImplementationOnce(async (ref, handle) => {
-            const snapshot = await read(ref, handle);
-            await remote.advance(ref);
+          const read = DemoProvider.prototype.getReview;
+          const spy = vi.spyOn(DemoProvider.prototype, 'getReview');
+          spy.mockImplementationOnce(async function (this: DemoProvider, ref, handle) {
+            spy.mockRestore();
+            const snapshot = await read.call(this, ref, handle);
+            await this.advance(ref);
             return snapshot;
           });
         }
@@ -1278,18 +1306,19 @@ it.each([
         }
         if (change === 'moved after enqueue and reopen' || change === 'moved base after enqueue')
           advance();
-        if (change === 'moved during feedback read')
-          getReview.mockImplementationOnce(async (ref, handle) => {
-            const snapshot = await readReview(ref, handle);
-            advance();
+        if (
+          change === 'moved during feedback read' ||
+          change === 'moved while admission read was unavailable'
+        ) {
+          const broker = f.engine.broker;
+          const readFeedback = broker.readCurrentReview.bind(broker);
+          vi.spyOn(broker, 'readCurrentReview').mockImplementationOnce(async (...args) => {
+            const snapshot = await readFeedback(...args);
+            if (change === 'moved during feedback read') advance();
+            else getPR.mockRejectedValueOnce(new GitHubQuotaError(Date.now() + 60_000));
             return snapshot;
           });
-        if (change === 'moved while admission read was unavailable')
-          getReview.mockImplementationOnce(async (ref, handle) => {
-            const snapshot = await readReview(ref, handle);
-            getPR.mockRejectedValueOnce(new GitHubQuotaError(Date.now() + 60_000));
-            return snapshot;
-          });
+        }
         const reopened =
           change === 'moved after enqueue and reopen'
             ? new Store(join(f.dir, 'state.sqlite'))
@@ -1828,6 +1857,8 @@ it.each([
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read author chat interrupted after proof twice without verification',
   'modern queued partial recheck with unrelated base and legacy publication with exact cached fingerprint pending CI during read reviewer chat interrupted after proof twice without verification',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft before publish baseline restart',
+  'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps native removed extra draft after lost publish response restart',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft',
   'modern queued partial recheck with unrelated base and legacy publication at size 101 with overlapping edition 13 overlaps two missing findings native removed extra draft with mismatched fingerprint',
   'modern queued partial recheck with unrelated base and legacy publication with direct marker with copied summary without snapshot confirming earlier ID with another finding',
@@ -2463,6 +2494,10 @@ it.each([
       }
       const job = f.store.claim()!;
       expect(job.kind).toBe('review');
+      const started = current();
+      await f.engine.refreshFindingEvidence(started, job);
+      f.store.saveTask(started);
+      f.store.saveJob(job);
       if (finding === 'second failure' && ['confirmed merge', 'mixed repair'].includes(variant)) {
         expect(buildContext(f.store, current(), job)).toContain(
           '"correctionReport": "merge resolution"',
@@ -2497,7 +2532,7 @@ it.each([
         status: incomplete ? 'incomplete' : 'completed',
         checkedHead: pr.head,
         summary: incomplete ? 'Independent check incomplete' : 'Full review',
-        verifiedCommentIds: finding ? [] : current().feedback?.comments.map((c) => c.id),
+        verifiedCommentIds: finding ? [] : Object.values(job.reviewFindingIds ?? {}).flat(),
       });
       f.store.saveJob({ ...job, status: 'completed' });
       if (markerlessFull && finding === 'third failure') {
@@ -2925,6 +2960,7 @@ it.each([
         await command('switch', 'feature');
         writeFileSync(join(source, 'feature'), 'feature change\n');
         await command('commit', '-am', 'independent feature change');
+        await command('push', remotePath, 'feature');
         update({ head: await command('rev-parse', 'HEAD') });
         await command('switch', 'main');
       }
@@ -5101,14 +5137,47 @@ it.each([
             return action.kind === 'repair' ? { kind: 'fix-findings' } : action;
           });
         }
-        if (legacyPartialQueued) await f.engine.publish(task.id);
-        else {
-          const reopened = new Store(join(f.dir, 'state.sqlite'));
-          try {
-            await new Engine(reopened, () => new DemoProvider(reopened)).publish(task.id);
-          } finally {
-            reopened.close();
+        const beforeBaseline = variant.endsWith('before publish baseline restart');
+        const lostResponse = variant.endsWith('after lost publish response restart');
+        const publishNative = DemoProvider.prototype.publish;
+        const nativeWrites =
+          beforeBaseline || lostResponse ? vi.spyOn(DemoProvider.prototype, 'publish') : undefined;
+        if (lostResponse)
+          nativeWrites?.mockImplementationOnce(async function (this: DemoProvider, ...args) {
+            await publishNative.call(this, ...args);
+            throw new Error('Publish response lost');
+          });
+        try {
+          if (beforeBaseline || lostResponse) {
+            const setSetting = f.store.setSetting.bind(f.store);
+            const baseline = beforeBaseline
+              ? vi.spyOn(f.store, 'setSetting').mockImplementation((key, value) => {
+                  if (key.startsWith('review.publish-content:'))
+                    throw new Error('Stopped before saving the publication baseline');
+                  setSetting(key, value);
+                })
+              : undefined;
+            try {
+              await expect(f.engine.publish(task.id)).rejects.toThrow(
+                beforeBaseline ? 'Stopped before saving' : 'Publish response lost',
+              );
+            } finally {
+              baseline?.mockRestore();
+            }
+            expect(nativeWrites).toHaveBeenCalledTimes(Number(lostResponse));
           }
+          if (legacyPartialQueued) await f.engine.publish(task.id);
+          else {
+            const reopened = new Store(join(f.dir, 'state.sqlite'));
+            try {
+              await new Engine(reopened, () => new DemoProvider(reopened)).publish(task.id);
+            } finally {
+              reopened.close();
+            }
+          }
+          if (nativeWrites) expect(nativeWrites).toHaveBeenCalledOnce();
+        } finally {
+          nativeWrites?.mockRestore();
         }
         if (legacyPartialQueued) {
           expect(current().fixingMergeConflict).toBeFalsy();
@@ -5729,9 +5798,7 @@ it.each([
                   verifiedCommentIds:
                     variant.includes('confirming earlier ID') || upgradeBeforeAdmission
                       ? [earlierFindingId!]
-                      : anotherFinding
-                        ? originalPublication!.comments.map(({ id }) => id)
-                        : [deletedId!],
+                      : Object.values(input.job.reviewFindingIds ?? {}).flat(),
                 }),
               ...(publicationSize && {
                 verifiedCommentIds: (variant.endsWith('visible findings')
@@ -6784,7 +6851,7 @@ it.each([
                       status: 'completed',
                       summary: 'Verified A',
                       checkedHead: pr.head,
-                      verifiedCommentIds: [deletedId!],
+                      verifiedCommentIds: Object.values(input.job.reviewFindingIds ?? {}).flat(),
                     };
                   });
                   await runWorkerTurn();
@@ -6834,6 +6901,15 @@ it.each([
             return;
           }
           if (checkAccountability) {
+            if (reviewUnavailable) {
+              expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 2);
+              expect(f.store.jobs(task.id).at(-1)?.status).toBe('completed');
+              const native = await new DemoProvider(f.store).getReview(
+                prRef(current()),
+                current().review!,
+              );
+              expect(native.status).toBe('draft');
+            }
             if (
               verifyLegacyFinding &&
               !variant.includes('confirming earlier ID') &&
@@ -7373,7 +7449,10 @@ it.each([
           } else await editAcceptedPublication();
           await runWorkerTurn();
           expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 1);
-          expect(current()).toMatchObject({ state: 'queued', feedbackRecheck: { head: b } });
+          expect(current(), current().reason).toMatchObject({
+            state: 'queued',
+            feedbackRecheck: { head: b },
+          });
           await f.engine.review(task.id);
           f.agentRuntime.run.mockImplementationOnce(async (input) => {
             expect(input.job).toMatchObject({ kind: 'review', role: 'reviewer' });
@@ -7383,7 +7462,7 @@ it.each([
             return { status: 'needs_input', summary: 'Observed changed review', checkedHead: b };
           });
           await runWorkerTurn();
-          expect(f.agentRuntime.run).toHaveBeenCalledTimes(call + 2);
+          expect(f.agentRuntime.run, current().reason).toHaveBeenCalledTimes(call + 2);
           return;
         }
       }

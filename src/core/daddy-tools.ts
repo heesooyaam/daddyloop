@@ -57,6 +57,10 @@ export const daddySchemas = {
   resume_task: z
     .object({
       taskId: id,
+      fixChecks: z
+        .object({ runId: id, summary: z.string().trim().min(1).max(2000) })
+        .strict()
+        .optional(),
       reviewLimit: z
         .object({
           task: z
@@ -79,7 +83,8 @@ export const daddySchemas = {
         .strict()
         .optional(),
     })
-    .strict(),
+    .strict()
+    .refine((value) => !(value.fixChecks && value.reviewLimit)),
   submit_task: z.object({ taskId: id }).strict(),
   retry_review: z.object({ taskId: id, clarification: text.optional() }).strict(),
   set_architect_model: z.object({ taskId: id, profile: profileSchema.nullable() }).strict(),
@@ -113,7 +118,7 @@ const descriptions: Record<keyof typeof daddySchemas, string> = {
   pause_task:
     'Pause a task and preserve its current work. Use when the user changes direction or a dependent task must wait.',
   resume_task:
-    'Resume a paused task in this session. To resume after a review round limit, confirm the revision with the owner and pass the corresponding read_task task.reviewLimit snapshot.',
+    'Resume a paused task in this session. For an incomplete merge conflict fix with no owner question, pass fixChecks when you reproduced failures. Use the last fix runId from read_task.jobs and summarize the failing cases, expected results and passing control. Omit private review content and raw logs. For a review round limit, confirm the revision with the owner and pass the corresponding read_task task.reviewLimit snapshot alone.',
   submit_task:
     'Submit or reconcile a completed implementation when its automatic-push policy allows it. An uncertain native PR creation is reconciled, never repeated blindly.',
   retry_review:

@@ -1,3 +1,4 @@
+import { canVerifyMerge } from '../core/pr-routing.js';
 import {
   commitTelegramOperation,
   operationDestination,
@@ -1270,14 +1271,13 @@ export class TelegramWorkspace {
         card.buttons?.push([{ text: this.t('Resume task'), callback_data: 'dad:rr:' + key }]);
     }
 
-    const command =
-      task.state === 'needs_input'
-        ? 'verify-merge'
-        : task.state === 'awaiting_plan_approval'
-          ? 'approve-plan'
-          : canWaiveChecks(task.state)
-            ? 'waive-checks'
-            : undefined;
+    const command = canVerifyMerge(task)
+      ? 'verify-merge'
+      : task.state === 'awaiting_plan_approval'
+        ? 'approve-plan'
+        : canWaiveChecks(task.state)
+          ? 'waive-checks'
+          : undefined;
     if (command && task.ref.kind !== 'ticket' && task.revision) {
       const target = command === 'waive-checks' ? { chatId: this.pair()!.chatId } : destination;
       const key = this.actionKey(target, {

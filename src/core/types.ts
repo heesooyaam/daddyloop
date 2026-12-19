@@ -172,6 +172,7 @@ export interface Revision {
   revisionId?: string;
 }
 export interface PullRequest extends Revision {
+  diffHead?: string;
   draft?: boolean;
   mergeable?: boolean | null;
   mergeConflict?: boolean;
@@ -220,11 +221,30 @@ export interface ReviewHandle {
 export interface ReviewSnapshot {
   authorId?: string;
   status: 'draft' | 'published' | 'missing' | 'partial';
+  /** A known native review could not be read in full. */
+  readUnavailable?: true;
   body: string;
   comments: ReviewComment[];
+  /** Identified published findings in a partial response. Draft IDs are excluded. */
+  publishedCommentIds?: string[];
   url: string;
   revision: Revision;
 }
+export interface FixSave {
+  runId: string;
+  generation: number;
+  revision: Revision;
+  pr: PullRequest;
+  ref: PRRef;
+  summary: string;
+  checkpointTarget?: Revision;
+  /** The local save returned the starting commit. PR confirmation is still pending. */
+  confirmedUnchanged?: true;
+  feedbackRevision?: Revision;
+  feedbackHead?: string | null;
+  feedbackFingerprint?: string;
+}
+
 /** Confirmed worker commits and the published feedback they were meant to fix. */
 export interface ReviewFixAttempt {
   runId: string;
@@ -323,7 +343,13 @@ export interface Task {
   authorThreadId?: string;
   reviewerThreadId?: string;
   reviewFinished?: boolean;
-  verifiedMerge?: Revision & { mergeCommit?: string };
+  verifiedMerge?: Revision & {
+    mergeCommit?: string;
+    publishedFindingReviews?: ReviewHandle[];
+    reviewFindingIds?: Record<string, string[]>;
+    findingVersions?: Record<string, string>;
+    mergeFindingVersions?: Record<string, string>;
+  };
   authorWorktree?: string;
   authorBaseHead?: string;
   pendingAuthorHead?: string;
@@ -350,6 +376,7 @@ export interface Task {
   obsoleteConflict?: { revision: Revision; checkpoint?: string };
   conflictFeedback?: { reviewId: string; snapshot: ReviewSnapshot; marker?: string } | null;
   deferredWorkerInstructions?: { id: string; text: string }[];
+  fixSave?: FixSave;
   pendingFix?: {
     revision: Revision;
     receiptId?: number;
@@ -396,6 +423,8 @@ export interface Task {
   resumeState?: State;
   lastFeedbackHash?: string;
   feedback?: ReviewSnapshot;
+  feedbackReview?: ReviewHandle;
+  completedReview?: { runId: string; reviewId: string; revision: Revision };
   createdAt: string;
   updatedAt: string;
 }
@@ -439,6 +468,7 @@ export interface Decision {
   id: string;
   taskId: string;
   commentId?: string;
+  commentVersion?: string;
   outcome: 'withdrawn' | 'deferred' | 'rejected' | 'accepted' | 'verified' | 'disputed';
   reason: string;
   head: string;
@@ -457,6 +487,12 @@ export interface TurnUsage extends TurnIdentity {
 }
 export type RunTurnUsage = TurnUsage | (TurnIdentity & { coverage: 'unknown' });
 export interface Job {
+  mergeFindingReview?: ReviewHandle;
+  publishedFindingReview?: ReviewHandle;
+  publishedFindingReviews?: ReviewHandle[];
+  reviewFindingIds?: Record<string, string[]>;
+  findingVersions?: Record<string, string>;
+  mergeFindingVersions?: Record<string, string>;
   instructions?: import('./instructions.js').AgentInstructions;
   id: string;
   taskId: string;
@@ -489,6 +525,7 @@ export interface Job {
   error?: string;
   startedAt?: string;
   firstStartedAt?: string;
+  agentDispatched?: boolean;
   reviewClaimId?: number;
   preparingCIFix?: boolean;
   chatClaimEventId?: number;
@@ -498,6 +535,8 @@ export interface Job {
   firstAttemptId?: string;
   /** Base pinned before preparation of a conflict assignment, including one switched to an ordinary fix. */
   initialConflictBase?: string;
+  /** Reproduction notes for a resumed conflict. They never authorize a write. */
+  fixChecks?: { runId: string; summary: string; revision: Revision };
   notBefore?: string;
 }
 export function requestsHumanInput(result: AgentResult) {
