@@ -16,8 +16,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { Engine } from '../src/core/engine.js';
+import { findingKey } from '../src/core/review-recovery.js';
 import { Store } from '../src/core/store.js';
-import { prRef } from '../src/core/types.js';
+import { prRef, type ReviewComment } from '../src/core/types.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { daddyFixture } from './daddy-fixture.js';
 
@@ -196,6 +197,11 @@ it.each([
         });
         f.store.saveJob({ ...review, status: 'completed' });
         await f.engine.publish(f.task.id);
+        expect(f.report()).toMatchObject({
+          fullReviews: 1,
+          findingKeys: 1,
+          repeatedFindingKeys: 0,
+        });
       }
 
       const record = f.store.event.bind(f.store);
@@ -339,6 +345,113 @@ it('keeps rollback-mode changes out of the report until commit', () => {
   }
 });
 
+it('counts finding keys in first full publication order, comparing only adjacent full reviews', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'daddy-review-findings-'));
+  const file = join(dir, 'fixture.sqlite');
+  const expected = [];
+  try {
+    const store = new Store(file);
+    try {
+      store.db.exec("INSERT INTO review_groups VALUES ('session', '{}')");
+      const task = (id: string) =>
+        store.db
+          .prepare('INSERT INTO tasks VALUES (?, ?)')
+          .run(id, JSON.stringify({ groupId: 'session', state: 'complete' }));
+      const comments = (id: string, keys: string[]) =>
+        keys.map((key) => ({
+          body: `PRIVATE_TEXT\n\n<!-- daddyloop:${id}:0:1:comment:${key} -->`,
+        }));
+      for (const between of ['none', 'partial', 'clean', 'missing']) {
+        for (const replay of [false, true]) {
+          const taskId = `${between}-${replay}`;
+          task(taskId);
+          const full = (reviewId: string, keys?: string[]) =>
+            store.event(taskId, 'review.published', {
+              reviewId,
+              snapshot: keys && { comments: comments(taskId, keys) },
+            });
+          full('r1', ['A', 'A', 'B']);
+          if (between === 'partial')
+            store.event(taskId, 'review.findings_published', {
+              reviewId: 'r3',
+              snapshot: { comments: comments(taskId, ['B']) },
+            });
+          if (between === 'clean') full('gap', []);
+          if (between === 'missing') full('gap');
+          full('r2', ['A', 'C']);
+          if (replay) full('r1', ['D']);
+          full('r3', ['A', 'B']);
+          expected.push({
+            taskId,
+            fullReviews: between === 'clean' || between === 'missing' ? 4 : 3,
+            partialReviews: 0,
+            findingKeys: 6,
+            repeatedFindingKeys: between === 'clean' || between === 'missing' ? 1 : 2,
+          });
+        }
+      }
+
+      const commentCases = [
+        { body: 'PRIVATE_TEXT\n<!-- daddyloop:markers-0:2:3:comment:BODY_KEY -->\n ' },
+        { body: 'PRIVATE_TEXT', marker: 'daddyloop:markers-1:0:1:comment:FALLBACK_KEY' },
+        {
+          body: 'PRIVATE_TEXT\n<!-- daddyloop:foreign:0:1:comment:FOREIGN_KEY -->',
+          marker: 'daddyloop:markers-2:0:1:comment:FALLBACK_KEY',
+        },
+        { body: 'PRIVATE_TEXT\n<!-- daddyloop:markers-3:0:1:comment:invalid.key -->' },
+        { body: 'PRIVATE_TEXT' },
+        { body: '<!-- daddyloop:markers-5:0:1:comment:EMBEDDED_KEY -->\nPRIVATE_TEXT' },
+        {
+          body: '<!-- daddyloop:markers-6:0:1:comment:BODY_KEY -->',
+          marker: 'daddyloop:markers-6:0:1:comment:FALLBACK_KEY',
+        },
+      ];
+      for (const [index, fields] of commentCases.entries()) {
+        const taskId = `markers-${index}`;
+        task(taskId);
+        const comment: ReviewComment = {
+          id: 'comment',
+          url: 'https://fixture.local/comment',
+          location: { path: 'PRIVATE_PATH', line: 1, side: 'RIGHT' },
+          ...fields,
+        };
+        const key = findingKey(taskId, comment);
+        store.event(taskId, 'review.published', {
+          reviewId: 'r1',
+          snapshot: { comments: [comment] },
+        });
+        store.event(taskId, 'review.published', {
+          reviewId: 'r2',
+          snapshot: { comments: comments(taskId, key ? [key] : []) },
+        });
+        expected.push({
+          taskId,
+          fullReviews: 2,
+          partialReviews: 0,
+          findingKeys: key ? 2 : 0,
+          repeatedFindingKeys: key ? 1 : 0,
+        });
+      }
+    } finally {
+      store.close();
+    }
+
+    const before = readFileSync(file);
+    const output = runReport(file, 'session');
+    expect(JSON.parse(output).completed).toMatchObject(
+      expected.sort((a, b) => a.taskId.localeCompare(b.taskId)),
+    );
+    expect(output).not.toMatch(
+      /PRIVATE_|BODY_KEY|FALLBACK_KEY|FOREIGN_KEY|EMBEDDED_KEY|daddyloop:/,
+    );
+    expect(runReport(file, 'session')).toBe(output);
+    expect(readFileSync(file)).toEqual(before);
+    expect(readdirSync(dir)).toEqual(['fixture.sqlite']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it('reports confirmed review rounds and actual fix starts from a read-only session snapshot', () => {
   const dir = mkdtempSync(join(tmpdir(), 'daddy-review-rounds-'));
   const file = join(dir, 'fixture.sqlite');
@@ -415,7 +528,12 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
       attach('done', 'review-2', 'codex');
       store.event('done', 'runtime.text', { delta: 'PRIVATE_DRAFT' }, 'review-2');
       draft('done', 3, 'partial');
-      store.event('done', 'review.findings_published', { reviewId: 'partial' });
+      store.event('done', 'review.findings_published', {
+        reviewId: 'partial',
+        snapshot: {
+          comments: [{ body: '<!-- daddyloop:done:0:3:comment:PARTIAL_KEY -->' }],
+        },
+      });
       store.event('done', 'review.findings_published', { reviewId: 'partial' });
       job('done', 'plan', 'architect', 'completed');
       attach('done', 'architect', 'codex', 'planning-turn');
@@ -469,6 +587,8 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           roundNumbers: [1, 3],
           fullReviews: 1,
           partialReviews: 1,
+          findingKeys: 0,
+          repeatedFindingKeys: 0,
           fixRuns: 2,
         },
       ],
@@ -480,6 +600,8 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           roundNumbers: [],
           fullReviews: 0,
           partialReviews: 0,
+          findingKeys: 0,
+          repeatedFindingKeys: 0,
           fixRuns: 0,
         },
         {
@@ -489,6 +611,8 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           roundNumbers: [2],
           fullReviews: 0,
           partialReviews: 0,
+          findingKeys: 0,
+          repeatedFindingKeys: 0,
           fixRuns: 0,
         },
         {
@@ -498,6 +622,8 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           roundNumbers: [1],
           fullReviews: 0,
           partialReviews: 0,
+          findingKeys: 0,
+          repeatedFindingKeys: 0,
           fixRuns: 0,
         },
       ],
@@ -514,6 +640,8 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           roundNumbers: [null],
           fullReviews: 1,
           partialReviews: 0,
+          findingKeys: 0,
+          repeatedFindingKeys: 0,
           fixRuns: 0,
         },
       ],

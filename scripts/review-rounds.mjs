@@ -19,8 +19,18 @@ function hasConfirmedStart({ turnId, engine, threadId }) {
   return Boolean(turnId || (engine === 'claude' && threadId));
 }
 
+// Keep in sync with findingKey in src/core/review-recovery.ts.
+function findingKey(taskId, comment) {
+  const marker = comment.body.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1] ?? comment.marker;
+  const match = marker?.match(/^daddyloop:([^:]+):\d+:\d+:comment:([A-Za-z0-9_-]{1,64})$/);
+  return match?.[1] === taskId ? match[2] : undefined;
+}
+
 function countTask(taskId, events, creations, jobs) {
   const publications = new Map();
+  let findingKeys = 0;
+  let repeatedFindingKeys = 0;
+  let previousKeys = new Set();
   const taskJobs = jobs.all(taskId);
   const jobsById = new Map(taskJobs.map((job) => [job.id, job]));
   const startedRuns = new Set(taskJobs.filter(hasConfirmedStart).map((job) => job.id));
@@ -109,8 +119,21 @@ function countTask(taskId, events, creations, jobs) {
       case 'review.published':
       case 'review.findings_published':
         if (typeof event.reviewId !== 'string' || !event.reviewId) break;
-        if (publications.get(event.reviewId) !== 'review.published')
+        if (publications.get(event.reviewId) !== 'review.published') {
           publications.set(event.reviewId, event.type);
+          if (event.type === 'review.published') {
+            const keys = new Set();
+            for (const comment of JSON.parse(event.publishedComments ?? '[]')) {
+              const key = findingKey(taskId, comment);
+              if (key !== undefined) keys.add(key);
+            }
+            findingKeys += keys.size;
+            for (const key of keys) {
+              if (previousKeys.has(key)) repeatedFindingKeys++;
+            }
+            previousKeys = keys;
+          }
+        }
       // Publication also ends the active draft.
       case 'review.draft_archived':
         if (activeDraft?.reviewId === event.reviewId) activeDraft = undefined;
@@ -147,6 +170,8 @@ function countTask(taskId, events, creations, jobs) {
     roundNumbers: [...numberedRounds.map(({ round }) => round), ...Array(unknownRounds).fill(null)],
     fullReviews,
     partialReviews: publications.size - fullReviews,
+    findingKeys,
+    repeatedFindingKeys,
     fixRuns,
   };
 }
@@ -176,6 +201,8 @@ function readReport(path, sessionId) {
       SELECT e.run_id AS runId, e.type,
         json_extract(e.data, '$.operationId') AS operationId,
         json_extract(e.data, '$.reviewId') AS reviewId,
+        CASE WHEN e.type = 'review.published'
+          THEN json_extract(e.data, '$.snapshot.comments') END AS publishedComments,
         json_extract(e.data, '$.generation') AS generation,
         json_extract(e.data, '$.revision.head') AS revisionHead,
         json_extract(e.data, '$.revision.base') AS revisionBase,
