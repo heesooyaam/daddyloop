@@ -34,7 +34,6 @@ import {
   hasReleasedReview,
   sameOpenTarget,
   sameReviewTarget,
-  draftBlocksReview,
   sameMergedRevision,
   samePullRequestTarget,
   staleConflictPreparation,
@@ -1294,7 +1293,7 @@ export class Engine {
     const openTarget = (pr: PullRequest) =>
       sameOpenTarget(target, pr) &&
       pr.targetCloneUrl === target?.targetCloneUrl &&
-      !draftBlocksReview(task.pr, pr);
+      !this.broker.draftBlocksReview(task, pr);
     const ready = (pr: PullRequest) =>
       openTarget(pr) &&
       (!approval || this.matchesReviewLimitRevision(task, pr, approval.revision)) &&
@@ -1604,11 +1603,13 @@ export class Engine {
           task.snapshot = snapshot;
           this.store.saveTask(task);
         }
-        return { ref, provider, owner, snapshot, handle: task.review };
+        return { task, ref, provider, owner, snapshot, handle: task.review };
       });
       if (!prepared || cancelled()) return false;
       const { ref, provider, owner, snapshot, handle } = prepared;
-      const observed = await provider.getPR(ref);
+      const observed = await this.broker.readReviewPR(prepared.task, provider, {
+        deferMerge: true,
+      });
       return await this.lock(job.taskId, async () => {
         const task = this.store.getTask(job.taskId);
         // A merge observed during the read still matters if this claim was cancelled.
@@ -1649,7 +1650,7 @@ export class Engine {
         const open =
           sameOpenTarget(task.pr, pr) &&
           task.pr?.targetCloneUrl === pr.targetCloneUrl &&
-          !draftBlocksReview(task.pr, pr) &&
+          !this.broker.draftBlocksReview(task, pr) &&
           !this.blocksReviewForConflict(task, pr);
         if (pr.state === 'open' && this.hasObservedMerge(task))
           throw new AppError('draft_changed', draftInspectionRequired);
@@ -1732,7 +1733,7 @@ export class Engine {
             if (
               !sameRevision(pr, latest) ||
               !sameOpenTarget(pr, latest) ||
-              draftBlocksReview(pr, latest) ||
+              this.broker.draftBlocksReview(task, latest, pr) ||
               this.blocksReviewForConflict(task, latest) ||
               pr.targetCloneUrl !== latest.targetCloneUrl
             )
@@ -3043,7 +3044,7 @@ export class Engine {
     snapshot?: ReviewSnapshot,
     allowMerge = false,
   ) {
-    if (!sameReviewTarget(task.pr, observed) || draftBlocksReview(task.pr, observed))
+    if (!sameReviewTarget(task.pr, observed) || this.broker.draftBlocksReview(task, observed))
       throw new AppError('draft_changed', draftInspectionRequired);
     const ref = prRef(task);
     const provider = this.provider(ref);
@@ -3091,7 +3092,7 @@ export class Engine {
           (pr.mergeCommit !== observed.mergeCommit &&
             !(observed.state === 'merged' && !observed.mergeCommit && pr.mergeCommit)))) ||
       pr.state === 'closed' ||
-      draftBlocksReview(observed, pr)
+      this.broker.draftBlocksReview(task, pr, observed)
     )
       throw new AppError('draft_changed', draftInspectionRequired);
     return { snapshot: native, pr };
@@ -3222,7 +3223,7 @@ export class Engine {
       (latest.state === 'open' && this.hasObservedMerge(task)) ||
       (observed.mergeCommit !== latest.mergeCommit &&
         !(observed.state === 'merged' && !observed.mergeCommit && latest.mergeCommit)) ||
-      draftBlocksReview(observed, latest) ||
+      this.broker.draftBlocksReview(task, latest, observed) ||
       (latest.draft &&
         task.reviewLimitResume &&
         !this.matchesReviewLimitRevision(task, latest, task.reviewLimitResume.revision))
@@ -3399,7 +3400,7 @@ export class Engine {
     const tracked = handle && this.broker.hasReviewObservation(task, handle);
     const stale =
       tracked &&
-      (draftBlocksReview(task.pr, pr) ||
+      (this.broker.draftBlocksReview(task, pr) ||
         !sameReviewTarget(task.pr, pr) ||
         !sameRevision(task.revision, pr));
     if (stale) throw new AppError('draft_changed', draftInspectionRequired);
@@ -3642,7 +3643,7 @@ export class Engine {
         !sameOpenTarget(task.pr, pr) ||
         !sameReviewTarget(task.pr, pr) ||
         !sameRevision(task.revision, pr) ||
-        draftBlocksReview(task.pr, pr)
+        this.broker.draftBlocksReview(task, pr)
       )
         throw new AppError('draft_changed', draftInspectionRequired);
       const confirmDraft = async (target: ReviewHandle) => {

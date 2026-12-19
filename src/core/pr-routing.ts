@@ -52,8 +52,15 @@ export function sameReviewTarget(
 
 // An open PR submitted for review as a draft can stay a draft. An owner
 // moving a ready PR back to draft must stop the current review.
-export function draftBlocksReview(previous: PullRequest | undefined, current: PullRequest) {
-  return current.draft === true && (current.state !== 'open' || previous?.draft !== true);
+export function draftBlocksReview(
+  previous: PullRequest | undefined,
+  current: PullRequest,
+  observedReady = false,
+) {
+  return (
+    current.draft === true &&
+    (current.state !== 'open' || previous?.draft !== true || observedReady)
+  );
 }
 
 export function hasReleasedReview(task: Task) {

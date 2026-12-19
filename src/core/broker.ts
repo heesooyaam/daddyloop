@@ -215,6 +215,15 @@ export function isReviewWrite(review: ReviewHandle, key: string, request: string
 
 export class Broker {
   readonly outbox: Outbox;
+  private draftWriteVersions = new WeakMap<Job, number>();
+  private reviewPRReads = new Map<
+    string,
+    {
+      pending: number;
+      sequence: number;
+      drafts: Map<string, number>;
+    }
+  >();
   constructor(
     private store: Store,
     private provider: (ref: PRRef) => ReviewProvider,
@@ -224,12 +233,94 @@ export class Broker {
     this.outbox = new Outbox(store);
   }
 
-  async readReviewPR(task: Task, provider = this.provider(prRef(task))) {
-    const pr = await provider.getPR(prRef(task));
-    // Keep evidence for merge verification even when this open review must stop.
-    if (task.ref.provider === 'github' && pr.state === 'merged')
-      await this.observeMerge?.(task, pr);
-    return pr;
+  private reviewReadinessKey(task: Task, pr: PullRequest) {
+    const { host, repo, number } = prRef(task);
+    return (
+      'review.readiness:' +
+      JSON.stringify([
+        task.id,
+        host,
+        repo,
+        number,
+        pr.head,
+        pr.branch,
+        pr.targetBranch,
+        pr.cloneUrl,
+        pr.targetCloneUrl,
+      ])
+    );
+  }
+
+  private observeReviewReadiness(
+    task: Task,
+    key: string,
+    pr: PullRequest,
+    returnedToDraft: boolean,
+  ) {
+    const status = returnedToDraft ? 'draft' : pr.draft ? 'draft' : 'ready';
+    const previous = this.store.setting<'ready' | 'draft'>(key);
+    const pinnedReady =
+      task.pr?.state === 'open' &&
+      task.pr.draft === false &&
+      task.pr.head === pr.head &&
+      sameReviewTarget(task.pr, pr);
+    // Keep readiness evidence beyond the last status shown in task.pr.
+    if (previous !== status && (previous || !pr.draft || pinnedReady))
+      this.store.setSetting(key, status);
+  }
+
+  draftBlocksReview(task: Task, pr: PullRequest, previous = task.pr) {
+    return draftBlocksReview(
+      previous,
+      pr,
+      task.ref.provider === 'github' &&
+        this.store.setting(this.reviewReadinessKey(task, pr)) !== undefined,
+    );
+  }
+
+  private assertReviewWritable(task: Task) {
+    this.assertOpenReview(task);
+    const pr = task.pr;
+    if (
+      task.ref.provider === 'github' &&
+      pr &&
+      this.store.setting(this.reviewReadinessKey(task, pr)) === 'draft'
+    )
+      throw new AppError(
+        'draft_changed',
+        'The PR returned to draft. Mark it ready for review before writing.',
+      );
+  }
+
+  async readReviewPR(
+    task: Task,
+    provider = this.provider(prRef(task)),
+    options?: { deferMerge: boolean },
+  ) {
+    const ref = prRef(task);
+    if (ref.provider !== 'github') return provider.getPR(ref);
+    const reads = this.reviewPRReads.get(task.id) ?? {
+      pending: 0,
+      sequence: 0,
+      drafts: new Map<string, number>(),
+    };
+    this.reviewPRReads.set(task.id, reads);
+    reads.pending++;
+    const started = ++reads.sequence;
+    try {
+      const pr = await provider.getPR(ref);
+      if (pr.state === 'merged' && !options?.deferMerge) await this.observeMerge?.(task, pr);
+      if (pr.state !== 'open' || pr.draft === undefined) return pr;
+      const key = this.reviewReadinessKey(task, pr);
+      if (pr.draft) reads.drafts.set(key, ++reads.sequence);
+      // A ready reply cannot undo a draft observation that arrived during
+      // its request. A new read started after that observation can clear it.
+      const returnedToDraft = !pr.draft && (reads.drafts.get(key) ?? 0) > started;
+      this.observeReviewReadiness(task, key, pr, returnedToDraft);
+      return returnedToDraft ? { ...pr, draft: true } : pr;
+    } finally {
+      if (--reads.pending === 0) this.reviewPRReads.delete(task.id);
+    }
   }
 
   assertOpenReview(task: Task) {
@@ -664,7 +755,10 @@ export class Broker {
       ) &&
       draft.comments.every((comment) => {
         const known = comments.get(comment.id);
-        return !known || reviewFindingDigest(known.comment) === reviewFindingDigest(comment);
+        return (
+          !removed.has(comment.id) &&
+          (!known || reviewFindingDigest(known.comment) === reviewFindingDigest(comment))
+        );
       })
     );
   }
@@ -757,7 +851,8 @@ export class Broker {
     replaySummary?: string,
     receiptOnly = false,
     options: ReviewReadOptions = {},
-  ) {
+    retryAfterDraftWrite?: () => boolean,
+  ): Promise<ReviewSnapshot> {
     const ref = prRef(task);
     const attachment = (current: Task) =>
       JSON.stringify([
@@ -1084,6 +1179,7 @@ export class Broker {
                   supersededPendingComment(comment, latest.body))
               );
             })) ||
+          (snapshot.status === 'draft' && snapshot.comments.some(({ id }) => removed.has(id))) ||
           (terminalState === 'dismissed' && !snapshot.dismissed) ||
           (terminalState === 'published' &&
             snapshot.status !== 'published' &&
@@ -1161,6 +1257,18 @@ export class Broker {
       return { snapshot: saved };
     });
     if (observation.error) {
+      // The current run may have changed the draft between reading its header
+      // and its comments. Reconcile only the read against the same journal.
+      if (snapshot.status === 'draft' && retryAfterDraftWrite?.())
+        return this.readReviewObservation(
+          task,
+          handle,
+          previous,
+          provider,
+          replaySummary,
+          receiptOnly,
+          options,
+        );
       if (options.publishedEvidence && snapshot.status === 'published')
         throw new AppError(
           'feedback_unconfirmed',
@@ -1339,10 +1447,11 @@ export class Broker {
       task.id,
       marker,
       revision,
-      () =>
-        match
-          ? Promise.resolve({ ...match, revision })
-          : provider.postReview!(ref, revision, marker, owner),
+      () => {
+        if (match) return Promise.resolve({ ...match, revision });
+        this.assertReviewWritable(task);
+        return provider.postReview!(ref, revision, marker, owner);
+      },
       async () => (match ? { found: true, value: { ...match, revision } } : { found: false }),
       (error) =>
         error instanceof AppError &&
@@ -1354,6 +1463,7 @@ export class Broker {
           'provider_422',
           'provider_429',
           'draft_creation_race',
+          'draft_changed',
         ].includes(error.code),
     );
     if (
@@ -1534,8 +1644,17 @@ export class Broker {
       if (current?.reviewId === handle.id && current.marker === handle.marker)
         job.checkedDraft = update(current);
     };
+    const draftWriteVersion = () => this.draftWriteVersions.get(job) ?? 0;
+    const confirmDraftWrite = (
+      update: (draft: NonNullable<Job['checkedDraft']>) => Job['checkedDraft'],
+    ) => {
+      const current = job.checkedDraft;
+      updateCheckedDraft(update);
+      if (!isDeepStrictEqual(job.checkedDraft, current))
+        this.draftWriteVersions.set(job, draftWriteVersion() + 1);
+    };
     const confirmCheckedComment = (comment: ReviewComment) => {
-      updateCheckedDraft((draft) => ({
+      confirmDraftWrite((draft) => ({
         ...draft,
         comments: { ...draft.comments, [comment.id]: reviewFindingDigest(comment) },
       }));
@@ -1741,7 +1860,7 @@ export class Broker {
         !sameReviewTarget(task.pr, pr) ||
         !sameRevision(task.revision, pr) ||
         pr.state !== 'open' ||
-        draftBlocksReview(task.pr, pr) ||
+        this.draftBlocksReview(task, pr) ||
         (!sameRevision(handle.revision, pr) &&
           !(
             handle.revision.head === pr.head &&
@@ -1754,30 +1873,58 @@ export class Broker {
           'The original GitHub review no longer applies to this task.',
         );
       await this.confirmReviewAccount(task, handle, provider);
-      const readOriginal = () =>
-        this.readReviewObservation(
+      const readOriginal = () => {
+        const version = draftWriteVersion();
+        return this.readReviewObservation(
           task,
           handle,
           this.attachedSnapshot(task, handle),
           provider,
           replaySummary,
           legacySummaryReceipt,
+          undefined,
+          readOnly && job.role === 'reviewer'
+            ? () => runIsCurrent() && draftWriteVersion() !== version
+            : undefined,
         );
-      snapshot = await readOriginal();
-      assertReviewNotDismissed(snapshot);
-      const latest = await this.readReviewPR(task, provider);
-      await this.confirmReviewAccount(task, handle);
+      };
+      const confirmTarget = async () => {
+        const latest = await this.readReviewPR(task, provider);
+        await this.confirmReviewAccount(task, handle);
+        if (
+          !sameReviewTarget(pr, latest) ||
+          !sameRevision(pr, latest) ||
+          latest.state !== 'open' ||
+          this.draftBlocksReview(task, latest, pr) ||
+          !runIsCurrent()
+        )
+          throw new AppError(
+            'draft_changed',
+            'The original GitHub review no longer applies to this task.',
+          );
+      };
+      const readAndConfirmTarget = async () => {
+        const draft = await readOriginal();
+        assertReviewNotDismissed(draft);
+        await confirmTarget();
+        return draft;
+      };
+      const version = draftWriteVersion();
+      snapshot = await readAndConfirmTarget();
       if (
-        !sameReviewTarget(pr, latest) ||
-        !sameRevision(pr, latest) ||
-        latest.state !== 'open' ||
-        draftBlocksReview(pr, latest) ||
-        !runIsCurrent()
-      )
-        throw new AppError(
-          'draft_changed',
-          'The original GitHub review no longer applies to this task.',
-        );
+        readOnly &&
+        snapshot.status === 'draft' &&
+        draftWriteVersion() !== version &&
+        !isDeepStrictEqual(
+          job.checkedDraft?.comments,
+          this.checkedDraft(handle, snapshot)?.comments,
+        )
+      ) {
+        // A comment receipt can also arrive after the complete GET while we
+        // are checking the PR. Do not replace the proven list with that older view.
+        snapshot = await readAndConfirmTarget();
+        this.assertCurrentDraftObservation(task, handle, snapshot);
+      }
       if (writesDraft) {
         // The owner could edit or publish while the final PR read was pending.
         // Recheck the draft before starting an outbox operation.
@@ -1865,7 +2012,7 @@ export class Broker {
       });
     }
     const assertMayEdit = () => {
-      this.assertOpenReview(task);
+      this.assertReviewWritable(task);
       const current = original ? reviewHeader() : undefined;
       if (
         original &&
@@ -1938,17 +2085,19 @@ export class Broker {
         task.id,
         marker,
         data,
-        () =>
-          provider.createComment(prRef(task), handle, data.body, marker, location, {
+        () => {
+          assertMayEdit();
+          return provider.createComment(prRef(task), handle, data.body, marker, location, {
             ...this.reviewReadOptions(task, handle),
             onDraftCreated: (id) =>
               this.store.event(task.id, 'review.draft_comment_created', { marker, id }, job.id),
-          }),
+          });
+        },
         async () => {
           const found = (await refresh()).comments.find((c) => c.body.includes(tag(marker)));
           return found ? { found: true, value: found } : { found: false };
         },
-        undefined,
+        refusedCommentWrite,
         original
           ? (added) => {
               const commentsKey = 'review.comments:' + this.reviewObservationKey(task, handle);
@@ -2132,7 +2281,7 @@ export class Broker {
         },
         refusedCommentWrite,
       );
-      updateCheckedDraft(({ comments, ...draft }) => {
+      confirmDraftWrite(({ comments, ...draft }) => {
         const { [data.id]: removed, ...remaining } = comments;
         return { ...draft, comments: remaining };
       });
@@ -2191,6 +2340,7 @@ export class Broker {
       key,
       data,
       async () => {
+        assertMayEdit();
         await provider.updateSummary(prRef(task), handle, data.body);
         return null;
       },
@@ -2198,7 +2348,7 @@ export class Broker {
         const s = original ? snapshot : await refresh();
         return s.body === next ? { found: true, value: null } : { found: false };
       },
-      undefined,
+      refusedCommentWrite,
       original
         ? () => {
             const current = reviewHeader() ?? {};
@@ -2227,7 +2377,7 @@ export class Broker {
               superseded: [...superseded],
               observedAfter: this.observationSequence(task.id),
             });
-            updateCheckedDraft((draft) => ({ ...draft, bodyDigest: written }));
+            confirmDraftWrite((draft) => ({ ...draft, bodyDigest: written }));
             const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
             if (lastSeen) this.store.setSetting(seenKey, { ...lastSeen, body: next });
           }
@@ -3360,7 +3510,7 @@ export class Broker {
     const key = handle.marker + ':publish';
     const reviewed = task.reviewedDraft ?? task.snapshot;
     const assertMayPublish = (draft: ReviewSnapshot) => {
-      this.assertOpenReview(task);
+      this.assertReviewWritable(task);
       if (!original) return;
       const latest = this.store.getTask(task.id);
       if (
@@ -3379,7 +3529,7 @@ export class Broker {
       const pr = await this.readReviewPR(task, provider);
       if (
         !sameOpenTarget(task.pr, pr) ||
-        (original && (!sameReviewTarget(task.pr, pr) || draftBlocksReview(task.pr, pr))) ||
+        (original && (!sameReviewTarget(task.pr, pr) || this.draftBlocksReview(task, pr))) ||
         pr.head !== handle.revision.head ||
         (!verifyFindings && !sameRevision(pr, handle.revision))
       )
@@ -3406,7 +3556,7 @@ export class Broker {
           !sameOpenTarget(pr, fresh) ||
           !sameReviewTarget(pr, fresh) ||
           !sameRevision(pr, fresh) ||
-          draftBlocksReview(pr, fresh) ||
+          this.draftBlocksReview(task, fresh, pr) ||
           this.store.getTask(task.id).generation !== task.generation
         )
           throw new AppError(
