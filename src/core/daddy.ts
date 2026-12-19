@@ -1,6 +1,7 @@
 import { prRef } from './types.js';
 import { codexQuotaFailure, quotaStoppedTurn, quotaWaitReason } from './agent-quota.js';
 import { canVerifyMerge } from './pr-routing.js';
+import { coverageBlocker } from './review-coverage.js';
 import type { WorkerSlot } from './types.js';
 import { assertSetting, mergeSetting } from './settings-edit.js';
 import { pauseSessionWork, restoreSessionWork } from './session-pause.js';
@@ -1385,10 +1386,16 @@ export class Daddy {
         (this.running.has(group.id) && task.createdByAction?.startsWith('daddy:')))
     )
       return;
+    const gap = coverageBlocker(this.store, task);
     this.enqueue(
       group,
       'worker',
-      `Task ${task.id} changed: ${task.state}. Read its report, decide the next action, and continue independently.`,
+      gap
+        ? `Task ${task.id} has an incomplete review. Read task.blocker. ` +
+            (gap.repeated
+              ? 'The same IDs are still missing. Do not retry with unchanged evidence.'
+              : 'Ask the reviewer to reconcile all publications using check_review_coverage. Retry the existing draft once, preserving verified work.')
+        : `Task ${task.id} changed: ${task.state}. Read its report, decide the next action, and continue independently.`,
       task.workspaceId ? this.availableWorkspaces(group).get(task.workspaceId) : undefined,
       task.state === 'needs_input' ? task.id : undefined,
     );
@@ -2403,6 +2410,10 @@ export class Daddy {
           profile?: AgentProfile;
         };
         const task = this.task(group.id, options.taskId);
+        if (job.trigger !== 'user' && (name === 'retry_review' || name === 'resume_task')) {
+          await this.engine.checkAutomaticReviewRetry(task);
+          this.active(job, signal);
+        }
         if (name === 'dispatch') {
           const blocked = (task.dependsOn ?? []).filter(
             (id) => this.task(group.id, id).state !== 'complete',

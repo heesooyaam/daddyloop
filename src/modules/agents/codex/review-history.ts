@@ -10,6 +10,7 @@ import {
   reviewDecisionTool,
 } from '../../../core/review-decisions.js';
 import { redact, safeEqual } from '../../../core/security.js';
+import { coverageQuery, coverageTool } from '../../../core/review-coverage.js';
 import type { SessionInput } from '../../../runtime/agent.js';
 
 export async function startReviewHistory(input: SessionInput) {
@@ -33,6 +34,17 @@ export async function startReviewHistory(input: SessionInput) {
         annotations: { readOnlyHint: true },
       },
       (args) => read(reviewDecisionTool.name, args),
+    );
+  }
+  if (input.tools?.some((tool) => tool.name === coverageTool.name)) {
+    mcp.registerTool(
+      coverageTool.name,
+      {
+        description: coverageTool.description,
+        inputSchema: coverageQuery,
+        annotations: { readOnlyHint: true },
+      },
+      (args) => read(coverageTool.name, args),
     );
   }
   if (input.tools?.some((tool) => tool.name === publishedReviewTool.name)) {

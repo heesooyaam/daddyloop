@@ -1153,6 +1153,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           } else {
             if (!tools.some((tool) => tool.name === 'read_published_review'))
               throw new Error('Expected the read-only published review tool on a resumed thread');
+            const preview = await client.callTool({
+              name: 'check_review_coverage',
+              arguments: { verifiedCommentIds: ['latest-0'] },
+            });
+            const coverage = JSON.parse(preview.content[0].text);
+            if (coverage.total !== 18 || coverage.missingCount !== 17)
+              throw new Error('Expected remaining findings across both publications');
             const found = [];
             async function record(publication, comment) {
               let offset = 0,
@@ -1210,7 +1217,16 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           const { tools } = await client.listTools();
           if (!tools.some(({ name }) => name === 'read_source_review'))
             throw new Error('The active Codex thread cannot read source reviews');
-          for (const { publication, commentId, digest } of JSON.parse(process.argv[4])) {
+          const expected = JSON.parse(process.argv[4]);
+          if (process.argv[5] === 'check-coverage') {
+            const coverage = await client.callTool({
+              name: 'check_review_coverage',
+              arguments: { verifiedCommentIds: expected.map(({ commentId }) => commentId) },
+            });
+            if (coverage.isError || JSON.parse(coverage.content[0].text).missingCount !== 0)
+              throw new Error('Review coverage did not account for the verified source findings');
+          }
+          for (const { publication, commentId, digest } of expected) {
             const hash = createHash('sha256');
             let offset = 0;
             while (offset !== null) {

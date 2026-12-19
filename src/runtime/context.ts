@@ -8,6 +8,7 @@ import {
 } from '../core/review-recovery.js';
 import { nativeReviewInstruction } from '../core/instructions.js';
 import { reviewDecisionContext } from '../core/review-decisions.js';
+import { coveragePage, reviewCoverage } from '../core/review-coverage.js';
 import { codexInputLimit } from './agent.js';
 import { sourcePublications, sourceReviewIndex } from './review-sources.js';
 import type { Store } from '../core/store.js';
@@ -308,6 +309,28 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
     }
   }
   if (remaining < 0) return render(context) + suffix;
+  if (
+    !ticket &&
+    job.role === 'reviewer' &&
+    (job.kind === 'review' || job.kind === 'verify_merge') &&
+    publishedReviews?.some(
+      (snapshot) => snapshot.status === 'published' && snapshot.comments.length,
+    )
+  ) {
+    const page = coveragePage(reviewCoverage(store, task, publishedReviews));
+    // Keep the worker's report and the native evidence even on a nearly full prompt.
+    for (const preview of [
+      page,
+      { total: page.total, missingCount: page.missingCount, nextOffset: 0 },
+    ]) {
+      const candidate = { ...context, reviewCoverage: preview };
+      const available = budget(candidate);
+      if (available < 0) continue;
+      context = candidate;
+      remaining = available;
+      break;
+    }
+  }
   const prompt = render({
     ...context,
     ...reviewDecisionContext(store, task, job.role, remaining),

@@ -1020,6 +1020,8 @@ Object.assign(ru, {
   'Reviewer reported a different revision': 'Ревьюер указал другую ревизию',
   'Reviewer has not verified all previously published findings':
     'Ревьюер не проверил все ранее опубликованные замечания',
+  'Reviewer has not verified all previously published findings. Missing {v0} of {v1}. IDs {v2}':
+    'Ревьюер ещё не подтвердил {v0} из {v1} замечаний. Номера замечаний {v2}',
   'Review was published, removed or changed before the reviewer completed; inspect it before releasing feedback':
     'Ревью опубликовано, удалено или изменено до завершения проверки. Проверь его перед передачей замечаний автору',
   'Verified by the independent reviewer in round {v0}':

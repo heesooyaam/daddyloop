@@ -3512,8 +3512,8 @@ describe('opt-in GitHub merging', () => {
             expect(recovered.store.busy(id)).toBe(false);
           });
           expect(recovered.agentRuntime.run).toHaveBeenCalledTimes(before + 1);
-          expect(recovered.store.getTask(id).reason).toBe(
-            'Reviewer has not verified all previously published findings',
+          expect(recovered.store.getTask(id).reason).toContain(
+            'Reviewer has not verified all previously published findings. Missing 1 of 1.',
           );
         };
         if (scenario === 'legacy directed twice') commit.mockResolvedValue(savedHead);

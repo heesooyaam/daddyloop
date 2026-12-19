@@ -3590,9 +3590,14 @@ it.each([
   },
 );
 
-it.each(['open', 'merged with successor', 'merged before successor'] as const)(
-  'starts Codex and reads full source Markdown in pages (%s)',
-  async (route) => {
+it.each([
+  { route: 'open', omitFinding: false },
+  { route: 'merged with successor', omitFinding: false },
+  { route: 'merged before successor', omitFinding: false },
+  { route: 'merged before successor', omitFinding: true },
+] as const)(
+  'starts Codex and reads full source Markdown in pages ($route, omitted=$omitFinding)',
+  async ({ route, omitFinding }) => {
     const f = await reviewFixture();
     try {
       await holdEarlyPublication(f);
@@ -3632,7 +3637,8 @@ it.each(['open', 'merged with successor', 'merged before successor'] as const)(
             digest: createHash('sha256').update(comment.body).digest('hex'),
           })),
       );
-      run.mockImplementationOnce(async (input) => {
+      let omit = omitFinding;
+      run.mockImplementation(async (input) => {
         const checkViaMcp = route !== 'merged with successor';
         const runtime = new CodexRuntime({
           executable: process.execPath,
@@ -3641,6 +3647,7 @@ it.each(['open', 'merged with successor', 'merged before successor'] as const)(
             checkViaMcp ? 'input-limit-sources' : 'input-limit',
             '',
             JSON.stringify(expected),
+            'check-coverage',
           ],
           timeoutMs: 12000,
         });
@@ -3674,11 +3681,15 @@ it.each(['open', 'merged with successor', 'merged before successor'] as const)(
         }
         response = result.summary;
         expect(input.prompt.length).toBeLessThan(1048576);
-        expect(input.tools?.some(({ name }) => name === 'read_source_review')).toBe(true);
+        expect(input.tools?.map(({ name }) => name)).toEqual(
+          expect.arrayContaining(['read_source_review', 'check_review_coverage']),
+        );
+        expect(input.prompt).toContain('"reviewCoverage"');
+        expect(input.prompt).toContain('"sourceReviews"');
         for (const { commentId } of expected) expect(input.prompt).toContain(commentId);
         return {
           ...result,
-          verifiedCommentIds: expected.map(({ commentId }) => commentId),
+          verifiedCommentIds: expected.slice(omit ? 1 : 0).map(({ commentId }) => commentId),
         };
       });
       try {
@@ -3688,6 +3699,20 @@ it.each(['open', 'merged with successor', 'merged before successor'] as const)(
         }
         if (merged) await f.engine.action(f.task.id, 'verify-merge');
         await worker.tick();
+        if (omitFinding) {
+          await vi.waitFor(
+            () =>
+              expect(f.store.getTask(f.task.id).reason).toContain(
+                'Reviewer has not verified all previously published findings. Missing 1 of ',
+              ),
+            { timeout: 12500 },
+          );
+          expect(f.store.getTask(f.task.id).state).toBe('needs_input');
+          expect(run).toHaveBeenCalledTimes(1);
+          omit = false;
+          await f.engine.action(f.task.id, 'verify-merge');
+          await worker.tick();
+        }
         await vi.waitFor(
           () =>
             expect(f.store.getTask(f.task.id).state).toBe(
@@ -3698,7 +3723,7 @@ it.each(['open', 'merged with successor', 'merged before successor'] as const)(
           },
         );
         expect(response).toBe('Verified callback ordering');
-        expect(run).toHaveBeenCalledTimes(1);
+        expect(run).toHaveBeenCalledTimes(omitFinding ? 2 : 1);
       } finally {
         await worker.stop();
       }
@@ -11463,7 +11488,9 @@ it.each<RoutedRetryCase>([
                 await vi.waitFor(() =>
                   expect(f.store.getTask(f.task.id)).toMatchObject({
                     state: 'needs_input',
-                    reason: 'Reviewer has not verified all previously published findings',
+                    reason: expect.stringContaining(
+                      `Reviewer has not verified all previously published findings. Missing ${originalComments.length} of ${originalComments.length}.`,
+                    ),
                   }),
                 );
                 omitFindings = false;

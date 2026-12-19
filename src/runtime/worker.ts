@@ -13,6 +13,7 @@ import {
   reviewDecisionTool,
 } from '../core/review-decisions.js';
 import { retryConfirmedSubmission } from '../core/ticket-workflow.js';
+import { checkReviewCoverage, coverageTool } from '../core/review-coverage.js';
 import {
   sameOpenTarget,
   samePullRequestTarget,
@@ -1459,6 +1460,8 @@ export class Worker {
         job.status = 'queued';
         return;
       }
+      if (job.role === 'reviewer' && publishedReviews?.some((review) => review.comments.length))
+        tools.push(coverageTool);
       if (publishedReviews?.length) tools.push(publishedReviewTool);
       if (publications.length) tools.push(sourceReviewTool);
       if (job.preparingCIFix) {
@@ -1660,6 +1663,18 @@ export class Worker {
                   403,
                 );
               return this.engine.broker.readDecisions(job, task, args);
+            }
+            if (name === coverageTool.name) {
+              if (!publishedReviews || !tools.includes(coverageTool))
+                throw new AppError(
+                  'role_forbidden',
+                  'Review coverage is unavailable to this run',
+                  403,
+                );
+              this.engine.broker.assertReviewHistoryAccess(job, task);
+              if (store.job(job.id)?.status !== 'running')
+                throw new AppError('stale_run', 'The review run has ended.');
+              return checkReviewCoverage(store, task, publishedReviews, args);
             }
             if (name === publishedReviewTool.name) {
               if (!publishedReviews?.length || !tools.includes(publishedReviewTool))
