@@ -5,6 +5,13 @@ import {
   type CodexQuota,
 } from './agent-quota.js';
 import { findingVersion } from './review-decisions.js';
+import {
+  coverageBlocker,
+  latestCoverageGap,
+  recordCoverageGap,
+  requiredDigest,
+  reviewCoverage,
+} from './review-coverage.js';
 import { sameTicketRequirements } from './ticket-workflow.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
@@ -1359,6 +1366,8 @@ export class Engine {
   }
 
   coordinationBlocker(task: Task) {
+    const coverage = coverageBlocker(this.store, task);
+    if (coverage) return { ...coverage };
     if (
       task.state === 'needs_input' &&
       task.reviewRecovery?.coordination &&
@@ -4353,21 +4362,45 @@ export class Engine {
     return false;
   }
 
-  private hasUnverifiedFindings(task: Task, verified: Set<string>, evidence: ReviewSnapshot[]) {
-    const decisions = this.store.decisions(task.id);
-    const verifiedDecisions = this.store.verifiedDecisionsOnRevision(task);
-    return evidence
-      .flatMap((snapshot) => snapshot.comments)
-      .some((comment) => {
-        if (verified.has(comment.id)) return false;
-        return !decisions.some(
-          (d) =>
-            d.commentId === comment.id &&
-            d.commentVersion === findingVersion(comment) &&
-            (['withdrawn', 'deferred', 'rejected'].includes(d.outcome) ||
-              (d.outcome === 'verified' && verifiedDecisions.has(d.id))),
-        );
-      });
+  private holdUnverifiedFindings(
+    task: Task,
+    job: Job,
+    verified: Set<string>,
+    evidence: ReviewSnapshot[],
+  ) {
+    const coverage = reviewCoverage(this.store, task, evidence, verified);
+    if (!coverage.missing.size) return false;
+    this.store.transaction(() => {
+      const reason = recordCoverageGap(this.store, task, job, coverage);
+      this.state(task, 'needs_input', reason);
+    });
+    return true;
+  }
+
+  async checkAutomaticReviewRetry(task: Task) {
+    const gap = latestCoverageGap(this.store, task);
+    if (!gap?.repeated || !task.pr || !task.revision) return;
+    const previous = this.store.job(gap.runId);
+    if (!previous || previous.taskId !== task.id || previous.generation !== task.generation) return;
+    const current = await this.provider(prRef(task)).getPR(prRef(task));
+    if (
+      current.state !== task.pr.state ||
+      current.mergeCommit !== task.pr.mergeCommit ||
+      !samePullRequestTarget(task.pr, current) ||
+      !sameRevision(task.revision, current)
+    )
+      return;
+    // A native edit can change the evidence without moving either branch.
+    const evidence = await this.currentFindingEvidence({ ...task }, previous);
+    if (!evidence || requiredDigest(reviewCoverage(this.store, task, evidence)) !== gap.required)
+      return;
+    if (latestCoverageGap(this.store, this.store.getTask(task.id))?.runId !== previous.id)
+      throw new AppError('stale_task', 'The task changed while checking review coverage.');
+    throw new AppError(
+      'review_coverage_repeated',
+      'The same published findings were omitted twice. Do not retry automatically without changed evidence. ' +
+        gap.reason,
+    );
   }
   finishReviewedTask(
     task: Task,
@@ -6385,11 +6418,7 @@ export class Engine {
             this.state(task, 'needs_input', error.message);
             return;
           }
-          if (
-            result.disputedCommentIds?.length ||
-            !evidence ||
-            this.hasUnverifiedFindings(task, new Set(result.verifiedCommentIds), evidence)
-          ) {
+          if (result.disputedCommentIds?.length || !evidence) {
             this.state(
               task,
               'needs_input',
@@ -6397,6 +6426,8 @@ export class Engine {
             );
             return;
           }
+          if (this.holdUnverifiedFindings(task, job, new Set(result.verifiedCommentIds), evidence))
+            return;
           task.summary = result.summary;
           task.pr = pr;
           task.verifiedMerge = {
@@ -6591,10 +6622,7 @@ export class Engine {
           }
         }
         const validateDraft = verifyDraft(snapshot);
-        if (
-          !evidence ||
-          (!snapshot.comments.length && this.hasUnverifiedFindings(task, verified, evidence))
-        ) {
+        if (!evidence) {
           this.state(
             task,
             'needs_input',
@@ -6602,6 +6630,8 @@ export class Engine {
           );
           return;
         }
+        if (!snapshot.comments.length && this.holdUnverifiedFindings(task, job, verified, evidence))
+          return;
         task.summary = result.summary;
         task.snapshot = snapshot;
         if (snapshot.status !== 'draft') {

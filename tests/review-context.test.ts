@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { dynamicTools } from '../src/core/broker.js';
 import { Engine } from '../src/core/engine.js';
+import { checkReviewCoverage, coverageTool } from '../src/core/review-coverage.js';
 import { InstructionPresets } from '../src/core/instruction-presets.js';
 import { Store } from '../src/core/store.js';
 import {
@@ -919,10 +920,12 @@ it.each(['start', 'resume'] as const)(
         cwd: dir,
         prompt,
         signal: new AbortController().signal,
-        tools: [publishedReviewTool],
+        tools: [publishedReviewTool, coverageTool],
         onEvent: () => {},
         onSession: () => {},
         onTool: async (name, args) => {
+          if (name === coverageTool.name)
+            return checkReviewCoverage(f.store, task, publications, args);
           expect(name).toBe(publishedReviewTool.name);
           return readPublishedReview(publications, args);
         },
