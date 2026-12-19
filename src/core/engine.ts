@@ -632,6 +632,7 @@ export class Engine {
           freshContextRetry: parked ? parked.freshContextRetry : undefined,
           timeoutRetry: parked ? parked.timeoutRetry : undefined,
           instructions: parked?.instructions,
+          useCurrentInstructions: task.reviewAfterChecks?.useCurrentInstructions,
           admittedPR: parked?.admittedPR,
           quotaReview: parked?.quotaReview,
           quotaStoppedAt: parked?.quotaStoppedAt,
@@ -1098,13 +1099,25 @@ export class Engine {
       )
         return;
       const next = fieldWrites.filter((write) => Number(write.confirmed) > observed.id).at(-1);
-      const latest = next ?? observedWrite;
+      // A successful deletion is terminal for this native ID, even if an earlier
+      // edit's response arrives later. Absence alone is never a deletion receipt.
+      const removal = field
+        ? fieldWrites.find(
+            (write) =>
+              String(write.id).slice(prefix.length).split(':')[1] === 'remove_comment' &&
+              (write.confirmed != null || write === observedWrite) &&
+              JSON.parse(String(write.result))?.confirmed === true,
+          )
+        : undefined;
+      const latest = removal ?? next ?? observedWrite;
       if (!latest) return;
       if (
-        field
-          ? draft.comments.find((comment) => comment.id === field)?.body !==
-            JSON.parse(String(latest.result)).body
-          : summary !== latest.request
+        removal
+          ? draft.comments.some((comment) => comment.id === field)
+          : field
+            ? draft.comments.find((comment) => comment.id === field)?.body !==
+              JSON.parse(String(latest.result)).body
+            : summary !== latest.request
       )
         return;
       if (observedWrite && (!next || observedWrite.confirmed == null))
@@ -1127,6 +1140,7 @@ export class Engine {
     const handle = task.review!;
     const prefix = handle.marker + ':';
     const comments = new Map<string, { body: string; location?: ReviewComment['location'] }>();
+    const removed = new Set<string>();
     let summaryRequest: string | undefined;
     let legacyRemovals: Map<string, string> | undefined;
     for (const write of writes) {
@@ -1136,12 +1150,19 @@ export class Engine {
         summaryRequest = String(write.request);
         continue;
       }
-      const result = JSON.parse(String(write.result)) as Partial<ReviewComment> | null;
+      const result = JSON.parse(String(write.result)) as
+        (Partial<ReviewComment> & { confirmed?: boolean }) | null;
       if (scope !== 'comment' && tool === 'remove_comment') {
         // Older removal receipts only stored null. Match the confirmed request to its decision.
-        legacyRemovals ??= legacyRemovalIds(this.store, task.id);
-        const id = result?.id ?? legacyRemovals.get(String(write.request));
-        if (!id || !comments.delete(id)) return false;
+        if (result === null) legacyRemovals ??= legacyRemovalIds(this.store, task.id);
+        const id =
+          result === null
+            ? legacyRemovals?.get(String(write.request))
+            : result.confirmed === true
+              ? result.id
+              : undefined;
+        if (!id || removed.has(id)) return false;
+        removed.add(id);
       } else {
         if (!result?.id || typeof result.body !== 'string') return false;
         if (comments.has(result.id) !== (scope !== 'comment')) return false;
@@ -1151,6 +1172,7 @@ export class Engine {
         });
       }
     }
+    for (const id of removed) if (!comments.delete(id)) return false;
     for (const { id, body, location } of draft.comments) {
       const expected = comments.get(id);
       if (expected?.body !== body) return false;
@@ -1583,7 +1605,10 @@ export class Engine {
         ...job,
         freshContextRetry: turn.freshContextRetry,
         timeoutRetry: turn.timeoutRetry,
-        instructions: turn.quotaStoppedAt ? turn.instructions : job.instructions,
+        instructions:
+          turn.quotaStoppedAt && !turn.useCurrentInstructions
+            ? turn.instructions
+            : job.instructions,
         admittedPR: turn.admittedPR,
         quotaReview: turn.quotaReview,
         quotaStoppedAt: turn.quotaStoppedAt,
@@ -6744,6 +6769,8 @@ export class Engine {
             ? { ...task.inputRequest, pausedQuestion: task.reason }
             : undefined;
         this.store.transaction(() => {
+          if (task.reviewAfterChecks?.quotaStoppedAt)
+            task.reviewAfterChecks.useCurrentInstructions = true;
           if (quota)
             task.quotaPause = {
               state: task.state,

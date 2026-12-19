@@ -7,7 +7,7 @@ import { TelegramWorkspace } from '../src/integrations/telegram-workspace.js';
 import { Worker } from '../src/runtime/worker.js';
 import { healthy } from './planning-fixture.js';
 import { buildContext } from '../src/runtime/context.js';
-import type { AgentInput, SessionInput } from '../src/runtime/agent.js';
+import { taskSession, type AgentInput, type SessionInput } from '../src/runtime/agent.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -19,7 +19,13 @@ import { reconcileWorkerPools, workerSlots, saveWorkerSlots } from '../src/core/
 import { autoMergeSettings, githubActivityStatus, pollAutoMerge } from '../src/core/auto-merge.js';
 import { draftInspectionRequired, taskActivity } from '../src/core/task-activity.js';
 import { findingVersion } from '../src/core/review-decisions.js';
-import { AppError, prRef, type PullRequest, type Task } from '../src/core/types.js';
+import {
+  AppError,
+  prRef,
+  type AgentResult,
+  type PullRequest,
+  type Task,
+} from '../src/core/types.js';
 import { queueCard, taskCard } from '../src/integrations/telegram-tasks.js';
 import { TelegramProgress } from '../src/integrations/telegram-progress.js';
 import { TelegramApi } from '../src/integrations/telegram.js';
@@ -99,8 +105,8 @@ async function setup(f = daddyFixture(), initial: Partial<PullRequest> = {}, rep
 }
 
 describe('opt-in GitHub merging', () => {
-  it.each(
-    (['comment', 'summary'] as const).flatMap(
+  it.each([
+    ...(['comment', 'summary'] as const).flatMap(
       (field) =>
         [
           { field, reverse: false, boundary: 'read 503', ownerEdit: false, status: 'completed' },
@@ -144,9 +150,64 @@ describe('opt-in GitHub merging', () => {
           },
         ] as const,
     ),
-  )(
-    'delivers the observed draft after overlapping writes ($field $reverse $boundary edited=$ownerEdit $status)',
-    async ({ field, reverse, boundary, ownerEdit, status }) => {
+    ...(['completed', 'incomplete'] as const).flatMap((status) =>
+      ['02', '20', '012', '021', '102', '120', '201', '210'].flatMap((receiptOrder) =>
+        (['direct', 'read 503'] as const).map((boundary) => ({
+          field: 'removed' as const,
+          reverse: false,
+          receiptOrder,
+          boundary,
+          ownerEdit: false,
+          status,
+        })),
+      ),
+    ),
+    {
+      field: 'removed',
+      reverse: false,
+      receiptOrder: '021',
+      boundary: 'runtime result',
+      ownerEdit: false,
+      status: 'completed',
+    } as const,
+    {
+      field: 'removed',
+      reverse: false,
+      receiptOrder: '210',
+      boundary: 'read 503',
+      ownerEdit: true,
+      status: 'completed',
+    } as const,
+    {
+      field: 'removed',
+      reverse: false,
+      receiptOrder: '210',
+      boundary: 'unconfirmed removal',
+      ownerEdit: false,
+      status: 'completed',
+    } as const,
+    {
+      field: 'removed',
+      reverse: false,
+      receiptOrder: '012',
+      boundary: 'external removal',
+      ownerEdit: false,
+      status: 'incomplete',
+    } as const,
+    {
+      field: 'removed',
+      reverse: false,
+      receiptOrder: '012',
+      boundary: 'removal read 503',
+      ownerEdit: false,
+      status: 'completed',
+    } as const,
+  ])(
+    'delivers the observed draft after overlapping writes ($field $reverse $receiptOrder $boundary edited=$ownerEdit $status)',
+    async (scenario) => {
+      const { field, reverse, boundary, ownerEdit, status } = scenario;
+      const order = 'receiptOrder' in scenario ? scenario.receiptOrder : undefined;
+      const oneEdit = order?.length === 2;
       const f = await setup(daddyFixture(true));
       let reopened: ReturnType<typeof daddyFixture> | undefined;
       try {
@@ -171,8 +232,20 @@ describe('opt-in GitHub merging', () => {
         const releaseFirst = gate();
         const lastApplied = gate();
         const releaseLast = gate();
+        const deletionApplied = gate();
+        const releaseDeletion = gate();
         let commentId: string;
         let writes = 0;
+        let removalReadAttempted = false;
+        const deleteNative = DemoProvider.prototype.deleteComment;
+        const deleteComment = vi
+          .spyOn(DemoProvider.prototype, 'deleteComment')
+          .mockImplementation(async function (this: DemoProvider, ...args) {
+            await deleteNative.apply(this, args);
+            deletionApplied.open();
+            await releaseDeletion.promise;
+            if (boundary === 'unconfirmed removal') throw new Error('Deletion response lost');
+          });
         const delayResponse = async (body: string) => {
           writes++;
           if (body.startsWith('Intermediate')) {
@@ -191,15 +264,23 @@ describe('opt-in GitHub merging', () => {
             'add_comment',
             {
               key: 'root',
-              body: field === 'comment' ? 'Initial' : 'Fix the queue',
+              body: field !== 'summary' ? 'Initial' : 'Fix the queue',
             },
             'finding',
           )) as { id: string };
           commentId = comment.id;
+          if (field === 'removed')
+            await onTool('add_comment', { key: 'other', body: 'Fix the queue' }, 'other');
+          const remove = () =>
+            onTool(
+              'remove_comment',
+              { id: commentId, outcome: 'withdrawn', reason: 'Observation disproved' },
+              'remove',
+            );
           const originalComment = DemoProvider.prototype.updateComment;
           const originalSummary = DemoProvider.prototype.updateSummary;
           const delayed =
-            field === 'comment'
+            field !== 'summary'
               ? vi
                   .spyOn(DemoProvider.prototype, 'updateComment')
                   .mockImplementation(async function (this: DemoProvider, ...args) {
@@ -214,17 +295,53 @@ describe('opt-in GitHub merging', () => {
                     await delayResponse(args[2]);
                   });
           const write = (body: string) =>
-            field === 'comment'
+            field !== 'summary'
               ? onTool('edit_comment', { id: commentId, body }, body)
               : onTool('set_summary', { body }, body);
           const first = write('Intermediate');
           let last: Promise<unknown> | undefined;
+          let deletion: Promise<unknown> | undefined;
           let confirmationRead: (() => void) | undefined;
           try {
             await Promise.race([firstApplied.promise, first]);
-            last = write('Fix the queue');
-            await Promise.race([lastApplied.promise, last]);
-            if (reverse) {
+            if (!oneEdit) {
+              last = write('Fix the queue');
+              await Promise.race([lastApplied.promise, last]);
+            }
+            if (order) {
+              deletion =
+                boundary === 'unconfirmed removal'
+                  ? expect(remove()).rejects.toThrow('Deletion response lost')
+                  : boundary === 'external removal'
+                    ? f.provider.deleteComment(ref, handle, commentId)
+                    : remove();
+              await Promise.race([deletionApplied.promise, deletion]);
+              const receipts = [
+                [releaseFirst, first],
+                [releaseLast, last],
+                [releaseDeletion, deletion],
+              ] as const;
+              for (const index of order) {
+                if (boundary === 'removal read 503' && index === '2')
+                  confirmationRead = vi
+                    .spyOn(DemoProvider.prototype, 'getReview')
+                    .mockImplementationOnce(async () => {
+                      removalReadAttempted = f.store
+                        .decisions(id)
+                        .some((decision) => decision.commentId === commentId);
+                      throw new GitHubRetryError(
+                        'github_read_unavailable',
+                        '503',
+                        Date.now() + 1_000,
+                        false,
+                        503,
+                      );
+                    }).mockRestore;
+                const [release, response] = receipts[Number(index)]!;
+                release.open();
+                await response;
+              }
+            } else if (reverse) {
               releaseLast.open();
               await last;
             } else {
@@ -246,9 +363,10 @@ describe('opt-in GitHub merging', () => {
           } finally {
             releaseFirst.open();
             releaseLast.open();
+            releaseDeletion.open();
             delayed.mockRestore();
             try {
-              await Promise.all([first, last]);
+              await Promise.all([first, last, deletion]);
             } finally {
               confirmationRead?.();
             }
@@ -325,7 +443,10 @@ describe('opt-in GitHub merging', () => {
         });
         await f.worker.tick();
         await f.worker.waitForGroup(f.group.id);
-        expect(writes, f.store.jobs(id).at(-1)?.error ?? f.store.getTask(id).reason).toBe(2);
+        expect(writes, f.store.jobs(id).at(-1)?.error ?? f.store.getTask(id).reason).toBe(
+          oneEdit ? 1 : 2,
+        );
+        if (boundary === 'removal read 503') expect(removalReadAttempted).toBe(true);
 
         let next: ReturnType<typeof daddyFixture> = f;
         let provider = f.provider;
@@ -352,17 +473,19 @@ describe('opt-in GitHub merging', () => {
           vi.advanceTimersByTime(65_000);
         }
         if (ownerEdit) {
-          if (field === 'comment') {
+          if (field !== 'summary') {
             const current = (await provider.getReview(ref, handle)).comments[0];
             await provider.updateComment(
               ref,
               handle,
-              commentId!,
+              current.id,
               current.body.replace('Fix the queue', 'Intermediate'),
             );
           } else await provider.updateSummary(ref, handle, 'Intermediate');
         }
         const publish = vi.spyOn(DemoProvider.prototype, 'publish').mockClear();
+        const retryEdit =
+          field === 'removed' ? vi.spyOn(DemoProvider.prototype, 'updateComment') : undefined;
         const received = vi.fn();
         next.agentRuntime.run.mockImplementationOnce(async (input) => {
           received(
@@ -381,14 +504,18 @@ describe('opt-in GitHub merging', () => {
           await next.worker.waitForGroup(f.group.id);
           expect(received).not.toHaveBeenCalled();
         }
+        expect(deleteComment).toHaveBeenCalledTimes(field === 'removed' ? 1 : 0);
+        const unprovenRemoval =
+          boundary === 'unconfirmed removal' || boundary === 'external removal';
         if (
           ownerEdit ||
           boundary === 'confirmation read 503' ||
-          boundary === 'unconfirmed later write'
+          boundary === 'unconfirmed later write' ||
+          unprovenRemoval
         ) {
           await expect(next.engine.publish(id)).rejects.toBeInstanceOf(AppError);
           expect(next.store.getTask(id).state).toBe(
-            reopened || boundary === 'confirmation read 503'
+            reopened || boundary === 'confirmation read 503' || unprovenRemoval
               ? 'needs_input'
               : 'awaiting_publication',
           );
@@ -396,6 +523,7 @@ describe('opt-in GitHub merging', () => {
           await next.worker.waitForGroup(f.group.id);
           expect(publish).not.toHaveBeenCalled();
           expect(received).not.toHaveBeenCalled();
+          if (retryEdit) expect(retryEdit).not.toHaveBeenCalled();
           return;
         }
         await next.engine.publish(id);
@@ -409,8 +537,20 @@ describe('opt-in GitHub merging', () => {
           expect.stringContaining('Fix the queue'),
         );
         expect(next.store.getTask(id).state).toBe('awaiting_push');
+        if (field === 'removed') {
+          expect(next.store.getTask(id).feedback?.comments.map(({ id }) => id)).not.toContain(
+            commentId!,
+          );
+          expect(next.store.getTask(id).feedback?.comments).toHaveLength(1);
+          expect(deleteComment).toHaveBeenCalledOnce();
+          expect(retryEdit).not.toHaveBeenCalled();
+        }
       } finally {
         vi.useRealTimers();
+        if (vi.isMockFunction(DemoProvider.prototype.deleteComment))
+          vi.mocked(DemoProvider.prototype.deleteComment).mockRestore();
+        if (field === 'removed' && vi.isMockFunction(DemoProvider.prototype.updateComment))
+          vi.mocked(DemoProvider.prototype.updateComment).mockRestore();
         if (vi.isMockFunction(DemoProvider.prototype.publish))
           vi.mocked(DemoProvider.prototype.publish).mockRestore();
         if (reopened) await reopened.close();
@@ -2585,6 +2725,11 @@ describe('opt-in GitHub merging', () => {
     'review delivery stopped question',
     'CI pending unchanged',
     'CI pending changed',
+    'CI pending task pause',
+    'CI pending session pause',
+    'CI pending task pause restarted',
+    'CI pending session pause restarted',
+    'CI pending task pause restarted with changed draft',
     'CI failing before queue',
     'CI failing after queue',
     'non-GitHub review',
@@ -2610,6 +2755,10 @@ describe('opt-in GitHub merging', () => {
           scenario.startsWith('resumed exception') ||
           publicationMatrix;
         const ci = scenario.startsWith('CI ');
+        const taskPauseDuringCI = scenario.startsWith('CI pending task pause');
+        const ciPause = taskPauseDuringCI || scenario.startsWith('CI pending session pause');
+        const instruction = (prompt: string) =>
+          f.daddy.settings(f.group.id, { instructions: { daddy: { prompt }, worker: {} } });
         const reviewDelivery = scenario.startsWith('review delivery ');
         const emptyDraft =
           scenario === 'empty draft' ||
@@ -2708,6 +2857,7 @@ describe('opt-in GitHub merging', () => {
         }));
         f.engine.codexQuota = new CodexQuota(f.store, { read });
         vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
+        if (ciPause) await instruction('Only_original_marker');
         await f.engine.review(id, true);
         const reviewing = f.store.getTask(id);
         const handle = { ...reviewing.review!, authorId: 'owner' };
@@ -2717,7 +2867,7 @@ describe('opt-in GitHub merging', () => {
           authorId: 'owner',
           body: `Review in progress.\n\n<!-- ${handle.marker} -->`,
         });
-        const measuresResumedReview = scenario.startsWith('CI pending');
+        const measuresResumedReview = scenario.startsWith('CI pending') && !ciPause;
         const reportTurnUsage = (
           input: Parameters<typeof f.agentRuntime.run>[0],
           turnId: string,
@@ -2734,7 +2884,9 @@ describe('opt-in GitHub merging', () => {
             totalTokens: 12,
           });
         };
+        let initialInstructions: string | undefined;
         f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          if (ciPause) initialInstructions = taskSession(input).instructions;
           if (measuresResumedReview) reportTurnUsage(input, 'before-quota-stop');
           if (!emptyDraft) {
             await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
@@ -2761,12 +2913,15 @@ describe('opt-in GitHub merging', () => {
         expect(f.daddy.board(f.group.id).tasks[0].statusLabel).toBe(quotaWaitReason);
         expect(f.store.getTask(id)).toMatchObject({ state: 'needs_input', reviewFinished: false });
         expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+        if (ciPause) expect(initialInstructions).toContain('Only_original_marker');
         await f.engine.action(id, 'resume');
         await f.engine.review(id, true);
         expect(f.store.activeJobs(id)).toHaveLength(0);
 
         if (emptyDraft) {
           let started = 0;
+          let resumedInstructions: string | undefined;
+          let resumedInput: unknown;
           const question = 'Which queue?';
           const asks = scenario.endsWith(' question');
           const firstReviewDelivery = scenario.includes(' first read ');
@@ -2784,7 +2939,7 @@ describe('opt-in GitHub merging', () => {
           const retryRead = () =>
             new GitHubRetryError('github_read_unavailable', '503', Date.now() + 1_000, false, 503);
 
-          f.agentRuntime.run.mockImplementationOnce(async (input) => {
+          const resumedReview = async (input: AgentInput): Promise<AgentResult> => {
             if (input.job.kind !== 'review') {
               expect(input.prompt).toContain('failing CI');
               return {
@@ -2795,6 +2950,8 @@ describe('opt-in GitHub merging', () => {
               };
             }
             started++;
+            resumedInstructions = taskSession(input).instructions;
+            resumedInput = input.job.input;
             if (measuresResumedReview) reportTurnUsage(input, 'after-ci');
             if (partial) {
               await input.onTool('add_comment', { key: 'root', body: 'Fix the queue' }, 'finding');
@@ -2839,7 +2996,8 @@ describe('opt-in GitHub merging', () => {
               else if (!afterTaskUpdate) f.getPR.mockRejectedValueOnce(retryRead());
             }
             return result;
-          });
+          };
+          if (!ciPause) f.agentRuntime.run.mockImplementationOnce(resumedReview);
           allowed = true;
           vi.setSystemTime(Date.now() + 61_000);
           if (ci) {
@@ -2860,6 +3018,50 @@ describe('opt-in GitHub merging', () => {
                 quotaReview: { id: handle.id },
                 firstAttemptId: f.store.jobs(id).find((job) => job.status === 'failed')!.id,
               });
+              if (ciPause) {
+                const restart = scenario.includes(' restarted');
+                const changed = scenario.endsWith(' changed draft');
+                if (taskPauseDuringCI) await f.engine.action(id, 'pause');
+                else await f.daddy.pause(f.group.id);
+                await instruction('Only_replaced_marker');
+                if (changed) await f.provider.updateSummary(prRef(reviewing), handle, 'External');
+                f.setRemote({ checks: 'passing' });
+                let next: ReturnType<typeof daddyFixture> = f;
+                if (restart) {
+                  await f.close(true);
+                  closed = true;
+                  next = reopened = daddyFixture(true, 1, f.dir);
+                  vi.spyOn(next.checkouts, 'prepare').mockResolvedValue(f.dir);
+                  next.engine.recoverInterruptedJobs();
+                }
+                if (taskPauseDuringCI) await next.engine.action(id, 'resume');
+                else await next.daddy.resume(f.group.id);
+                next.agentRuntime.run.mockImplementationOnce(resumedReview);
+                if (!restart) await next.engine.review(id);
+                await next.worker.tick();
+                await next.worker.waitForGroup(f.group.id);
+                expect(next.store.getTask(id).review).toEqual(handle);
+                expect(next.store.job(failureDuringHandoff!.id)?.status).toBe('failed');
+                expect(
+                  next.store.events(id).filter((event) => event.type === 'job.quota_resumed'),
+                ).toHaveLength(1);
+                if (changed) {
+                  expect(started).toBe(0);
+                  expect(next.store.getTask(id).state).toBe('needs_input');
+                } else {
+                  expect(started).toBe(1);
+                  expect(resumedInput).toBe(failureDuringHandoff?.input);
+                  expect(resumedInstructions).toContain(
+                    taskPauseDuringCI ? 'Only_replaced_marker' : 'Only_original_marker',
+                  );
+                  expect(resumedInstructions).not.toContain(
+                    taskPauseDuringCI ? 'Only_original_marker' : 'Only_replaced_marker',
+                  );
+                  await next.engine.publish(id);
+                  expect(next.store.getTask(id).state).toBe('complete');
+                }
+                return;
+              }
               if (scenario === 'CI pending changed')
                 await f.provider.updateSummary(prRef(reviewing), handle, 'External');
               f.setRemote({ checks: 'passing' });

@@ -748,22 +748,32 @@ export class Broker {
       const old = snapshot.comments.find((c) => c.id === data.id);
       if (!old)
         throw new AppError('comment_not_owned', 'Comment is not part of this draft review', 404);
-      await this.outbox.perform(
-        task.id,
+      await this.observeDraftWrite(
+        task,
         key,
-        data,
+        data.id,
+        refresh,
         async () => {
-          await provider.deleteComment(prRef(task), task.review!, data.id, old, readOptions());
-          return { id: data.id, confirmed: true };
+          const removal = await this.outbox.perform(
+            task.id,
+            key,
+            data,
+            async () => {
+              await provider.deleteComment(prRef(task), task.review!, data.id, old, readOptions());
+              return { id: data.id, confirmed: true };
+            },
+            // A missing list entry cannot confirm the outcome of an interrupted deletion.
+            async () => ({ found: false }),
+          );
+          this.store.decision(task, {
+            commentId: data.id,
+            outcome: data.outcome,
+            reason: data.reason,
+          });
+          return removal;
         },
-        // A missing list entry cannot confirm the outcome of an interrupted deletion.
-        async () => ({ found: false }),
+        (draft) => !draft.comments.some((comment) => comment.id === data.id),
       );
-      this.store.decision(task, {
-        commentId: data.id,
-        outcome: data.outcome,
-        reason: data.reason,
-      });
       return { removed: data.id };
     }
     const data = schemas.set_summary.parse(input);

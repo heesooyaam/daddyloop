@@ -311,7 +311,7 @@ export interface Task {
     | 'quotaReview'
     | 'quotaStoppedAt'
     | 'firstAttemptId'
-  >;
+  > & { useCurrentInstructions?: true };
   quotaResumeRunId?: string;
   quotaResumeWithCurrentInstructions?: true;
   quotaPause?: { state: State; reason: string; resumeState?: State; jobId: string };
