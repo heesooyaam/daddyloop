@@ -554,6 +554,100 @@ describe('opt-in GitHub merging', () => {
     },
   );
 
+  it.each(['same', 'other run', 'moved base', 'owner question', 'paused', 'cancelled', 'plain'])(
+    'resumes a stopped conflict with the verified failing cases for that attempt (%s)',
+    async (scenario) => {
+      const f = await setup(daddyFixture(true));
+      try {
+        const { id } = f.task;
+        await f.daddy.settings(f.group.id, { autoMerge: true });
+        const base = 'd'.repeat(40);
+        f.setRemote({ base, start: base, mergeable: false, mergeConflict: true });
+        await f.engine.reconcile(id);
+        const previous = f.store.claim()!;
+        expect(previous.kind).toBe('fix');
+        const result = {
+          status:
+            scenario === 'owner question' ? ('needs_input' as const) : ('incomplete' as const),
+          summary: 'The full suite is still running',
+          question: scenario === 'owner question' ? 'Which target?' : undefined,
+          checkedHead: f.task.revision!.head,
+        };
+        f.store.event(id, 'runtime.result', result, previous.id);
+        await f.engine.completeJob(previous, result);
+        f.store.saveJob({ ...previous, status: 'completed' });
+        const stopped = f.store.getTask(id);
+        expect(stopped).toMatchObject({
+          state: 'needs_input',
+          resumeState: 'fixing',
+          fixingMergeConflict: true,
+        });
+        const job = {
+          id: 'coordinator',
+          groupId: f.group.id,
+          generation: f.group.generation,
+          profile: f.group.daddy,
+          createdAt: f.group.createdAt,
+          trigger: 'worker' as const,
+          status: 'running' as const,
+          input: 'Check the interrupted fix',
+        };
+        const summary = 'queue.test.ts fails after restart with an empty receipt';
+        const request = {
+          taskId: id,
+          ...(scenario !== 'plain' && {
+            fixChecks: { runId: scenario === 'other run' ? f.group.id : previous.id, summary },
+          }),
+        };
+        const controller = new AbortController();
+        const resume = () =>
+          f.daddy.call(job, 'resume_task', request, 'resume-once', controller.signal);
+        if (scenario === 'moved base') f.setRemote({ base: 'e'.repeat(40) });
+        if (scenario === 'paused') await f.engine.action(id, 'pause');
+        if (scenario === 'cancelled')
+          f.getPR.mockImplementationOnce(async () => {
+            controller.abort();
+            return stopped.pr!;
+          });
+        if (scenario !== 'same' && scenario !== 'plain') {
+          const before = f.store.getTask(id);
+          await expect(resume()).rejects.toMatchObject({ code: expect.stringMatching(/^stale_/) });
+          expect(f.store.activeJobs(id)).toHaveLength(0);
+          expect(f.store.getTask(id)).toEqual(before);
+          return;
+        }
+        await resume();
+        if (scenario === 'same') {
+          // Simulate a restart between enqueueing the fix and confirming the tool call.
+          const queued = f.store.activeJobs(id)[0];
+          f.store.db
+            .prepare("UPDATE operations SET status='pending', result=NULL WHERE id=?")
+            .run(queued.actionId!);
+        }
+        await resume();
+        const jobs = f.store.activeJobs(id);
+        expect(jobs).toMatchObject([{ role: 'author', kind: 'fix' }]);
+        const current = f.store.getTask(id);
+        const prompt = buildContext(f.store, current, jobs[0]);
+        expect(prompt).toContain('Resolve the merge conflicts');
+        expect(prompt.includes(summary)).toBe(scenario === 'same');
+        expect(
+          buildContext(f.store, { ...current, generation: current.generation + 1 }, jobs[0]),
+        ).not.toContain(summary);
+        expect(
+          buildContext(
+            f.store,
+            { ...current, revision: { ...current.revision!, base: 'changed' } },
+            jobs[0],
+          ),
+        ).not.toContain(summary);
+        expect(f.send).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
   it.each([
     'advance',
     'new head',

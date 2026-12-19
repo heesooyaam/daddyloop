@@ -464,6 +464,8 @@ export interface Job {
   firstAttemptId?: string;
   /** Base pinned before preparation of a conflict assignment, including one switched to an ordinary fix. */
   initialConflictBase?: string;
+  /** Reproduction notes for a resumed conflict. They never authorize a write. */
+  fixChecks?: { runId: string; summary: string; revision: Revision };
   notBefore?: string;
 }
 export function requestsHumanInput(result: AgentResult) {

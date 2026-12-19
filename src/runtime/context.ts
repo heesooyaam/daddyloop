@@ -128,6 +128,15 @@ export function buildContext(
       round: task.round,
     },
     approvedPlan: task.approvedPlan,
+    conflictChecksToReproduce:
+      job.role === 'author' &&
+      job.kind === 'fix' &&
+      job.taskId === task.id &&
+      job.generation === task.generation &&
+      task.fixingMergeConflict &&
+      sameRevision(job.fixChecks?.revision, task.revision)
+        ? job.fixChecks
+        : undefined,
     architecturePlan: task.planning?.result,
     relatedPlans:
       job.kind === 'plan' && group ? relatedArchitecturePlans(task, siblings) : undefined,
