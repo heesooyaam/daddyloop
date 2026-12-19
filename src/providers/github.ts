@@ -11,8 +11,43 @@ import type {
   Location,
 } from '../core/types.js';
 import { AppError } from '../core/types.js';
-import { type ReviewProvider, tag } from './provider.js';
+import { findingVersion } from '../core/review-decisions.js';
+import {
+  type ReviewReadOptions,
+  type ReviewPublishOptions,
+  type ReviewProvider,
+  tag,
+} from './provider.js';
 import { ProviderHttp, type Fetch } from './http.js';
+
+function githubPullRequestUrl(ref: PRRef, value: string | undefined) {
+  if (ref.provider !== 'github' || !value) return;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return;
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.host.toLowerCase() !== ref.host.toLowerCase() ||
+    url.pathname.toLowerCase() !== `/${ref.repo.toLowerCase()}/pull/${ref.number}`
+  )
+    return;
+  return url;
+}
+
+export function githubReviewIdFromUrl(ref: PRRef, value: string | undefined) {
+  const url = githubPullRequestUrl(ref, value);
+  return url && /^#pullrequestreview-([1-9][0-9]*)$/.exec(url.hash)?.[1];
+}
+
+export function githubFindingLinkMatches(ref: PRRef, value: string, id: string) {
+  const url = githubPullRequestUrl(ref, value);
+  return !!url && /^\d+$/.test(id) && (!url.hash || url.hash === `#discussion_r${id}`);
+}
 
 type GHReview = {
   id: number;
@@ -32,6 +67,8 @@ type GHComment = {
   path?: string;
   line?: number;
   original_line?: number;
+  start_line?: number | null;
+  original_start_line?: number | null;
   side?: 'LEFT' | 'RIGHT';
   user?: { login: string };
 };
@@ -47,11 +84,24 @@ const comment = (c: GHComment): ReviewComment => ({
         location: {
           path: c.path,
           line: c.line ?? c.original_line!,
+          startLine: (c.line ? c.start_line : c.original_start_line) ?? undefined,
           side: c.side ?? 'RIGHT',
         },
       }
     : {}),
 });
+function matchesReview(review: ReviewHandle, value: GHReview) {
+  return (
+    String(value.id) === review.id &&
+    value.commit_id === review.revision.head &&
+    (!review.authorId || String(value.user.id) === review.authorId)
+  );
+}
+
+function reviewReadUnavailable(error: unknown) {
+  return error instanceof AppError && error.code === 'provider_404';
+}
+
 export class GitHubProvider implements ReviewProvider {
   readonly http: ProviderHttp;
   constructor(host: string, token: string, fetcher?: Fetch, store?: Store) {
@@ -316,12 +366,21 @@ export class GitHubProvider implements ReviewProvider {
       throw new AppError('draft_create_unconfirmed', 'GitHub did not confirm the requested draft.');
     return this.handle(review, marker, revision);
   }
-  async getReview(ref: PRRef, review: ReviewHandle): Promise<ReviewSnapshot> {
+  async getReview(
+    ref: PRRef,
+    review: ReviewHandle,
+    options?: ReviewReadOptions,
+  ): Promise<ReviewSnapshot> {
     try {
-      const [value, comments] = await Promise.all([
-        this.http.request<GHReview>('GET', `${path(ref)}/reviews/${review.id}`),
-        this.http.pages<GHComment>(`${path(ref)}/reviews/${review.id}/comments`),
-      ]);
+      const [value, comments] = await this.reviewDetails(ref, review, options);
+      if (!matchesReview(review, value))
+        return {
+          status: 'partial',
+          body: '',
+          comments: [],
+          url: ref.url,
+          revision: { ...review.revision, head: value.commit_id },
+        };
       return {
         status:
           value.state === 'PENDING'
@@ -336,9 +395,10 @@ export class GitHubProvider implements ReviewProvider {
         revision: { ...review.revision, head: value.commit_id },
       };
     } catch (error) {
-      if (error instanceof AppError && error.code === 'provider_404')
+      if (reviewReadUnavailable(error))
         return {
-          status: 'missing',
+          status: 'partial',
+          readUnavailable: true,
           body: '',
           comments: [],
           url: ref.url,
@@ -347,18 +407,79 @@ export class GitHubProvider implements ReviewProvider {
       throw error;
     }
   }
-  async discardSupersededDraft(ref: PRRef, review: ReviewHandle, snapshot: ReviewSnapshot) {
+  private async reviewDetails(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions) {
     const url = `${path(ref)}/reviews/${review.id}`;
-    const [value, user, comments] = await Promise.all([
-      this.http.request<GHReview>('GET', url),
-      this.http.request<{ id: number }>('GET', '/user'),
-      this.http.pages<GHComment>(url + '/comments'),
+    const isPublished = (value: GHReview) =>
+      matchesReview(review, value) && value.state !== 'PENDING' && value.state !== 'DISMISSED';
+    const earlyFindings: ReviewComment[][] = [];
+    const observeUnconfirmed = (comments: ReviewComment[]) => {
+      options?.onUnconfirmedFindings?.(
+        comments.map((item) => ({ id: item.id, version: findingVersion(item) })),
+      );
+    };
+    let reviewMetadata: GHReview | undefined;
+    const metadata = this.http.request<GHReview>('GET', url).then((value) => {
+      if (isPublished(value)) {
+        options?.onPublicationConfirmed?.();
+        // The list can already have supplied evidence even if the next page fails.
+        for (const comments of earlyFindings) options?.onPublishedFindings?.(comments);
+      }
+      earlyFindings.length = 0;
+      reviewMetadata = value;
+      return value;
+    });
+    const [reviewResult, commentResult] = await Promise.allSettled([
+      metadata,
+      this.http.pages<GHComment>(
+        url + '/comments',
+        (options?.onPublishedFindings || options?.onUnconfirmedFindings) &&
+          ((items) => {
+            const comments = items.map(comment);
+            if (!reviewMetadata) {
+              // A page can invalidate a previous read before publication is established.
+              earlyFindings.push(comments);
+              observeUnconfirmed(comments);
+            } else if (isPublished(reviewMetadata)) options?.onPublishedFindings?.(comments);
+            else if (
+              reviewMetadata.state === 'PENDING' &&
+              review.authorId &&
+              matchesReview(review, reviewMetadata)
+            )
+              observeUnconfirmed(comments);
+          }),
+      ),
     ]);
+    // Retain provider backoff if the other endpoint also returned 404.
+    if (commentResult.status === 'rejected' && !reviewReadUnavailable(commentResult.reason))
+      throw commentResult.reason;
+    if (reviewResult.status === 'rejected') throw reviewResult.reason;
+    if (commentResult.status === 'rejected') throw commentResult.reason;
+    return [reviewResult.value, commentResult.value] as const;
+  }
+  async prepareDiscardSupersededDraft(
+    ref: PRRef,
+    review: ReviewHandle,
+    snapshot: ReviewSnapshot,
+    options?: ReviewReadOptions,
+  ) {
+    const url = `${path(ref)}/reviews/${review.id}`;
+    const [reviewResult, userResult] = await Promise.allSettled([
+      this.reviewDetails(ref, review, options),
+      this.http.request<{ id: number }>('GET', '/user'),
+    ]);
+    // Keep a retry deadline even when the other read failed with a 404.
+    for (const result of [reviewResult, userResult])
+      if (result.status === 'rejected' && !reviewReadUnavailable(result.reason))
+        throw result.reason;
+    if (reviewResult.status === 'rejected' || userResult.status === 'rejected')
+      throw new AppError('draft_read_unavailable', 'Could not confirm the old GitHub draft.');
+    const [value, comments] = reviewResult.value;
+    const user = userResult.value;
     if (
       value.state !== 'PENDING' ||
       String(user.id) !== review.authorId ||
       value.user.id !== user.id ||
-      value.commit_id !== review.revision.head ||
+      !matchesReview(review, value) ||
       value.body !== snapshot.body ||
       !value.body.endsWith(tag(review.marker)) ||
       comments.length
@@ -367,7 +488,7 @@ export class GitHubProvider implements ReviewProvider {
         'draft_changed',
         'The old draft changed. Inspect it before replacing the review.',
       );
-    await this.http.request('DELETE', url);
+    return () => this.http.request<void>('DELETE', url);
   }
   private async mutation<T>(query: string, input: object): Promise<T> {
     const base = this.http.baseUrl.replace(/\/api\/v3$/, '/api');
@@ -390,9 +511,10 @@ export class GitHubProvider implements ReviewProvider {
     review: ReviewHandle,
     id: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ) {
     if (current?.id === id && current.nodeId) return current;
-    const draft = await this.getReview(ref, review);
+    const draft = await this.getReview(ref, review, options);
     const item = draft.status === 'draft' && draft.comments.find((c) => c.id === id);
     if (!item || !item.nodeId)
       throw new AppError(
@@ -446,8 +568,9 @@ export class GitHubProvider implements ReviewProvider {
     id: string,
     body: string,
     current?: ReviewComment,
+    options?: ReviewReadOptions,
   ) {
-    const item = await this.draftComment(ref, review, id, current);
+    const item = await this.draftComment(ref, review, id, current, options);
     const result = await this.mutation<{
       updatePullRequestReviewComment: {
         pullRequestReviewComment: { id: string; body: string; url: string };
@@ -465,8 +588,14 @@ export class GitHubProvider implements ReviewProvider {
       );
     return { ...item, body: updated.body, url: updated.url };
   }
-  async deleteComment(ref: PRRef, review: ReviewHandle, id: string, current?: ReviewComment) {
-    const item = await this.draftComment(ref, review, id, current);
+  async deleteComment(
+    ref: PRRef,
+    review: ReviewHandle,
+    id: string,
+    current?: ReviewComment,
+    options?: ReviewReadOptions,
+  ) {
+    const item = await this.draftComment(ref, review, id, current, options);
     const result = await this.mutation<{
       deletePullRequestReviewComment: { clientMutationId: string };
     }>(
@@ -485,7 +614,8 @@ export class GitHubProvider implements ReviewProvider {
       body: `${body}\n\n${tag(review.marker)}`,
     });
   }
-  async publish(ref: PRRef, review: ReviewHandle) {
+  async publish(ref: PRRef, review: ReviewHandle, options?: ReviewPublishOptions) {
+    options?.beforePublish?.();
     await this.http.request('POST', `${path(ref)}/reviews/${review.id}/events`, {
       event: 'COMMENT',
     });

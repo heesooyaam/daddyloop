@@ -1143,7 +1143,20 @@ export function conflictReviewHandle(
     body?.match(/<!-- (daddyloop:[^\s<>]+) -->\s*$/)?.[1];
   const marker =
     feedback.marker || reviewMarker(complete ? evidence.snapshot?.body : snapshot.body);
-  const ownMarker = marker?.startsWith('daddyloop:' + task.id + ':') ? marker : '';
+  const markerOwner =
+    task.ref.provider === 'github' && marker
+      ? store.db
+          .prepare(
+            `SELECT json_extract(result,'$.id') AS id FROM operations
+             WHERE task_id=? AND id=? AND status='done' AND json_extract(result,'$.marker')=id`,
+          )
+          .get(task.id, marker)?.id
+      : undefined;
+  const ownMarker =
+    marker?.startsWith('daddyloop:' + task.id + ':') &&
+    (markerOwner === undefined || markerOwner === reviewId)
+      ? marker
+      : '';
   const keyedFinding =
     complete && snapshot.comments.find((comment) => findingKey(task.id, comment));
   const findingMarker = keyedFinding && (reviewMarker(keyedFinding.body) ?? keyedFinding.marker);
@@ -1820,7 +1833,12 @@ export async function recordedRecheckPublication(
       ? { review: recovered.review }
       : conflictReviewHandle(store, task, {
           reviewId,
-          snapshot,
+          // A cached summary can contain a marker copied from another review.
+          // On GitHub a publication row can bind the original ID without it.
+          snapshot:
+            !ownMarker && !recorded && task.ref.provider === 'github'
+              ? { ...snapshot, body: '' }
+              : snapshot,
           marker: ownMarker ? marker : undefined,
         });
     if (binding) {
@@ -2796,22 +2814,22 @@ export function repeatedReviewFindings(
       ...(receipt.feedbackRevision && { feedbackRevision: receipt.feedbackRevision }),
     };
     if (!receipt.conflict || receipt.feedbackRevision) {
-    const prior = releasedFeedback(store, task.id, attempt, receipt.target === undefined);
-    if (prior) {
-      if (receipt.conflict && prior.revision.head !== receipt.revision.head) return;
-      const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
-      keys = keys.filter((k) => earlier.has(k));
-      attempts.push(attempt);
-    } else if (
-      receipt.conflict ||
-      receipt.reviewId ||
-      receipt.branch !== task.pr.branch ||
-      receipt.targetBranch !== task.pr.targetBranch ||
-      !confirmedCIRepair(store, task.id, attempt, Number(row.id), cursor)
-    )
-      return;
-  }
-  if (attempts.length <= 1) recentHeads.add(attempt.before.head);
+      const prior = releasedFeedback(store, task.id, attempt, receipt.target === undefined);
+      if (prior) {
+        if (receipt.conflict && prior.revision.head !== receipt.revision.head) return;
+        const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
+        keys = keys.filter((k) => earlier.has(k));
+        attempts.push(attempt);
+      } else if (
+        receipt.conflict ||
+        receipt.reviewId ||
+        receipt.branch !== task.pr.branch ||
+        receipt.targetBranch !== task.pr.targetBranch ||
+        !confirmedCIRepair(store, task.id, attempt, Number(row.id), cursor)
+      )
+        return;
+    }
+    if (attempts.length <= 1) recentHeads.add(attempt.before.head);
     seen.add(attempt.before.head);
     head = attempt.before.head;
     cursor = Number(row.id);
