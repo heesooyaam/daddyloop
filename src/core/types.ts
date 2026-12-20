@@ -551,6 +551,7 @@ export interface Job {
     comments: Record<string, string>;
   };
   deferredResultRunId?: string;
+  reconcileDraftReads?: AdmittedPR;
   deferredFixFeedback?: ReviewSnapshot | null;
   errorCode?: string;
   profile?: AgentProfile;

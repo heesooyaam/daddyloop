@@ -17,12 +17,14 @@ import { checkReviewCoverage, coverageTool } from '../core/review-coverage.js';
 import {
   sameOpenTarget,
   samePullRequestTarget,
+  sameReviewTarget,
   staleConflictPreparation,
 } from '../core/pr-routing.js';
 import { GitHubRetryError, githubWait } from '../providers/github-quota.js';
 import { autoMergeEnabled, pollAutoMerge, reviewMergeWait } from '../core/auto-merge.js';
 import { confirmedSupersededDraft, type Engine } from '../core/engine.js';
 import type {
+  AgentResult,
   FixSave,
   Job,
   PullRequest,
@@ -41,7 +43,7 @@ import {
   requestsHumanInput,
 } from '../core/types.js';
 import { redact, redactEvent } from '../core/security.js';
-import type { AgentRuntime, RuntimeTool } from './agent.js';
+import { resultSchema, type AgentRuntime, type RuntimeTool } from './agent.js';
 import { Workspaces, git } from './workspaces.js';
 import { DemoProvider } from '../providers/demo.js';
 import { buildContext } from './context.js';
@@ -688,15 +690,20 @@ export class Worker {
               : undefined,
             job.deferredFixFeedback,
           )) === true;
+        if (abort.signal.aborted && job.reconcileDraftReads) {
+          job.status = 'cancelled';
+          return;
+        }
         delete job.deferredResult;
         delete job.deferredResultRunId;
+        delete job.reconcileDraftReads;
         delete job.deferredFixFeedback;
         job.status = 'completed';
         return;
       }
       const confirmAdvancedFix = async (before: PullRequest, resumeConflict = false) => {
         if (!(await this.engine.fixCanContinueOnAdvancedBase(task, before, resumeConflict))) return;
-        const confirmed = await this.engine.provider(prRef(task)).getPR(prRef(task));
+        const confirmed = await this.engine.broker.readReviewPR(task);
         if (
           sameOpenTarget(task.pr, confirmed) &&
           sameRevision(before, confirmed) &&
@@ -1154,6 +1161,7 @@ export class Worker {
         return true;
       };
       let findingCheckpoint = this.engine.broker.findingCheckpoint(task.id);
+      let attachedReviewPR: PullRequest | undefined;
       const checkAttachedDraft = async () => {
         this.readingBeforeStart.add(task.id);
         const ready = await this.engine.checkInitialGitHubDraft(job, cancelled);
@@ -1167,6 +1175,7 @@ export class Worker {
           return false;
         }
         task = current;
+        attachedReviewPR = current.pr;
         return true;
       };
       // Preserve the attached review before looking up earlier publications.
@@ -1535,6 +1544,43 @@ export class Worker {
       }
       // Keep late tool responses from changing the draft attached to the returned report.
       const toolJob = job.checkedDraft ? { ...job } : job;
+      const saveReviewForReconciliation = (result: AgentResult) => {
+        if (!unconfirmedTools.length || abort.signal.aborted || job.kind !== 'review') return false;
+        const current = store.getTask(job.taskId);
+        const reviewPR = attachedReviewPR ?? executionPR;
+        if (
+          !reviewPR ||
+          result.status !== 'completed' ||
+          result.checkedHead !== reviewPR.head ||
+          !sameRevision(current.revision, reviewPR) ||
+          !sameReviewTarget(current.pr, reviewPR) ||
+          current.generation !== job.generation ||
+          (job.groupId && store.getGroup(job.groupId).generation !== job.groupGeneration) ||
+          current.state !== 'reviewing' ||
+          !this.engine.broker.canReconcileDraftReads(
+            toolJob,
+            unconfirmedTools.map(({ error }) => error),
+          )
+        )
+          return false;
+        const { branch, targetBranch, cloneUrl, targetCloneUrl, draft } = reviewPR;
+        Object.assign(job, {
+          checkedDraft: structuredClone(toolJob.checkedDraft),
+          deferredResult: result,
+          deferredResultRunId: job.id,
+          reconcileDraftReads: {
+            ...revisionOf(reviewPR),
+            branch,
+            targetBranch,
+            cloneUrl,
+            targetCloneUrl,
+            draft,
+          },
+        });
+        store.saveJob(job);
+        return true;
+      };
+
       const result = await (demo ? this.demoRuntime : this.liveRuntime).run({
         task,
         job,
@@ -1623,11 +1669,20 @@ export class Worker {
           if (type !== 'runtime.result' || job.kind !== 'review') return record();
           store.transaction(() => {
             record();
+            const parsed = resultSchema.safeParse(data);
+            const reconciling =
+              parsed.success &&
+              saveReviewForReconciliation({
+                ...parsed.data,
+                question: parsed.data.question ?? undefined,
+              });
             if (!unconfirmedTools.length && toolJob.checkedDraft)
               store.saveJob({ ...job, checkedDraft: toolJob.checkedDraft });
             store.event(
               job.taskId,
-              unconfirmedTools.length ? 'job.result_delivery_blocked' : 'job.result_delivery_ready',
+              unconfirmedTools.length && !reconciling
+                ? 'job.result_delivery_blocked'
+                : 'job.result_delivery_ready',
               {},
               job.id,
             );
@@ -1698,19 +1753,11 @@ export class Worker {
           }
         },
       });
-      job.checkedDraft = toolJob.checkedDraft && structuredClone(toolJob.checkedDraft);
+      if (!job.reconcileDraftReads)
+        job.checkedDraft = toolJob.checkedDraft && structuredClone(toolJob.checkedDraft);
       // The model may already have retried the exact operation during this turn.
       const pendingRetry = unconfirmedTools.at(-1);
-      if (
-        pendingRetry &&
-        (abort.signal.aborted ||
-          result.status !== 'completed' ||
-          result.checkedHead !== task.revision?.head ||
-          !(await this.engine.broker.reconcileDraftReads(
-            toolJob,
-            unconfirmedTools.map(({ error }) => error),
-          )))
-      )
+      if (pendingRetry && !job.reconcileDraftReads && !saveReviewForReconciliation(result))
         throw pendingRetry.error;
       // Finish recording any saved commit before considering a forced model switch.
       if (job.role === 'author') this.finalizing.add(job.id);
@@ -1791,6 +1838,13 @@ export class Worker {
           throw error;
         }
       }
+      if (abort.signal.aborted && job.reconcileDraftReads) {
+        job.status = 'cancelled';
+        return;
+      }
+      delete job.deferredResult;
+      delete job.deferredResultRunId;
+      delete job.reconcileDraftReads;
       job.status = abort.signal.aborted ? 'cancelled' : 'completed';
     } catch (error) {
       if (this.readingBeforeStart.has(job.taskId) && cancelled()) {

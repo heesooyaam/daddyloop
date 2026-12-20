@@ -124,7 +124,11 @@ export async function attestReviewLesson(
       .prepare(
         "SELECT 1 FROM operations WHERE task_id=? AND status='done' AND request=? AND id GLOB ? LIMIT 1",
       )
-      .get(task.id, hash, task.review.marker + ':' + job.id + ':set_summary:*')
+      .get(
+        task.id,
+        hash,
+        task.review.marker + ':' + (job.deferredResultRunId ?? job.id) + ':set_summary:*',
+      )
   )
     return;
   try {

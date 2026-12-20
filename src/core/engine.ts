@@ -1404,7 +1404,7 @@ export class Engine {
           sameRevision(intent.revision, observed)
           ? async (owner) => {
               const fresh = await this.broker.readReviewPR(task, provider);
-              if ((await this.provider(ref).reviewAccount?.()) !== owner)
+              if ((await this.broker.readReviewAccount(task, this.provider(ref))) !== owner)
                 throw new AppError(
                   'draft_owner_changed',
                   'The GitHub account changed before draft creation.',
@@ -1432,7 +1432,7 @@ export class Engine {
             }
           : undefined,
       );
-      const account = handle && (await this.provider(ref).reviewAccount?.());
+      const account = handle && (await this.broker.readReviewAccount(task, this.provider(ref)));
       const pr = await this.broker.readReviewPR(task, provider);
       const localDraft = !!(
         handle &&
@@ -1633,7 +1633,7 @@ export class Engine {
           return false;
         const ref = prRef(task);
         const provider = this.provider(ref);
-        const owner = await provider.reviewAccount?.();
+        const owner = await this.broker.readReviewAccount(task, provider);
         if (owner !== task.review.authorId)
           throw new AppError('draft_changed', draftInspectionRequired);
         const snapshot = await this.broker.readReviewObservation(
@@ -1710,7 +1710,7 @@ export class Engine {
             const earlier = await this.readEarlierPublications(task, previous?.pr ?? pr);
             const sourcesRefreshed = !!previous || earlier.snapshots.length > 0;
             const latestPR = sourcesRefreshed ? await this.recheckReviewPR(task, earlier.pr) : pr;
-            if ((await provider.reviewAccount?.()) !== owner)
+            if ((await this.broker.readReviewAccount(task, provider)) !== owner)
               throw new AppError('draft_changed', draftInspectionRequired);
             const latestDraft = await this.broker.readReviewObservation(
               task,
@@ -3522,7 +3522,7 @@ export class Engine {
       throw new AppError('draft_changed', draftInspectionRequired);
     const ref = prRef(task);
     const provider = this.provider(ref);
-    const owner = await provider.reviewAccount?.();
+    const owner = await this.broker.readReviewAccount(task, provider);
     const legacy =
       (!provider.reviewAccount || !handle.authorId) &&
       !this.broker.hasReviewObservation(task, handle);
@@ -3538,7 +3538,7 @@ export class Engine {
           )
         : await this.broker.readReviewObservation(task, handle, previous, provider));
     assertReviewNotDismissed(native);
-    if ((await this.provider(ref).reviewAccount?.()) !== owner)
+    if ((await this.broker.readReviewAccount(task, this.provider(ref))) !== owner)
       throw new AppError('draft_changed', draftInspectionRequired);
     const unchangedDraft =
       !!owner &&
@@ -3971,7 +3971,12 @@ export class Engine {
   hasObservedMerge(task: Task) {
     if (!task.pr || task.ref.provider !== 'github') return false;
     const { evidence, observed } = this.mergeEvidence(task, task.pr);
-    return task.pr.state === 'merged' || !!evidence || observed.length > 0;
+    return (
+      task.pr.state === 'merged' ||
+      !!evidence ||
+      observed.length > 0 ||
+      this.broker.observedMergeCommits(task).length > 0
+    );
   }
 
   async conflictingObservedMerge(task: Task, pr: PullRequest, observeOnly = false) {
@@ -3979,6 +3984,7 @@ export class Engine {
     if (!saved) return false;
     const { key, evidence, observed } = this.mergeEvidence(task, saved);
     const confirmed = evidence?.confirmed;
+    const raw = this.broker.observedMergeCommits(task);
     const deferred = task.draftStart?.mergeVerification;
     const commits = new Set(
       [
@@ -3989,9 +3995,9 @@ export class Engine {
       ].filter(Boolean),
     );
     if (commits.size > 1) return true;
-    const knownCommit = commits.values().next().value;
+    const knownCommit = commits.values().next().value ?? raw[0];
     if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
-      return saved.state === 'merged' || !!evidence || !!observed.length;
+      return saved.state === 'merged' || !!evidence || !!observed.length || !!raw.length;
     if (
       (knownCommit && knownCommit !== pr.mergeCommit) ||
       (deferred &&
@@ -4835,7 +4841,7 @@ export class Engine {
       return false;
     const groupGeneration = task.groupId ? this.store.getGroup(task.groupId).generation : undefined;
     const ref = prRef(task);
-    const pr = await this.provider(ref).getPR(ref);
+    const pr = await this.broker.readReviewPR(task, this.provider(ref));
     manual?.check?.();
     if (
       !this.carriedFixRecovery(task, pr) ||
@@ -6784,7 +6790,7 @@ export class Engine {
         const checkpoint = this.broker.findingCheckpoint(task.id);
         if (!(await this.checkMergedFindings(task))) return;
         const checked = this.broker.findingCheckpoint(task.id);
-        const confirmed = await this.provider(prRef(task)).getPR(prRef(task));
+        const confirmed = await this.broker.readReviewPR(task);
         if (!task.pr || !sameMergedRevision(task.pr, confirmed)) {
           delete task.verifiedMerge;
           this.state(task, 'needs_input', 'The merged revision changed during verification');
@@ -7363,7 +7369,7 @@ export class Engine {
       return this.broker.readObservedReview(task, review, previous, provider);
     const native = await this.broker.readReviewObservation(task, review, previous, provider);
     assertReviewNotDismissed(native);
-    if ((await provider.reviewAccount()) !== review.authorId)
+    if ((await this.broker.readReviewAccount(task, provider)) !== review.authorId)
       throw new AppError(
         'draft_owner_changed',
         'Reconnect the original GitHub account to use the preserved review.',
@@ -8480,7 +8486,7 @@ export class Engine {
     }
 
     if (save.checkpointTarget) {
-      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      const pr = await this.broker.readReviewPR(task);
       if (
         !sameOpenTarget(save.pr, pr) ||
         !sameRevision(pr, save.checkpointTarget) ||
@@ -8508,7 +8514,7 @@ export class Engine {
         save.confirmedUnchanged = true;
         this.store.saveTask(task);
       }
-      const pr = await this.provider(prRef(task)).getPR(prRef(task));
+      const pr = await this.broker.readReviewPR(task);
       if (
         task.reviewLimitResume &&
         !this.matchesReviewLimitRevision(task, pr, task.reviewLimitResume.revision)
@@ -8697,7 +8703,7 @@ export class Engine {
         ciDeliveryPR = pr;
       }
       if (!saved && job.quotaReview && job.kind === 'fix' && !conflictDelivery)
-        await this.checkQuotaReview(task, job, await this.provider(prRef(task)).getPR(prRef(task)));
+        await this.checkQuotaReview(task, job, await this.broker.readReviewPR(task));
       if (
         !saved &&
         !ciDelivery &&
@@ -9085,6 +9091,19 @@ export class Engine {
           this.state(task, 'needs_input', 'Reviewer reported a different revision');
           return;
         }
+        if (job.reconcileDraftReads) {
+          const reconciled = await this.broker.reconcileDraftReads(job).catch((error: unknown) => {
+            if (!(error instanceof AppError) || error instanceof GitHubRetryError) throw error;
+            if (error.code !== 'draft_changed' && error.code !== 'feedback_unconfirmed')
+              throw error;
+            return false;
+          });
+          if (!reconciled) {
+            task.resumeState = 'reviewing';
+            this.state(task, 'needs_input', draftInspectionRequired);
+            return;
+          }
+        }
         if (!(await this.confirmOpenReviewSources(task, pr))) return;
         const tracked = this.broker.hasReviewObservation(task, task.review!);
         const readSnapshot = () =>
@@ -9194,7 +9213,7 @@ export class Engine {
           return;
         }
         if (task.draftRecheck) {
-          if (!this.draftRechecked(task, job.id, snapshot)) {
+          if (!this.draftRechecked(task, job.deferredResultRunId ?? job.id, snapshot)) {
             if (!task.draftRecheck.retried) {
               this.store.transaction(() => {
                 task.draftRecheck!.retried = true;
@@ -9591,6 +9610,40 @@ export class Engine {
             this.store.event(id, 'human.resume', { reason });
           });
           return task;
+        }
+        if (task.state === 'paused' && task.resumeState === 'reviewing' && task.review) {
+          const previous = this.store
+            .jobs(id)
+            .findLast(
+              (job) =>
+                job.kind === 'review' &&
+                job.status === 'cancelled' &&
+                job.generation === task.generation - 1 &&
+                job.deferredResult?.status === 'completed' &&
+                job.reconcileDraftReads &&
+                job.checkedDraft?.reviewId === task.review?.id &&
+                job.nativeReviewMarker === task.review?.marker &&
+                sameRevision(job.reconcileDraftReads, task.revision),
+            );
+          if (previous) {
+            this.store.transaction(() => {
+              const retry = this.store.enqueue(task, previous.role, previous.kind, previous.input);
+              this.store.saveJob({
+                ...previous,
+                ...retry,
+                error: undefined,
+                errorCode: undefined,
+                finishedAt: undefined,
+                notBefore: undefined,
+                startedAt: undefined,
+                threadId: undefined,
+                turnId: undefined,
+              });
+              this.state(task, 'reviewing', 'Checking the saved reviewer report');
+              this.store.event(id, 'human.resume', { reason });
+            });
+            return task;
+          }
         }
         if (task.draftStart && !task.review) {
           this.state(task, 'queued', 'Waiting to retry the GitHub review draft');
@@ -10140,6 +10193,7 @@ export class Engine {
             job.status = sameGeneration ? 'completed' : 'cancelled';
             delete job.deferredResult;
             delete job.deferredResultRunId;
+            delete job.reconcileDraftReads;
             delete job.deferredFixFeedback;
             job.finishedAt = now();
             this.store.transaction(() => {
@@ -10488,7 +10542,7 @@ export class Engine {
   }
 
   private async checkFixDelivery(task: Task, job: Job, feedback?: ReviewSnapshot | null) {
-    const pr = await this.provider(prRef(task)).getPR(prRef(task));
+    const pr = await this.broker.readReviewPR(task);
     if (task.fixingMergeConflict)
       return this.checkConflictFix(
         task,
@@ -11281,7 +11335,7 @@ export class Engine {
           'submitted_head_changed',
           'The task now has a different saved commit. Inspect the submission before connecting.',
         );
-      const pr = await this.provider(ref).getPR(ref);
+      const pr = await this.broker.readReviewPR(task, this.provider(ref));
       if (expectedHead && pr.head !== expectedHead)
         throw new AppError(
           'submitted_head_changed',

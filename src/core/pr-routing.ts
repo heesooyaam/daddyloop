@@ -50,8 +50,8 @@ export function sameReviewTarget(expected: BranchTarget | undefined, current: Br
 // An open PR submitted for review as a draft can stay a draft. An owner
 // moving a ready PR back to draft must stop the current review.
 export function draftBlocksReview(
-  previous: PullRequest | undefined,
-  current: PullRequest,
+  previous: Pick<PullRequest, 'draft'> | undefined,
+  current: Pick<PullRequest, 'draft' | 'state'>,
   observedReady = false,
 ) {
   return (

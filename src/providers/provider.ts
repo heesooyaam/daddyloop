@@ -40,11 +40,21 @@ export interface ReviewPublishOptions extends ReviewReadOptions {
 
 export type PullRequestIdentity = Pick<
   PullRequest,
-  'head' | 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl' | 'state' | 'draft'
+  | 'head'
+  | 'branch'
+  | 'targetBranch'
+  | 'cloneUrl'
+  | 'targetCloneUrl'
+  | 'state'
+  | 'draft'
+  | 'mergeCommit'
 >;
 
 export interface ReviewProvider {
-  getPR(ref: PRRef, observe?: (pr: PullRequestIdentity) => void): Promise<PullRequest>;
+  getPR(
+    ref: PRRef,
+    observe?: (pr: PullRequestIdentity, revision?: Revision) => void,
+  ): Promise<PullRequest>;
   reviewSteps?(
     ref: PRRef,
     pr: PullRequest,

@@ -122,7 +122,10 @@ export class GitHubProvider implements ReviewProvider {
   reviewSteps(ref: PRRef, pr: PullRequest, root: string, signal: AbortSignal) {
     return githubReviewSteps(this.http, ref, pr, root, signal);
   }
-  async getPR(ref: PRRef, observe?: (pr: PullRequestIdentity) => void): Promise<PullRequest> {
+  async getPR(
+    ref: PRRef,
+    observe?: (pr: PullRequestIdentity, revision?: Revision) => void,
+  ): Promise<PullRequest> {
     const pr = await this.http.request<{
       title: string;
       body: string;
@@ -143,6 +146,7 @@ export class GitHubProvider implements ReviewProvider {
       targetCloneUrl: pr.base.repo?.clone_url,
       state: pr.merged ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
       draft: pr.draft,
+      mergeCommit: pr.merged ? pr.merge_commit_sha : undefined,
     };
     observe?.(identity);
     const [status, checks, base] = await Promise.all([
@@ -150,7 +154,12 @@ export class GitHubProvider implements ReviewProvider {
         statuses: { context: string; state: string; target_url?: string }[];
       }>('GET', `/repos/${ref.repo}/commits/${pr.head.sha}/status?per_page=100`),
       this.getChecks(ref, pr.head.sha),
-      pr.state === 'open' && !pr.merged ? this.targetHead(ref, pr.base.ref) : pr.base.sha,
+      pr.state === 'open' && !pr.merged
+        ? this.targetHead(ref, pr.base.ref).then((base) => {
+            observe?.(identity, { head: identity.head, base, start: base });
+            return base;
+          })
+        : pr.base.sha,
     ]);
     // The combined status endpoint only exposes one page of contexts. Read all statuses
     // and keep the latest status per context, including reruns of previously failed jobs.
@@ -186,7 +195,6 @@ export class GitHubProvider implements ReviewProvider {
       ...identity,
       mergeable: pr.mergeable == null ? null : pr.mergeable && pr.mergeable_state === 'clean',
       mergeConflict: pr.mergeable === false && pr.mergeable_state === 'dirty',
-      mergeCommit: pr.merged ? pr.merge_commit_sha : undefined,
       base,
       start: base,
       title: pr.title,

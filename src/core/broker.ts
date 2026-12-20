@@ -238,11 +238,21 @@ interface DraftWriteBatch {
   version: number;
 }
 
+interface ReviewWriteAdmission {
+  pr?: PullRequest;
+  revision?: Revision;
+  owner?: string;
+  invalidated: boolean;
+  ownerEvidence: Set<string>;
+  revisionEvidence: Revision[];
+}
+
 export class Broker {
   private draftWrites = new Map<string, DraftWriteBatch>();
   readonly outbox: Outbox;
   private draftReceiptVersions = new WeakMap<Job, number>();
   private overlappingDraftReads = new WeakMap<GitHubRetryError, { job: Job; version: number }>();
+  private reviewWriteAdmissions = new Map<string, Set<ReviewWriteAdmission>>();
   private reviewPRReads = new Map<
     string,
     {
@@ -278,6 +288,76 @@ export class Broker {
     );
   }
 
+  private reviewWriteKey(task: Task) {
+    const { host, repo, number } = prRef(task);
+    return JSON.stringify([task.id, host, repo, number]);
+  }
+
+  private async withReviewWriteAdmission<T>(
+    task: Task,
+    revision: Revision | undefined,
+    perform: (check: () => void, admission: ReviewWriteAdmission) => Promise<T>,
+  ) {
+    const admission: ReviewWriteAdmission = {
+      pr: task.pr,
+      revision,
+      owner: task.review?.authorId ?? task.draftStart?.owner,
+      invalidated: false,
+      ownerEvidence: new Set(),
+      revisionEvidence: [],
+    };
+    if (task.ref.provider !== 'github') return perform(() => {}, admission);
+    const key = this.reviewWriteKey(task);
+    const admissions = this.reviewWriteAdmissions.get(key) ?? new Set();
+    this.reviewWriteAdmissions.set(key, admissions);
+    admissions.add(admission);
+    try {
+      return await perform(() => {
+        if (
+          admission.invalidated ||
+          (admission.owner && [...admission.ownerEvidence].some((id) => id !== admission.owner)) ||
+          (admission.revision &&
+            admission.revisionEvidence.some((value) => !sameRevision(value, admission.revision)))
+        )
+          throw new AppError('draft_changed', 'The PR or GitHub account changed before writing.');
+      }, admission);
+    } finally {
+      admissions.delete(admission);
+      if (!admissions.size) this.reviewWriteAdmissions.delete(key);
+    }
+  }
+
+  private observeReviewPRIdentity(task: Task, pr: PullRequestIdentity, revision?: Revision) {
+    for (const admission of this.reviewWriteAdmissions.get(this.reviewWriteKey(task)) ?? []) {
+      if (revision && !admission.revision) admission.revisionEvidence.push(revision);
+      if (
+        pr.state !== 'open' ||
+        this.draftBlocksReview(task, pr, admission.pr) ||
+        (admission.pr && !sameReviewTarget(admission.pr, pr)) ||
+        (admission.revision && admission.revision.head !== pr.head) ||
+        (revision && admission.revision && !sameRevision(admission.revision, revision))
+      )
+        admission.invalidated = true;
+    }
+  }
+
+  observedMergeCommits(task: Task) {
+    return task.ref.provider === 'github' && task.pr
+      ? (this.store.setting<(string | null)[]>(this.reviewReadinessKey(task, task.pr) + ':merge') ??
+          [])
+      : [];
+  }
+
+  async readReviewAccount(task: Task, provider = this.provider(prRef(task))) {
+    const owner = await provider.reviewAccount?.();
+    if (task.ref.provider === 'github' && owner !== undefined) {
+      for (const admission of this.reviewWriteAdmissions.get(this.reviewWriteKey(task)) ?? []) {
+        admission.ownerEvidence.add(owner);
+      }
+    }
+    return owner;
+  }
+
   private observeReviewReadiness(
     task: Task,
     key: string,
@@ -300,7 +380,11 @@ export class Broker {
       this.store.setSetting(key, status);
   }
 
-  draftBlocksReview(task: Task, pr: PullRequest, previous = task.pr) {
+  draftBlocksReview(
+    task: Task,
+    pr: PullRequestIdentity,
+    previous: Pick<PullRequest, 'draft'> | undefined = task.pr,
+  ) {
     return draftBlocksReview(
       previous,
       pr,
@@ -340,17 +424,30 @@ export class Broker {
     const started = ++reads.sequence;
     const sawNewerDraft = (key: string) => (reads.drafts.get(key) ?? 0) > started;
     let observed = false;
-    const observe = (pr: PullRequestIdentity) => {
+    const observe = (pr: PullRequestIdentity, revision?: Revision) => {
+      if (revision) {
+        this.observeReviewPRIdentity(task, pr, revision);
+        return;
+      }
       observed = true;
-      if (pr.state !== 'open' || pr.draft === undefined) return;
-      const key = this.reviewReadinessKey(task, pr);
-      if (pr.draft) reads.drafts.set(key, ++reads.sequence);
-      // Record the PR response even if reading CI or the target ref fails.
-      this.observeReviewReadiness(task, key, pr, !pr.draft && sawNewerDraft(key));
+      if (pr.state === 'merged' && !pr.draft) {
+        const key = this.reviewReadinessKey(task, pr) + ':merge';
+        const commits = this.store.setting<(string | null)[]>(key) ?? [];
+        if (!commits.length || (pr.mergeCommit && !commits[0]))
+          this.store.setSetting(key, [pr.mergeCommit ?? null]);
+      }
+      if (pr.state === 'open' && pr.draft !== undefined) {
+        const key = this.reviewReadinessKey(task, pr);
+        if (pr.draft) reads.drafts.set(key, ++reads.sequence);
+        // Record the PR response even if reading CI or the target ref fails.
+        this.observeReviewReadiness(task, key, pr, !pr.draft && sawNewerDraft(key));
+      }
+      this.observeReviewPRIdentity(task, pr);
     };
     try {
       const pr = await provider.getPR(ref, observe);
       if (!observed) observe(pr);
+      this.observeReviewPRIdentity(task, pr, pr);
       if (pr.state === 'merged' && !options?.deferMerge) await this.observeMerge?.(task, pr);
       if (pr.state !== 'open' || pr.draft !== false) return pr;
       const key = this.reviewReadinessKey(task, pr);
@@ -848,7 +945,7 @@ export class Broker {
     handle: ReviewHandle,
     provider = this.provider(prRef(task)),
   ) {
-    if ((await provider.reviewAccount?.()) !== handle.authorId)
+    if ((await this.readReviewAccount(task, provider)) !== handle.authorId)
       throw new AppError(
         'draft_changed',
         'Reconnect the original GitHub account to use this review.',
@@ -1332,6 +1429,18 @@ export class Broker {
     provider: ReviewProvider,
     beforeWrite?: (owner: string) => Promise<void>,
   ) {
+    return this.withReviewWriteAdmission(task, task.draftStart!.revision, (check, admission) =>
+      this.resolveDraft(task, provider, check, admission, beforeWrite),
+    );
+  }
+
+  private async resolveDraft(
+    task: Task,
+    provider: ReviewProvider,
+    check: () => void,
+    admission: ReviewWriteAdmission,
+    beforeWrite?: (owner: string) => Promise<void>,
+  ) {
     const intent = task.draftStart!;
     const { marker, revision } = intent;
     const ref = intent.ref ?? prRef(task);
@@ -1351,7 +1460,8 @@ export class Broker {
       return this.ensureReview(task);
     }
 
-    const owner = await provider.reviewAccount();
+    const owner = (await this.readReviewAccount(task, provider))!;
+    admission.owner = owner;
     if (intent.owner && intent.owner !== owner)
       throw new AppError(
         'draft_owner_changed',
@@ -1498,6 +1608,7 @@ export class Broker {
       () => {
         if (match) return Promise.resolve({ ...match, revision });
         this.assertReviewWritable(task);
+        check();
         return provider.postReview!(ref, revision, marker, owner);
       },
       async () => (match ? { found: true, value: { ...match, revision } } : { found: false }),
@@ -1627,30 +1738,27 @@ export class Broker {
     this.assertReviewHistoryAccess(job, pinned);
     return readReviewDecisions(this.store, pinned, job.role, reviewDecisionQuery.parse(input));
   }
-  async reconcileDraftReads(job: Job, errors: GitHubRetryError[]) {
+  canReconcileDraftReads(job: Job, errors: GitHubRetryError[]) {
     const version = this.draftReceiptVersions.get(job) ?? 0;
-    if (
-      !errors.every((error) => {
+    return (
+      !!job.checkedDraft &&
+      errors.every((error) => {
         const read = this.overlappingDraftReads.get(error);
         return read?.job === job && read.version < version;
       })
-    )
-      return false;
-    try {
-      // Check the completed run against its admitted content and receipts.
-      // This internal reread cannot credit the reviewer with unseen owner edits.
-      const snapshot = (await this.call(job, 'read_review', {}, undefined, true)) as ReviewSnapshot;
-      const task = this.store.getTask(job.taskId);
-      return (
-        !!task.review &&
-        task.generation === job.generation &&
-        this.matchesCheckedDraft(task, job, snapshot) &&
-        !this.hasUnsettledDraftWrites(task, snapshot)
-      );
-    } catch (error) {
-      if (error instanceof AppError) return false;
-      throw error;
-    }
+    );
+  }
+
+  async reconcileDraftReads(job: Job) {
+    // An internal reread cannot credit the reviewer with unseen owner edits.
+    const snapshot = (await this.call(job, 'read_review', {}, undefined, true)) as ReviewSnapshot;
+    const task = this.store.getTask(job.taskId);
+    return (
+      !!task.review &&
+      task.generation === job.generation &&
+      this.matchesCheckedDraft(task, job, snapshot) &&
+      !this.hasUnsettledDraftWrites(task, snapshot)
+    );
   }
 
   // Provider writes may take effect in a different order than their responses.
@@ -1725,6 +1833,22 @@ export class Broker {
     reconcileOnly = false,
   ): Promise<unknown> {
     const task = this.store.getTask(job.taskId);
+    if (!['set_summary', 'add_comment', 'edit_comment', 'remove_comment'].includes(tool))
+      return this.callReviewTool(task, job, tool, input, callId, reconcileOnly, () => {});
+    return this.withReviewWriteAdmission(task, task.revision, (check) =>
+      this.callReviewTool(task, job, tool, input, callId, reconcileOnly, check),
+    );
+  }
+
+  private async callReviewTool(
+    task: Task,
+    job: Job,
+    tool: string,
+    input: unknown,
+    callId: string,
+    reconcileOnly: boolean,
+    check: () => void,
+  ): Promise<unknown> {
     if (task.generation !== job.generation || task.state === 'paused')
       throw new AppError('stale_run', 'This run no longer has permission to change the task');
     if (job.kind === 'plan')
@@ -1990,9 +2114,14 @@ export class Broker {
     let snapshot: ReviewSnapshot;
     if (original) {
       const pr = await this.readReviewPR(task, provider);
+      const reconciliation = reconcileOnly ? job.reconcileDraftReads : undefined;
       if (
         !sameReviewTarget(task.pr, pr) ||
         !sameRevision(task.revision, pr) ||
+        (reconciliation &&
+          (!sameReviewTarget(reconciliation, pr) ||
+            !sameRevision(reconciliation, pr) ||
+            this.draftBlocksReview(task, pr, reconciliation))) ||
         pr.state !== 'open' ||
         this.draftBlocksReview(task, pr) ||
         (!sameRevision(handle.revision, pr) &&
@@ -2151,6 +2280,7 @@ export class Broker {
     }
     const assertMayEdit = () => {
       this.assertReviewWritable(task);
+      check();
       const current = original ? reviewHeader() : undefined;
       if (
         original &&
@@ -2331,13 +2461,14 @@ export class Broker {
             task.id,
             key,
             data,
-            async () =>
-              old.body === next
-                ? old
-                : provider.updateComment(prRef(task), handle, data.id, next, old, {
-                    ...this.reviewReadOptions(task, handle),
-                    beforeCommentWrite: original ? beforeCommentWrite(old) : undefined,
-                  }),
+            async () => {
+              if (old.body === next) return old;
+              assertMayEdit();
+              return provider.updateComment(prRef(task), handle, data.id, next, old, {
+                ...this.reviewReadOptions(task, handle),
+                beforeCommentWrite: original ? beforeCommentWrite(old) : undefined,
+              });
+            },
             async () => {
               const found = (original ? snapshot : await refresh()).comments.find(
                 (c) => c.id === data.id && c.body === next,
@@ -2418,6 +2549,7 @@ export class Broker {
             key,
             data,
             async () => {
+              assertMayEdit();
               await provider.deleteComment(prRef(task), handle, data.id, old, {
                 ...this.reviewReadOptions(task, handle),
                 beforeCommentWrite: original ? beforeCommentWrite(old) : undefined,
@@ -3737,6 +3869,19 @@ export class Broker {
     observePrevious?: PublishedFindingObserver,
     checkpoint?: number,
   ): Promise<ReviewSnapshot> {
+    return this.withReviewWriteAdmission(task, undefined, (check, admission) =>
+      this.publishReview(task, check, admission, verifyFindings, observePrevious, checkpoint),
+    );
+  }
+
+  private async publishReview(
+    task: Task,
+    check: () => void,
+    admission: ReviewWriteAdmission,
+    verifyFindings?: (pr: PullRequest, snapshot: ReviewSnapshot) => Promise<void>,
+    observePrevious?: PublishedFindingObserver,
+    checkpoint?: number,
+  ): Promise<ReviewSnapshot> {
     const provider = this.provider(prRef(task));
     if (!task.review) throw new AppError('review_missing', 'No review to publish');
     const ref = prRef(task),
@@ -3746,6 +3891,7 @@ export class Broker {
     const reviewed = task.reviewedDraft ?? task.snapshot;
     const assertMayPublish = (draft: ReviewSnapshot) => {
       this.assertReviewWritable(task);
+      check();
       if (!original) return;
       const latest = this.store.getTask(task.id);
       if (
@@ -3772,6 +3918,7 @@ export class Broker {
           'stale_revision',
           'PR revision changed. This review cannot release feedback for the new revision.',
         );
+      admission.revision ??= pr;
       if (original) await this.confirmReviewAccount(task, handle, provider);
       let draft = original
         ? await this.readAttachedReview(task, handle, task.snapshot, provider)
