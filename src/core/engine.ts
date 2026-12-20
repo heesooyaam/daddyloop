@@ -10787,9 +10787,10 @@ export class Engine {
         if (reviewerActive) task.reviewFinished = false;
         this.store.cancelJobs(id);
         this.state(task, 'needs_input', reason);
-        this.store.event(id, source, { reason }, running?.id);
       });
       this.onCancel(id);
+      // Recovery uses the committed pause even if recording its diagnostic event is interrupted.
+      this.store.event(id, source, { reason }, running?.id);
     });
   }
   async restorePendingConflict(

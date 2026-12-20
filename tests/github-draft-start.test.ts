@@ -7614,6 +7614,18 @@ it.each([
   } as const,
   ...(['unchanged', 'owner edit'] as const).map((nativeResult) => ({
     action: 'add' as const,
+    adapter: 'codex' as const,
+    overlap: 'session before disk recovery',
+    order: 'sequential' as const,
+    nativePause: 'resource' as const,
+    reread: true,
+    direct: false,
+    deferred: false,
+    nativeResult,
+    missingPauseEvent: true,
+  })),
+  ...(['unchanged', 'owner edit'] as const).map((nativeResult) => ({
+    action: 'add' as const,
     order: 'sequential' as const,
     nativePause: 'session' as const,
     adapter: 'claude' as const,
@@ -7647,7 +7659,7 @@ it.each([
     nativeResult,
   })),
 ])(
-  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread, nativePause=$nativePause, adapter=$adapter, overlap=$overlap)',
+  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread, nativePause=$nativePause, adapter=$adapter, overlap=$overlap, missingPauseEvent=$missingPauseEvent)',
   async (scenario) => {
     const { action, order, direct, deferred } = scenario;
     const nativeResult = 'nativeResult' in scenario ? String(scenario.nativeResult) : undefined;
@@ -7927,7 +7939,22 @@ it.each([
             else if (nativePause === 'session') await session().pause('auto-merge');
             else {
               Object.assign(first.resources, { ok: false, reasons: ['Disk low'] });
-              await first.worker.tick();
+              if ('missingPauseEvent' in scenario) {
+                const failure = new Error('Stopped before recording the resource pause event');
+                const record = f.store.event.bind(f.store);
+                const pauseEvent = vi.spyOn(f.store, 'event').mockImplementation((...args) => {
+                  if (args[1] === 'resource.pause') throw failure;
+                  return record(...args);
+                });
+                try {
+                  await expect(first.worker.tick()).rejects.toBe(failure);
+                  expect(f.store.events(id).some((event) => event.type === 'resource.pause')).toBe(
+                    false,
+                  );
+                } finally {
+                  pauseEvent.mockRestore();
+                }
+              } else await first.worker.tick();
             }
             expect(f.store.activeJobs(id)).toHaveLength(0);
           } finally {
