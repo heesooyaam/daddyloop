@@ -114,10 +114,11 @@ function regressionTestInstructions({ task, job }: AgentInput) {
   if (job.kind === 'plan')
     return (
       outcomes +
-      ' Where independent conditions interact, sketch their values and expected outcomes. Who gets the work, and how many times? Keep single-path checks simple.'
+      ' Map interacting independent conditions to outcomes. For recovery, mark where saved work changes hands. Who gets it, and how many times? Keep single-path checks simple.'
     );
   const combinations =
-    ' When applicable, compare the pair at the final consumer before expanding permutations. Check write counts and follow deferred work through retry or resume, even after refusal.' +
+    ' When applicable, compare the pair at the final consumer before expanding permutations.' +
+    ' For recovery, trace a successful run. In isolated tests, inject one interruption at a time at each relevant call or handoff, including repeated calls at different stages. Follow retry or resume through delivery, even after refusal. Check for lost work, duplicate runs and extra writes.' +
     ' For small, fast tables, cover all reachable combinations. Reuse tests and generate missing cases temporarily. For event orders, extend only valid prefixes with eligible events. For costly checks, group equivalent inputs and prioritize risky pairs per outcome. Count only cases reaching the final check and report gaps.';
   if (job.role === 'author' && (job.kind === 'implement' || job.kind === 'fix'))
     return (

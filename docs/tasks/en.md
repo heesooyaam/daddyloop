@@ -38,6 +38,8 @@ Consider a service that stops publishing reviews when a PR merges. All existing 
 
 For two or three conditions with a small set of fast checks, reuse existing tests and generate the remaining reachable combinations in a temporary loop. For expensive checks, prioritize the pairs most likely to interact. Report which cases reached the behavior and which remain unverified. Keep a regression test for each confirmed failure.
 
+For recovery, trace a successful run in an isolated test. Repeat it with one interruption at a time. For example, return a temporary error on the first revision comparison, then on the second comparison in a separate run. Even identical requests can occur before and after the service saves its intent to retry. Check that the original instruction reaches the verifier exactly once without an extra write.
+
 For a race, separate sending a request, applying the change and receiving the reply. Suppose a write has taken effect and its reply P is pending. Read a starts before read b. Each reply A or B follows its own request. This gives 15 legal orders. To generate them, add one event at a time after its prerequisites.
 
 ```js

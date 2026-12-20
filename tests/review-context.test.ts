@@ -1043,6 +1043,7 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     }
     for (const turn of [implementation, firstReview, fix, correction]) {
       expect(turn.instructions).toContain('compare the pair');
+      expect(turn.instructions).toContain('one interruption at a time');
       expect(turn.instructions).toContain('all reachable combinations');
       expect(turn.instructions).toContain('extend only valid prefixes');
       expect(turn.instructions).toContain('report gaps');
@@ -1054,6 +1055,7 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     }
     for (const turn of [plan, reportPlan, session({ ...initial, reportOnly: true }, first)]) {
       expect(turn.instructions).not.toContain('compare the pair');
+      expect(turn.instructions).not.toContain('one interruption at a time');
       expect(turn.instructions).not.toContain('all reachable combinations');
     }
     expect(correction.prompt).toContain(added.id);
