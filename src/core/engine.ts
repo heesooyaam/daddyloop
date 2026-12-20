@@ -477,7 +477,6 @@ export class Engine {
         throw new AppError('publication_pending', 'The recorded findings are being published.');
       if (
         requireClarification &&
-        task.state === 'needs_input' &&
         !clarification?.trim() &&
         this.coordinationBlocker(task)?.question
       )
@@ -509,11 +508,12 @@ export class Engine {
       if (fixPending && (!retry || task.fixSave))
         throw new AppError('fix_pending', this.fixPendingReason(task));
       const provider = this.provider(prRef(task));
+      const explicitRetry = retry;
       if (task.state === 'awaiting_review_checks' && task.review && !task.reviewAdmission)
         retry = true;
       const pendingVerification = task.mergeVerificationRequest;
       if (
-        !retry &&
+        !explicitRetry &&
         Math.max(task.draftStart?.retryAt ?? 0, pendingVerification?.retryAt ?? 0) > Date.now()
       )
         return task;
@@ -542,16 +542,19 @@ export class Engine {
         return this.enqueueReview(task, retry, clarification);
       }
       const heldMerge = this.heldMergeReviewId(task);
-      const request =
-        pendingVerification?.kind ??
-        (retry &&
-        (task.reviewAdmission ||
-          this.hasRecoverableMergeReview(task) ||
+      const attached = this.attachedMergeReview(task);
+      const retryRequest =
+        retry &&
+        (pendingVerification ||
+          task.reviewAdmission ||
+          attached ||
           heldMerge ||
           task.mergeVerificationActive ||
-          (answeredReviewQuestion && task.ref.provider === 'github'))
+          (answeredReviewQuestion && task.ref.provider === 'github'));
+      const request =
+        explicitRetry && retryRequest
           ? 'retry'
-          : undefined);
+          : (pendingVerification?.kind ?? (retryRequest ? 'retry' : undefined));
       const observed = await this.readReviewRoutingPR(task, provider, request, clarification);
       if (
         !observed ||
@@ -581,9 +584,10 @@ export class Engine {
           pr,
           !!heldMerge && task.state === 'queued',
           clarification,
+          request,
         );
       if (pendingVerification && pr.state === 'open' && sameReviewTarget(task.pr, pr)) {
-        if (pendingVerification.kind === 'verify' && !retry) {
+        if (request === 'verify') {
           delete task.mergeVerificationRequest;
           this.state(task, 'needs_input', 'The PR is open. Retry the original review to continue.');
           return task;
@@ -753,6 +757,52 @@ export class Engine {
           );
         this.invalidate(task, pr);
       }
+      if (
+        retry &&
+        attached &&
+        task.review?.id === attached.id &&
+        attached.revision.head === pr.head
+      ) {
+        const original = await this.readReviewRouting(task, request, clarification, async () => {
+          const snapshot = await this.broker.readAttachedReview(
+            task,
+            attached,
+            task.snapshot,
+            provider,
+          );
+          if (snapshot.readUnavailable)
+            throw new AppError(
+              'draft_lookup_pending',
+              'Waiting for the original GitHub review to become visible.',
+            );
+          if (!sameReviewTarget(task.pr, pr))
+            throw new AppError('draft_changed', draftInspectionRequired);
+          if (
+            snapshot.status === 'published' &&
+            !(await this.publicationRevisionApplies(task, attached.revision, pr))
+          )
+            return { snapshot };
+          return { snapshot, pr: await this.recheckReviewPR(task, pr) };
+        });
+        const latest = this.store.getTask(id);
+        if (
+          !original ||
+          latest.generation !== entryGeneration ||
+          !this.currentReviewStart(latest) ||
+          (latest.groupId &&
+            this.store.getGroup(latest.groupId).generation !== entryGroupGeneration)
+        )
+          return latest;
+        if (!original.pr) {
+          this.state(task, 'needs_input', draftInspectionRequired);
+          return task;
+        }
+        pr = original.pr;
+        if (original.snapshot.status === 'published') {
+          this.handOffPublishedReview(task, pr, attached, original.snapshot, clarification);
+          entryGeneration = task.generation;
+        }
+      }
       const changed = !sameRevision(task.revision, pr);
       if (
         changed &&
@@ -770,30 +820,15 @@ export class Engine {
           entryGeneration = task.generation;
         } else this.invalidate(task, pr);
       }
-      if (retry && task.review) {
+      if (retry && task.review && task.review.id !== attached?.id) {
         const handle = task.review;
-        const tracked = this.broker.hasReviewObservation(task, handle);
         const snapshot = await this.broker.readAttachedReview(
           task,
           handle,
           task.snapshot,
           provider,
         );
-        if (tracked && snapshot.status === 'published') {
-          if (!(await this.publicationRevisionApplies(task, handle.revision, pr)))
-            throw new AppError('draft_changed', draftInspectionRequired);
-          pr = await this.recheckReviewPR(task, pr);
-          const latest = this.store.getTask(id);
-          if (
-            latest.generation !== entryGeneration ||
-            !this.currentReviewStart(latest) ||
-            (latest.groupId &&
-              this.store.getGroup(latest.groupId).generation !== entryGroupGeneration)
-          )
-            return latest;
-          this.handOffPublishedReview(task, pr, handle, snapshot, clarification);
-          entryGeneration = task.generation;
-        } else if (snapshot.status === 'published' || snapshot.status === 'missing') {
+        if (snapshot.status === 'published' || snapshot.status === 'missing') {
           this.store.transaction(() => {
             if (snapshot.status === 'published') this.setFeedback(task, snapshot, handle);
             this.invalidate(task, pr);
@@ -1272,8 +1307,7 @@ export class Engine {
     request?: 'verify' | 'retry',
     clarification?: string,
   ) {
-    const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
-    try {
+    return this.readReviewRouting(task, request, clarification, async () => {
       const pr = await this.broker.readReviewPR(task, provider);
       if (
         task.draftStart?.target &&
@@ -1282,14 +1316,7 @@ export class Engine {
       )
         throw new AppError('draft_changed', draftInspectionRequired);
       return pr;
-    } catch (error) {
-      if (!isDraftStartRetry(error)) throw error;
-      if (!request) {
-        if (task.state === 'awaiting_review_checks' && task.reviewAdmission) return;
-        throw error;
-      }
-      this.deferReviewRouting(task, request, error, clarification, group?.generation);
-    }
+    });
   }
 
   private async reviewRoutingConflict(
@@ -1298,13 +1325,28 @@ export class Engine {
     request?: 'verify' | 'retry',
     clarification?: string,
   ) {
-    const generation = task.groupId ? this.store.getGroup(task.groupId).generation : undefined;
+    const conflicts = await this.readReviewRouting(task, request, clarification, () =>
+      this.conflictingObservedMerge(task, pr),
+    );
+    return conflicts !== false;
+  }
+
+  private async readReviewRouting<T>(
+    task: Task,
+    request: 'verify' | 'retry' | undefined,
+    clarification: string | undefined,
+    read: () => Promise<T>,
+  ) {
+    const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
     try {
-      return await this.conflictingObservedMerge(task, pr);
+      return await read();
     } catch (error) {
-      if (!request || !isDraftStartRetry(error)) throw error;
-      this.deferReviewRouting(task, request, error, clarification, generation);
-      return true;
+      if (!isDraftStartRetry(error)) throw error;
+      if (!request) {
+        if (task.state === 'awaiting_review_checks' && task.reviewAdmission) return;
+        throw error;
+      }
+      this.deferReviewRouting(task, request, error, clarification, group?.generation);
     }
   }
 
@@ -1327,9 +1369,7 @@ export class Engine {
       if (clarification !== undefined) intent.clarification = clarification;
       this.deferDraftStart(task, error);
     } else {
-      const kind =
-        request === 'verify' ? request : (task.mergeVerificationRequest?.kind ?? request);
-      this.deferReviewRequest(task, kind, error, clarification);
+      this.deferReviewRequest(task, request, error, clarification);
     }
   }
 
@@ -1347,6 +1387,7 @@ export class Engine {
       delay,
       retryAt: Math.max(Date.now() + delay, error instanceof GitHubRetryError ? error.until : 0),
     };
+    this.preserveReviewQuestion(task);
     this.state(task, 'queued', 'Waiting to retry GitHub review checks');
     return task;
   }
@@ -3519,12 +3560,6 @@ export class Engine {
     return handle && this.broker.hasReviewObservation(task, handle) ? handle : undefined;
   }
 
-  private hasRecoverableMergeReview(task: Task) {
-    // Admission is cleared when the reviewer starts. An unresolved review can still
-    // supply the original publication when the owner asks to verify a merge.
-    return task.state === 'needs_input' && !!this.attachedMergeReview(task);
-  }
-
   async readHeldPublication(
     task: Task,
     observed: PullRequest,
@@ -4517,6 +4552,7 @@ export class Engine {
     pr: PullRequest,
     resume = false,
     clarification = task.mergeVerificationRequest?.clarification ?? task.draftStart?.clarification,
+    request?: 'verify' | 'retry',
   ) {
     this.assertMergeVerificationIdle(task, resume);
     const intent = task.draftStart;
@@ -4595,7 +4631,11 @@ export class Engine {
           this.state(task, 'needs_input', error.message);
           return task;
         }
-        if (!(error instanceof GitHubRetryError)) throw error;
+        if (!(error instanceof GitHubRetryError)) {
+          if (!request || !isDraftStartRetry(error)) throw error;
+          const { current, valid } = currentTask();
+          return valid ? this.deferReviewRequest(task, request, error, clarification) : current;
+        }
         retryAt = error.until;
       }
     }
@@ -5911,7 +5951,12 @@ export class Engine {
       }
       return task;
     }
-    if (task.draftStart || task.reviewAdmission) return task;
+    if (
+      task.draftStart ||
+      task.reviewAdmission ||
+      (task.state === 'queued' && task.mergeVerificationRequest)
+    )
+      return task;
     if (task.state === 'awaiting_publication' && task.partialReview) return task;
     const provider = this.provider(prRef(task));
     const publicationCheckpoint = publication && this.broker.findingCheckpoint(id);
@@ -9462,7 +9507,7 @@ export class Engine {
         const request =
           task.draftStart ||
           task.reviewAdmission ||
-          this.hasRecoverableMergeReview(task) ||
+          this.attachedMergeReview(task) ||
           this.resumingMergeVerification(task)
             ? 'verify'
             : undefined;
@@ -9481,14 +9526,14 @@ export class Engine {
           task.pendingAuthorHead === pr.head &&
           samePullRequestTarget(task.pr, pr)
         )
-          return this.queueMergeVerification(task, pr);
+          return this.queueMergeVerification(task, pr, false, undefined, request);
         if (pr.state !== 'merged' || !samePullRequestTarget(task.pr, pr))
           throw new AppError(
             'merge_unconfirmed',
             'The provider must confirm the merge of this task head',
           );
         check?.();
-        return this.queueMergeVerification(task, pr);
+        return this.queueMergeVerification(task, pr, false, undefined, request);
       }
       if (action === 'pause') {
         const quota =

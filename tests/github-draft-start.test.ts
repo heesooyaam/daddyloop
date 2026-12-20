@@ -8917,14 +8917,27 @@ it.each([
         if (second) compare.mockResolvedValueOnce(true);
         compare.mockRejectedValueOnce(new AppError('provider_503', 'Unavailable comparison'));
         f.store.setSetting('autoMerge.result:' + f.task.id, null);
+        const request = change.endsWith('retry')
+          ? 'retry'
+          : change.endsWith('verify')
+            ? 'verify'
+            : undefined;
+        const assertDeferredRequest = () => {
+          expect(f.store.getTask(f.task.id)).toMatchObject({
+            state: 'queued',
+            mergeVerificationRequest: { kind: request },
+          });
+          expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
+        };
         if (change.endsWith('poll')) await pollAutoMerge(f.engine, () => false);
-        else {
-          const attempt = change.endsWith('reconcile')
-            ? f.engine.reconcile(f.task.id)
-            : change.endsWith('retry')
-              ? f.engine.review(f.task.id, true)
-              : f.engine.action(f.task.id, 'verify-merge');
-          await expect(attempt).rejects.toMatchObject({ code: 'provider_503' });
+        else if (request) {
+          if (request === 'retry') await f.engine.review(f.task.id, true);
+          else await f.engine.action(f.task.id, 'verify-merge');
+          assertDeferredRequest();
+        } else {
+          await expect(f.engine.reconcile(f.task.id)).rejects.toMatchObject({
+            code: 'provider_503',
+          });
         }
         expect(compare).toHaveBeenCalledTimes(second ? 2 : 1);
         f.restart();
@@ -8936,9 +8949,12 @@ it.each([
         }
         const runEntry = async () => {
           f.store.setSetting('autoMerge.result:' + f.task.id, null);
-          if (change.endsWith('retry')) await f.engine.review(f.task.id, true);
-          else if (change.endsWith('verify')) await f.engine.action(f.task.id, 'verify-merge');
-          else if (change.endsWith('reconcile')) await f.engine.reconcile(f.task.id);
+          if (request) {
+            const pending = f.store.getTask(f.task.id);
+            pending.mergeVerificationRequest!.retryAt = 0;
+            f.store.saveTask(pending);
+            await f.engine.review(f.task.id);
+          } else if (change.endsWith('reconcile')) await f.engine.reconcile(f.task.id);
           else await pollAutoMerge(f.engine, () => false);
         };
         const shiftedAgain = change.includes('with later base');
@@ -8948,7 +8964,10 @@ it.each([
           if (change.includes('later base confirmed')) compare.mockResolvedValueOnce(true);
           compare.mockRejectedValueOnce(new AppError('provider_503', 'Unavailable comparison'));
           if (change.endsWith('poll')) await runEntry();
-          else await expect(runEntry()).rejects.toMatchObject({ code: 'provider_503' });
+          else if (request) {
+            await runEntry();
+            assertDeferredRequest();
+          } else await expect(runEntry()).rejects.toMatchObject({ code: 'provider_503' });
           f.restart();
           f.remote.base = f.remote.start = 'e'.repeat(40);
           if (change.includes('paused')) {
@@ -8959,7 +8978,7 @@ it.each([
           await runEntry();
           if (!change.includes('reversed')) {
             expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
-            expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+            expect(f.store.getTask(f.task.id).state).toBe(request ? 'queued' : 'awaiting_merge');
             Object.assign(f.remote, original);
           }
         }
@@ -8969,7 +8988,7 @@ it.each([
           Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
           await runEntry();
           expect(f.store.activeJobs(f.task.id)).toHaveLength(0);
-          expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+          expect(f.store.getTask(f.task.id).state).toBe(request ? 'queued' : 'awaiting_merge');
           Object.assign(f.remote, original);
         }
         const reversed = change.includes('reversed');
@@ -8978,10 +8997,11 @@ it.each([
           f.store.setSetting('autoMerge.result:' + f.task.id, null);
           await pollAutoMerge(f.engine, () => false);
           expect(send).not.toHaveBeenCalled();
-          expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+          expect(f.store.getTask(f.task.id).state).toBe(request ? 'queued' : 'awaiting_merge');
           Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
           f.remote.base = f.remote.start = expectedBase;
-          await f.engine.reconcile(f.task.id);
+          if (request) await runEntry();
+          else await f.engine.reconcile(f.task.id);
         }
         expect(f.store.activeJobs(f.task.id)).toMatchObject([{ kind: 'verify_merge' }]);
         const verification = reviewer(f);
@@ -11289,6 +11309,14 @@ it.each([
       })),
     ),
   ),
+  ...(['publication', 'merge', 'merge same base'] as const).flatMap((origin) =>
+    (['verify', 'retry'] as const).flatMap((entry) =>
+      (origin === 'merge same base'
+        ? (['none', 'status'] as const)
+        : (['none', 'PR', 'status', 'compare'] as const)
+      ).map((failure) => ({ origin, entry, failure })),
+    ),
+  ),
   ...(['verify', 'retry'] as const).map((entry) => ({
     origin: 'question' as const,
     entry,
@@ -11300,12 +11328,13 @@ it.each([
     const f = await reviewFixture();
     const { id } = f.task;
     const base = f.remote.base;
-    const advanced = 'c'.repeat(40);
+    const advanced = origin === 'merge same base' ? base : 'c'.repeat(40);
+    const clean = origin === 'merge' || origin === 'merge same base';
     const clarification = entry === 'retry' ? 'Keep my note' : undefined;
     try {
       f.options.pageTwo = true;
       if (origin === 'bound') await holdEarlyPublication(f);
-      else if (origin === 'active' || origin === 'question') {
+      else if (origin === 'active' || origin === 'question' || origin === 'publication' || clean) {
         await f.engine.review(id);
         f.restart();
         f.options.hidden = false;
@@ -11325,12 +11354,16 @@ it.each([
               summary: 'Waiting for the owner',
               question: 'Does this need a further check?',
             };
-          publishOriginal();
+          if (origin === 'active') publishOriginal();
           return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
         });
         try {
           await first.worker.tick();
-          await vi.waitFor(() => expect(f.store.getTask(id).state).toBe('needs_input'));
+          await vi.waitFor(() =>
+            expect(f.store.getTask(id).state).toBe(
+              origin === 'publication' || clean ? 'awaiting_publication' : 'needs_input',
+            ),
+          );
           expect(first.run).toHaveBeenCalledOnce();
           expect(f.store.getTask(id).reviewAdmission).toBeUndefined();
           expect(f.store.getTask(id).review?.id).toBe('123');
@@ -11340,6 +11373,24 @@ it.each([
           }
         } finally {
           await first.worker.stop();
+        }
+        if (origin === 'publication') publishOriginal();
+        if (clean) {
+          f.enableAutoMerge();
+          f.remote.mergeable = true;
+          await f.engine.publish(id);
+          expect(f.store.getTask(id).state).toBe('awaiting_merge');
+          Object.assign(f.remote, {
+            state: 'merged',
+            mergeCommit: 'f'.repeat(40),
+            checks: 'pending',
+          });
+          await f.engine.reconcile(id);
+          expect(f.store.getTask(id)).toMatchObject({
+            state: 'awaiting_merge',
+            pr: { state: 'merged' },
+          });
+          f.remote.checks = 'passing';
         }
       } else if (origin === 'refused') {
         f.options.firstPostStatus = 422;
@@ -11366,6 +11417,7 @@ it.each([
         none: undefined,
         compare: '/compare/',
         'status then compare': '/status',
+        status: '/status',
         'compare then stale base': '/compare/',
         'compare twice': '/compare/',
         PR: '/pulls/38',
@@ -11419,7 +11471,7 @@ it.each([
       const { worker, run } = reviewer(f);
       run.mockImplementation(async (input) => {
         if (clarification) expect(input.prompt).toContain(clarification);
-        if (origin !== 'refused')
+        if (origin !== 'refused' && !clean)
           expect(
             await input.onTool('read_source_review', { publication: 1, commentId: '456' }),
           ).toMatchObject({ markdown: '**Original finding**' });
@@ -11427,10 +11479,20 @@ it.each([
           status: 'completed',
           summary: 'Verified',
           checkedHead: f.remote.head,
-          verifiedCommentIds: origin === 'refused' ? [] : ['456'],
+          verifiedCommentIds: origin === 'refused' || clean ? [] : ['456'],
         };
       });
       try {
+        if (origin === 'merge same base' && failure === 'status') {
+          f.options.failPRFollowUp = undefined;
+          clearDelay();
+          await f.engine.reconcile(id);
+          expect(f.store.getTask(id)).toMatchObject({
+            state: 'queued',
+            mergeVerificationRequest: { kind: entry, ...(clarification ? { clarification } : {}) },
+          });
+          expect(run).not.toHaveBeenCalled();
+        }
         if (failure === 'status then compare' || failure === 'compare twice') {
           f.options.failPRFollowUp = '/compare/';
           clearDelay();
@@ -11459,7 +11521,7 @@ it.each([
           verifiedMerge: { base: advanced },
         });
         expect(run).toHaveBeenCalledOnce();
-        expect(f.writeAttempts).toEqual(['POST']);
+        expect(f.writeAttempts).toEqual(clean ? ['POST', 'POST'] : ['POST']);
       } finally {
         await worker.stop();
       }
@@ -11694,6 +11756,194 @@ it.each([
     f.close();
   }
 });
+
+it.each([
+  ...([false, true] as const).flatMap((published) =>
+    (
+      ['none', 'comments', 'missing review', 'missing comments', 'account', 'PR recheck'] as const
+    ).map((failure) => ({ published, failure, verifyFirst: false, answer: true })),
+  ),
+  ...([false, true] as const).flatMap((published) =>
+    (['none', 'PR', 'poll first'] as const).flatMap((failure) =>
+      [false, true].map((answer) => ({ published, failure, verifyFirst: true, answer })),
+    ),
+  ),
+  { published: true, failure: 'verify only', verifyFirst: true, answer: false },
+  { published: true, failure: 'compare', verifyFirst: false, answer: true },
+])(
+  'routes an open retry after reviewer admission ($published, $failure, verify=$verifyFirst, answer=$answer)',
+  async ({ published, failure, verifyFirst, answer }) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    const base = f.remote.base;
+    const clarification = answer ? 'Keep my note' : undefined;
+    const question = 'Does this need a further check?';
+    try {
+      await f.engine.review(id);
+      f.restart();
+      f.options.hidden = false;
+      f.options.pageTwo = true;
+      f.due();
+      await f.engine.review(id);
+      const first = reviewer(f);
+      first.run.mockImplementation(async (input) => {
+        await input.onTool('read_review', {});
+        return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Waiting', question };
+      });
+      try {
+        await first.worker.tick();
+        await vi.waitFor(() =>
+          expect(f.engine.coordinationBlocker(f.store.getTask(id))?.question).toBe(question),
+        );
+      } finally {
+        await first.worker.stop();
+      }
+      expect(f.store.getTask(id).reviewAdmission).toBeUndefined();
+      if (published) {
+        f.reviews[0].state = 'COMMENTED';
+        f.comments.push({ id: 456, body: 'Original Markdown', html_url: f.task.ref.url });
+      }
+      if (verifyFirst) {
+        f.enableAutoMerge();
+        const group = f.store.getGroup('auto-merge');
+        f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+        f.store.setSetting('autoMerge.session:' + group.id, false);
+        vi.mocked(f.github.getPR).mockRejectedValueOnce(
+          new AppError('provider_503', 'PR read failed'),
+        );
+        await f.engine.action(id, 'verify-merge');
+        f.restart();
+        f.due();
+      }
+      const { worker, workspaces, resources, run } = reviewer(f);
+      try {
+        if (failure === 'poll first' || failure === 'verify only') {
+          await worker.tick();
+          expect(run).not.toHaveBeenCalled();
+          expect(f.engine.coordinationBlocker(f.store.getTask(id))?.question).toBe(question);
+        }
+        if (failure !== 'verify only') {
+          if (failure === 'PR')
+            vi.mocked(f.github.getPR).mockRejectedValueOnce(
+              new AppError('provider_503', 'PR read failed again'),
+            );
+          if (failure === 'comments') f.options.commentsStatus = 503;
+          if (failure === 'missing review') f.options.missing = 'review';
+          if (failure === 'missing comments') f.options.missing = 'comments';
+          if (failure === 'account')
+            vi.spyOn(f.github, 'reviewAccount').mockRejectedValueOnce(
+              new AppError('provider_503', 'Account read failed'),
+            );
+          if (failure === 'PR recheck')
+            vi.mocked(f.github.getPR)
+              .mockResolvedValueOnce({ ...f.remote })
+              .mockRejectedValueOnce(new AppError('provider_503', 'PR recheck failed'));
+          if (failure === 'compare') {
+            Object.assign(f.remote, { base: 'c'.repeat(40), start: 'c'.repeat(40) });
+            vi.mocked(f.github.targetAdvanced).mockRejectedValueOnce(
+              new AppError('provider_503', 'Comparison failed'),
+            );
+          }
+          const retry = (() => {
+            if (!verifyFirst) return f.engine.review(id, true, clarification, true);
+            const group = f.store.getGroup('auto-merge');
+            const daddy = new Daddy(
+              f.engine,
+              new WorkspaceRegistry(f.store, ['/tmp']),
+              new TicketWorkflow(f.engine, workspaces),
+              worker,
+              { runSession: vi.fn() },
+              () => resources,
+              catalogue,
+            );
+            return daddy.call(
+              {
+                id: 'coordinator',
+                groupId: group.id,
+                generation: group.generation,
+                trigger: 'user',
+                input: 'Retry the review',
+                status: 'running',
+                profile: group.daddy,
+                createdAt: group.createdAt,
+              },
+              'retry_review',
+              { taskId: id, clarification },
+              'retry-after-merge-check',
+              new AbortController().signal,
+            );
+          })();
+          if (!answer)
+            await expect
+              .soft(retry)
+              .rejects.toMatchObject({ code: 'review_clarification_required' });
+          else {
+            await retry.catch(() => undefined);
+            if (failure !== 'none' && failure !== 'poll first') {
+              expect.soft(f.store.getTask(id)).toMatchObject({
+                state: 'queued',
+                mergeVerificationRequest: { kind: 'retry', clarification },
+              });
+              expect(f.posts).toHaveLength(1);
+            }
+          }
+        }
+      } finally {
+        await worker.stop();
+      }
+      f.options.commentsStatus = 200;
+      f.options.missing = undefined;
+      // A refused action must leave the original question and publication intact.
+      if (published && f.posts.length === 1) f.comments[0].body = '**Renewed text**';
+      f.restart();
+      const saved = f.store.getTask(id);
+      if (saved.mergeVerificationRequest) {
+        saved.mergeVerificationRequest.retryAt = 0;
+        f.store.saveTask(saved);
+      }
+      const next = reviewer(f);
+      let source: unknown;
+      if (answer && published)
+        next.run.mockImplementation(async (input) => {
+          source = await input
+            .onTool('read_source_review', { publication: 1, commentId: '456' })
+            .catch((error: unknown) => error);
+          return { status: 'incomplete', checkedHead: f.remote.head, summary: 'Observed source' };
+        });
+      try {
+        await next.worker.tick();
+        if (!answer) {
+          expect(next.run).not.toHaveBeenCalled();
+          expect(f.engine.coordinationBlocker(f.store.getTask(id))?.question).toBe(question);
+          expect(f.posts).toHaveLength(1);
+          return;
+        }
+        await vi.waitFor(() => expect(next.run).toHaveBeenCalledOnce());
+        expect(next.run.mock.calls[0][0]).toMatchObject({
+          job: { kind: 'review' },
+          task: {
+            review: { id: published ? '124' : '123' },
+            latestClarification: { text: clarification, question },
+            ...(published
+              ? { feedback: { comments: [{ id: '456', body: f.comments[0].body }] } }
+              : {}),
+          },
+        });
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(id).some((job) => job.status === 'running')).toBe(false),
+        );
+        if (published) expect(source).toMatchObject({ markdown: f.comments[0].body });
+        expect(f.posts).toHaveLength(published ? 2 : 1);
+        if (failure === 'compare')
+          expect(next.run.mock.calls[0][0].task.revision?.base).not.toBe(base);
+      } finally {
+        await next.worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
 
 it.each(['immediate', 'deferred'] as const)(
   'recovers the next draft after interruption at the archive commit (%s retry)',
