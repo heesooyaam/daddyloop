@@ -7569,6 +7569,16 @@ it.each([
       })),
     ),
   ),
+  ...(['unchanged', 'owner edit'] as const).map((nativeResult) => ({
+    action: 'add' as const,
+    order: 'sequential' as const,
+    nativePause: 'session' as const,
+    adapter: 'claude' as const,
+    reread: true,
+    direct: false,
+    deferred: false,
+    nativeResult,
+  })),
   {
     action: 'add',
     order: 'sequential',
@@ -7594,7 +7604,7 @@ it.each([
     nativeResult,
   })),
 ])(
-  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread, nativePause=$nativePause)',
+  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread, nativePause=$nativePause, adapter=$adapter)',
   async (scenario) => {
     const { action, order, direct, deferred } = scenario;
     const nativeResult = 'nativeResult' in scenario ? String(scenario.nativeResult) : undefined;
@@ -7603,7 +7613,8 @@ it.each([
     const nativePause = 'nativePause' in scenario ? String(scenario.nativePause) : undefined;
     const nativeReady = pendingResponse<void>();
     const nativeReturn = pendingResponse<void>();
-    const useCodex = nativeResult && !failures;
+    const claude = 'adapter' in scenario && scenario.adapter === 'claude';
+    const useCodex = nativeResult && !failures && !claude;
     const f = await reviewFixture();
     const { id } = f.task;
     const note = { key: 'note', body: 'Original', path: 'a.ts', line: 4, side: 'RIGHT' };
@@ -7618,7 +7629,12 @@ it.each([
       if (nativePause === 'session') {
         f.enableAutoMerge();
         const group = f.store.getGroup('auto-merge');
-        f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+        f.store.saveGroup({
+          ...group,
+          orchestrated: true,
+          daddyState: 'active',
+          daddy: claude ? { engine: 'claude', model: 'sonnet', effort: 'medium' } : group.daddy,
+        });
         f.store.setSetting('autoMerge.session:' + group.id, false);
       }
       await f.engine.review(id);
@@ -7825,7 +7841,7 @@ it.each([
           })();
           return Object.assign(messages, { close() {} }) as unknown as ReturnType<ClaudeQuery>;
         };
-        return new ClaudeRuntime({ connect }).runSession({
+        const accepted = await new ClaudeRuntime({ connect }).runSession({
           ...taskSession(input),
           readPaths: [],
           workspaceRoot: input.cwd,
@@ -7835,6 +7851,11 @@ it.each([
           },
           profile: { engine: 'claude', model: 'sonnet', effort: 'medium' },
         });
+        if (nativePause) {
+          nativeReady.resolve();
+          await nativeReturn.promise;
+        }
+        return accepted;
       });
       const readPR = vi.mocked(f.github.getPR).getMockImplementation()!;
       let deliveryInterrupted = false;

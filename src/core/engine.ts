@@ -10474,8 +10474,10 @@ export class Engine {
   }
 
   private runtimeDelivery(task: Task, job: Job) {
+    const codex = job.profile?.engine === 'codex';
     if (
-      job.profile?.engine !== 'codex' ||
+      !job.profile ||
+      (!codex && (job.kind !== 'review' || !job.checkedDraft)) ||
       isTicket(task) ||
       task.ref.provider === 'demo' ||
       (job.kind === 'review' && !task.review) ||
@@ -10508,7 +10510,9 @@ export class Engine {
            AND type IN ('job.result_delivery_ready','job.result_delivery_blocked') ORDER BY id LIMIT 1`,
         )
         .get(task.id, job.id, reply.eventId);
-      if (delivery?.type === 'job.result_delivery_blocked') return;
+      // A checked native review can be delivered by any adapter with an explicit
+      // receipt. Only Codex can recover older replies without that receipt.
+      if (delivery?.type === 'job.result_delivery_blocked' || (!codex && !delivery)) return;
       if (
         !delivery &&
         task.review &&
