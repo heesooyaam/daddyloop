@@ -3975,7 +3975,7 @@ export class Engine {
       task.pr.state === 'merged' ||
       !!evidence ||
       observed.length > 0 ||
-      this.broker.observedMergeCommits(task).length > 0
+      !!this.broker.observedMerge(task)
     );
   }
 
@@ -3984,7 +3984,7 @@ export class Engine {
     if (!saved) return false;
     const { key, evidence, observed } = this.mergeEvidence(task, saved);
     const confirmed = evidence?.confirmed;
-    const raw = this.broker.observedMergeCommits(task);
+    const raw = this.broker.observedMerge(task);
     const deferred = task.draftStart?.mergeVerification;
     const commits = new Set(
       [
@@ -3995,9 +3995,13 @@ export class Engine {
       ].filter(Boolean),
     );
     if (commits.size > 1) return true;
-    const knownCommit = commits.values().next().value ?? raw[0];
+    // A partial response blocks writes, but cannot supersede a complete merge observation.
+    const confirmedCommit = commits.values().next().value;
+    if (!confirmedCommit && raw && (raw.head !== saved.head || !sameReviewTarget(saved, raw)))
+      return true;
+    const knownCommit = confirmedCommit ?? raw?.mergeCommit;
     if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
-      return saved.state === 'merged' || !!evidence || !!observed.length || !!raw.length;
+      return saved.state === 'merged' || !!evidence || !!observed.length || !!raw;
     if (
       (knownCommit && knownCommit !== pr.mergeCommit) ||
       (deferred &&

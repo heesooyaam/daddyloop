@@ -341,11 +341,15 @@ export class Broker {
     }
   }
 
-  observedMergeCommits(task: Task) {
+  private reviewMergeKey(task: Task) {
+    // A merge permanently closes this PR, even if a different head or target was merged.
+    return 'review.merge:' + this.reviewWriteKey(task);
+  }
+
+  observedMerge(task: Task) {
     return task.ref.provider === 'github' && task.pr
-      ? (this.store.setting<(string | null)[]>(this.reviewReadinessKey(task, task.pr) + ':merge') ??
-          [])
-      : [];
+      ? this.store.setting<PullRequestIdentity>(this.reviewMergeKey(task))
+      : undefined;
   }
 
   async readReviewAccount(task: Task, provider = this.provider(prRef(task))) {
@@ -431,10 +435,15 @@ export class Broker {
       }
       observed = true;
       if (pr.state === 'merged' && !pr.draft) {
-        const key = this.reviewReadinessKey(task, pr) + ':merge';
-        const commits = this.store.setting<(string | null)[]>(key) ?? [];
-        if (!commits.length || (pr.mergeCommit && !commits[0]))
-          this.store.setSetting(key, [pr.mergeCommit ?? null]);
+        const prior = this.observedMerge(task);
+        if (
+          !prior ||
+          (!prior.mergeCommit &&
+            pr.mergeCommit &&
+            prior.head === pr.head &&
+            sameReviewTarget(prior, pr))
+        )
+          this.store.setSetting(this.reviewMergeKey(task), pr);
       }
       if (pr.state === 'open' && pr.draft !== undefined) {
         const key = this.reviewReadinessKey(task, pr);

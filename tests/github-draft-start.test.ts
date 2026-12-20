@@ -630,7 +630,7 @@ it.each(
   ['/status', '/check-runs', '/git/ref/heads/'].flatMap((endpoint) =>
     (endpoint === '/git/ref/heads/'
       ? ['remains draft', 'remains ready', 'returns to draft']
-      : ['remains draft', 'remains ready', 'returns to draft', 'merged']
+      : ['remains draft', 'remains ready', 'returns to draft', 'merged', 'merged after push']
     ).flatMap((state) => ['poll', 'publish'].map((consumer) => ({ endpoint, state, consumer }))),
   ),
 )(
@@ -665,15 +665,17 @@ it.each(
         await first.worker.stop();
       }
       vi.mocked(f.github.getPR).mockRestore();
+      const original = { ...f.remote };
       f.remote.draft = state === 'remains draft';
-      if (state === 'merged')
+      if (state === 'merged after push') f.remote.head = 'e'.repeat(40);
+      if (state.startsWith('merged'))
         Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
       f.options.failPRFollowUp = endpoint;
       await f.engine.publish(id);
       expect(f.store.getTask(id).publicationRetry).toBeDefined();
       f.options.failPRFollowUp = undefined;
-      const blocked = state === 'returns to draft' || state === 'merged';
-      f.remote.state = 'open';
+      const blocked = state === 'returns to draft' || state.startsWith('merged');
+      Object.assign(f.remote, original, { mergeCommit: undefined });
       f.remote.draft = state === 'remains draft' || state === 'returns to draft';
       f.restart();
       const pending = f.store.getTask(id);
@@ -1004,6 +1006,7 @@ it.each([
   { change: 'merged', refused: false },
   { change: 'same', refused: true },
   { change: 'merged', refused: true },
+  { change: 'merged after retarget', refused: true },
 ])(
   'uses the PR response before failed CI when retrying creation ($change, refused=$refused)',
   async ({ change, refused }) => {
@@ -1022,17 +1025,20 @@ it.each([
         await f.engine.action(id, 'resume');
       }
       const baseline = Number(refused);
+      const target = f.remote.targetBranch;
       const inspect = f.github.inspectReviewStart.bind(f.github);
       vi.spyOn(f.github, 'inspectReviewStart').mockImplementationOnce(async (...args) => {
         const result = await inspect(...args);
         f.remote.draft = change === 'same';
-        if (change === 'merged')
+        if (change === 'merged after retarget') f.remote.targetBranch = 'release';
+        if (change.startsWith('merged'))
           Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
         f.options.failPRFollowUp = '/status';
         return result;
       });
       await f.engine.review(id);
       expect(f.posts).toHaveLength(baseline);
+      f.remote.targetBranch = target;
       f.remote.state = 'open';
       f.remote.draft = true;
       f.options.failPRFollowUp = undefined;
