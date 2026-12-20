@@ -108,15 +108,17 @@ export function executionInstructions(input: SessionInput) {
 function regressionTestInstructions({ task, job }: AgentInput) {
   if (task.kind !== 'code' || task.reportOnly) return '';
   const outcomes =
-    ' Trace branching changes through supported callers to the final result. For each distinct action in scope (e.g. edit or remove), identify the expected outcome and a passing control. For races, distinguish request, application and reply and list ordering constraints.';
+    ' Trace each action in scope (e.g. edit or remove) through affected callers to its outcome and a passing control.' +
+    ' For branching logic or retries, look for a guard input, lookup field or repeat count held fixed in the examples. Pair reachable cases differing only there. Predict from the requirement what must stay the same and what must change (e.g. same comment ID, edited text).' +
+    ' For races, distinguish request, application and reply and list ordering constraints.';
   if (job.kind === 'plan')
     return (
       outcomes +
       ' Where independent conditions interact, sketch their values and expected outcomes. Who gets the work, and how many times? Keep single-path checks simple.'
     );
   const combinations =
-    ' For small, fast tables, cover all reachable combinations. Reuse tests and generate missing cases temporarily. For event orders, extend only valid prefixes with eligible events. For costly checks, group equivalent inputs and prioritize risky pairs per outcome. Count only cases reaching the final check and report gaps.' +
-    ' Follow deferred work through retry or resume, even after refusal. Compare the outcome and write count with normal execution and the contract.';
+    ' When applicable, compare the pair at the final consumer before expanding permutations. Check write counts and follow deferred work through retry or resume, even after refusal.' +
+    ' For small, fast tables, cover all reachable combinations. Reuse tests and generate missing cases temporarily. For event orders, extend only valid prefixes with eligible events. For costly checks, group equivalent inputs and prioritize risky pairs per outcome. Count only cases reaching the final check and report gaps.';
   if (job.role === 'author' && (job.kind === 'implement' || job.kind === 'fix'))
     return (
       ' For each behavior-changing issue and behavioral finding you fix, add, extend or reuse a permanent automated regression test at the real entry point.' +

@@ -34,6 +34,8 @@ Suppose Telegram rejects a reset before saving the setting. The reviewer tries t
 
 First trace every supported action in scope to the final result. For example, a reviewer may edit a comment or remove it. Testing every reply order for edits still misses a late reply that brings back a removed comment. The architect identifies both outcomes. The worker checks what gets published in each case, including an ordinary run. The reviewer independently checks for missing actions and related failures.
 
+Consider a service that stops publishing reviews when a PR merges. All existing tests might merge the exact commit under review. The architect identifies a second case where the PR merges after a new push. Both cases must block further writes. Only the matching revision can satisfy the original review. Before testing event orders, the worker changes that one input and compares the final state and write count. The reviewer independently checks for assumptions shared by all examples.
+
 For two or three conditions with a small set of fast checks, reuse existing tests and generate the remaining reachable combinations in a temporary loop. For expensive checks, prioritize the pairs most likely to interact. Report which cases reached the behavior and which remain unverified. Keep a regression test for each confirmed failure.
 
 For a race, separate sending a request, applying the change and receiving the reply. Suppose a write has taken effect and its reply P is pending. Read a starts before read b. Each reply A or B follows its own request. This gives 15 legal orders. To generate them, add one event at a time after its prerequisites.
