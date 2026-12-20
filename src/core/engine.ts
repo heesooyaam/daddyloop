@@ -546,6 +546,7 @@ export class Engine {
         pendingVerification?.kind ??
         (retry &&
         (task.reviewAdmission ||
+          this.hasRecoverableMergeReview(task) ||
           heldMerge ||
           task.mergeVerificationActive ||
           (answeredReviewQuestion && task.ref.provider === 'github'))
@@ -3513,6 +3514,17 @@ export class Engine {
     );
   }
 
+  private attachedMergeReview(task: Task) {
+    const handle = task.review;
+    return handle && this.broker.hasReviewObservation(task, handle) ? handle : undefined;
+  }
+
+  private hasRecoverableMergeReview(task: Task) {
+    // Admission is cleared when the reviewer starts. An unresolved review can still
+    // supply the original publication when the owner asks to verify a merge.
+    return task.state === 'needs_input' && !!this.attachedMergeReview(task);
+  }
+
   async readHeldPublication(
     task: Task,
     observed: PullRequest,
@@ -4508,8 +4520,7 @@ export class Engine {
   ) {
     this.assertMergeVerificationIdle(task, resume);
     const intent = task.draftStart;
-    const attached =
-      task.review && this.broker.hasReviewObservation(task, task.review) ? task.review : undefined;
+    const attached = this.attachedMergeReview(task);
     if ((attached || intent?.target) && !samePullRequestTarget(task.pr, pr))
       throw new AppError('draft_changed', draftInspectionRequired);
     const savedFixIncluded = !!task.pendingFix && task.pendingAuthorHead === pr.head;
@@ -9449,7 +9460,10 @@ export class Engine {
         this.assertMergeVerificationIdle(task);
         const provider = this.provider(prRef(task));
         const request =
-          task.draftStart || task.reviewAdmission || this.resumingMergeVerification(task)
+          task.draftStart ||
+          task.reviewAdmission ||
+          this.hasRecoverableMergeReview(task) ||
+          this.resumingMergeVerification(task)
             ? 'verify'
             : undefined;
         const pr = await this.readReviewRoutingPR(task, provider, request);
@@ -9483,10 +9497,15 @@ export class Engine {
             .activeJobs(id)
             .find((job) => job.generation === task.generation && job.quotaStoppedAt);
         const quotaResumeState = task.resumeState;
+        const keepResourceReview =
+          task.resourcePause?.reviewJobId &&
+          task.resumeState === 'reviewing' &&
+          (task.state === 'paused' || this.reviewWaitingForResources(task));
         this.preserveReviewQuestion(task);
         if (
-          task.mergeVerificationRequest?.kind !== 'resume' ||
-          !['queued', 'paused'].includes(task.state)
+          !keepResourceReview &&
+          (task.mergeVerificationRequest?.kind !== 'resume' ||
+            !['queued', 'paused'].includes(task.state))
         )
           task.resumeState =
             task.state === 'needs_input' && canResumeInterruptedReviewWait(this.store, task)
@@ -9707,13 +9726,15 @@ export class Engine {
         }
         if (resumingReview && task.resumeState === 'reviewing' && task.review) {
           const handle = task.review;
+          const stoppedReview = task.resourcePause?.reviewJobId;
           const previous = this.store.jobs(id).findLast((job) => {
             const checked = job.checkedDraft;
             const reviewedPR = job.reconcileDraftReads ?? job.admittedPR;
             return (
               job.kind === 'review' &&
               job.status === 'cancelled' &&
-              job.generation === task.generation - 1 &&
+              job.generation < task.generation &&
+              (stoppedReview ? job.id === stoppedReview : job.generation === task.generation - 1) &&
               job.deferredResult?.status === 'completed' &&
               job.deferredResult.checkedHead === task.revision?.head &&
               checked?.reviewId === handle.id &&
@@ -10742,18 +10763,33 @@ export class Engine {
             .some((job) => job.id === running.id && job.status === 'running'))
       )
         return;
-      const reviewerActive = this.store
-        .jobs(id)
-        .some((j) => j.role === 'reviewer' && j.status === 'running');
-      task.resumeState = task.state;
-      task.generation++;
-      if (reviewerActive) task.reviewFinished = false;
-      if (source === 'resource.pause')
-        task.resourcePause = { generation: task.generation, at: now() };
-      this.store.cancelJobs(id);
+      const active = this.store.activeJobs(id);
+      const reviewerActive = active.some(
+        (job) => job.role === 'reviewer' && job.status === 'running',
+      );
+      this.store.transaction(() => {
+        if (source === 'resource.pause') {
+          const report = active.find(
+            (job) =>
+              job.generation === task.generation &&
+              job.kind === 'review' &&
+              job.checkedDraft &&
+              job.deferredResult?.status === 'completed',
+          );
+          task.resourcePause = {
+            generation: task.generation + 1,
+            at: now(),
+            reviewJobId: report?.id,
+          };
+        }
+        task.resumeState = task.state;
+        task.generation++;
+        if (reviewerActive) task.reviewFinished = false;
+        this.store.cancelJobs(id);
+        this.state(task, 'needs_input', reason);
+        this.store.event(id, source, { reason }, running?.id);
+      });
       this.onCancel(id);
-      this.state(task, 'needs_input', reason);
-      this.store.event(id, source, { reason }, running?.id);
     });
   }
   async restorePendingConflict(

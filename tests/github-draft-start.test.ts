@@ -117,6 +117,8 @@ async function reviewFixture() {
     const endpoint = new URL(String(url));
     const { pathname } = endpoint;
     if (init?.method !== 'GET') writeAttempts.push(init?.method ?? 'GET');
+    if (options.failPRFollowUp && pathname.includes(options.failPRFollowUp))
+      return new Response(null, { status: 503 });
     if (pathname === '/repos/test/repo/pulls/38')
       return Response.json({
         title: remote.title,
@@ -132,8 +134,6 @@ async function reviewFixture() {
           repo: { clone_url: remote.targetCloneUrl },
         },
       });
-    if (options.failPRFollowUp && pathname.includes(options.failPRFollowUp))
-      return new Response(null, { status: 503 });
     if (pathname.includes('/compare/') && options.comparisonBase)
       return Response.json({ status: 'ahead', merge_base_commit: { sha: options.comparisonBase } });
     if (pathname.endsWith('/status'))
@@ -7569,6 +7569,49 @@ it.each([
       })),
     ),
   ),
+  ...(['add', 'edit', 'remove', 'summary'] as const).flatMap((action) =>
+    (['codex', 'claude'] as const).flatMap((adapter) =>
+      (
+        [
+          'session before disk recovery',
+          'task before disk recovery',
+          'session after disk recovery',
+        ] as const
+      ).map((overlap) => ({
+        action,
+        adapter,
+        overlap,
+        order: 'sequential' as const,
+        nativePause: 'resource' as const,
+        reread: true,
+        direct: false,
+        deferred: false,
+        nativeResult: 'unchanged',
+      })),
+    ),
+  ),
+  {
+    action: 'add',
+    adapter: 'claude',
+    overlap: 'session before disk recovery',
+    order: 'sequential',
+    nativePause: 'resource',
+    reread: false,
+    direct: false,
+    deferred: false,
+    nativeResult: 'owner edit',
+  } as const,
+  {
+    action: 'edit',
+    adapter: 'codex',
+    overlap: 'two session pauses before disk recovery',
+    order: 'sequential',
+    nativePause: 'resource',
+    reread: false,
+    direct: false,
+    deferred: false,
+    nativeResult: 'unchanged',
+  } as const,
   ...(['unchanged', 'owner edit'] as const).map((nativeResult) => ({
     action: 'add' as const,
     order: 'sequential' as const,
@@ -7604,13 +7647,14 @@ it.each([
     nativeResult,
   })),
 ])(
-  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread, nativePause=$nativePause, adapter=$adapter)',
+  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread, nativePause=$nativePause, adapter=$adapter, overlap=$overlap)',
   async (scenario) => {
     const { action, order, direct, deferred } = scenario;
     const nativeResult = 'nativeResult' in scenario ? String(scenario.nativeResult) : undefined;
     const failures = 'failures' in scenario ? Number(scenario.failures) : 0;
     const ownerEdit = nativeResult === 'owner edit' || nativeResult === 'late owner edit';
     const nativePause = 'nativePause' in scenario ? String(scenario.nativePause) : undefined;
+    const overlap = 'overlap' in scenario ? String(scenario.overlap) : undefined;
     const nativeReady = pendingResponse<void>();
     const nativeReturn = pendingResponse<void>();
     const claude = 'adapter' in scenario && scenario.adapter === 'claude';
@@ -7626,7 +7670,7 @@ it.each([
     const result = pendingResponse<unknown>();
     const outcome = result.promise.catch((error: unknown) => error);
     try {
-      if (nativePause === 'session') {
+      if (nativePause === 'session' || overlap) {
         f.enableAutoMerge();
         const group = f.store.getGroup('auto-merge');
         f.store.saveGroup({
@@ -7936,9 +7980,33 @@ it.each([
         await f.engine.action(id, 'resume');
       }
       if (ownerEdit) f.comments[0].body = 'Owner **note**';
+      if (overlap === 'task before disk recovery') {
+        await f.engine.action(id, 'pause');
+        f.restart();
+        await f.engine.action(id, 'resume');
+      } else if (overlap) {
+        const recoverDisk = async () => {
+          Object.assign(first.resources, { ok: true, reasons: [] });
+          const daddy = session(reviewer(f).worker);
+          daddy.tick();
+          await daddy.stop();
+        };
+        if (overlap === 'session after disk recovery') await recoverDisk();
+        const pauses = overlap === 'two session pauses before disk recovery' ? 2 : 1;
+        for (let pause = 0; pause < pauses; pause++) {
+          await session(reviewer(f).worker).pause('auto-merge');
+          f.restart();
+          await session(reviewer(f).worker).resume('auto-merge');
+        }
+        if (overlap !== 'session after disk recovery') await recoverDisk();
+      }
+      if (overlap && ownerEdit)
+        expect
+          .soft(f.store.activeJobs(id))
+          .toMatchObject([{ deferredResult: report(), checkedDraft: { reviewId: '123' } }]);
       const next = reviewer(f);
       if (nativePause === 'session') await session(next.worker).resume('auto-merge');
-      else if (nativePause) await f.engine.action(id, 'resume');
+      else if (nativePause && !overlap) await f.engine.action(id, 'resume');
       next.run.mockImplementation(async ({ job }) =>
         job.kind === 'review' ? report() : { ...report(), status: 'incomplete' },
       );
@@ -11176,19 +11244,30 @@ it.each(
   },
 );
 
-it.each(
-  (['bound', 'unbound', 'refused'] as const).flatMap((origin) =>
+it.each([
+  ...(['bound', 'unbound', 'refused', 'active'] as const).flatMap((origin) =>
     (['verify', 'retry'] as const).flatMap((entry) =>
-      (['none', 'compare', 'status then compare', 'compare then stale base'] as const).map(
-        (failure) => ({
-          origin,
-          entry,
-          failure,
-        }),
-      ),
+      (
+        [
+          'none',
+          'compare',
+          'status then compare',
+          'compare then stale base',
+          ...(origin === 'active' ? (['PR', 'check-runs', 'compare twice'] as const) : []),
+        ] as const
+      ).map((failure) => ({
+        origin,
+        entry,
+        failure,
+      })),
     ),
   ),
-)(
+  ...(['verify', 'retry'] as const).map((entry) => ({
+    origin: 'question' as const,
+    entry,
+    failure: 'compare' as const,
+  })),
+])(
   'delivers the merge request after a comparison failure ($origin, $entry, $failure)',
   async ({ origin, entry, failure }) => {
     const f = await reviewFixture();
@@ -11199,7 +11278,43 @@ it.each(
     try {
       f.options.pageTwo = true;
       if (origin === 'bound') await holdEarlyPublication(f);
-      else if (origin === 'refused') {
+      else if (origin === 'active' || origin === 'question') {
+        await f.engine.review(id);
+        f.restart();
+        f.options.hidden = false;
+        f.due();
+        await f.engine.review(id);
+        const first = reviewer(f);
+        const publishOriginal = () => {
+          f.reviews[0].state = 'COMMENTED';
+          f.comments.push({ id: 456, body: '**Original finding**', html_url: f.task.ref.url });
+        };
+        first.run.mockImplementation(async (input) => {
+          await input.onTool('read_review', {});
+          if (origin === 'question')
+            return {
+              status: 'incomplete',
+              checkedHead: f.remote.head,
+              summary: 'Waiting for the owner',
+              question: 'Does this need a further check?',
+            };
+          publishOriginal();
+          return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
+        });
+        try {
+          await first.worker.tick();
+          await vi.waitFor(() => expect(f.store.getTask(id).state).toBe('needs_input'));
+          expect(first.run).toHaveBeenCalledOnce();
+          expect(f.store.getTask(id).reviewAdmission).toBeUndefined();
+          expect(f.store.getTask(id).review?.id).toBe('123');
+          if (origin === 'question') {
+            expect(f.store.getTask(id).inputRequest?.runId).toBe(first.run.mock.calls[0][0].job.id);
+            publishOriginal();
+          }
+        } finally {
+          await first.worker.stop();
+        }
+      } else if (origin === 'refused') {
         f.options.firstPostStatus = 422;
         f.options.firstPostAccepted = false;
         await expect(f.engine.review(id)).rejects.toMatchObject({ code: 'provider_422' });
@@ -11220,12 +11335,16 @@ it.each(
         base: advanced,
         start: advanced,
       });
-      f.options.failPRFollowUp =
-        failure === 'status then compare'
-          ? '/status'
-          : failure !== 'none'
-            ? '/compare/'
-            : undefined;
+      const failureEndpoint = {
+        none: undefined,
+        compare: '/compare/',
+        'status then compare': '/status',
+        'compare then stale base': '/compare/',
+        'compare twice': '/compare/',
+        PR: '/pulls/38',
+        'check-runs': '/check-runs',
+      };
+      f.options.failPRFollowUp = failureEndpoint[failure];
       const ask = () => {
         if (entry === 'verify') return f.engine.action(id, 'verify-merge');
         f.enableAutoMerge();
@@ -11285,11 +11404,12 @@ it.each(
         };
       });
       try {
-        if (failure === 'status then compare') {
+        if (failure === 'status then compare' || failure === 'compare twice') {
           f.options.failPRFollowUp = '/compare/';
           clearDelay();
           await worker.tick();
           expect(run).not.toHaveBeenCalled();
+          expect.soft(f.store.getTask(id).state).toBe('queued');
         }
         f.options.failPRFollowUp = undefined;
         if (failure === 'compare then stale base') {

@@ -277,7 +277,7 @@ export interface Task {
     reviewDispute?: 'daddy' | 'owner';
     pausedQuestion?: string;
   };
-  resourcePause?: { generation: number; at: string };
+  resourcePause?: { generation: number; at: string; reviewJobId?: string };
   id: string;
   title: string;
   requirements: string;
