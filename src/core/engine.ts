@@ -11339,7 +11339,8 @@ export class Engine {
           'submitted_head_changed',
           'The task now has a different saved commit. Inspect the submission before connecting.',
         );
-      const pr = await this.broker.readReviewPR(task, this.provider(ref));
+      // The persisted ref still points to the ticket until the candidate PR passes validation.
+      const pr = await this.broker.readReviewPR({ ...task, ref });
       if (expectedHead && pr.head !== expectedHead)
         throw new AppError(
           'submitted_head_changed',
