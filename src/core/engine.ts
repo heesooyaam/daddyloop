@@ -563,9 +563,9 @@ export class Engine {
       let pr = observed;
       if (
         !(fixPending && pr.state === 'merged' && task.pendingAuthorHead === pr.head) &&
-        (await this.conflictingObservedMerge(task, pr))
+        (await this.reviewRoutingConflict(task, pr, request, clarification))
       )
-        return task;
+        return this.store.getTask(task.id);
       if (fixPending && pr.state !== 'merged')
         throw new AppError('fix_pending', this.fixPendingReason(task));
       pr = (await this.retireIncludedFix(task, pr)) ?? pr;
@@ -1287,21 +1287,48 @@ export class Engine {
         if (task.state === 'awaiting_review_checks' && task.reviewAdmission) return;
         throw error;
       }
-      if (
-        this.currentReviewStart(task) &&
-        (!task.groupId || this.store.getGroup(task.groupId).generation === group?.generation)
-      ) {
-        if (task.draftStart) {
-          const intent = task.draftStart;
-          if (request === 'verify' || !intent.mergeVerificationRequested)
-            intent.mergeVerificationRequested = request;
-          this.deferDraftStart(task, error);
-        } else {
-          const kind =
-            request === 'verify' ? request : (task.mergeVerificationRequest?.kind ?? request);
-          this.deferReviewRequest(task, kind, error, clarification);
-        }
-      }
+      this.deferReviewRouting(task, request, error, clarification, group?.generation);
+    }
+  }
+
+  private async reviewRoutingConflict(
+    task: Task,
+    pr: PullRequest,
+    request?: 'verify' | 'retry',
+    clarification?: string,
+  ) {
+    const generation = task.groupId ? this.store.getGroup(task.groupId).generation : undefined;
+    try {
+      return await this.conflictingObservedMerge(task, pr);
+    } catch (error) {
+      if (!request || !isDraftStartRetry(error)) throw error;
+      this.deferReviewRouting(task, request, error, clarification, generation);
+      return true;
+    }
+  }
+
+  private deferReviewRouting(
+    task: Task,
+    request: 'verify' | 'retry',
+    error: unknown,
+    clarification: string | undefined,
+    groupGeneration: number | undefined,
+  ) {
+    if (
+      !this.currentReviewStart(task) ||
+      (task.groupId && this.store.getGroup(task.groupId).generation !== groupGeneration)
+    )
+      return;
+    if (task.draftStart) {
+      const intent = task.draftStart;
+      if (request === 'verify' || !intent.mergeVerificationRequested)
+        intent.mergeVerificationRequested = request;
+      if (clarification !== undefined) intent.clarification = clarification;
+      this.deferDraftStart(task, error);
+    } else {
+      const kind =
+        request === 'verify' ? request : (task.mergeVerificationRequest?.kind ?? request);
+      this.deferReviewRequest(task, kind, error, clarification);
     }
   }
 
@@ -1355,7 +1382,8 @@ export class Engine {
       const request = intent.mergeVerificationRequested ?? (retry ? 'retry' : undefined);
       const observed = await this.readReviewRoutingPR(task, provider, request);
       if (!observed || !current()) return this.store.getTask(task.id);
-      if (await this.conflictingObservedMerge(task, observed)) return task;
+      if (await this.reviewRoutingConflict(task, observed, request, intent.clarification))
+        return this.store.getTask(task.id);
       if (!current()) return this.store.getTask(task.id);
       if (
         request === 'verify' &&
@@ -9420,13 +9448,11 @@ export class Engine {
       if (action === 'verify-merge') {
         this.assertMergeVerificationIdle(task);
         const provider = this.provider(prRef(task));
-        const retainRequest =
-          task.draftStart || task.reviewAdmission || this.resumingMergeVerification(task);
-        const pr = await this.readReviewRoutingPR(
-          task,
-          provider,
-          retainRequest ? 'verify' : undefined,
-        );
+        const request =
+          task.draftStart || task.reviewAdmission || this.resumingMergeVerification(task)
+            ? 'verify'
+            : undefined;
+        const pr = await this.readReviewRoutingPR(task, provider, request);
         check?.();
         if (!pr) return this.store.getTask(task.id);
         if (
@@ -9434,7 +9460,7 @@ export class Engine {
           !samePullRequestTarget(task.pr, pr)
         )
           throw new AppError('draft_changed', draftInspectionRequired);
-        if (await this.conflictingObservedMerge(task, pr)) return this.store.getTask(task.id);
+        if (await this.reviewRoutingConflict(task, pr, request)) return this.store.getTask(task.id);
         if (
           task.pendingFix &&
           pr.state === 'merged' &&
@@ -9679,7 +9705,7 @@ export class Engine {
           });
           return task;
         }
-        if (task.state === 'paused' && task.resumeState === 'reviewing' && task.review) {
+        if (resumingReview && task.resumeState === 'reviewing' && task.review) {
           const handle = task.review;
           const previous = this.store.jobs(id).findLast((job) => {
             const checked = job.checkedDraft;
@@ -9713,6 +9739,7 @@ export class Engine {
                 threadId: undefined,
                 turnId: undefined,
               });
+              delete task.resourcePause;
               this.state(task, 'reviewing', 'Checking the saved reviewer report');
               this.store.event(id, 'human.resume', { reason });
             });
@@ -10428,6 +10455,22 @@ export class Engine {
       task.state === (job.kind === 'fix' ? 'fixing' : 'reviewing') &&
       !!this.runtimeDelivery(task, persisted)
     );
+  }
+
+  checkpointNativeReviewResult(jobId: string) {
+    const job = this.store.job(jobId);
+    if (
+      job?.kind !== 'review' ||
+      job.status !== 'running' ||
+      job.deferredResult ||
+      !job.checkedDraft
+    )
+      return;
+    const task = this.store.getTask(job.taskId);
+    if (task.generation !== job.generation || task.state !== 'reviewing') return;
+    const delivery = this.runtimeDelivery(task, job);
+    if (delivery?.deferredResult.status === 'completed')
+      this.store.saveJob({ ...job, ...delivery });
   }
 
   private runtimeDelivery(task: Task, job: Job) {

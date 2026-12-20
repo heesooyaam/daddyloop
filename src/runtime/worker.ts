@@ -1686,8 +1686,9 @@ export class Worker {
                 ...parsed.data,
                 question: parsed.data.question ?? undefined,
               });
-            if (!unconfirmedTools.length && toolJob.checkedDraft)
-              store.saveJob({ ...job, checkedDraft: toolJob.checkedDraft });
+            const checkedDraft =
+              !abort.signal.aborted && !unconfirmedTools.length ? toolJob.checkedDraft : undefined;
+            if (checkedDraft) store.saveJob({ ...job, checkedDraft });
             store.event(
               job.taskId,
               unconfirmedTools.length && !reconciling
@@ -1696,6 +1697,8 @@ export class Worker {
               {},
               job.id,
             );
+            // A pause during adapter cleanup can cancel the job before run() returns.
+            if (checkedDraft) this.engine.checkpointNativeReviewResult(job.id);
           });
         },
         onTool: async (name, args, callId) => {

@@ -110,6 +110,7 @@ async function reviewFixture() {
     owner: 12,
     failAccountAfterOriginalComments: false,
     failPRFollowUp: undefined as string | undefined,
+    comparisonBase: undefined as string | undefined,
   };
   let failAccount = false;
   const github = new GitHubProvider('github.com', 'test', async (url, init) => {
@@ -133,6 +134,8 @@ async function reviewFixture() {
       });
     if (options.failPRFollowUp && pathname.includes(options.failPRFollowUp))
       return new Response(null, { status: 503 });
+    if (pathname.includes('/compare/') && options.comparisonBase)
+      return Response.json({ status: 'ahead', merge_base_commit: { sha: options.comparisonBase } });
     if (pathname.endsWith('/status'))
       return Response.json({ statuses: [{ context: 'CI', state: 'success' }] });
     if (pathname.endsWith('/check-runs')) return Response.json({ check_runs: [] });
@@ -7553,6 +7556,36 @@ it.each([
     nativeResult: 'late owner edit',
   } as const,
   { action: 'summary', order: 'equal receipt', direct: true, deferred: true } as const,
+  ...(['add', 'edit', 'remove', 'summary'] as const).flatMap((action) =>
+    (['task', 'session', 'resource'] as const).flatMap((nativePause) =>
+      [false, true].map((reread) => ({
+        action,
+        order: 'sequential' as const,
+        nativePause,
+        reread,
+        direct: false,
+        deferred: false,
+        nativeResult: 'unchanged',
+      })),
+    ),
+  ),
+  {
+    action: 'add',
+    order: 'sequential',
+    nativePause: 'session',
+    reread: true,
+    direct: false,
+    deferred: false,
+    nativeResult: 'owner edit',
+  } as const,
+  {
+    action: 'add',
+    order: 'sequential',
+    direct: false,
+    deferred: true,
+    pause: true,
+    nativeResult: 'unchanged',
+  } as const,
   ...(['unchanged', 'owner edit'] as const).map((nativeResult) => ({
     action: 'add' as const,
     order: 'header' as const,
@@ -7561,12 +7594,15 @@ it.each([
     nativeResult,
   })),
 ])(
-  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread)',
+  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread, nativePause=$nativePause)',
   async (scenario) => {
     const { action, order, direct, deferred } = scenario;
     const nativeResult = 'nativeResult' in scenario ? String(scenario.nativeResult) : undefined;
     const failures = 'failures' in scenario ? Number(scenario.failures) : 0;
     const ownerEdit = nativeResult === 'owner edit' || nativeResult === 'late owner edit';
+    const nativePause = 'nativePause' in scenario ? String(scenario.nativePause) : undefined;
+    const nativeReady = pendingResponse<void>();
+    const nativeReturn = pendingResponse<void>();
     const useCodex = nativeResult && !failures;
     const f = await reviewFixture();
     const { id } = f.task;
@@ -7579,6 +7615,12 @@ it.each([
     const result = pendingResponse<unknown>();
     const outcome = result.promise.catch((error: unknown) => error);
     try {
+      if (nativePause === 'session') {
+        f.enableAutoMerge();
+        const group = f.store.getGroup('auto-merge');
+        f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+        f.store.setSetting('autoMerge.session:' + group.id, false);
+      }
       await f.engine.review(id);
       f.restart();
       f.options.hidden = false;
@@ -7586,6 +7628,16 @@ it.each([
       f.due();
       await f.engine.review(id);
       const first = reviewer(f);
+      const session = (worker = first.worker) =>
+        new Daddy(
+          f.engine,
+          new WorkspaceRegistry(f.store, ['/tmp']),
+          new TicketWorkflow(f.engine, first.workspaces),
+          worker,
+          { runSession: vi.fn() },
+          () => first.resources,
+          catalogue,
+        );
       const exercise = async (
         onTool: (name: string, args: Record<string, unknown>) => Promise<unknown>,
       ) => {
@@ -7610,7 +7662,11 @@ it.each([
           };
           if (order === 'sequential') {
             await write();
-            result.resolve(await onTool('read_review', {}));
+            result.resolve(
+              nativePause && 'reread' in scenario && !scenario.reread
+                ? undefined
+                : await onTool('read_review', {}),
+            );
           } else {
             const arrived = pendingResponse<void>();
             const release = pendingResponse<void>();
@@ -7710,17 +7766,20 @@ it.each([
             ],
             timeoutMs: 5000,
           });
-          return adapter.run({
+          const accepted = await adapter.run({
             ...input,
             tools: [],
             onEvent(type, data) {
               input.onEvent(type, data);
               if (type === 'runtime.result') {
-                expect(f.store.job(input.job.id)?.deferredResult).toBeUndefined();
-                nativeCheckpoint = f.capture();
+                expect(f.engine.hasAcceptedNativeResult(input.job)).toBe(true);
+                if (nativePause) nativeReady.resolve();
+                else if (!deferred) nativeCheckpoint = f.capture();
               }
             },
           });
+          if (nativePause) await nativeReturn.promise;
+          return accepted;
         }
         const connect: ClaudeQuery = ({ options }) => {
           const messages = (async function* () {
@@ -7796,10 +7855,25 @@ it.each([
       try {
         await first.worker.tick();
         await outcome;
+        if (nativePause) {
+          await nativeReady.promise;
+          try {
+            if (nativePause === 'task') await f.engine.action(id, 'pause');
+            else if (nativePause === 'session') await session().pause('auto-merge');
+            else {
+              Object.assign(first.resources, { ok: false, reasons: ['Disk low'] });
+              await first.worker.tick();
+            }
+            expect(f.store.activeJobs(id)).toHaveLength(0);
+          } finally {
+            nativeReturn.resolve();
+          }
+        }
         await vi.waitFor(() =>
           expect(f.store.activeJobs(id).some((j) => j.status === 'running')).toBe(false),
         );
       } finally {
+        nativeReturn.resolve();
         await first.worker.stop();
       }
       if (deferred) {
@@ -7810,8 +7884,18 @@ it.each([
         expect(f.reviews[0]).toMatchObject({ id: 123, state: 'PENDING' });
         vi.mocked(f.github.getPR).mockImplementation(readPR);
       }
-      if (useCodex) {
+      if (nativePause) {
+        f.restart();
+      } else if (useCodex && !deferred) {
         expect(nativeCheckpoint).toBeDefined();
+        const checkpoint = new Store(nativeCheckpoint!);
+        try {
+          const [job] = checkpoint.activeJobs(id);
+          // Keep the accepted event and checked draft to exercise journal recovery.
+          checkpoint.saveJob({ ...job, deferredResult: undefined, deferredResultRunId: undefined });
+        } finally {
+          checkpoint.close();
+        }
         f.restart(nativeCheckpoint);
         expect(f.store.activeJobs(id)).toMatchObject([
           { status: 'queued', deferredResult: report(), checkedDraft: { reviewId: '123' } },
@@ -7832,6 +7916,8 @@ it.each([
       }
       if (ownerEdit) f.comments[0].body = 'Owner **note**';
       const next = reviewer(f);
+      if (nativePause === 'session') await session(next.worker).resume('auto-merge');
+      else if (nativePause) await f.engine.action(id, 'resume');
       next.run.mockImplementation(async ({ job }) =>
         job.kind === 'review' ? report() : { ...report(), status: 'incomplete' },
       );
@@ -7896,7 +7982,11 @@ it.each([
       expect
         .soft(next.run.mock.calls.filter(([input]) => input.job.kind === 'review'))
         .toHaveLength(0);
-      if (order !== 'late receipt' && order !== 'equal receipt')
+      if (
+        (!nativePause || ('reread' in scenario && scenario.reread)) &&
+        order !== 'late receipt' &&
+        order !== 'equal receipt'
+      )
         expect(await outcome).toMatchObject({
           comments,
           body: expect.stringContaining(action === 'summary' ? 'Final **summary**' : 'Initial'),
@@ -11055,6 +11145,152 @@ it.each(
           base: expectedBase,
           mergeCommit,
         });
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(
+  (['bound', 'unbound', 'refused'] as const).flatMap((origin) =>
+    (['verify', 'retry'] as const).flatMap((entry) =>
+      (['none', 'compare', 'status then compare', 'compare then stale base'] as const).map(
+        (failure) => ({
+          origin,
+          entry,
+          failure,
+        }),
+      ),
+    ),
+  ),
+)(
+  'delivers the merge request after a comparison failure ($origin, $entry, $failure)',
+  async ({ origin, entry, failure }) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    const base = f.remote.base;
+    const advanced = 'c'.repeat(40);
+    const clarification = entry === 'retry' ? 'Keep my note' : undefined;
+    try {
+      f.options.pageTwo = true;
+      if (origin === 'bound') await holdEarlyPublication(f);
+      else if (origin === 'refused') {
+        f.options.firstPostStatus = 422;
+        f.options.firstPostAccepted = false;
+        await expect(f.engine.review(id)).rejects.toMatchObject({ code: 'provider_422' });
+      } else {
+        await f.engine.review(id);
+        f.options.hidden = false;
+        f.reviews[0].state = 'COMMENTED';
+        f.comments.push({ id: 456, body: '**Original finding**', html_url: f.task.ref.url });
+      }
+      f.restart();
+      f.enableQuota();
+      vi.mocked(f.github.getPR).mockRestore();
+      vi.mocked(f.github.targetAdvanced).mockRestore();
+      f.options.comparisonBase = base;
+      Object.assign(f.remote, {
+        state: 'merged',
+        mergeCommit: 'f'.repeat(40),
+        base: advanced,
+        start: advanced,
+      });
+      f.options.failPRFollowUp =
+        failure === 'status then compare'
+          ? '/status'
+          : failure !== 'none'
+            ? '/compare/'
+            : undefined;
+      const ask = () => {
+        if (entry === 'verify') return f.engine.action(id, 'verify-merge');
+        f.enableAutoMerge();
+        const group = f.store.getGroup('auto-merge');
+        f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+        f.store.setSetting('autoMerge.session:' + group.id, false);
+        const local = reviewer(f);
+        const daddy = new Daddy(
+          f.engine,
+          new WorkspaceRegistry(f.store, ['/tmp']),
+          new TicketWorkflow(f.engine, local.workspaces),
+          local.worker,
+          { runSession: vi.fn() },
+          () => local.resources,
+          catalogue,
+        );
+        return daddy.call(
+          {
+            id: 'coordinator',
+            groupId: group.id,
+            generation: group.generation,
+            trigger: 'user',
+            input: 'Check the merge',
+            status: 'running',
+            profile: group.daddy,
+            createdAt: group.createdAt,
+          },
+          'retry_review',
+          { taskId: id, clarification },
+          'check-merge',
+          new AbortController().signal,
+        );
+      };
+      const initialOutcome = await ask().catch((error: unknown) => error);
+      if (failure !== 'none')
+        expect.soft(f.store.getTask(id), String(initialOutcome)).toMatchObject({ state: 'queued' });
+      f.restart();
+      const clearDelay = () => {
+        f.store.setSetting('github.read-backoff:github.com', { until: 0, delay: 15000 });
+        const saved = f.store.getTask(id);
+        for (const pending of [saved.draftStart, saved.mergeVerificationRequest])
+          if (pending) pending.retryAt = 0;
+        f.store.saveTask(saved);
+      };
+      const { worker, run } = reviewer(f);
+      run.mockImplementation(async (input) => {
+        if (clarification) expect(input.prompt).toContain(clarification);
+        if (origin !== 'refused')
+          expect(
+            await input.onTool('read_source_review', { publication: 1, commentId: '456' }),
+          ).toMatchObject({ markdown: '**Original finding**' });
+        return {
+          status: 'completed',
+          summary: 'Verified',
+          checkedHead: f.remote.head,
+          verifiedCommentIds: origin === 'refused' ? [] : ['456'],
+        };
+      });
+      try {
+        if (failure === 'status then compare') {
+          f.options.failPRFollowUp = '/compare/';
+          clearDelay();
+          await worker.tick();
+          expect(run).not.toHaveBeenCalled();
+        }
+        f.options.failPRFollowUp = undefined;
+        if (failure === 'compare then stale base') {
+          Object.assign(f.remote, { base, start: base });
+          clearDelay();
+          await worker.tick();
+          expect(run).not.toHaveBeenCalled();
+          expect(f.store.getTask(id).state).toBe('queued');
+          Object.assign(f.remote, { base: advanced, start: advanced });
+        }
+        for (let attempt = 0; attempt < 4; attempt++) {
+          clearDelay();
+          await worker.tick();
+          await vi.waitFor(() =>
+            expect(f.store.activeJobs(id).some((job) => job.status === 'running')).toBe(false),
+          );
+        }
+        expect(f.store.getTask(id)).toMatchObject({
+          state: 'complete',
+          verifiedMerge: { base: advanced },
+        });
+        expect(run).toHaveBeenCalledOnce();
         expect(f.writeAttempts).toEqual(['POST']);
       } finally {
         await worker.stop();
