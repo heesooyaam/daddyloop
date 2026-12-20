@@ -7530,6 +7530,18 @@ it.each([
     nativeResult: 'late owner edit',
   } as const,
   { action: 'add', order: 'late receipt', direct: false, deferred: true } as const,
+  ...(['add', 'edit', 'remove', 'summary'] as const).flatMap((action) =>
+    [false, true].map((reread) => ({
+      action,
+      order: (action === 'summary' ? 'equal receipt' : 'late receipt') as
+        'equal receipt' | 'late receipt',
+      direct: false,
+      deferred: false,
+      failures: 1,
+      pause: true,
+      reread,
+    })),
+  ),
   {
     action: 'add',
     order: 'late receipt',
@@ -7537,6 +7549,8 @@ it.each([
     deferred: false,
     failures: 1,
     pause: true,
+    reread: true,
+    nativeResult: 'late owner edit',
   } as const,
   { action: 'summary', order: 'equal receipt', direct: true, deferred: true } as const,
   ...(['unchanged', 'owner edit'] as const).map((nativeResult) => ({
@@ -7547,7 +7561,7 @@ it.each([
     nativeResult,
   })),
 ])(
-  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause)',
+  'settles an overlapping confirmed reviewer write before handoff ($action, $order, direct=$direct, deferred=$deferred, native=$nativeResult, failures=$failures, pause=$pause, reread=$reread)',
   async (scenario) => {
     const { action, order, direct, deferred } = scenario;
     const nativeResult = 'nativeResult' in scenario ? String(scenario.nativeResult) : undefined;
@@ -7720,12 +7734,17 @@ it.each([
                 server.instance.connect(serverTransport),
                 client.connect(clientTransport),
               ]);
-              await exercise(async (name, args) => {
+              const call = async (name: string, args: Record<string, unknown>) => {
                 const reply = await client.callTool({ name, arguments: args });
                 const text = (reply.content as { text: string }[])[0].text;
                 if (reply.isError) throw new Error(text);
                 return JSON.parse(text);
-              });
+              };
+              await exercise(call);
+              if ('reread' in scenario && scenario.reread)
+                expect(await call('read_review', {})).toMatchObject({
+                  comments: action === 'remove' ? [] : [{ id: '457' }],
+                });
             } finally {
               await client.close();
             }
@@ -7799,6 +7818,14 @@ it.each([
         ]);
       } else if (!direct || deferred) f.restart();
       if ('pause' in scenario) {
+        const [saved] = f.store.activeJobs(id);
+        expect(saved).toMatchObject({
+          status: 'queued',
+          deferredResult: report(),
+          checkedDraft: { reviewId: '123' },
+        });
+        if ('reread' in scenario && scenario.reread)
+          expect(saved.reconcileDraftReads).toBeUndefined();
         await f.engine.action(id, 'pause');
         f.restart();
         await f.engine.action(id, 'resume');
@@ -7845,7 +7872,19 @@ it.each([
       const comments =
         action === 'remove'
           ? []
-          : [{ id: '457', body: expect.stringContaining(f.comments[0].body) }];
+          : [
+              {
+                id: '457',
+                body: expect.stringContaining(
+                  action === 'add'
+                    ? 'New **note**'
+                    : action === 'edit'
+                      ? 'Edited **note**'
+                      : 'Original',
+                ),
+              },
+            ];
+      if (action === 'summary') expect(f.reviews[0].body).toContain('Final **summary**');
       if (action !== 'remove') {
         expect(next.run.mock.calls.filter(([input]) => input.job.kind === 'fix')).toMatchObject([
           [{ task: { feedback: { comments } } }],
@@ -10927,6 +10966,181 @@ it('does not create a second draft when only the uncertain journal event survive
     f.close();
   }
 });
+
+it.each(
+  (['verify-merge', 'retry'] as const).flatMap((entry) =>
+    (['/status', '/check-runs'] as const).flatMap((endpoint) =>
+      (['unchanged', 'advanced', 'advanced on second fault', 'older on second fault'] as const).map(
+        (history) => ({ entry, endpoint, history }),
+      ),
+    ),
+  ),
+)(
+  'checks all merge bases received before CI succeeds ($entry, $endpoint, $history)',
+  async ({ entry, endpoint, history }) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    const original = f.remote.base;
+    const advanced = 'c'.repeat(40);
+    const mergeCommit = 'f'.repeat(40);
+    const setBase = (base: string) => Object.assign(f.remote, { base, start: base });
+    const releaseRetry = () => {
+      f.store.setSetting('github.read-backoff:github.com', { until: 0, delay: 15000 });
+      const saved = f.store.getTask(id);
+      if (saved.mergeVerificationRequest) {
+        saved.mergeVerificationRequest.retryAt = 0;
+        f.store.saveTask(saved);
+      }
+    };
+    try {
+      f.options.pageTwo = true;
+      await holdEarlyPublication(f);
+      f.enableQuota();
+      vi.mocked(f.github.getPR).mockRestore();
+      vi.mocked(f.github.targetAdvanced).mockImplementation(
+        async (_ref, from, to) => from === original && to === advanced,
+      );
+      Object.assign(f.remote, { state: 'merged', mergeCommit });
+      if (history === 'advanced' || history === 'older on second fault') setBase(advanced);
+      f.options.failPRFollowUp = endpoint;
+      const start = () =>
+        entry === 'retry' ? f.engine.review(id, true) : f.engine.action(id, 'verify-merge');
+      expect(await start()).toMatchObject({
+        state: 'queued',
+        mergeVerificationRequest: { retryAt: expect.any(Number) },
+      });
+      f.restart();
+      if (history.endsWith('second fault')) {
+        setBase(history === 'advanced on second fault' ? advanced : original);
+        releaseRetry();
+        expect(await start()).toMatchObject({ state: 'queued', mergeVerificationRequest: {} });
+        f.restart();
+      }
+      f.options.failPRFollowUp = undefined;
+      setBase(original);
+      releaseRetry();
+      const { worker, run } = reviewer(f);
+      const expectedBase = history === 'unchanged' ? original : advanced;
+      run.mockImplementation(async (input) => {
+        expect(
+          await input.onTool('read_source_review', { publication: 1, commentId: '456' }),
+        ).toMatchObject({ markdown: '**Original finding**' });
+        return {
+          status: 'completed',
+          checkedHead: f.remote.head,
+          summary: 'Verified merge',
+          verifiedCommentIds: ['456'],
+        };
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() =>
+          expect(f.store.activeJobs(id).some((job) => job.status === 'running')).toBe(false),
+        );
+        if (history !== 'unchanged') {
+          expect.soft(run).not.toHaveBeenCalled();
+          if (!run.mock.calls.length) {
+            setBase(advanced);
+            releaseRetry();
+            await worker.tick();
+          }
+        }
+        await vi.waitFor(() => expect(f.store.getTask(id).state).toBe('complete'));
+        expect(run).toHaveBeenCalledOnce();
+        expect(run.mock.calls[0][0]).toMatchObject({
+          job: { kind: 'verify_merge' },
+          task: { revision: { base: expectedBase }, review: { id: '123' } },
+        });
+        expect(f.store.getTask(id).verifiedMerge).toMatchObject({
+          base: expectedBase,
+          mergeCommit,
+        });
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  'rechecks the merge base before accepting a delivered verifier report (advance=%s)',
+  async (advance) => {
+    const f = await reviewFixture();
+    const { id } = f.task;
+    const original = f.remote.base;
+    const advanced = 'c'.repeat(40);
+    const mergeCommit = 'f'.repeat(40);
+    try {
+      await holdEarlyPublication(f);
+      vi.mocked(f.github.getPR).mockRestore();
+      vi.mocked(f.github.targetAdvanced).mockImplementation(
+        async (_ref, from, to) => from === original && to === advanced,
+      );
+      Object.assign(f.remote, { state: 'merged', mergeCommit });
+      await f.engine.action(id, 'verify-merge');
+      const { worker, run } = reviewer(f);
+      run.mockImplementation(async ({ onTool }) => {
+        expect(
+          await onTool('read_source_review', { publication: 1, commentId: '456' }),
+        ).toMatchObject({ markdown: '**Original finding**' });
+        return {
+          status: 'completed',
+          checkedHead: f.remote.head,
+          summary: 'Verified merge',
+          verifiedCommentIds: ['456'],
+        };
+      });
+      const [job] = f.store.activeJobs(id);
+      const request = f.github.http.request.bind(f.github.http);
+      let interrupted = false;
+      const spy = vi.spyOn(f.github.http, 'request').mockImplementation(async (...args) => {
+        const reply = await request(...args);
+        if (!interrupted && args[1].includes('/status?') && f.store.messageById(id, job.id)) {
+          interrupted = true;
+          if (advance) f.remote.base = f.remote.start = advanced;
+          f.options.failPRFollowUp = '/check-runs';
+          try {
+            await expect(
+              f.engine.broker.readReviewPR(f.store.getTask(id), f.github, { deferMerge: true }),
+            ).rejects.toMatchObject({ code: 'provider_503' });
+          } finally {
+            f.options.failPRFollowUp = undefined;
+            f.remote.base = f.remote.start = original;
+          }
+        }
+        return reply;
+      });
+      try {
+        await worker.tick();
+        await vi.waitFor(() => expect(f.store.activeJobs(id)).toHaveLength(0));
+        expect(interrupted).toBe(true);
+        expect(run).toHaveBeenCalledOnce();
+        if (advance) {
+          expect(f.store.getTask(id).state).toBe('needs_input');
+          expect(f.store.getTask(id).verifiedMerge).toBeUndefined();
+          f.remote.base = f.remote.start = advanced;
+          await f.engine.action(id, 'verify-merge');
+          await worker.tick();
+          await vi.waitFor(() => expect(f.store.activeJobs(id)).toHaveLength(0));
+          expect(run).toHaveBeenCalledTimes(2);
+        }
+        expect(f.store.getTask(id)).toMatchObject({
+          state: 'complete',
+          verifiedMerge: { base: advance ? advanced : original, mergeCommit },
+        });
+        expect(f.writeAttempts).toEqual(['POST']);
+      } finally {
+        spy.mockRestore();
+        await worker.stop();
+      }
+    } finally {
+      f.close();
+    }
+  },
+);
 
 it.each(['verify-merge', 'retry'] as const)(
   'retains %s on the bound review after the first PR read fails',

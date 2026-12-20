@@ -270,22 +270,23 @@ export class Broker {
     this.outbox = new Outbox(store);
   }
 
-  private reviewReadinessKey(task: Task, pr: PullRequestIdentity) {
+  private reviewTargetKey(task: Task, pr: PullRequestIdentity) {
     const { host, repo, number } = prRef(task);
-    return (
-      'review.readiness:' +
-      JSON.stringify([
-        task.id,
-        host,
-        repo,
-        number,
-        pr.head,
-        pr.branch,
-        pr.targetBranch,
-        pr.cloneUrl,
-        pr.targetCloneUrl,
-      ])
-    );
+    return JSON.stringify([
+      task.id,
+      host,
+      repo,
+      number,
+      pr.head,
+      pr.branch,
+      pr.targetBranch,
+      pr.cloneUrl,
+      pr.targetCloneUrl,
+    ]);
+  }
+
+  private reviewReadinessKey(task: Task, pr: PullRequestIdentity) {
+    return 'review.readiness:' + this.reviewTargetKey(task, pr);
   }
 
   private reviewWriteKey(task: Task) {
@@ -350,6 +351,25 @@ export class Broker {
     return task.ref.provider === 'github' && task.pr
       ? this.store.setting<PullRequestIdentity>(this.reviewMergeKey(task))
       : undefined;
+  }
+
+  private reviewMergeBasesKey(task: Task, pr: PullRequestIdentity) {
+    return 'review.merge.bases:' + this.reviewTargetKey(task, pr);
+  }
+
+  private mergeBaseObservations(task: Task, pr: PullRequestIdentity) {
+    const key = this.reviewMergeBasesKey(task, pr);
+    return this.store.setting<{ base: string; mergeCommit?: string }[]>(key) ?? [];
+  }
+
+  observedMergeBases(task: Task, pr: PullRequestIdentity) {
+    return [
+      ...new Set(
+        this.mergeBaseObservations(task, pr)
+          .filter((entry) => !entry.mergeCommit || entry.mergeCommit === pr.mergeCommit)
+          .map((entry) => entry.base),
+      ),
+    ];
   }
 
   async readReviewAccount(task: Task, provider = this.provider(prRef(task))) {
@@ -429,21 +449,37 @@ export class Broker {
     const sawNewerDraft = (key: string) => (reads.drafts.get(key) ?? 0) > started;
     let observed = false;
     const observe = (pr: PullRequestIdentity, revision?: Revision) => {
-      if (revision) {
+      if (revision && pr.state !== 'merged') {
         this.observeReviewPRIdentity(task, pr, revision);
         return;
       }
       observed = true;
       if (pr.state === 'merged' && !pr.draft) {
-        const prior = this.observedMerge(task);
-        if (
-          !prior ||
-          (!prior.mergeCommit &&
-            pr.mergeCommit &&
-            prior.head === pr.head &&
-            sameReviewTarget(prior, pr))
-        )
-          this.store.setSetting(this.reviewMergeKey(task), pr);
+        this.store.transaction(() => {
+          const prior = this.observedMerge(task);
+          if (
+            !prior ||
+            (!prior.mergeCommit &&
+              pr.mergeCommit &&
+              prior.head === pr.head &&
+              sameReviewTarget(prior, pr))
+          )
+            this.store.setSetting(this.reviewMergeKey(task), pr);
+          // Retain every base before CI can fail, including a newer base seen
+          // while another read is still processing an older response.
+          if (revision?.base) {
+            const observations = this.mergeBaseObservations(task, pr);
+            if (
+              !observations.some(
+                (entry) => entry.base === revision.base && entry.mergeCommit === pr.mergeCommit,
+              )
+            )
+              this.store.setSetting(this.reviewMergeBasesKey(task, pr), [
+                ...observations,
+                { base: revision.base, mergeCommit: pr.mergeCommit },
+              ]);
+          }
+        });
       }
       if (pr.state === 'open' && pr.draft !== undefined) {
         const key = this.reviewReadinessKey(task, pr);

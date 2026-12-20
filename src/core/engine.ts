@@ -3955,6 +3955,7 @@ export class Engine {
     const evidence = this.store.setting<{
       observed: PullRequest;
       confirmed?: PullRequest;
+      confirmedBases?: string[];
       pending?: PullRequest[];
     }>(key);
     const legacy = evidence
@@ -4020,32 +4021,71 @@ export class Engine {
     // The deferred request was pinned only after confirming its base. Later
     // confirmations already include that base, so they can be reused here.
     const baseline = confirmed ?? deferred ?? saved;
+    const covered = new Set(
+      confirmed?.mergeCommit === pr.mergeCommit ? evidence?.confirmedBases : undefined,
+    );
+    const rawBases = this.broker.observedMergeBases(task, pr);
+    const pendingBases = rawBases.filter((base) => base !== pr.base && !covered.has(base));
     const pending = observed.filter((entry) => !sameRevision(entry, baseline));
     if (!sameRevision(pr, baseline) && !pending.some((entry) => sameRevision(entry, pr)))
       pending.push(pr);
     // Record the new base before any comparison, even if an earlier base still
     // needs reconciliation. Only a response that covers every observation may proceed.
-    const observation = { observed: pr, confirmed, pending };
+    const observation = {
+      observed: pr,
+      confirmed,
+      confirmedBases: evidence?.confirmedBases,
+      pending,
+    };
     this.store.setSetting(key, observation);
     if (
       observeOnly ||
       (task.state === 'awaiting_merge' &&
+        !pendingBases.length &&
         !deferred &&
         !task.previousPublishedReview &&
         (!task.review || !this.broker.hasReviewObservation(task, task.review)))
     )
       return false;
-    for (const prior of [baseline, ...pending]) {
+    const priorRevisions: Revision[] = [baseline, ...pending];
+    for (const base of pendingBases)
+      if (!priorRevisions.some((prior) => prior.base === base))
+        priorRevisions.push({ head: pr.head, base, start: base });
+    for (const prior of priorRevisions) {
       if (!sameRevision(prior, pr) && !(await this.publicationRevisionApplies(task, prior, pr)))
         return true;
     }
     if (saved.state === 'merged' && !pr.mergeCommit && !sameRevision(saved, pr)) return true;
 
     // A worker can record another observation during the ancestry reads.
-    if (!isDeepStrictEqual(this.store.setting(key), JSON.parse(JSON.stringify(observation))))
+    if (
+      !isDeepStrictEqual(this.store.setting(key), JSON.parse(JSON.stringify(observation))) ||
+      !isDeepStrictEqual(this.broker.observedMergeBases(task, pr), rawBases)
+    )
       return true;
-    this.store.setSetting(key, { observed: pr, confirmed: pr, pending: [] });
+    this.store.setSetting(key, {
+      observed: pr,
+      confirmed: pr,
+      confirmedBases: [...new Set([...covered, ...rawBases])],
+      pending: [],
+    });
     return false;
+  }
+
+  private hasUncheckedMergeBases(task: Task, pr: PullRequest) {
+    if (task.ref.provider !== 'github') return false;
+    const bases = this.broker.observedMergeBases(task, pr);
+    if (bases.every((base) => base === pr.base)) return false;
+    const { evidence } = this.mergeEvidence(task, pr);
+    return bases.some(
+      (base) =>
+        base !== pr.base &&
+        !(
+          evidence?.confirmed &&
+          sameMergedRevision(evidence.confirmed, pr) &&
+          evidence.confirmedBases?.includes(base)
+        ),
+    );
   }
 
   private async retainObservedMerge(task: Task, observed: PullRequest, pr: PullRequest) {
@@ -6672,10 +6712,22 @@ export class Engine {
     task: Task,
     reason = 'Current revision reviewed; publication, findings and checks are accounted for',
   ) {
+    if (this.holdUncheckedMergeBases(task)) return;
     if (task.pr?.state === 'open' && autoMergeRequested(this.store, task))
       this.state(task, 'awaiting_merge', 'Review complete. Waiting for GitHub to merge the PR.');
     else this.state(task, 'complete', reason);
     if (task.state === 'complete') savePublishedLesson(this.store, task);
+  }
+
+  private holdUncheckedMergeBases(task: Task) {
+    if (task.pr?.state !== 'merged' || !this.hasUncheckedMergeBases(task, task.pr)) return false;
+    delete task.verifiedMerge;
+    this.state(
+      task,
+      'needs_input',
+      'The merged comparison base changed. Verify the merged result.',
+    );
+    return true;
   }
 
   restoreMergeWaits() {
@@ -6802,7 +6854,11 @@ export class Engine {
         if (!(await this.checkMergedFindings(task))) return;
         const checked = this.broker.findingCheckpoint(task.id);
         const confirmed = await this.broker.readReviewPR(task);
-        if (!task.pr || !sameMergedRevision(task.pr, confirmed)) {
+        if (
+          !task.pr ||
+          !sameMergedRevision(task.pr, confirmed) ||
+          (task.ref.provider === 'github' && (await this.conflictingObservedMerge(task, confirmed)))
+        ) {
           delete task.verifiedMerge;
           this.state(task, 'needs_input', 'The merged revision changed during verification');
           return;
@@ -6840,6 +6896,7 @@ export class Engine {
         }
       }
     }
+    if (this.holdUncheckedMergeBases(task)) return;
     if (task.kind === 'plan') task.approvedAt = now();
     delete task.mergeVerificationActive;
     if (this.heldMergeReviewId(task)) {
@@ -9623,19 +9680,25 @@ export class Engine {
           return task;
         }
         if (task.state === 'paused' && task.resumeState === 'reviewing' && task.review) {
-          const previous = this.store
-            .jobs(id)
-            .findLast(
-              (job) =>
-                job.kind === 'review' &&
-                job.status === 'cancelled' &&
-                job.generation === task.generation - 1 &&
-                job.deferredResult?.status === 'completed' &&
-                job.reconcileDraftReads &&
-                job.checkedDraft?.reviewId === task.review?.id &&
-                job.nativeReviewMarker === task.review?.marker &&
-                sameRevision(job.reconcileDraftReads, task.revision),
+          const handle = task.review;
+          const previous = this.store.jobs(id).findLast((job) => {
+            const checked = job.checkedDraft;
+            const reviewedPR = job.reconcileDraftReads ?? job.admittedPR;
+            return (
+              job.kind === 'review' &&
+              job.status === 'cancelled' &&
+              job.generation === task.generation - 1 &&
+              job.deferredResult?.status === 'completed' &&
+              job.deferredResult.checkedHead === task.revision?.head &&
+              checked?.reviewId === handle.id &&
+              checked.marker === handle.marker &&
+              checked.authorId === handle.authorId &&
+              job.nativeReviewMarker === handle.marker &&
+              sameRevision(checked.revision, handle.revision) &&
+              sameRevision(reviewedPR ?? checked.revision, task.revision) &&
+              (!reviewedPR || sameReviewTarget(task.pr, reviewedPR))
             );
+          });
           if (previous) {
             this.store.transaction(() => {
               const retry = this.store.enqueue(task, previous.role, previous.kind, previous.input);

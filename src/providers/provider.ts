@@ -53,6 +53,7 @@ export type PullRequestIdentity = Pick<
 export interface ReviewProvider {
   getPR(
     ref: PRRef,
+    /** Reports PR state and any established comparison before the remaining metadata is read. */
     observe?: (pr: PullRequestIdentity, revision?: Revision) => void,
   ): Promise<PullRequest>;
   reviewSteps?(

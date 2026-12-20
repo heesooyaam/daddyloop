@@ -269,8 +269,9 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             return;
           }
           task.pr = pr;
-          record('merged', 'Merged on GitHub', pr.mergeCommit);
           engine.finishReviewedTask(task, 'Merged on GitHub');
+          if (task.state === 'complete') record('merged', 'Merged on GitHub', pr.mergeCommit);
+          else record('waiting', task.reason);
         });
       };
       try {

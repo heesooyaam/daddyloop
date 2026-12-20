@@ -634,6 +634,14 @@ export class Worker {
     this.runningJobs.set(job.taskId, job);
     const store = this.engine.store;
     const cancelled = () => this.stopped || abort.signal.aborted;
+    const parkCancelledReport = () => {
+      if (!abort.signal.aborted || job.kind !== 'review') return false;
+      // The delivery checkpoint can be newer than the running job's copy.
+      const saved = store.job(job.id);
+      if (!saved?.checkedDraft || saved.deferredResult?.status !== 'completed') return false;
+      Object.assign(job, saved, { status: 'cancelled' });
+      return true;
+    };
     const parkInitialRead = (state: Task['state']) => {
       const current = store.getTask(job.taskId);
       const stillOwned =
@@ -690,10 +698,7 @@ export class Worker {
               : undefined,
             job.deferredFixFeedback,
           )) === true;
-        if (abort.signal.aborted && job.reconcileDraftReads) {
-          job.status = 'cancelled';
-          return;
-        }
+        if (parkCancelledReport()) return;
         delete job.deferredResult;
         delete job.deferredResultRunId;
         delete job.reconcileDraftReads;
@@ -1511,19 +1516,6 @@ export class Worker {
         (job.groupId && store.getGroup(job.groupId).generation !== job.groupGeneration)
       )
         throw new AppError('run_cancelled', 'Task changed before the model started');
-      if (executionPR && job.profile?.engine === 'codex' && !job.quotaStoppedAt) {
-        const { branch, targetBranch, cloneUrl, targetCloneUrl, draft, mergeCommit } = executionPR;
-        job.admittedPR = {
-          ...revisionOf(executionPR),
-          branch,
-          targetBranch,
-          cloneUrl,
-          targetCloneUrl,
-          draft,
-          mergeCommit,
-        };
-        store.saveJob(job);
-      }
       if (
         job.kind === 'review' &&
         task.review &&
@@ -1532,6 +1524,24 @@ export class Worker {
       ) {
         this.engine.broker.assertCurrentDraftObservation(task, task.review, task.snapshot);
         job.checkedDraft = this.engine.broker.checkedDraft(task.review, task.snapshot);
+      }
+      const admittedPR = executionPR ?? (job.checkedDraft ? attachedReviewPR : undefined);
+      if (
+        admittedPR &&
+        (job.profile.engine === 'codex' || job.checkedDraft) &&
+        !job.quotaStoppedAt
+      ) {
+        const { branch, targetBranch, cloneUrl, targetCloneUrl, draft, mergeCommit } = admittedPR;
+        job.admittedPR = {
+          ...revisionOf(admittedPR),
+          branch,
+          targetBranch,
+          cloneUrl,
+          targetCloneUrl,
+          draft,
+          mergeCommit,
+        };
+        store.saveJob(job);
       }
       if (job.kind === 'review' && task.reviewAdmission) {
         const current = store.getTask(task.id);
@@ -1838,15 +1848,13 @@ export class Worker {
           throw error;
         }
       }
-      if (abort.signal.aborted && job.reconcileDraftReads) {
-        job.status = 'cancelled';
-        return;
-      }
+      if (parkCancelledReport()) return;
       delete job.deferredResult;
       delete job.deferredResultRunId;
       delete job.reconcileDraftReads;
       job.status = abort.signal.aborted ? 'cancelled' : 'completed';
     } catch (error) {
+      if (parkCancelledReport()) return;
       if (this.readingBeforeStart.has(job.taskId) && cancelled()) {
         parkInitialRead('reviewing');
         return;

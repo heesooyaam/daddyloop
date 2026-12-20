@@ -148,7 +148,10 @@ export class GitHubProvider implements ReviewProvider {
       draft: pr.draft,
       mergeCommit: pr.merged ? pr.merge_commit_sha : undefined,
     };
-    observe?.(identity);
+    observe?.(
+      identity,
+      pr.merged ? { head: identity.head, base: pr.base.sha, start: pr.base.sha } : undefined,
+    );
     const [status, checks, base] = await Promise.all([
       this.http.request<{
         statuses: { context: string; state: string; target_url?: string }[];
