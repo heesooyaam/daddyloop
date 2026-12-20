@@ -369,6 +369,8 @@ export interface Task {
     retryAt: number;
     delay: number;
     clarification?: string;
+    publicationReviewId?: string;
+    sourceReviewId?: string;
   };
   draftStart?: {
     marker: string;

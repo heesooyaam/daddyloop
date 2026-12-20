@@ -718,9 +718,7 @@ export class Worker {
       };
       const repairingCI = job.kind === 'fix' && sameRevision(task.ciRepairRevision, task.revision);
       const followsMergeDuringCIRetry =
-        repairingCI &&
-        ((task.mergeVerificationRequest?.kind === 'retry' && !!task.reviewAdmission) ||
-          (task.draftStart?.retry && !!task.draftStart.previousPublishedReview));
+        repairingCI && this.engine.followsMergeDuringReviewRetry(task);
       const readPR = async () => {
         try {
           return await this.engine.broker.readReviewPR(task, this.engine.provider(prRef(task)));

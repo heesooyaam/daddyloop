@@ -525,9 +525,30 @@ export class Engine {
         !!this.coordinationBlocker(task)?.question;
       if (answeredReviewQuestion) this.rememberClarification(task, clarification!);
 
+      const heldMerge = this.heldMergeReviewId(task);
+      const attached = this.attachedMergeReview(task);
+      const retryRequest =
+        retry &&
+        (task.draftStart ||
+          pendingVerification ||
+          task.reviewAdmission ||
+          attached ||
+          heldMerge ||
+          task.mergeVerificationActive ||
+          (answeredReviewQuestion && task.ref.provider === 'github'));
+      const pendingRequest =
+        task.draftStart?.mergeVerificationRequested ?? pendingVerification?.kind;
+      const request =
+        explicitRetry && retryRequest
+          ? 'retry'
+          : (pendingRequest ?? (retryRequest ? 'retry' : undefined));
       if (task.draftStart) {
         if (retry) task.draftStart.retry = true;
         if (clarification !== undefined) task.draftStart.clarification = clarification;
+        if (request && explicitRetry) {
+          task.draftStart.mergeVerificationRequested = request;
+          this.store.saveTask(task);
+        }
         return this.startGitHubDraft(task, provider, retry);
       }
       if (
@@ -541,20 +562,6 @@ export class Engine {
           throw new AppError('review_exists', 'Retry the original GitHub review.');
         return this.enqueueReview(task, retry, clarification);
       }
-      const heldMerge = this.heldMergeReviewId(task);
-      const attached = this.attachedMergeReview(task);
-      const retryRequest =
-        retry &&
-        (pendingVerification ||
-          task.reviewAdmission ||
-          attached ||
-          heldMerge ||
-          task.mergeVerificationActive ||
-          (answeredReviewQuestion && task.ref.provider === 'github'));
-      const request =
-        explicitRetry && retryRequest
-          ? 'retry'
-          : (pendingVerification?.kind ?? (retryRequest ? 'retry' : undefined));
       const observed = await this.readReviewRoutingPR(task, provider, request, clarification);
       if (
         !observed ||
@@ -587,6 +594,13 @@ export class Engine {
           request,
         );
       if (pendingVerification && pr.state === 'open' && sameReviewTarget(task.pr, pr)) {
+        if (pendingVerification.publicationReviewId) {
+          if (!task.reviewFinished || task.review?.id !== pendingVerification.publicationReviewId)
+            throw new AppError('draft_changed', draftInspectionRequired);
+          delete task.mergeVerificationRequest;
+          this.state(task, 'awaiting_publication', 'Continuing delivery of the completed review');
+          return task;
+        }
         if (request === 'verify') {
           delete task.mergeVerificationRequest;
           this.state(task, 'needs_input', 'The PR is open. Retry the original review to continue.');
@@ -782,7 +796,7 @@ export class Engine {
             !(await this.publicationRevisionApplies(task, attached.revision, pr))
           )
             return { snapshot };
-          return { snapshot, pr: await this.recheckReviewPR(task, pr) };
+          return { snapshot, pr: await this.recheckReviewPR(task, pr, request === 'retry') };
         });
         const latest = this.store.getTask(id);
         if (
@@ -798,8 +812,17 @@ export class Engine {
           return task;
         }
         pr = original.pr;
+        if (pr.state === 'merged') {
+          if (
+            (await this.reviewRoutingConflict(task, pr, request, clarification)) ||
+            !this.currentReviewStart(task) ||
+            (task.groupId && this.store.getGroup(task.groupId).generation !== entryGroupGeneration)
+          )
+            return this.store.getTask(id);
+          return this.queueMergeVerification(task, pr, false, clarification, request);
+        }
         if (original.snapshot.status === 'published') {
-          this.handOffPublishedReview(task, pr, attached, original.snapshot, clarification);
+          this.handOffPublishedReview(task, pr, attached, original.snapshot, clarification, retry);
           entryGeneration = task.generation;
         }
       }
@@ -906,7 +929,10 @@ export class Engine {
     previousPublishedReview?: ReviewHandle,
   ) {
     const { branch, targetBranch, cloneUrl, targetCloneUrl } = pr;
-    if (previousPublishedReview) this.rememberPublishedSource(task, previousPublishedReview);
+    const archived = this.archivedReviewSource(task);
+    const source = previousPublishedReview ?? archived;
+    if (source) this.rememberPublishedSource(task, source);
+    if (archived && source?.id === archived.id) delete task.mergeVerificationRequest;
     task.draftStart = {
       marker: `daddyloop:${task.id}:${task.generation}:${task.round}`,
       ref: prRef(task),
@@ -914,7 +940,7 @@ export class Engine {
       revision: revisionOf(pr),
       retry,
       clarification,
-      previousPublishedReview,
+      previousPublishedReview: source,
     };
     if (task.pendingAuthorHead === pr.head) task.pendingFix = undefined;
     this.state(task, 'queued', 'Preparing the GitHub review draft');
@@ -1098,8 +1124,7 @@ export class Engine {
       const mergedDuringRetry =
         sameRevision(task.ciRepairRevision, task.revision) &&
         pr.state === 'merged' &&
-        ((task.mergeVerificationRequest?.kind === 'retry' && !!task.reviewAdmission) ||
-          (task.draftStart?.retry && !!task.draftStart.previousPublishedReview)) &&
+        this.followsMergeDuringReviewRetry(task) &&
         task.revision?.head === pr.head &&
         sameReviewTarget(task.pr, pr);
       if (
@@ -1364,8 +1389,7 @@ export class Engine {
       return;
     if (task.draftStart) {
       const intent = task.draftStart;
-      if (request === 'verify' || !intent.mergeVerificationRequested)
-        intent.mergeVerificationRequested = request;
+      intent.mergeVerificationRequested = request;
       if (clarification !== undefined) intent.clarification = clarification;
       this.deferDraftStart(task, error);
     } else {
@@ -1382,10 +1406,15 @@ export class Engine {
     const saved = task.mergeVerificationRequest;
     const delay = Math.min(300000, (saved?.delay ?? 7500) * 2);
     task.mergeVerificationRequest = {
+      ...saved,
       kind,
       clarification: clarification ?? saved?.clarification,
       delay,
       retryAt: Math.max(Date.now() + delay, error instanceof GitHubRetryError ? error.until : 0),
+      publicationReviewId:
+        task.state === 'awaiting_publication' && task.reviewFinished
+          ? task.review?.id
+          : saved?.publicationReviewId,
     };
     this.preserveReviewQuestion(task);
     this.state(task, 'queued', 'Waiting to retry GitHub review checks');
@@ -1421,8 +1450,15 @@ export class Engine {
         intent.previousPublishedReview = source;
         this.store.saveTask(task);
       }
-      const request = intent.mergeVerificationRequested ?? (retry ? 'retry' : undefined);
-      const observed = await this.readReviewRoutingPR(task, provider, request);
+      const request =
+        intent.mergeVerificationRequested ??
+        (retry || (source && intent.retry) ? 'retry' : undefined);
+      const observed = await this.readReviewRoutingPR(
+        task,
+        provider,
+        request,
+        intent.clarification,
+      );
       if (!observed || !current()) return this.store.getTask(task.id);
       if (await this.reviewRoutingConflict(task, observed, request, intent.clarification))
         return this.store.getTask(task.id);
@@ -1447,10 +1483,6 @@ export class Engine {
         return await this.queueMergeVerification(task, observed, false, intent.clarification);
       await this.retireIncludedFix(task, observed);
       if (!current()) return this.store.getTask(task.id);
-      if (intent.mergeVerificationRequested) {
-        delete intent.mergeVerificationRequested;
-        this.store.saveTask(task);
-      }
       if (intent.retryAt && intent.retryAt > Date.now()) {
         if (retry) this.store.saveTask(task);
         return task;
@@ -1504,6 +1536,21 @@ export class Engine {
       );
       const account = handle && (await this.broker.readReviewAccount(task, this.provider(ref)));
       const pr = await this.broker.readReviewPR(task, provider);
+      if (
+        !handle &&
+        source &&
+        pr.state === 'merged' &&
+        pr.head === intent.revision.head &&
+        sameReviewTarget(target, pr)
+      ) {
+        if (
+          !current() ||
+          (await this.reviewRoutingConflict(task, pr, request, intent.clarification)) ||
+          !current()
+        )
+          return this.store.getTask(task.id);
+        return await this.queueMergeVerification(task, pr, false, intent.clarification, request);
+      }
       const localDraft = !!(
         handle &&
         !provider.reviewAccount &&
@@ -3560,6 +3607,21 @@ export class Engine {
     return handle && this.broker.hasReviewObservation(task, handle) ? handle : undefined;
   }
 
+  private archivedReviewSource(task: Task) {
+    const handle = task.previousPublishedReview;
+    return handle && handle.id === task.mergeVerificationRequest?.sourceReviewId
+      ? handle
+      : undefined;
+  }
+
+  followsMergeDuringReviewRetry(task: Task) {
+    return (
+      (task.mergeVerificationRequest?.kind === 'retry' &&
+        (!!task.reviewAdmission || !!this.archivedReviewSource(task))) ||
+      !!(task.draftStart?.retry && task.draftStart.previousPublishedReview)
+    );
+  }
+
   async readHeldPublication(
     task: Task,
     observed: PullRequest,
@@ -3762,9 +3824,19 @@ export class Engine {
     if (task.snapshot?.status === 'draft') return task.snapshot;
   }
 
-  private async recheckReviewPR(task: Task, observed: PullRequest) {
+  private async recheckReviewPR(task: Task, observed: PullRequest, allowMerge = false) {
     const latest = await this.broker.readReviewPR(task);
     await this.retainObservedMerge(task, observed, latest);
+    if (
+      allowMerge &&
+      observed.state === 'open' &&
+      latest.state === 'merged' &&
+      !!latest.mergeCommit &&
+      !latest.draft &&
+      latest.head === observed.head &&
+      sameReviewTarget(observed, latest)
+    )
+      return latest;
     if (
       !sameReviewTarget(observed, latest) ||
       !sameRevision(observed, latest) ||
@@ -4557,7 +4629,9 @@ export class Engine {
     this.assertMergeVerificationIdle(task, resume);
     const intent = task.draftStart;
     const attached = this.attachedMergeReview(task);
-    if ((attached || intent?.target) && !samePullRequestTarget(task.pr, pr))
+    const archived = this.archivedReviewSource(task);
+    const handle = attached ?? archived;
+    if ((handle || intent?.target) && !samePullRequestTarget(task.pr, pr))
       throw new AppError('draft_changed', draftInspectionRequired);
     const savedFixIncluded = !!task.pendingFix && task.pendingAuthorHead === pr.head;
     if (
@@ -4568,7 +4642,7 @@ export class Engine {
       !samePullRequestTarget(task.pr, pr) ||
       ((task.ref.provider === 'github' || task.ref.provider === 'gitlab') &&
         !pr.mergeCommit &&
-        !attached) ||
+        !handle) ||
       (task.ref.provider === 'arcadia' && (!pr.revisionId || !this.savedFixDiffReady(task, pr))) ||
       (task.pr?.state === 'merged' && task.pr.mergeCommit && task.pr.mergeCommit !== pr.mergeCommit)
     )
@@ -4615,14 +4689,19 @@ export class Engine {
       }
     }
     const originalId =
-      recovered?.handle?.id ?? this.heldMergeReviewId(task) ?? task.reviewAdmission ?? attached?.id;
+      recovered?.handle?.id ?? this.heldMergeReviewId(task) ?? task.reviewAdmission ?? handle?.id;
     let retryAt: number | undefined;
     let original: { snapshot?: ReviewSnapshot; pr: PullRequest } | undefined = recovered;
     if (!original && originalId) {
       try {
         original =
-          attached && originalId === attached.id
-            ? await this.readOriginalPublication(task, pr, attached, task.snapshot)
+          handle && originalId === handle.id
+            ? await this.readOriginalPublication(
+                task,
+                pr,
+                handle,
+                archived === handle ? task.sourcePublishedFeedback : task.snapshot,
+              )
             : await this.readHeldPublication(task, pr);
       } catch (error) {
         if (error instanceof AppError && error.code === 'draft_dismissed') {
@@ -4639,7 +4718,7 @@ export class Engine {
         retryAt = error.until;
       }
     }
-    if (attached && !pr.mergeCommit && !original?.pr.mergeCommit)
+    if (handle && !pr.mergeCommit && !original?.pr.mergeCommit)
       throw new AppError('merge_unconfirmed', 'The provider must confirm the merge commit');
     if (intent || originalId) {
       const { current, valid } = currentTask();
@@ -4661,6 +4740,8 @@ export class Engine {
         if (recovered.source) task.previousPublishedReview = recovered.source;
         task.review = recovered.handle;
         delete task.draftStart;
+      } else if (archived && archived.id === originalId) {
+        task.review = archived;
       }
       delete task.resourcePause;
       if (!sameRevision(task.revision, pr)) {
@@ -5770,11 +5851,20 @@ export class Engine {
     handle: ReviewHandle,
     snapshot: ReviewSnapshot,
     clarification?: string,
+    retry = false,
   ) {
     this.store.transaction(() => {
       this.archivePublishedReview(task, handle, snapshot);
       if (clarification?.trim()) this.rememberClarification(task, clarification);
       this.invalidate(task, pr);
+      if (retry)
+        task.mergeVerificationRequest = {
+          kind: 'retry',
+          sourceReviewId: handle.id,
+          clarification,
+          retryAt: 0,
+          delay: 7500,
+        };
       this.state(task, 'queued', 'Preparing the next review with the published findings');
     });
   }
