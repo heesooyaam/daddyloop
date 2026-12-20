@@ -3995,13 +3995,20 @@ export class Engine {
       ].filter(Boolean),
     );
     if (commits.size > 1) return true;
+    const observedTarget = !!raw && raw.head === saved.head && sameReviewTarget(saved, raw);
+    // Any merge invalidates a stale open response. A merge of a different target
+    // must still reach the caller's normal head and target checks.
+    if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
+      return (
+        saved.state === 'merged' ||
+        !!evidence ||
+        !!observed.length ||
+        (pr.state === 'merged' ? observedTarget : !!raw)
+      );
     // A partial response blocks writes, but cannot supersede a complete merge observation.
     const confirmedCommit = commits.values().next().value;
-    if (!confirmedCommit && raw && (raw.head !== saved.head || !sameReviewTarget(saved, raw)))
-      return true;
+    if (!confirmedCommit && raw && !observedTarget) return true;
     const knownCommit = confirmedCommit ?? raw?.mergeCommit;
-    if (pr.state !== 'merged' || pr.draft || !sameReviewTarget(saved, pr) || pr.head !== saved.head)
-      return saved.state === 'merged' || !!evidence || !!observed.length || !!raw;
     if (
       (knownCommit && knownCommit !== pr.mergeCommit) ||
       (deferred &&
