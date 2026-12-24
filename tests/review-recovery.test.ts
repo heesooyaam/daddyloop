@@ -210,6 +210,95 @@ it('sets the architect of a native code task only from its current card', async 
   }
 });
 
+const previousFixHint = 'Previous confirmed review fix';
+
+it.each(['first fix', 'repeated', 'different key', 'unconfirmed'] as const)(
+  'gives the worker the previous confirmed diff for the repeated criterion (%s)',
+  async (variant) => {
+    const { f, task, group, current, review, fix } = await scenario();
+    try {
+      const before = current().revision!.head;
+      await review('deliver', 'Earlier published counterexample');
+      const oldId = current().feedback!.comments[0].id;
+      if (variant !== 'first fix') {
+        await fix('Earlier worker explanation');
+        await review(
+          variant === 'different key' ? 'ordering' : 'deliver',
+          'Current counterexample',
+        );
+      }
+      const after = current().revision!.head;
+      if (variant === 'unconfirmed')
+        f.store.db
+          .prepare("DELETE FROM events WHERE task_id=? AND type='author.fix_confirmed'")
+          .run(task.id);
+
+      const [queued] = f.store.activeJobs(task.id);
+      expect(queued.kind).toBe('fix');
+      f.agentRuntime.run.mockImplementationOnce(async ({ task: delivered }) => ({
+        status: 'needs_input',
+        question: 'Which consumer should receive the correction?',
+        summary: 'Worker reached',
+        checkedHead: delivered.revision!.head,
+      }));
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+      expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+      const { prompt, job, task: delivered } = f.agentRuntime.run.mock.calls[0][0];
+      expect(job.kind).toBe('fix');
+      expect(prompt).toContain(
+        variant === 'first fix' ? 'Earlier published counterexample' : 'Current counterexample',
+      );
+      expect(buildContext(f.store, delivered, job)).toBe(prompt);
+      if (variant === 'repeated') {
+        expect(prompt).toContain(previousFixHint);
+        expect(prompt).toContain(
+          JSON.stringify({ criteria: ['deliver'], from: before, to: after }),
+        );
+        expect(prompt).not.toContain('Earlier published counterexample');
+        expect(prompt).not.toContain(JSON.stringify(oldId));
+        expect(prompt).not.toContain('Earlier worker explanation');
+        expect(prompt).toContain(
+          'Continue with the current published feedback if local history is unavailable.',
+        );
+        const reopened = new Store(join(f.dir, 'state.sqlite'));
+        try {
+          expect(buildContext(reopened, reopened.getTask(task.id), job)).toBe(prompt);
+        } finally {
+          reopened.close();
+        }
+        for (const otherJob of [
+          { ...job, taskId: 'other-task' },
+          { ...job, generation: job.generation - 1 },
+        ])
+          expect(buildContext(f.store, delivered, otherJob)).not.toContain(previousFixHint);
+        for (const other of [
+          { ...delivered, pr: { ...delivered.pr!, targetBranch: 'other-target' } },
+          { ...delivered, ciRepairRevision: delivered.revision },
+          { ...delivered, fixingMergeConflict: true },
+        ])
+          expect(buildContext(f.store, other, job)).not.toContain(previousFixHint);
+        const room = codexInputLimit - prompt.length - 2;
+        const exact = buildContext(f.store, delivered, job, ['x'.repeat(room)]);
+        expect(exact).toContain(previousFixHint);
+        expect(exact.length).toBe(codexInputLimit);
+        const instruction = 'x'.repeat(room + 1);
+        const tight = buildContext(f.store, delivered, job, [instruction]);
+        expect(tight).not.toContain(previousFixHint);
+        expect(tight).toContain('Current counterexample');
+        expect(tight.endsWith(instruction)).toBe(true);
+        expect(tight.length).toBeLessThanOrEqual(codexInputLimit);
+      } else expect(prompt).not.toContain(previousFixHint);
+      expect(current().reason).toBe('Which consumer should receive the correction?');
+      expect(
+        f.store.events(task.id).filter((event) => event.type === 'review.architect_requested'),
+      ).toHaveLength(0);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it('replans two confirmed corrections with the task architect and returns the plan to the same worker before independent review', async () => {
   const { f, group, task, peer, architect, prepared, current, review, fix, reachArchitect } =
     await scenario();
@@ -245,6 +334,7 @@ it('replans two confirmed corrections with the task architect and returns the pl
       expect(input.prompt).toContain('First correction tested the write');
       expect(input.prompt).toContain('Second correction tested the read');
       expect(input.prompt).toContain('The final consumer still lost the text');
+      expect(input.prompt).not.toContain(previousFixHint);
       expect(input.prompt).toContain(peer.requirements);
       for (const step of original.reviewRecovery!.attempts)
         expect(input.prompt).toContain(step.after);
@@ -256,6 +346,11 @@ it('replans two confirmed corrections with the task architect and returns the pl
     expect(f.store.activeJobs(task.id)).toMatchObject([
       { kind: 'fix', profile: original.agents?.worker ?? f.engine.defaultAgents().worker },
     ]);
+    const [worker] = f.store.activeJobs(task.id);
+    const handoff = buildContext(f.store, current(), worker);
+    expect(handoff).toContain(summary);
+    expect(handoff).toContain('"repeatedReviewCriteria"');
+    expect(handoff).not.toContain(previousFixHint);
     expect(f.store.daddyJobs(group.id)).toHaveLength(0);
     const duplicate = {
       status: 'completed' as const,
@@ -931,17 +1026,28 @@ it.each(['first', 'second', 'unconfirmed', 'moved target'] as const)(
         });
     };
     try {
+      const firstBase = current().revision!.head;
       await review('deliver', 'First failure');
       if (position === 'first') await additionalPush();
       else await fix('First correction');
       const secondBase = current().revision!.head;
       await review('deliver', 'Second failure');
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+      if (position === 'first') {
+        const prompt = buildContext(f.store, current(), f.store.activeJobs(task.id)[0]);
+        expect(prompt).toContain(previousFixHint);
+        expect(prompt).toContain(
+          JSON.stringify({ criteria: ['deliver'], from: firstBase, to: saved }),
+        );
+      }
       if (position === 'first') await fix('Second correction');
       else await additionalPush();
       await review('deliver', 'Still failing');
       if (position === 'unconfirmed' || position === 'moved target') {
         expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+        expect(buildContext(f.store, current(), f.store.activeJobs(task.id)[0])).not.toContain(
+          previousFixHint,
+        );
         return;
       }
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'plan' }]);
@@ -1040,6 +1146,7 @@ it.each([
     return job.id;
   };
   try {
+    const before = current().revision!.head;
     await review('one', 'First failure');
     await fix('First correction');
     const first = current().revision!.head;
@@ -1066,13 +1173,22 @@ it.each([
       }
       await ci('2'.repeat(40));
     }
+    const checkHint = (prompt: string) => {
+      if (['latest', 'between', 'only one fix'].includes(sequence)) {
+        expect(prompt).toContain(previousFixHint);
+        expect(prompt).toContain(JSON.stringify({ criteria: ['one'], from: before, to: first }));
+      } else expect(prompt).not.toContain(previousFixHint);
+    };
     if (sequence !== 'only one fix') {
       await review('one', 'Second failure');
+      checkHint(buildContext(f.store, current(), f.store.activeJobs(task.id)[0]));
       await fix('Second correction');
     }
     const second = current().revision!.head;
     if (sequence === 'latest') await ci('3'.repeat(40));
     await review('one', 'Still failing');
+    if (sequence === 'only one fix')
+      checkHint(buildContext(f.store, current(), f.store.activeJobs(task.id)[0]));
     const expected = sequence === 'between' || sequence === 'latest';
     if (quota) {
       const observed = vi.fn();

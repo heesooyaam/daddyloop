@@ -2984,6 +2984,33 @@ export function repeatedReviewFindings(
   snapshot: ReviewSnapshot,
   conflictReview?: ReviewHandle,
 ): Omit<ReviewRecovery, 'runId'> | undefined {
+  return confirmedReviewFixes(store, task, snapshot, 2, conflictReview);
+}
+
+export function previousReviewFix(store: Store, task: Task, job: Job, feedback?: ReviewSnapshot) {
+  if (
+    job.kind !== 'fix' ||
+    job.role !== 'author' ||
+    job.taskId !== task.id ||
+    job.generation !== task.generation ||
+    !feedback ||
+    sameRevision(task.ciRepairRevision, task.revision)
+  )
+    return;
+  const evidence = confirmedReviewFixes(store, task, feedback, 1);
+  if (evidence) {
+    const [attempt] = evidence.attempts;
+    return { criteria: evidence.criteria, from: attempt.before.head, to: attempt.after };
+  }
+}
+
+function confirmedReviewFixes(
+  store: Store,
+  task: Task,
+  snapshot: ReviewSnapshot,
+  depth: 1 | 2,
+  conflictReview?: ReviewHandle,
+): Omit<ReviewRecovery, 'runId'> | undefined {
   const review = conflictReview ?? task.review;
   if (
     task.kind !== 'code' ||
@@ -3027,7 +3054,7 @@ export function repeatedReviewFindings(
     WHERE e.task_id=? AND e.id<? AND e.type='author.fixes_saved' AND json_extract(e.data,'$.head')=?
     AND json_extract(e.data,'$.revision.head')!=? AND json_extract(j.data,'$.kind')='fix' AND json_extract(j.data,'$.role')='author'
     ORDER BY e.id DESC LIMIT 1`);
-  while (keys.length && attempts.length < 2) {
+  while (keys.length && attempts.length < depth) {
     let row = saved.get(task.id, cursor, head, head);
     if (!row && task.ref.provider === 'github') {
       // retireIncludedFix verified ancestry and reread the PR. Follow its exact
@@ -3110,8 +3137,9 @@ export function repeatedReviewFindings(
     head = attempt.before.head;
     cursor = Number(row.id);
   }
-  if (attempts.length !== 2) return;
+  if (attempts.length !== depth) return;
   if (
+    depth === 2 &&
     last &&
     last.branch === task.pr.branch &&
     last.targetBranch === task.pr.targetBranch &&

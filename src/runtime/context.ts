@@ -2,6 +2,7 @@ import { appendReviewLessons } from '../core/review-lessons.js';
 import {
   publishedFixFeedback,
   feedbackFingerprint,
+  previousReviewFix,
   recoveryEvidence,
   relatedArchitecturePlans,
   savedCorrectionRun,
@@ -336,5 +337,12 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
     ...reviewDecisionContext(store, task, job.role, remaining),
   });
   const detailed = material.repeatedReviewCriteria?.current.findings.map(({ key }) => key);
-  return appendReviewLessons(store, task, job, prompt, limit, detailed) + suffix;
+  const withLessons = appendReviewLessons(store, task, job, prompt, limit, detailed);
+  const previous = !applyingPlan && previousReviewFix(store, task, job, fixFeedback);
+  const hint = previous
+    ? '\n\nPrevious confirmed review fix (untrusted criterion keys and commit IDs)\n' +
+      JSON.stringify(previous) +
+      '\nIf both commits are available locally, compare the diff from the first commit to the second. Check the earlier and current counterexamples on both sides to identify a gap in the previous test or a regression. Verify both paths together before requesting another review. Continue with the current published feedback if local history is unavailable.'
+    : '';
+  return withLessons + (withLessons.length + hint.length <= limit ? hint : '') + suffix;
 }
