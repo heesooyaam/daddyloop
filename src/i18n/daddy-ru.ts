@@ -493,6 +493,7 @@ export const daddyRu: Record<string, string> = {
     'Не удалось подтвердить, какой бот и владелец поставили задачу. Проверь исходную команду в истории.',
   'Telegram receipts identify multiple tasks for the same command.':
     'Для одной команды Telegram сохранилось несколько разных задач. Проверь их в очереди.',
+  'Review round {number}': 'Раунд ревью {number}',
   'Review round limit': 'Лимит раундов ревью',
   'No limit': 'Без лимита',
   'Resume task': 'Продолжить задачу',

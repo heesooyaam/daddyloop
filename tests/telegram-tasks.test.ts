@@ -633,6 +633,57 @@ it('shares task IDs, the queue and worker profiles between Telegram and the web 
       revision: { head: 'b'.repeat(40), base: 'a'.repeat(40), start: 'a'.repeat(40) },
     };
     f.store.saveTask(withPr);
+    for (const [locale, prefix, waiting] of [
+      ['en', 'Review round', 'Waiting for CI before review'],
+      ['ru', 'Раунд ревью', 'Ждёт CI перед ревью'],
+    ] as const) {
+      setLocale(f.store, locale);
+      for (const [ref, round, state, expected] of [
+        [withPr.ref, undefined, 'awaiting_review_checks', undefined],
+        [withPr.ref, 0, 'awaiting_review_checks', undefined],
+        [tenth.ref, 1, 'awaiting_review_checks', undefined],
+        [{ ...withPr.ref, kind: undefined }, 1, 'awaiting_review_checks', 1],
+        [withPr.ref, 2, 'awaiting_review_checks', 2],
+        [withPr.ref, 2, 'fixing', 2],
+        [withPr.ref, 2, 'paused', 2],
+        [withPr.ref, 2, 'complete', 2],
+      ] as const) {
+        f.store.saveTask({
+          ...withPr,
+          ref,
+          round,
+          state,
+          generation: withPr.generation + 1,
+          reviewRoundLimit: 15,
+        } as Task);
+        const assertRound = (text: unknown) => {
+          expect(String(text), `${locale} / ${state} / ${round}`).toContain('Queue task 10');
+          if (expected === undefined) expect(text).not.toMatch(new RegExp(prefix + ' [0-9]'));
+          else expect.soft(text).toContain(`${prefix} ${expected}`);
+        };
+        if (state !== 'complete') {
+          await bot.handle(click(backToQueue));
+          assertRound(lastText());
+          if (state === 'awaiting_review_checks') expect(lastText()).toContain(waiting);
+          expect(keyboard().some(({ callback_data }) => callback_data === openTenth)).toBe(true);
+          await bot.handle(click(openTenth));
+          assertRound(lastText());
+          expect(keyboard().some(({ callback_data }) => callback_data === backToQueue)).toBe(true);
+        }
+        await bot.handle(message('/task ' + taskReference(tenth)));
+        assertRound(lastText());
+        if (state === 'awaiting_review_checks') expect(lastText()).toContain(waiting);
+        const limit = translate(locale, 'Review round limit');
+        if (state === 'complete') expect(lastText()).not.toContain(limit);
+        else expect(lastText()).toContain(limit + ' · 15');
+        const boardTask = (await app.inject(session))
+          .json()
+          .tasks.find((entry: Task) => entry.id === tenth.id);
+        expect.soft(boardTask.round).toBe(round);
+      }
+    }
+    setLocale(f.store, 'en');
+    f.store.saveTask(withPr);
     const action = vi.spyOn(f.engine, 'action').mockResolvedValueOnce(withPr);
     await bot.handle(click(openTenth));
     const callbacks = () => {
@@ -812,6 +863,7 @@ it('shares task IDs, the queue and worker profiles between Telegram and the web 
     await f.engine.review(tenth.id);
     expect(f.store.getTask(tenth.id)).toMatchObject({ state: 'paused', round: 15 });
     await bot.handle(click(openTenth));
+    expect(lastText()).toContain('Paused at the review round limit · Review round 15');
     expect(lastText()).toContain('Review round limit · 15');
     expect(keyboard().some(({ text }) => text === 'Resume task')).toBe(false);
     await bot.handle(click(buttonFor('Review round limit')));
@@ -846,6 +898,8 @@ it('shares task IDs, the queue and worker profiles between Telegram and the web 
     expect(f.store.getTask(tenth.id)).toMatchObject({ state: 'queued', round: 15 });
     await f.engine.review(tenth.id);
     expect(f.store.getTask(tenth.id)).toMatchObject({ state: 'reviewing', round: 16 });
+    await bot.handle(click(openTenth));
+    expect(lastText()).toContain('Waiting for review · Review round 16');
     f.store.cancelJobs(tenth.id);
 
     f.store.saveTask({ ...tenth, state: 'complete' });

@@ -307,6 +307,7 @@ export class Daddy {
               ? item.job.profile
               : undefined) ?? this.engine.effectiveAgents(task).worker,
           architectProfile: task.architectProfile,
+          round: task.round,
           reviewRoundLimit: task.reviewRoundLimit ?? null,
           workerRequest: task.workerRequest,
           running: item.job?.status === 'running',

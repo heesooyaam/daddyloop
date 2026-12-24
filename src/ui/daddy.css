@@ -703,6 +703,11 @@
 .daddy-work-state > * {
   flex-shrink: 0;
 }
+.daddy-work-state > .daddy-work-label {
+  min-inline-size: 0;
+  flex-shrink: 1;
+  overflow-wrap: anywhere;
+}
 .daddy-work-item.complete .daddy-work-state {
   color: var(--success);
 }

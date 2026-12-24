@@ -19,6 +19,7 @@ import {
   dependencyDetail,
   queueDetail,
   taskReference,
+  visibleReviewRound,
   type TaskActivity,
 } from '../core/task-activity.js';
 import { translator, type Locale } from '../i18n/index.js';
@@ -218,6 +219,7 @@ export function queueCard(
     const { task } = item;
     const { label, detail } = queueStatus(item);
     const status = t(label);
+    const round = visibleReviewRound(task);
     const run = taskRunLine(t, item, now);
     const taskMinutes = elapsedMinutes(firstStarts?.get(task.id), now);
     text
@@ -226,6 +228,7 @@ export function queueCard(
       .add('\n')
       .add(taskReference(task), 'code')
       .add(' · ' + status);
+    if (round !== undefined) text.add(' · ' + t('Review round {number}', { number: round }));
     if (taskMinutes !== undefined)
       text.add(
         ' · ' +
@@ -295,6 +298,7 @@ export function taskCard(
   const { task, job } = item;
   const { label, detail } = queueStatus(item);
   const status = t(label);
+  const round = visibleReviewRound(task);
   const run = taskRunLine(t, item, Date.now());
   const profile =
     job?.status === 'running'
@@ -306,6 +310,7 @@ export function taskCard(
     .add(taskReference(task), 'code')
     .add('  ' + task.title, 'bold')
     .add('\n' + status);
+  if (round !== undefined) text.add(' · ' + t('Review round {number}', { number: round }));
   if (run) text.add('\n' + run);
   if (profile) text.add('\n' + profileText(profile));
   const showReason =

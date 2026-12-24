@@ -10,6 +10,11 @@ import {
 
 export const taskReference = (task: { id: string }) => `DADDY-${task.id.slice(0, 8)}`;
 
+export function visibleReviewRound(task: { ref: Task['ref']; round?: number }) {
+  const { ref, round } = task;
+  return round !== undefined && round > 0 && ref.kind !== 'ticket' ? round : undefined;
+}
+
 export const repeatedArchitectureReason =
   'Automatic planning repeated on the same published review without a recoverable plan';
 export const reviewLimitReason = 'This task reached its review round limit';
