@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { githubFindingLinkMatches, githubReviewIdFromUrl } from '../providers/github.js';
 import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
@@ -15,13 +16,22 @@ import {
   type PullRequest,
 } from './types.js';
 import type { Store } from './store.js';
+import { redactCredentialPatterns, minimumRememberedSecretLength } from './security.js';
+import {
+  assertConsistentReview,
+  assertReviewNotDismissed,
+  reviewCommentDigest,
+  reviewFindingDigest,
+} from './review-evidence.js';
+import { draftBlocksReview, sameOpenTarget, sameReviewTarget } from './pr-routing.js';
+import { GitHubRetryError } from '../providers/github-quota.js';
 import { findingVersion, readReviewDecisions, reviewDecisionQuery } from './review-decisions.js';
 import { Outbox } from './outbox.js';
-import { sameOpenTarget } from './pr-routing.js';
 import {
   assertDraft,
   findingMarker,
   tag,
+  type PullRequestIdentity,
   type ReviewProvider,
   type ReviewReadOptions,
 } from '../providers/provider.js';
@@ -77,6 +87,74 @@ export const dynamicTools = Object.entries(schemas).map(([name, schema]) => ({
   description: descriptions[name as keyof typeof schemas],
   inputSchema: z.toJSONSchema(schema, { target: 'draft-7' }),
 }));
+
+type ReviewObservation = {
+  snapshot: ReviewSnapshot;
+  version: number;
+  encountered?: ReviewComment[];
+  terminalState?: 'published' | 'dismissed';
+};
+
+type ReviewHeaderEvidence = {
+  draftBody?: string;
+  concurrentDraftBodies?: string[];
+  observedAfter?: number;
+  publishedBody?: string;
+  supersededPublished?: string[];
+  superseded?: string[];
+  terminalState?: 'published' | 'dismissed';
+};
+
+type CommentEvidence = {
+  comment: ReviewComment;
+  superseded?: string[];
+  observedAfter?: number;
+  updatedAt?: number;
+  latestKnownUpdate?: number;
+};
+
+function couldMaskReviewBody(recorded: string, actual: string) {
+  if (recorded === actual) return true;
+  if (!recorded.includes('[REDACTED]')) return false;
+  const mask = '[REDACTED]';
+  const fragments = recorded.split(mask);
+  if (!actual.startsWith(fragments[0]) || !actual.endsWith(fragments.at(-1)!)) return false;
+  // Every visible fragment must survive the historical masking in the same order.
+  let visibleEnd = fragments[0].length;
+  const suffixStart = actual.length - fragments.at(-1)!.length;
+  for (const fragment of fragments.slice(1, -1)) {
+    const next = actual.indexOf(fragment, visibleEnd);
+    if (next < 0 || next + fragment.length > suffixStart) return false;
+    visibleEnd = next + fragment.length;
+  }
+  if (visibleEnd > suffixStart) return false;
+  // The old process inserted remembered masks before applying credential patterns.
+  // Stop searching conservatively when the historical inputs cannot be narrowed down.
+  let remaining = 4096;
+  const matches = (index: number, offset: number, intermediate: string): boolean => {
+    if (--remaining <= 0 || index >= 128) return true;
+    if (index === fragments.length) return redactCredentialPatterns(intermediate) === recorded;
+    const visible = fragments[index];
+    const last = index === fragments.length - 1;
+    const end = last ? actual.length - visible.length : actual.length;
+    for (
+      let next = last ? end : actual.indexOf(visible, offset);
+      next >= offset && next <= end;
+      next = last || next === end ? -1 : actual.indexOf(visible, next + 1)
+    ) {
+      const after = next + visible.length;
+      if (
+        next - offset >= minimumRememberedSecretLength &&
+        matches(index + 1, after, intermediate + mask + visible)
+      )
+        return true;
+      if (matches(index + 1, after, intermediate + actual.slice(offset, next) + visible))
+        return true;
+    }
+    return false;
+  };
+  return matches(1, fragments[0].length, fragments[0]);
+}
 
 export const draftFingerprint = (s: ReviewSnapshot) =>
   createHash('sha256')
@@ -160,14 +238,280 @@ interface DraftWriteBatch {
   version: number;
 }
 
+interface ReviewWriteAdmission {
+  pr?: PullRequest;
+  revision?: Revision;
+  owner?: string;
+  invalidated: boolean;
+  ownerEvidence: Set<string>;
+  revisionEvidence: Revision[];
+}
+
 export class Broker {
   private draftWrites = new Map<string, DraftWriteBatch>();
   readonly outbox: Outbox;
+  private draftReceiptVersions = new WeakMap<Job, number>();
+  private overlappingDraftReads = new WeakMap<GitHubRetryError, { job: Job; version: number }>();
+  private reviewWriteAdmissions = new Map<string, Set<ReviewWriteAdmission>>();
+  private reviewPRReads = new Map<
+    string,
+    {
+      pending: number;
+      sequence: number;
+      drafts: Map<string, number>;
+    }
+  >();
   constructor(
     private store: Store,
     private provider: (ref: PRRef) => ReviewProvider,
+    private observeMerge?: (task: Task, pr: PullRequest) => Promise<void>,
+    private hasObservedMerge?: (task: Task) => boolean,
   ) {
     this.outbox = new Outbox(store);
+  }
+
+  private reviewTargetKey(task: Task, pr: PullRequestIdentity) {
+    const { host, repo, number } = prRef(task);
+    return JSON.stringify([
+      task.id,
+      host,
+      repo,
+      number,
+      pr.head,
+      pr.branch,
+      pr.targetBranch,
+      pr.cloneUrl,
+      pr.targetCloneUrl,
+    ]);
+  }
+
+  private reviewReadinessKey(task: Task, pr: PullRequestIdentity) {
+    return 'review.readiness:' + this.reviewTargetKey(task, pr);
+  }
+
+  private reviewWriteKey(task: Task) {
+    const { host, repo, number } = prRef(task);
+    return JSON.stringify([task.id, host, repo, number]);
+  }
+
+  private async withReviewWriteAdmission<T>(
+    task: Task,
+    revision: Revision | undefined,
+    perform: (check: () => void, admission: ReviewWriteAdmission) => Promise<T>,
+  ) {
+    const admission: ReviewWriteAdmission = {
+      pr: task.pr,
+      revision,
+      owner: task.review?.authorId ?? task.draftStart?.owner,
+      invalidated: false,
+      ownerEvidence: new Set(),
+      revisionEvidence: [],
+    };
+    if (task.ref.provider !== 'github') return perform(() => {}, admission);
+    const key = this.reviewWriteKey(task);
+    const admissions = this.reviewWriteAdmissions.get(key) ?? new Set();
+    this.reviewWriteAdmissions.set(key, admissions);
+    admissions.add(admission);
+    try {
+      return await perform(() => {
+        if (
+          admission.invalidated ||
+          (admission.owner && [...admission.ownerEvidence].some((id) => id !== admission.owner)) ||
+          (admission.revision &&
+            admission.revisionEvidence.some((value) => !sameRevision(value, admission.revision)))
+        )
+          throw new AppError('draft_changed', 'The PR or GitHub account changed before writing.');
+      }, admission);
+    } finally {
+      admissions.delete(admission);
+      if (!admissions.size) this.reviewWriteAdmissions.delete(key);
+    }
+  }
+
+  private observeReviewPRIdentity(task: Task, pr: PullRequestIdentity, revision?: Revision) {
+    for (const admission of this.reviewWriteAdmissions.get(this.reviewWriteKey(task)) ?? []) {
+      if (revision && !admission.revision) admission.revisionEvidence.push(revision);
+      if (
+        pr.state !== 'open' ||
+        this.draftBlocksReview(task, pr, admission.pr) ||
+        (admission.pr && !sameReviewTarget(admission.pr, pr)) ||
+        (admission.revision && admission.revision.head !== pr.head) ||
+        (revision && admission.revision && !sameRevision(admission.revision, revision))
+      )
+        admission.invalidated = true;
+    }
+  }
+
+  private reviewMergeKey(task: Task) {
+    // A merge permanently closes this PR, even if a different head or target was merged.
+    return 'review.merge:' + this.reviewWriteKey(task);
+  }
+
+  observedMerge(task: Task) {
+    return task.ref.provider === 'github' && task.pr
+      ? this.store.setting<PullRequestIdentity>(this.reviewMergeKey(task))
+      : undefined;
+  }
+
+  private reviewMergeBasesKey(task: Task, pr: PullRequestIdentity) {
+    return 'review.merge.bases:' + this.reviewTargetKey(task, pr);
+  }
+
+  private mergeBaseObservations(task: Task, pr: PullRequestIdentity) {
+    const key = this.reviewMergeBasesKey(task, pr);
+    return this.store.setting<{ base: string; mergeCommit?: string }[]>(key) ?? [];
+  }
+
+  observedMergeBases(task: Task, pr: PullRequestIdentity) {
+    return [
+      ...new Set(
+        this.mergeBaseObservations(task, pr)
+          .filter((entry) => !entry.mergeCommit || entry.mergeCommit === pr.mergeCommit)
+          .map((entry) => entry.base),
+      ),
+    ];
+  }
+
+  async readReviewAccount(task: Task, provider = this.provider(prRef(task))) {
+    const owner = await provider.reviewAccount?.();
+    if (task.ref.provider === 'github' && owner !== undefined) {
+      for (const admission of this.reviewWriteAdmissions.get(this.reviewWriteKey(task)) ?? []) {
+        admission.ownerEvidence.add(owner);
+      }
+    }
+    return owner;
+  }
+
+  private observeReviewReadiness(
+    task: Task,
+    key: string,
+    pr: PullRequestIdentity,
+    returnedToDraft: boolean,
+    complete = false,
+  ) {
+    const status = returnedToDraft ? 'draft' : pr.draft ? 'draft' : 'ready';
+    const previous = this.store.setting<'ready' | 'draft'>(key);
+    // A raw ready response is evidence for detecting a later draft. Clearing a
+    // write stop also requires the rest of the PR read to succeed.
+    if (previous === 'draft' && status === 'ready' && !complete) return;
+    const pinnedReady =
+      task.pr?.state === 'open' &&
+      task.pr.draft === false &&
+      task.pr.head === pr.head &&
+      sameReviewTarget(task.pr, pr);
+    // Keep readiness evidence beyond the last status shown in task.pr.
+    if (previous !== status && (previous || !pr.draft || pinnedReady))
+      this.store.setSetting(key, status);
+  }
+
+  draftBlocksReview(
+    task: Task,
+    pr: PullRequestIdentity,
+    previous: Pick<PullRequest, 'draft'> | undefined = task.pr,
+  ) {
+    return draftBlocksReview(
+      previous,
+      pr,
+      task.ref.provider === 'github' &&
+        this.store.setting(this.reviewReadinessKey(task, pr)) !== undefined,
+    );
+  }
+
+  private assertReviewWritable(task: Task) {
+    this.assertOpenReview(task);
+    const pr = task.pr;
+    if (
+      task.ref.provider === 'github' &&
+      pr &&
+      this.store.setting(this.reviewReadinessKey(task, pr)) === 'draft'
+    )
+      throw new AppError(
+        'draft_changed',
+        'The PR returned to draft. Mark it ready for review before writing.',
+      );
+  }
+
+  async readReviewPR(
+    task: Task,
+    provider = this.provider(prRef(task)),
+    options?: { deferMerge: boolean },
+  ) {
+    const ref = prRef(task);
+    if (ref.provider !== 'github') return provider.getPR(ref);
+    const reads = this.reviewPRReads.get(task.id) ?? {
+      pending: 0,
+      sequence: 0,
+      drafts: new Map<string, number>(),
+    };
+    this.reviewPRReads.set(task.id, reads);
+    reads.pending++;
+    const started = ++reads.sequence;
+    const sawNewerDraft = (key: string) => (reads.drafts.get(key) ?? 0) > started;
+    let observed = false;
+    const observe = (pr: PullRequestIdentity, revision?: Revision) => {
+      if (revision && pr.state !== 'merged') {
+        this.observeReviewPRIdentity(task, pr, revision);
+        return;
+      }
+      observed = true;
+      if (pr.state === 'merged' && !pr.draft) {
+        this.store.transaction(() => {
+          const prior = this.observedMerge(task);
+          if (
+            !prior ||
+            (!prior.mergeCommit &&
+              pr.mergeCommit &&
+              prior.head === pr.head &&
+              sameReviewTarget(prior, pr))
+          )
+            this.store.setSetting(this.reviewMergeKey(task), pr);
+          // Retain every base before CI can fail, including a newer base seen
+          // while another read is still processing an older response.
+          if (revision?.base) {
+            const observations = this.mergeBaseObservations(task, pr);
+            if (
+              !observations.some(
+                (entry) => entry.base === revision.base && entry.mergeCommit === pr.mergeCommit,
+              )
+            )
+              this.store.setSetting(this.reviewMergeBasesKey(task, pr), [
+                ...observations,
+                { base: revision.base, mergeCommit: pr.mergeCommit },
+              ]);
+          }
+        });
+      }
+      if (pr.state === 'open' && pr.draft !== undefined) {
+        const key = this.reviewReadinessKey(task, pr);
+        if (pr.draft) reads.drafts.set(key, ++reads.sequence);
+        // Record the PR response even if reading CI or the target ref fails.
+        this.observeReviewReadiness(task, key, pr, !pr.draft && sawNewerDraft(key));
+      }
+      this.observeReviewPRIdentity(task, pr);
+    };
+    try {
+      const pr = await provider.getPR(ref, observe);
+      if (!observed) observe(pr);
+      this.observeReviewPRIdentity(task, pr, pr);
+      if (pr.state === 'merged' && !options?.deferMerge) await this.observeMerge?.(task, pr);
+      if (pr.state !== 'open' || pr.draft !== false) return pr;
+      const key = this.reviewReadinessKey(task, pr);
+      // A ready reply cannot undo a draft observation that arrived during
+      // its request. A new read started after that observation can clear it.
+      if (sawNewerDraft(key)) return { ...pr, draft: true };
+      this.observeReviewReadiness(task, key, pr, false, true);
+      return pr;
+    } finally {
+      if (--reads.pending === 0) this.reviewPRReads.delete(task.id);
+    }
+  }
+
+  assertOpenReview(task: Task) {
+    if (this.hasObservedMerge?.(task))
+      throw new AppError(
+        'draft_changed',
+        'GitHub already reported a merge. Verify the merged revision before continuing.',
+      );
   }
 
   findingCheckpoint(taskId: string): number {
@@ -348,63 +692,19 @@ export class Broker {
       task.draftStart?.marker ?? `daddyloop:${task.id}:${task.generation}:${task.round}`;
     const provider = this.provider(prRef(task)),
       revision = task.revision!;
-    const create = (replay: boolean) =>
-      provider.createReview(
-        prRef(task),
-        revision,
-        marker,
-        task.draftStart
-          ? async (owner) => {
-              if (replay) {
-                const pr = await provider.getPR(prRef(task));
-                if (
-                  !sameOpenTarget(task.pr, pr) ||
-                  !sameRevision(revision, pr) ||
-                  (pr.draft && !task.reviewLimitResume)
-                )
-                  throw new AppError(
-                    'draft_revision_changed',
-                    'The PR changed during draft recovery.',
-                  );
-              }
-              const latest = this.store.getTask(task.id);
-              const intent = latest.draftStart;
-              const group = latest.groupId ? this.store.getGroup(latest.groupId) : undefined;
-              if (
-                !intent ||
-                intent.marker !== marker ||
-                latest.generation !== task.generation ||
-                latest.state === 'paused' ||
-                group?.deletion ||
-                group?.deletedAt ||
-                group?.daddyState === 'paused' ||
-                group?.daddyState === 'archived'
-              )
-                throw new AppError('stale_task', 'The task changed during draft recovery.');
-              if (intent.owner && intent.owner !== owner)
-                throw new AppError(
-                  'draft_owner_changed',
-                  'The GitHub account changed during draft recovery.',
-                );
-              if (!intent.owner) {
-                intent.owner = owner;
-                task.draftStart!.owner = owner;
-                this.store.saveTask(latest);
-              }
-            }
-          : undefined,
-        this.previousPublications(task),
-      );
     const review = await this.outbox.perform(
       task.id,
       marker,
       revision,
-      () => create(false),
+      () =>
+        provider.createReview(
+          prRef(task),
+          revision,
+          marker,
+          undefined,
+          this.previousPublications(task),
+        ),
       async () => {
-        // The GitHub draft create checks all of this account's reviews before writing,
-        // reuses the marked draft and refuses to touch a different pending review.
-        if (task.ref.provider === 'github' && task.draftStart)
-          return { found: true, value: await create(true) };
         const existing = await provider.findReview(
           prRef(task),
           marker,
@@ -420,7 +720,10 @@ export class Broker {
             'Arcanum has not confirmed the pinned diff for this review',
             503,
           );
-        return existing ? { found: true, value: { ...existing, revision } } : { found: false };
+        if (existing) return { found: true, value: { ...existing, revision } };
+        if (provider.idempotentReviewCreation)
+          return { found: true, value: await provider.createReview(prRef(task), revision, marker) };
+        return { found: false };
       },
       (error) =>
         task.ref.provider === 'arcadia' &&
@@ -430,6 +733,966 @@ export class Broker {
     task.review = review;
     return review;
   }
+
+  private reviewIdentity(task: Task, handle: ReviewHandle) {
+    const ref = prRef(task);
+    return [
+      task.id,
+      ref.provider,
+      ref.host,
+      ref.repo,
+      ref.number,
+      handle.id,
+      handle.marker,
+      handle.authorId,
+      handle.revision.head,
+    ];
+  }
+
+  private reviewObservationKey(task: Task, handle: ReviewHandle) {
+    const key = 'review.observation:' + JSON.stringify(this.reviewIdentity(task, handle));
+    if (task.ref.provider !== 'github') return key;
+    // Older evidence used the comparison base as part of the key. Fold it into
+    // the same native review before accepting a new observation or write.
+    const migrationKey = 'review.identity:' + key;
+    if (this.store.setting(migrationKey)) return key;
+    const prefix = key.slice(0, -1) + ',';
+    const migrate = () => {
+      const legacy = <T>(kind: string) => {
+        const start = kind + prefix;
+        return this.store.db
+          .prepare(
+            "SELECT value FROM settings WHERE substr(key,1,?)=? AND substr(key,-1)=']' ORDER BY rowid",
+          )
+          .all(start.length, start)
+          .map(({ value }) => JSON.parse(String(value)) as T);
+      };
+      const observations = legacy<ReviewObservation>('');
+      const headers = legacy<ReviewHeaderEvidence>('review.header:');
+      const terminalStates = [
+        ...headers.map((header) => header.terminalState),
+        ...observations.map((observation) => observation.terminalState),
+      ];
+      const terminalState = terminalStates.includes('dismissed')
+        ? 'dismissed'
+        : terminalStates.includes('published')
+          ? 'published'
+          : undefined;
+      const last = observations.at(-1);
+      if (last)
+        this.store.setSetting(key, {
+          ...last,
+          terminalState,
+          encountered: observations.flatMap(({ snapshot, encountered }) => [
+            ...snapshot.comments,
+            ...(encountered ?? []),
+          ]),
+        });
+      if (headers.length) {
+        const mergeBodies = (
+          body: 'draftBody' | 'publishedBody',
+          history: 'superseded' | 'supersededPublished',
+        ) => {
+          const old = new Set(headers.flatMap((header) => header[history] ?? []));
+          const current =
+            headers.findLast((header) => {
+              const text = header[body];
+              return text !== undefined && !old.has(reviewCommentDigest(text));
+            }) ?? headers.findLast((header) => header[body] !== undefined);
+          for (const header of headers) {
+            const text = header[body];
+            if (text !== undefined && text !== current?.[body]) old.add(reviewCommentDigest(text));
+          }
+          if (current?.[body] !== undefined) old.delete(reviewCommentDigest(current[body]));
+          return { [body]: current?.[body], [history]: [...old] };
+        };
+        this.store.setSetting('review.header:' + key, {
+          ...mergeBodies('draftBody', 'superseded'),
+          ...mergeBodies('publishedBody', 'supersededPublished'),
+          observedAfter:
+            Math.max(...headers.map((header) => header.observedAfter ?? 0)) || undefined,
+          terminalState,
+        });
+      }
+      const comments = new Map<string, CommentEvidence>();
+      for (const page of legacy<[string, CommentEvidence][]>('review.comments:')) {
+        for (const [id, evidence] of page) {
+          const known = comments.get(id);
+          if (!known) {
+            comments.set(id, evidence);
+            continue;
+          }
+          const digest = reviewFindingDigest(evidence.comment);
+          const knownDigest = reviewFindingDigest(known.comment);
+          const old = new Set([...(known.superseded ?? []), ...(evidence.superseded ?? [])]);
+          const timestamp = evidence.latestKnownUpdate ?? evidence.updatedAt;
+          const knownTimestamp = known.latestKnownUpdate ?? known.updatedAt;
+          const newer =
+            timestamp !== undefined && knownTimestamp !== undefined && timestamp !== knownTimestamp
+              ? timestamp > knownTimestamp
+              : !old.has(digest);
+          const current = newer ? evidence : known;
+          if (knownDigest !== digest) old.add(current === evidence ? knownDigest : digest);
+          old.delete(current === evidence ? digest : knownDigest);
+          comments.set(id, {
+            ...current,
+            superseded: [...old],
+            latestKnownUpdate: Math.max(timestamp ?? 0, knownTimestamp ?? 0) || undefined,
+          });
+        }
+      }
+      if (comments.size) this.store.setSetting('review.comments:' + key, [...comments]);
+      this.store.setSetting(migrationKey, true);
+    };
+    if (this.store.db.isTransaction) migrate();
+    else this.store.transaction(migrate);
+    return key;
+  }
+
+  hasReviewObservation(task: Task, handle: ReviewHandle) {
+    if (prRef(task).provider !== 'github') return false;
+    if (this.store.setting(this.reviewObservationKey(task, handle))) return true;
+    if (!handle.authorId || !handle.marker.startsWith('daddyloop:' + task.id + ':')) return false;
+    // An older recovery may have saved the receipt before the event, or carried the
+    // same native review to an advanced base after establishing its identity.
+    const receipt = this.store.db
+      .prepare(
+        `SELECT op.result FROM operations op WHERE op.task_id=? AND op.id=? AND op.status='done'
+       AND (
+         EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id
+           AND type IN ('operation.recovered','operation.uncertain')
+           AND json_extract(data, '$.operationId')=op.id)
+         OR (SELECT SUM(CASE type WHEN 'operation.started' THEN 1 ELSE -1 END)
+           FROM events WHERE task_id=op.task_id AND type IN ('operation.started','operation.refused')
+           AND json_extract(data, '$.operationId')=op.id) > 1
+         OR NOT EXISTS (SELECT 1 FROM events WHERE task_id=op.task_id AND type='operation.completed'
+           AND json_extract(data, '$.operationId')=op.id)
+       )`,
+      )
+      .get(task.id, handle.marker);
+    if (!receipt) return false;
+    const original = JSON.parse(String(receipt.result)) as ReviewHandle | null;
+    return (
+      original?.id === handle.id &&
+      original.marker === handle.marker &&
+      original.authorId === handle.authorId &&
+      original.revision?.head === handle.revision.head
+    );
+  }
+
+  private observationSequence(taskId: string) {
+    return Number(
+      this.store.db.prepare('SELECT max(id) AS seq FROM events WHERE task_id=?').get(taskId)?.seq ??
+        0,
+    );
+  }
+
+  checkedDraft(handle: ReviewHandle, snapshot: ReviewSnapshot): Job['checkedDraft'] {
+    if (snapshot.status !== 'draft') return undefined;
+    return {
+      reviewId: handle.id,
+      marker: handle.marker,
+      authorId: snapshot.authorId,
+      revision: snapshot.revision,
+      bodyDigest: reviewCommentDigest(snapshot.body),
+      comments: Object.fromEntries(
+        snapshot.comments.map((comment) => [comment.id, reviewFindingDigest(comment)]),
+      ),
+    };
+  }
+
+  matchesCheckedDraft(task: Task, job: Job, snapshot: ReviewSnapshot) {
+    const handle = task.review!;
+    const checked = job.checkedDraft;
+    return (
+      checked?.reviewId === handle.id &&
+      checked.marker === handle.marker &&
+      snapshot.status === 'draft' &&
+      checked.authorId === snapshot.authorId &&
+      sameRevision(checked.revision, snapshot.revision) &&
+      checked.bodyDigest === reviewCommentDigest(snapshot.body) &&
+      isDeepStrictEqual(
+        Object.values(checked.comments).sort(),
+        snapshot.comments.map(reviewFindingDigest).sort(),
+      ) &&
+      this.matchesDraftObservation(task, handle, snapshot)
+    );
+  }
+
+  private matchesDraftObservation(task: Task, handle: ReviewHandle, draft: ReviewSnapshot) {
+    const key = this.reviewObservationKey(task, handle);
+    const header = this.store.setting<ReviewHeaderEvidence>('review.header:' + key);
+    const comments = new Map(
+      this.store.setting<[string, CommentEvidence][]>('review.comments:' + key),
+    );
+    const observed = this.store.setting<ReviewObservation>(key);
+    const listed = new Set(draft.comments.map((comment) => comment.id));
+    const { removed } = this.deletionEvidence(task.id, handle.marker);
+    return (
+      !header?.terminalState &&
+      !observed?.terminalState &&
+      !header?.concurrentDraftBodies?.length &&
+      (header?.draftBody === undefined || header.draftBody === draft.body) &&
+      [...comments.keys(), ...(observed?.encountered ?? []).map((comment) => comment.id)].every(
+        (id) => removed.has(id) || listed.has(id),
+      ) &&
+      draft.comments.every((comment) => {
+        const known = comments.get(comment.id);
+        return (
+          !removed.has(comment.id) &&
+          (!known || reviewFindingDigest(known.comment) === reviewFindingDigest(comment))
+        );
+      })
+    );
+  }
+
+  assertCurrentDraftObservation(task: Task, handle: ReviewHandle, snapshot: ReviewSnapshot) {
+    if (
+      snapshot.status === 'draft' &&
+      this.hasReviewObservation(task, handle) &&
+      !this.matchesDraftObservation(task, handle, snapshot)
+    )
+      throw new GitHubRetryError(
+        'github_read_unavailable',
+        'Waiting for GitHub to confirm the observed draft contents.',
+        Date.now() + 15000,
+        false,
+        503,
+      );
+  }
+
+  readObservedReview(
+    task: Task,
+    handle: ReviewHandle,
+    previous = task.snapshot,
+    provider = this.provider(prRef(task)),
+  ) {
+    return this.hasReviewObservation(task, handle)
+      ? this.readReviewObservation(task, handle, previous, provider)
+      : this.observeReview(task, handle, provider);
+  }
+
+  async readAttachedReview(
+    task: Task,
+    handle: ReviewHandle,
+    previous?: ReviewSnapshot,
+    provider = this.provider(prRef(task)),
+  ) {
+    if (!this.hasReviewObservation(task, handle)) return this.observeReview(task, handle, provider);
+    const snapshot = await this.readReviewObservation(task, handle, previous, provider);
+    assertReviewNotDismissed(snapshot);
+    await this.confirmReviewAccount(task, handle);
+    return snapshot;
+  }
+
+  private async confirmReviewAccount(
+    task: Task,
+    handle: ReviewHandle,
+    provider = this.provider(prRef(task)),
+  ) {
+    if ((await this.readReviewAccount(task, provider)) !== handle.authorId)
+      throw new AppError(
+        'draft_changed',
+        'Reconnect the original GitHub account to use this review.',
+      );
+  }
+
+  private deletionEvidence(taskId: string, marker?: string) {
+    const prefix = marker ? marker + ':' : 'daddyloop:' + taskId + ':';
+    const rows = this.store.db
+      .prepare(
+        `SELECT op.id, op.result, (
+        SELECT type FROM events WHERE task_id=op.task_id AND json_extract(data, '$.operationId')=op.id
+          AND type IN ('operation.completed', 'operation.recovered')
+        ORDER BY id DESC LIMIT 1
+      ) AS event FROM operations op WHERE op.task_id=? AND op.status='done' AND op.id GLOB ?`,
+      )
+      .all(taskId, prefix + '*:remove_comment:*');
+    const removed = new Set<string>();
+    const suspect = new Set<string>();
+    for (const row of rows) {
+      const parts = String(row.id).slice(prefix.length).split(':');
+      if (parts[marker ? 1 : 3] !== 'remove_comment') continue;
+      const result = JSON.parse(String(row.result)) as { id?: string; confirmed?: boolean } | null;
+      if (!result?.id) continue;
+      if (result.confirmed || row.event === 'operation.completed') removed.add(result.id);
+      else suspect.add(result.id);
+    }
+    for (const id of removed) suspect.delete(id);
+    return { removed, suspect };
+  }
+
+  unconfirmedDeletionIds(task: Task) {
+    return this.deletionEvidence(task.id).suspect;
+  }
+
+  async readReviewObservation(
+    task: Task,
+    handle: ReviewHandle,
+    previous?: ReviewSnapshot,
+    provider = this.provider(prRef(task)),
+    replaySummary?: string,
+    receiptOnly = false,
+    options: ReviewReadOptions = {},
+    concurrentRead?: {
+      retry?: () => boolean;
+      failed: (error: GitHubRetryError) => void;
+    },
+  ): Promise<ReviewSnapshot> {
+    const ref = prRef(task);
+    const attachment = (current: Task) =>
+      JSON.stringify([
+        current.generation,
+        current.groupId,
+        current.ref,
+        current.state,
+        current.revision,
+        current.pr?.branch,
+        current.pr?.targetBranch,
+        current.pr?.cloneUrl,
+        current.pr?.targetCloneUrl,
+        current.review?.id,
+        current.draftStart?.marker,
+        current.conflictFeedbackReview?.id,
+        current.previousPublishedReview?.id,
+      ]);
+    const pinned = this.store.getTask(task.id);
+    const group = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+    const ensureObservationTarget = () => {
+      const latest = this.store.getTask(task.id);
+      const latestGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      if (
+        latest.groupId !== task.groupId ||
+        !isDeepStrictEqual(latest.ref, task.ref) ||
+        latestGroup?.deletedAt ||
+        latestGroup?.deletion ||
+        latestGroup?.daddyState === 'archived'
+      )
+        throw new AppError('stale_task', 'The original review no longer belongs to this task');
+      return { latest, latestGroup };
+    };
+    const ensureCurrent = () => {
+      const { latest, latestGroup } = ensureObservationTarget();
+      if (
+        pinned.generation !== task.generation ||
+        attachment(pinned) !== attachment(latest) ||
+        latestGroup?.generation !== group?.generation ||
+        (latestGroup?.daddyState === 'paused' && task.state !== 'paused')
+      )
+        throw new AppError('stale_task', 'The task changed while reading the original review');
+      return latest;
+    };
+    ensureCurrent();
+    const key = this.reviewObservationKey(task, handle);
+    const observed = this.store.setting<ReviewObservation>(key);
+    const headerKey = 'review.header:' + key;
+    let initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
+    const placeholder = 'Review in progress.\n\n' + tag(handle.marker);
+    // A read can see an applied write before its receipt. Its intended text
+    // cannot displace a different version already observed during that write.
+    const matchesDraftWrite = (
+      element: string,
+      body: string,
+      previous: string | undefined,
+      observation?: { after: number; through: number },
+    ) => {
+      if (previous === undefined || previous === body) return false;
+      return !!this.store.db
+        .prepare(
+          `SELECT 1 FROM operations op
+           WHERE op.task_id=? AND op.id GLOB ? AND (? IS NOT NULL OR op.status='pending')
+           AND EXISTS (
+             SELECT 1 FROM events e WHERE e.id=(
+               SELECT id FROM events WHERE task_id=op.task_id AND type='operation.started'
+               AND json_extract(data,'$.operationId')=op.id ORDER BY id DESC LIMIT 1
+             )
+             AND json_extract(e.data,'$.draftWrite.element')=?
+             AND json_extract(e.data,'$.draftWrite.after')=?
+             AND json_extract(e.data,'$.draftWrite.before') IS ${observation ? '' : 'NOT '}?
+             AND (? IS NULL OR e.id BETWEEN ? AND ?)
+           ) LIMIT 1`,
+        )
+        .get(
+          task.id,
+          handle.marker + ':*',
+          observation?.through ?? null,
+          element,
+          reviewCommentDigest(body),
+          reviewCommentDigest(previous),
+          observation?.through ?? null,
+          observation?.after ?? null,
+          observation?.through ?? null,
+        );
+    };
+    // A validated response about this review is still evidence after the caller
+    // loses access. Only the complete read may update the task or return data.
+    const recordHeader = (header: ReviewSnapshot) => {
+      ensureObservationTarget();
+      if (header.authorId !== handle.authorId || !sameRevision(header.revision, handle.revision))
+        throw new AppError('draft_changed', 'The original GitHub review changed owner or commit.');
+      const current = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
+      if (header.dismissed) current.terminalState = 'dismissed';
+      else if (header.status === 'published') current.terminalState ??= 'published';
+      if (header.status === 'published') {
+        const last =
+          current.publishedBody ??
+          (observed?.snapshot.status === 'published' ? observed.snapshot.body : undefined) ??
+          (previous?.status === 'published' ? previous.body : undefined) ??
+          (handle.observedState === 'published' ? handle.observedBody : undefined);
+        const old = new Set(current.supersededPublished);
+        if (last === undefined) {
+          for (const digest of current.superseded ?? []) old.add(digest);
+          if (current.draftBody !== undefined) old.add(reviewCommentDigest(current.draftBody));
+          old.delete(reviewCommentDigest(header.body));
+        }
+        if (
+          !old.has(reviewCommentDigest(header.body)) &&
+          !(last !== undefined && last !== placeholder && header.body === placeholder)
+        ) {
+          if (last !== undefined && last !== header.body) old.add(reviewCommentDigest(last));
+          current.publishedBody = header.body;
+          current.supersededPublished = [...old];
+        } else current.publishedBody = last;
+      }
+      if (header.status === 'draft' && !(receiptOnly && header.body === replaySummary)) {
+        const lastBody =
+          current.draftBody ??
+          handle.observedBody ??
+          (observed?.snapshot.status === 'draft' ? observed.snapshot.body : undefined) ??
+          (previous?.status === 'draft' ? previous.body : undefined);
+        const old = new Set(current.superseded);
+        if (
+          header.body !== lastBody &&
+          !matchesDraftWrite('summary', header.body, lastBody) &&
+          (!old.has(reviewCommentDigest(header.body)) || header.body === replaySummary) &&
+          !(lastBody !== undefined && lastBody !== placeholder && header.body === placeholder)
+        ) {
+          const concurrent =
+            current.draftBody !== initialHeader?.draftBody ||
+            !isDeepStrictEqual(current.concurrentDraftBodies, initialHeader?.concurrentDraftBodies);
+          // GitHub can serve the submitted body before the PUT returns. Treat
+          // that body the same way whether a GET or the receipt recorded it.
+          const submitted =
+            concurrent &&
+            !current.concurrentDraftBodies?.length &&
+            current.draftBody !== undefined &&
+            current.observedAfter !== undefined &&
+            matchesDraftWrite('summary', current.draftBody, initialHeader?.draftBody, {
+              after: (initialHeader?.observedAfter ?? 0) + 1,
+              through: current.observedAfter,
+            });
+          const alternatives = new Set(current.concurrentDraftBodies);
+          if ((concurrent && !submitted) || alternatives.has(header.body)) {
+            alternatives.add(header.body);
+            current.concurrentDraftBodies = [...alternatives];
+          } else {
+            for (const body of alternatives) old.add(reviewCommentDigest(body));
+            if (lastBody !== undefined) old.add(reviewCommentDigest(lastBody));
+            old.delete(reviewCommentDigest(header.body));
+            current.draftBody = header.body;
+            delete current.concurrentDraftBodies;
+            current.observedAfter = this.observationSequence(task.id);
+            current.superseded = [...old];
+          }
+        } else current.draftBody = lastBody;
+      }
+      this.store.setSetting(headerKey, current);
+    };
+    if (
+      handle.observedState === undefined &&
+      handle.observedBody !== undefined &&
+      initialHeader?.draftBody === undefined
+    ) {
+      recordHeader({
+        status: 'draft',
+        body: handle.observedBody,
+        authorId: handle.authorId,
+        revision: handle.revision,
+        url: ref.url,
+        comments: [],
+      });
+      initialHeader = this.store.setting<ReviewHeaderEvidence>(headerKey);
+    }
+    const commentsKey = 'review.comments:' + key;
+    const supersededPendingComment = (comment: ReviewComment, previous?: string) => {
+      const addition = comment.body.match(/<!-- (daddyloop:[^>]+:comment:[^>]+) -->/)?.[1];
+      return (
+        matchesDraftWrite(comment.id, comment.body, previous) ||
+        (!!addition && matchesDraftWrite(addition, comment.body, previous))
+      );
+    };
+
+    let headerObserved = false;
+    let commentsObserved = false;
+    const recordComments = (comments: ReviewComment[], updatedAt?: Map<string, number>) => {
+      ensureObservationTarget();
+      if (!headerObserved) return;
+      commentsObserved = true;
+      const saved = new Map(this.store.setting<[string, CommentEvidence][]>(commentsKey));
+      const observedAfter = this.observationSequence(task.id);
+      for (const comment of comments) {
+        const previous = saved.get(comment.id);
+        const old = new Set(previous?.superseded);
+        const timestamp = updatedAt?.get(comment.id);
+        const previousTimestamp = previous?.updatedAt;
+        const latestKnownUpdate = previous?.latestKnownUpdate ?? previousTimestamp;
+        const digest = reviewFindingDigest(comment);
+        if (supersededPendingComment(comment, previous?.comment.body)) continue;
+        if (
+          latestKnownUpdate !== undefined &&
+          timestamp !== undefined &&
+          timestamp < latestKnownUpdate
+        )
+          continue;
+        if (
+          old.has(digest) &&
+          !(
+            timestamp !== undefined &&
+            previousTimestamp !== undefined &&
+            timestamp > previousTimestamp
+          )
+        )
+          continue;
+        old.delete(digest);
+        if (previous && reviewFindingDigest(previous.comment) !== reviewFindingDigest(comment))
+          old.add(reviewFindingDigest(previous.comment));
+        saved.set(comment.id, {
+          comment,
+          superseded: [...old],
+          latestKnownUpdate: timestamp ?? latestKnownUpdate,
+          updatedAt:
+            timestamp ??
+            (previous && reviewFindingDigest(previous.comment) === digest
+              ? previousTimestamp
+              : undefined),
+          observedAfter:
+            previous && reviewFindingDigest(previous.comment) === reviewFindingDigest(comment)
+              ? previous.observedAfter
+              : observedAfter,
+        });
+      }
+      this.store.setSetting(commentsKey, [...saved]);
+    };
+    const snapshot = await provider.getReview(ref, handle, {
+      ...options,
+      observeHeader: (header) => {
+        recordHeader(header);
+        headerObserved = true;
+        options.observeHeader?.(header);
+      },
+      observeComments: (comments, updatedAt) => {
+        recordComments(comments, updatedAt);
+        options.observeComments?.(comments, updatedAt);
+      },
+    });
+    if (!headerObserved && snapshot.authorId) {
+      recordHeader(snapshot);
+      headerObserved = true;
+    }
+    if (!commentsObserved && snapshot.authorId) recordComments(snapshot.comments);
+    const observation = this.store.transaction(() => {
+      const latest = ensureCurrent();
+      const current = this.store.setting<typeof observed>(key);
+      const snapshots = [previous, current?.snapshot] as const;
+      const known = previous?.status === 'published' ? previous : (current?.snapshot ?? previous);
+      if (
+        snapshot.authorId &&
+        (snapshot.authorId !== handle.authorId || !sameRevision(snapshot.revision, handle.revision))
+      )
+        throw new AppError('draft_changed', 'The original GitHub review changed owner or commit.');
+      if (!snapshot.dismissed) {
+        if (current?.snapshot.dismissed) assertReviewNotDismissed(current.snapshot);
+        if (previous?.dismissed) assertReviewNotDismissed(previous);
+      }
+      const header = this.store.setting<ReviewHeaderEvidence>(headerKey);
+      const terminalStates = [
+        header?.terminalState,
+        handle.observedState,
+        current?.terminalState,
+        ...[...snapshots, snapshot].map((item) =>
+          item?.dismissed ? 'dismissed' : item?.status === 'published' ? 'published' : undefined,
+        ),
+      ];
+      const terminalState = terminalStates.includes('dismissed')
+        ? 'dismissed'
+        : terminalStates.includes('published')
+          ? 'published'
+          : undefined;
+      // A fulfilled removal is durable before the cached snapshot or decision is updated.
+      const prefix = handle.marker + ':';
+      const confirmed = this.store.db
+        .prepare(
+          "SELECT id, result FROM operations WHERE task_id=? AND status='done' AND id GLOB ? ORDER BY rowid",
+        )
+        .all(task.id, prefix + '*');
+      const required = new Map<string, ReviewComment>();
+      const { removed, suspect } = this.deletionEvidence(task.id, handle.marker);
+      for (const prior of [previous?.comments, current?.snapshot.comments, current?.encountered])
+        for (const comment of prior ?? []) required.set(comment.id, comment);
+      for (const row of confirmed) {
+        const [part, , ...rest] = String(row.id).slice(prefix.length).split(':');
+        if (part === 'comment' && !rest.length) {
+          const comment = JSON.parse(String(row.result)) as ReviewComment | null;
+          if (comment?.id && typeof comment.body === 'string') required.set(comment.id, comment);
+        }
+      }
+      for (const [id, evidence] of this.store.setting<[string, CommentEvidence][]>(commentsKey) ??
+        [])
+        required.set(id, evidence.comment);
+      for (const id of removed) required.delete(id);
+      // A partial response still confirms the IDs it contains. Retain the last
+      // complete snapshot while requiring the union to be visible next time.
+      let incomplete: GitHubRetryError | undefined;
+      try {
+        for (const prior of snapshots)
+          assertConsistentReview(prior && { ...prior, comments: [] }, snapshot, placeholder);
+        if (
+          (snapshot.status === 'draft' &&
+            (header?.concurrentDraftBodies?.length ||
+              (header?.draftBody !== undefined &&
+                snapshot.body !== header.draftBody &&
+                !(receiptOnly && snapshot.body === replaySummary)))) ||
+          (snapshot.status === 'published' &&
+            header?.publishedBody !== undefined &&
+            snapshot.body !== header.publishedBody) ||
+          ((snapshot.status === 'published' || snapshot.status === 'draft') &&
+            snapshot.comments.some((comment) => {
+              const latest = required.get(comment.id);
+              return (
+                latest &&
+                ((snapshot.status === 'published' &&
+                  reviewFindingDigest(latest) !== reviewFindingDigest(comment)) ||
+                  supersededPendingComment(comment, latest.body))
+              );
+            })) ||
+          (snapshot.status === 'draft' && snapshot.comments.some(({ id }) => removed.has(id))) ||
+          (terminalState === 'dismissed' && !snapshot.dismissed) ||
+          (terminalState === 'published' &&
+            snapshot.status !== 'published' &&
+            !snapshot.dismissed) ||
+          [...suspect].some(
+            (id) => !removed.has(id) && !snapshot.comments.some((comment) => comment.id === id),
+          )
+        )
+          throw new GitHubRetryError(
+            'github_read_unavailable',
+            'Waiting for GitHub to confirm the review state and known findings.',
+            Date.now() + 15000,
+            false,
+            503,
+          );
+        assertConsistentReview({ ...snapshot, comments: [...required.values()] }, snapshot);
+      } catch (error) {
+        if (!(error instanceof GitHubRetryError)) throw error;
+        incomplete = error;
+      }
+      const version = (current?.version ?? 0) + 1;
+      const readConcurrently = current?.version !== observed?.version;
+      // Another reader of the same complete draft need not make this read fail.
+      // A newer comment page can still invalidate both snapshots.
+      const compatibleRead =
+        readConcurrently &&
+        snapshot.status === 'draft' &&
+        // SQLite omits undefined optional fields, including a single line's startLine.
+        isDeepStrictEqual(current?.snapshot, JSON.parse(JSON.stringify(snapshot))) &&
+        snapshot.comments.every((comment) => {
+          const latest = required.get(comment.id);
+          return !latest || reviewFindingDigest(latest) === reviewFindingDigest(comment);
+        });
+      if (incomplete || (readConcurrently && !compatibleRead)) {
+        // Ignore missing reviews and stale draft states for display, keeping
+        // their independently validated comment IDs for the next reconciliation.
+        for (const comment of snapshot.comments)
+          if (!removed.has(comment.id)) required.set(comment.id, comment);
+        const baseline = current?.snapshot ?? previous ?? snapshot;
+        this.store.setSetting(key, {
+          snapshot: baseline,
+          version,
+          encountered: [...required.values()],
+          terminalState,
+        });
+        return {
+          error:
+            incomplete ??
+            new GitHubRetryError(
+              'github_read_unavailable',
+              'The original review was read concurrently. Read it again.',
+              Date.now() + 15000,
+              false,
+              503,
+            ),
+        };
+      }
+      if (receiptOnly && snapshot.status === 'draft' && snapshot.body === replaySummary)
+        return { snapshot };
+      // Keep the published state for display while recording GitHub's explicit dismissal.
+      const saved =
+        snapshot.dismissed && known?.status === 'published'
+          ? { ...snapshot, status: known.status }
+          : snapshot;
+      this.store.setSetting(key, { snapshot: saved, version, terminalState });
+      if (snapshot.dismissed) {
+        if (!latest.review || latest.review.id === handle.id) {
+          latest.review = handle;
+          latest.reviewAdmission = handle.id;
+          latest.snapshot = saved;
+          this.store.saveTask(latest);
+        }
+        task.snapshot = saved;
+      }
+      return { snapshot: saved };
+    });
+    if (observation.error) {
+      // The current run may have changed the draft between reading its header
+      // and its comments. Reconcile only the read against the same journal.
+      if (snapshot.status === 'draft' && concurrentRead) {
+        if (concurrentRead.retry?.())
+          return this.readReviewObservation(
+            task,
+            handle,
+            previous,
+            provider,
+            replaySummary,
+            receiptOnly,
+            options,
+            { failed: concurrentRead.failed },
+          );
+        concurrentRead.failed(observation.error);
+      }
+      if (options.publishedEvidence && snapshot.status === 'published')
+        throw new AppError(
+          'feedback_unconfirmed',
+          'The native review omitted or returned conflicting versions of known published findings.',
+        );
+      throw observation.error;
+    }
+    return observation.snapshot;
+  }
+
+  async resolveGitHubDraft(
+    task: Task,
+    provider: ReviewProvider,
+    beforeWrite?: (owner: string) => Promise<void>,
+  ) {
+    return this.withReviewWriteAdmission(task, task.draftStart!.revision, (check, admission) =>
+      this.resolveDraft(task, provider, check, admission, beforeWrite),
+    );
+  }
+
+  private async resolveDraft(
+    task: Task,
+    provider: ReviewProvider,
+    check: () => void,
+    admission: ReviewWriteAdmission,
+    beforeWrite?: (owner: string) => Promise<void>,
+  ) {
+    const intent = task.draftStart!;
+    const { marker, revision } = intent;
+    const ref = intent.ref ?? prRef(task);
+    if (!provider.reviewAccount || !provider.inspectReviewStart || !provider.postReview) {
+      if (!beforeWrite) {
+        if (!provider.idempotentReviewCreation) return;
+        const row = this.store.db
+          .prepare("SELECT result FROM operations WHERE task_id=? AND id=? AND status='done'")
+          .get(task.id, marker);
+        if (!row?.result) return;
+        const handle = JSON.parse(String(row.result)) as ReviewHandle;
+        if (handle.marker !== marker || !sameRevision(handle.revision, revision))
+          throw new AppError('draft_changed', 'The recorded draft belongs to another revision.');
+        task.snapshot = await this.observeReview(task, handle, provider);
+        return handle;
+      }
+      return this.ensureReview(task);
+    }
+
+    const owner = (await this.readReviewAccount(task, provider))!;
+    admission.owner = owner;
+    if (intent.owner && intent.owner !== owner)
+      throw new AppError(
+        'draft_owner_changed',
+        'Reconnect the original GitHub account to recover the draft.',
+      );
+
+    const operation = this.store.db
+      .prepare('SELECT status, result FROM operations WHERE task_id=? AND id=?')
+      .get(task.id, marker);
+    const confirmed =
+      operation?.status === 'done'
+        ? (JSON.parse(String(operation.result)) as ReviewHandle)
+        : undefined;
+    const uncertain = this.outbox.writeEvidence(task.id, marker) === 'unknown';
+    if (uncertain && !intent.owner)
+      throw new AppError(
+        'draft_owner_unknown',
+        'The original GitHub account was not recorded. Inspect the existing review before continuing.',
+      );
+    const discoveryKey = 'review.discovery:' + marker;
+    let discovered = this.store.setting<ReviewHandle>(discoveryKey);
+    const candidatePrefix =
+      'review.candidates:' + JSON.stringify([marker, ref, owner, revision.head]) + ':';
+    const candidateKey = (id: string) => candidatePrefix + id;
+    const rememberCandidate = (handle: ReviewHandle) => {
+      if (handle.authorId !== owner || handle.revision.head !== revision.head) return;
+      const key = candidateKey(handle.id);
+      const candidates = this.store.setting<ReviewHandle[]>(key) ?? [];
+      if (
+        candidates.some(
+          (item) =>
+            item.observedState === handle.observedState &&
+            item.observedBody === handle.observedBody,
+        )
+      )
+        return;
+      this.store.setSetting(key, [...candidates, handle]);
+    };
+    const persistObservation = (handle: ReviewHandle) => {
+      if (
+        handle.revision.head !== revision.head ||
+        handle.authorId !== owner ||
+        handle.marker !== marker ||
+        (discovered && discovered.id !== handle.id)
+      )
+        throw new AppError('draft_changed', 'The original GitHub review changed identity.');
+      const terminal = discovered?.observedState;
+      if (terminal === 'dismissed' || (terminal === 'published' && !handle.observedState)) return;
+      const placeholder = 'Review in progress.\n\n' + tag(marker);
+      if (
+        discovered?.observedBody !== undefined &&
+        discovered.observedBody !== placeholder &&
+        handle.observedBody === placeholder &&
+        terminal === handle.observedState
+      )
+        return;
+      const headerKey = 'review.header:' + this.reviewObservationKey(task, { ...handle, revision });
+      const evidence = this.store.setting<ReviewHeaderEvidence>(headerKey) ?? {};
+      if (handle.observedState === 'published' && handle.observedBody !== undefined) {
+        const superseded = new Set([
+          ...(evidence.supersededPublished ?? []),
+          ...(evidence.superseded ?? []),
+        ]);
+        const digest = reviewCommentDigest(handle.observedBody);
+        if (evidence.publishedBody !== undefined && superseded.has(digest)) return;
+        for (const body of [discovered?.observedBody, evidence.draftBody, evidence.publishedBody]) {
+          if (body !== undefined && body !== handle.observedBody)
+            superseded.add(reviewCommentDigest(body));
+        }
+        superseded.delete(digest);
+        evidence.supersededPublished = [...superseded];
+        evidence.publishedBody = handle.observedBody;
+      } else if (!handle.observedState && handle.observedBody !== undefined) {
+        const superseded = new Set(evidence.superseded);
+        const digest = reviewCommentDigest(handle.observedBody);
+        const previous = evidence.draftBody ?? discovered?.observedBody;
+        // An older transfer could record the original template over an observed empty body.
+        if (superseded.has(digest) && !(handle.observedBody === '' && previous === placeholder))
+          return;
+        superseded.delete(digest);
+        if (previous !== undefined && previous !== handle.observedBody) {
+          superseded.add(reviewCommentDigest(previous));
+          evidence.observedAfter = this.observationSequence(task.id);
+        }
+        evidence.superseded = [...superseded];
+        evidence.draftBody = handle.observedBody;
+      }
+      if (handle.observedState) evidence.terminalState = handle.observedState;
+      discovered = handle;
+      this.store.setSetting(headerKey, evidence);
+      this.store.setSetting(discoveryKey, handle);
+    };
+    const observeMatch = (handle: ReviewHandle, replay = false) => {
+      this.store.transaction(() => {
+        if (
+          (!discovered || discovered.id === handle.id) &&
+          handle.authorId === owner &&
+          handle.revision.head === revision.head &&
+          handle.marker === marker
+        ) {
+          const key = candidateKey(handle.id);
+          for (const candidate of this.store.setting<ReviewHandle[]>(key) ?? [])
+            persistObservation(candidate);
+          this.store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+        }
+        if (!replay) persistObservation(handle);
+      });
+    };
+    // A previous version could bind the ID while only partway through its candidates.
+    if (discovered) observeMatch(discovered, true);
+    const observed = confirmed
+      ? undefined
+      : await provider.inspectReviewStart(
+          ref,
+          marker,
+          owner,
+          observeMatch,
+          discovered?.id,
+          uncertain && !discovered ? rememberCandidate : undefined,
+        );
+    if (observed?.match) observeMatch(observed.match);
+    const match = confirmed ?? discovered;
+    if (!match) {
+      if (uncertain)
+        throw new AppError(
+          'draft_lookup_pending',
+          'Waiting for the original GitHub review to become visible.',
+        );
+      if (!beforeWrite) return;
+      if (observed?.occupied)
+        throw new AppError(
+          'draft_occupied',
+          'A different pending GitHub review occupies this account.',
+        );
+      await beforeWrite(owner);
+    }
+
+    // Save the native ID before reading the contents. The marker can disappear if the
+    // account holder edits or submits the draft while GitHub is still serving stale lists.
+    const handle = await this.outbox.perform<ReviewHandle>(
+      task.id,
+      marker,
+      revision,
+      () => {
+        if (match) return Promise.resolve({ ...match, revision });
+        this.assertReviewWritable(task);
+        check();
+        return provider.postReview!(ref, revision, marker, owner);
+      },
+      async () => (match ? { found: true, value: { ...match, revision } } : { found: false }),
+      (error) =>
+        error instanceof AppError &&
+        [
+          'provider_400',
+          'provider_401',
+          'provider_403',
+          'provider_404',
+          'provider_422',
+          'provider_429',
+          'draft_creation_race',
+          'draft_changed',
+        ].includes(error.code),
+    );
+    if (
+      handle.authorId !== owner ||
+      handle.marker !== marker ||
+      !sameRevision(handle.revision, revision)
+    )
+      throw new AppError('draft_changed', 'The original GitHub review changed identity.');
+    this.store.db
+      .prepare('DELETE FROM settings WHERE substr(key, 1, ?) = ?')
+      .run(candidatePrefix.length, candidatePrefix);
+    task.snapshot = await this.readReviewObservation(
+      task,
+      handle,
+      confirmed ? task.snapshot : undefined,
+      provider,
+    );
+    if (task.snapshot.dismissed) {
+      task.review = handle;
+      task.reviewAdmission = handle.id;
+      assertReviewNotDismissed(task.snapshot);
+    }
+    return handle;
+  }
+
   reconcileDraftEdits(task: Task, draft: ReviewSnapshot) {
     const review = task.review!;
     if (
@@ -520,6 +1783,29 @@ export class Broker {
     this.assertReviewHistoryAccess(job, pinned);
     return readReviewDecisions(this.store, pinned, job.role, reviewDecisionQuery.parse(input));
   }
+  canReconcileDraftReads(job: Job, errors: GitHubRetryError[]) {
+    const version = this.draftReceiptVersions.get(job) ?? 0;
+    return (
+      !!job.checkedDraft &&
+      errors.every((error) => {
+        const read = this.overlappingDraftReads.get(error);
+        return read?.job === job && read.version < version;
+      })
+    );
+  }
+
+  async reconcileDraftReads(job: Job) {
+    // An internal reread cannot credit the reviewer with unseen owner edits.
+    const snapshot = (await this.call(job, 'read_review', {}, undefined, true)) as ReviewSnapshot;
+    const task = this.store.getTask(job.taskId);
+    return (
+      !!task.review &&
+      task.generation === job.generation &&
+      this.matchesCheckedDraft(task, job, snapshot) &&
+      !this.hasUnsettledDraftWrites(task, snapshot)
+    );
+  }
+
   // Provider writes may take effect in a different order than their responses.
   // Observe the field once all overlapping calls settle, before releasing the last receipt.
   private async observeDraftWrite<T>(
@@ -589,8 +1875,25 @@ export class Broker {
     tool: string,
     input: unknown,
     callId: string = randomUUID(),
+    reconcileOnly = false,
   ): Promise<unknown> {
     const task = this.store.getTask(job.taskId);
+    if (!['set_summary', 'add_comment', 'edit_comment', 'remove_comment'].includes(tool))
+      return this.callReviewTool(task, job, tool, input, callId, reconcileOnly, () => {});
+    return this.withReviewWriteAdmission(task, task.revision, (check) =>
+      this.callReviewTool(task, job, tool, input, callId, reconcileOnly, check),
+    );
+  }
+
+  private async callReviewTool(
+    task: Task,
+    job: Job,
+    tool: string,
+    input: unknown,
+    callId: string,
+    reconcileOnly: boolean,
+    check: () => void,
+  ): Promise<unknown> {
     if (task.generation !== job.generation || task.state === 'paused')
       throw new AppError('stale_run', 'This run no longer has permission to change the task');
     if (job.kind === 'plan')
@@ -601,31 +1904,385 @@ export class Broker {
       throw new AppError('unknown_tool', 'Unknown review tool', 400);
     if (job.role === 'author' && !['read_review', 'record_decision'].includes(tool))
       throw new AppError('role_forbidden', 'Only the reviewer can edit review comments', 403);
-    if (tool === 'read_review' && job.role === 'author') {
-      schemas.read_review.parse(input);
+    const provider = this.provider(prRef(task));
+    const ref = prRef(task);
+    const readOnly = tool === 'read_review';
+    const writesDraft = !readOnly && tool !== 'record_decision';
+    if (readOnly) schemas.read_review.parse(input);
+    const readsFeedback = readOnly || tool === 'record_decision';
+    const ciSource =
+      readsFeedback &&
+      job.kind === 'fix' &&
+      job.role === 'author' &&
+      sameRevision(task.ciRepairRevision, task.revision) &&
+      !(task.reviewAdmission && task.snapshot?.status === 'published') &&
+      task.previousPublishedReview?.id !== task.review?.id &&
+      task.previousPublishedReview?.revision.head === task.revision?.head
+        ? task.previousPublishedReview
+        : undefined;
+    const handle =
+      ciSource ?? task.review ?? (readsFeedback ? task.conflictFeedbackReview : undefined);
+    const original =
+      ref.provider === 'github' &&
+      handle?.authorId &&
+      (task.reviewAdmission === handle.id ||
+        (task.conflictFeedbackReview?.id === handle.id && !!provider.reviewAccount) ||
+        ciSource?.id === handle.id ||
+        this.hasReviewObservation(task, handle));
+    if (readOnly && job.role === 'author' && !original) {
       const { snapshot } = await this.readAuthorReview(task);
       if (snapshot.status !== 'published')
         throw new AppError('draft_private', 'Draft feedback has not been published', 403);
       return snapshot;
     }
-    const provider = this.provider(prRef(task));
-    if (!task.review)
-      throw new AppError('review_missing', 'No native review is attached to this task');
-    const snapshot = await this.observeReview(task, task.review, provider);
-    if (tool === 'read_review') {
-      schemas.read_review.parse(input);
+    if (!handle) throw new AppError('review_missing', 'No native review is attached to this task');
+    const { base, start, revisionId } = handle.revision;
+    const seenKey =
+      'review.observation:' +
+      JSON.stringify([...this.reviewIdentity(task, handle), base, start, revisionId]) +
+      ':seen:' +
+      job.id;
+    const seen = original
+      ? (this.store.setting<ReviewSnapshot>(seenKey) ?? task.snapshot)
+      : undefined;
+    const updateCheckedDraft = (
+      update: (draft: NonNullable<Job['checkedDraft']>) => Job['checkedDraft'],
+    ) => {
+      const current = job.checkedDraft;
+      if (current?.reviewId === handle.id && current.marker === handle.marker)
+        job.checkedDraft = update(current);
+    };
+    const draftReceiptVersion = () => this.draftReceiptVersions.get(job) ?? 0;
+    const noteDraftReceipt = (newlyConfirmed: boolean) => {
+      if (newlyConfirmed) this.draftReceiptVersions.set(job, draftReceiptVersion() + 1);
+    };
+    const confirmCheckedComment = (comment: ReviewComment) => {
+      updateCheckedDraft((draft) => ({
+        ...draft,
+        comments: { ...draft.comments, [comment.id]: reviewFindingDigest(comment) },
+      }));
+    };
+    const requireSeen = (previous: string | undefined, current: string) => {
+      if (original && current !== previous)
+        throw new AppError(
+          'draft_changed',
+          'The review changed since you read it. Read it again before editing.',
+        );
+    };
+    const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
+    const key = `${handle.marker}:${job.id}:${tool}:${callId}:${hash}`;
+    const receipt = ['set_summary', 'edit_comment'].includes(tool)
+      ? this.store.db
+          .prepare(
+            `SELECT result, (
+              SELECT max(id) FROM events WHERE task_id=operations.task_id
+              AND type='operation.started' AND json_extract(data, '$.operationId')=operations.id
+            ) AS seq FROM operations WHERE task_id=? AND id=? AND status='done'`,
+          )
+          .get(task.id, key)
+      : undefined;
+    const headerKey = 'review.header:' + this.reviewObservationKey(task, handle);
+    const reviewHeader = () => this.store.setting<ReviewHeaderEvidence>(headerKey);
+    const header = original ? reviewHeader() : undefined;
+    const followsLegacyWrite = (previous: string, commentId?: string) => {
+      if (!receipt || !original || !Number(receipt.seq)) return false;
+      const rows = this.store.db
+        .prepare(
+          `SELECT op.id, op.request, op.result, e.id AS sequence FROM operations op JOIN events e
+           ON e.task_id=op.task_id AND json_extract(e.data,'$.operationId')=op.id
+         WHERE op.task_id=? AND op.status='done' AND op.id GLOB ?
+           AND e.type='operation.completed' ORDER BY e.id DESC`,
+        )
+        .all(task.id, handle.marker + ':*:' + tool + ':*');
+      const relevant = commentId
+        ? rows.filter((row) => JSON.parse(String(row.result))?.id === commentId)
+        : rows;
+      if (relevant[0]?.id !== key || !relevant[1]) return false;
+      const laterReads = this.store.db
+        .prepare(
+          `SELECT id,run_id,type,data FROM events WHERE task_id=?
+           AND type IN ('tool.started','tool.completed','tool.failed')
+           AND json_extract(data,'$.tool') IN ('read_review','record_decision','add_comment','edit_comment','remove_comment','set_summary')
+           ORDER BY id`,
+        )
+        .all(task.id);
+      const reviewGet =
+        'GET /repos/' + ref.repo + '/pulls/' + ref.number + '/reviews/' + handle.id + ': HTTP ';
+      const jobs = new Map(this.store.jobs(task.id).map((run) => [run.id, run]));
+      const pendingReads = new Map<string, number>();
+      const addMarkers = new Map<string, string>();
+      const readStarts = new Map<string, number>();
+      const commentWrite = this.store.db.prepare(
+        `SELECT 1 FROM events e
+         WHERE e.task_id=? AND e.type='operation.started' AND e.id>? AND e.id<?
+           AND json_extract(e.data,'$.operationId') GLOB ?
+           AND json_extract(e.data,'$.operationId')<>?`,
+      );
+      for (const row of laterReads) {
+        const {
+          tool: name,
+          result,
+          error,
+          arguments: args,
+        } = JSON.parse(String(row.data)) as {
+          tool: string;
+          arguments?: { key?: string };
+          result?: ReviewSnapshot &
+            Partial<Pick<ReviewComment, 'id'> & { summaryUpdated: boolean }>;
+          error?: string;
+        };
+        // These calls also read the draft before performing their own write.
+        const readKey = JSON.stringify([row.run_id, name]);
+        const pending = pendingReads.get(readKey) ?? 0;
+        if (name === tool && row.type !== 'tool.started' && !pending) continue;
+        if (row.type === 'tool.started') {
+          const run = jobs.get(String(row.run_id));
+          if (
+            Number(row.id) <= Number(relevant[0].sequence) &&
+            run &&
+            run.generation < job.generation &&
+            run.status === 'cancelled'
+          )
+            continue;
+          pendingReads.set(readKey, pending + 1);
+          if (name === 'add_comment' && args?.key && !pending)
+            addMarkers.set(readKey, handle.marker + ':comment:' + args.key);
+          else addMarkers.delete(readKey);
+          if (!pending) readStarts.set(readKey, Number(row.id));
+          continue;
+        }
+        if (pending === 1) pendingReads.delete(readKey);
+        else if (pending > 1) pendingReads.set(readKey, pending - 1);
+        // A numeric comment ID can require another GET after the write enters the outbox.
+        const addMarker = addMarkers.get(readKey);
+        addMarkers.delete(readKey);
+        const readStart = readStarts.get(readKey);
+        if (pending === 1) readStarts.delete(readKey);
+        if (Number(row.id) <= Number(relevant[0].sequence)) continue;
+        // The confirmed write's own completion may be recorded after its receipt.
+        if (
+          pending === 1 &&
+          row.type === 'tool.completed' &&
+          name === tool &&
+          readStart !== undefined &&
+          readStart < Number(receipt.seq) &&
+          row.run_id === job.id &&
+          (commentId
+            ? result?.id === commentId && result.body === JSON.parse(String(receipt.result))?.body
+            : result?.summaryUpdated)
+        )
+          continue;
+        if (row.type === 'tool.failed') {
+          if (!error?.startsWith('AppError: ' + reviewGet)) return false;
+          if (
+            ((name === 'edit_comment' || name === 'remove_comment') &&
+              (readStart === undefined ||
+                !!commentWrite.get(
+                  task.id,
+                  readStart,
+                  row.id,
+                  handle.marker + ':' + row.run_id + ':' + name + ':*',
+                  key,
+                ))) ||
+            (name === 'add_comment' &&
+              (!addMarker || this.outbox.writeEvidence(task.id, addMarker) === 'unknown'))
+          )
+            return false;
+          continue;
+        }
+        // Older write tools did not return the draft they read before writing.
+        if (name !== 'read_review') return false;
+        const matchesPrevious = (body: string) => couldMaskReviewBody(body, previous);
+        if (
+          result?.status === 'draft' &&
+          result.authorId === handle.authorId &&
+          sameRevision(result.revision, handle.revision) &&
+          (commentId
+            ? result.comments.some(
+                (comment) => comment.id === commentId && matchesPrevious(comment.body),
+              )
+            : matchesPrevious(result.body))
+        )
+          return false;
+      }
+      if (pendingReads.size) return false;
+      return commentId
+        ? JSON.parse(String(relevant[1].result))?.body === previous
+        : relevant[1].request ===
+            createHash('sha256')
+              .update(JSON.stringify({ body: previous.replace('\n\n' + tag(handle.marker), '') }))
+              .digest('hex');
+    };
+    const legacySummaryReceipt =
+      !!receipt &&
+      tool === 'set_summary' &&
+      header?.observedAfter === undefined &&
+      header?.draftBody !== undefined &&
+      followsLegacyWrite(header.draftBody);
+    const replaySummary =
+      receipt &&
+      tool === 'set_summary' &&
+      (legacySummaryReceipt ||
+        (header?.observedAfter !== undefined && Number(receipt.seq) > header.observedAfter))
+        ? schemas.set_summary.parse(input).body + '\n\n' + tag(handle.marker)
+        : undefined;
+    const requireCurrentComment = (comment: ReviewComment, confirmedReplay = false) => {
+      if (!original || confirmedReplay) return;
+      const evidence = new Map(
+        this.store.setting<[string, CommentEvidence][]>(
+          'review.comments:' + this.reviewObservationKey(task, handle),
+        ),
+      ).get(comment.id);
+      if (evidence && reviewFindingDigest(comment) !== reviewFindingDigest(evidence.comment))
+        throw new AppError(
+          'draft_changed',
+          'GitHub returned an earlier version of this comment. Read it again before editing.',
+        );
+    };
+    const requireSeenComment = (comment: ReviewComment) => {
+      const earlier = seen?.comments.find((item) => item.id === comment.id);
+      requireSeen(earlier && reviewFindingDigest(earlier), reviewFindingDigest(comment));
+    };
+    const runIsCurrent = () => {
+      const currentTask = this.store.getTask(task.id);
+      const currentGroup = task.groupId ? this.store.getGroup(task.groupId) : undefined;
+      return (
+        currentTask.generation === job.generation &&
+        currentTask.state !== 'paused' &&
+        currentGroup?.generation === job.groupGeneration &&
+        currentGroup?.daddyState !== 'paused' &&
+        currentGroup?.daddyState !== 'archived' &&
+        !currentGroup?.deletedAt &&
+        !currentGroup?.deletion
+      );
+    };
+    let snapshot: ReviewSnapshot;
+    if (original) {
+      const pr = await this.readReviewPR(task, provider);
+      const reconciliation = reconcileOnly ? job.reconcileDraftReads : undefined;
+      if (
+        !sameReviewTarget(task.pr, pr) ||
+        !sameRevision(task.revision, pr) ||
+        (reconciliation &&
+          (!sameReviewTarget(reconciliation, pr) ||
+            !sameRevision(reconciliation, pr) ||
+            this.draftBlocksReview(task, pr, reconciliation))) ||
+        pr.state !== 'open' ||
+        this.draftBlocksReview(task, pr) ||
+        (!sameRevision(handle.revision, pr) &&
+          !(
+            handle.revision.head === pr.head &&
+            handle.revision.base !== pr.base &&
+            (await provider.targetAdvanced?.(ref, handle.revision.base, pr.base))
+          ))
+      )
+        throw new AppError(
+          'draft_changed',
+          'The original GitHub review no longer applies to this task.',
+        );
+      await this.confirmReviewAccount(task, handle, provider);
+      const readOriginal = () => {
+        const version = draftReceiptVersion();
+        return this.readReviewObservation(
+          task,
+          handle,
+          this.attachedSnapshot(task, handle),
+          provider,
+          replaySummary,
+          legacySummaryReceipt,
+          undefined,
+          readOnly && job.role === 'reviewer' && !reconcileOnly
+            ? {
+                retry: () => runIsCurrent() && draftReceiptVersion() !== version,
+                failed: (error) => this.overlappingDraftReads.set(error, { job, version }),
+              }
+            : undefined,
+        );
+      };
+      const confirmTarget = async () => {
+        const latest = await this.readReviewPR(task, provider);
+        await this.confirmReviewAccount(task, handle);
+        if (
+          !sameReviewTarget(pr, latest) ||
+          !sameRevision(pr, latest) ||
+          latest.state !== 'open' ||
+          this.draftBlocksReview(task, latest, pr) ||
+          !runIsCurrent()
+        )
+          throw new AppError(
+            'draft_changed',
+            'The original GitHub review no longer applies to this task.',
+          );
+      };
+      const readAndConfirmTarget = async () => {
+        const draft = await readOriginal();
+        assertReviewNotDismissed(draft);
+        await confirmTarget();
+        return draft;
+      };
+      const version = draftReceiptVersion();
+      snapshot = await readAndConfirmTarget();
+      if (
+        readOnly &&
+        snapshot.status === 'draft' &&
+        draftReceiptVersion() !== version &&
+        !isDeepStrictEqual(
+          job.checkedDraft?.comments,
+          this.checkedDraft(handle, snapshot)?.comments,
+        )
+      ) {
+        // A comment receipt can also arrive after the complete GET while we
+        // are checking the PR. Do not replace the proven list with that older view.
+        snapshot = await readAndConfirmTarget();
+        this.assertCurrentDraftObservation(task, handle, snapshot);
+      }
+      if (writesDraft) {
+        // The owner could edit or publish while the final PR read was pending.
+        // Recheck the draft before starting an outbox operation.
+        snapshot = await readOriginal();
+        if (!runIsCurrent() || snapshot.status !== 'draft')
+          throw new AppError('draft_changed', 'The original GitHub review changed before editing.');
+      }
+    } else {
+      snapshot = await this.observeReview(task, handle, provider);
+      if (!readOnly) {
+        const current = await this.readReviewPR(task, provider);
+        if (
+          !sameOpenTarget(task.pr, current) ||
+          !sameRevision(current, task.revision) ||
+          this.store.getTask(task.id).generation !== job.generation
+        )
+          throw new AppError(
+            'stale_revision',
+            'The PR changed during this run; start a new review before editing comments',
+          );
+      }
+    }
+    if (readOnly) {
+      if (job.role === 'author' && snapshot.status !== 'published')
+        throw new AppError('draft_private', 'Draft feedback has not been published', 403);
+      if (reconcileOnly) return snapshot;
+      // A read exposes owner edits but does not authorize replacing the admitted summary.
+      const admitted =
+        original && job.role === 'reviewer'
+          ? (this.store.setting<ReviewSnapshot>(seenKey) ?? seen)
+          : undefined;
+      if (admitted) this.store.setSetting(seenKey, { ...snapshot, body: admitted.body });
+      updateCheckedDraft((current) => {
+        const checked = this.checkedDraft(handle, snapshot);
+        // A summary receipt may have arrived after the GET and before the
+        // final PR check. The reviewer has already received that confirmation.
+        if (
+          checked &&
+          admitted &&
+          reviewHeader()?.draftBody === admitted.body &&
+          current.bodyDigest === reviewCommentDigest(admitted.body)
+        )
+          checked.bodyDigest = current.bodyDigest;
+        return checked;
+      });
       return snapshot;
     }
-    const current = await provider.getPR(prRef(task));
-    if (
-      !sameOpenTarget(task.pr, current) ||
-      !sameRevision(current, task.revision) ||
-      this.store.getTask(task.id).generation !== job.generation
-    )
-      throw new AppError(
-        'stale_revision',
-        'The PR changed during this run; start a new review before editing comments',
-      );
     if (tool === 'record_decision') {
       const data = schemas.record_decision.parse(input);
       // The latest feedback and the current draft do not contain older findings.
@@ -662,16 +2319,63 @@ export class Broker {
           'The author may accept or dispute feedback but cannot resolve it',
           403,
         );
-      return this.store.decision(task, data);
+      const currentComment = snapshot.comments.find((comment) => comment.id === data.commentId);
+      const sourceComment =
+        job.role === 'reviewer' &&
+        job.kind === 'review' &&
+        task.previousPublishedReview?.revision.head === task.revision?.head
+          ? [
+              task.sourcePublishedFeedback ?? task.feedback,
+              ...(task.earlierPublishedFeedback ?? []),
+            ]
+              .filter(
+                (publication) =>
+                  publication?.status === 'published' &&
+                  publication.revision.head === task.revision?.head,
+              )
+              .flatMap((publication) => publication?.comments ?? [])
+              .find((comment) => comment.id === data.commentId)
+          : undefined;
+      if (original && data.commentId && !currentComment && !sourceComment)
+        throw new AppError('comment_not_owned', 'The comment is not part of this review', 404);
+      const witnessed =
+        seen?.comments.find((comment) => comment.id === data.commentId) ??
+        sourceComment ??
+        currentComment;
+      return this.store.decision(task, {
+        ...data,
+        ...(data.outcome === 'verified' &&
+          witnessed && {
+            commentDigest: reviewFindingDigest(witnessed),
+            commentVersion: findingVersion(witnessed),
+          }),
+      });
     }
+    const assertMayEdit = () => {
+      this.assertReviewWritable(task);
+      check();
+      const current = original ? reviewHeader() : undefined;
+      if (
+        original &&
+        (!runIsCurrent() || current?.terminalState || current?.concurrentDraftBodies?.length)
+      )
+        throw new AppError('draft_changed', 'The original GitHub review changed before editing.');
+    };
+    assertMayEdit();
     assertDraft(snapshot);
-    const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 24);
-    const key = `${task.review.marker}:${job.id}:${tool}:${callId}:${hash}`;
-    const refresh = () => this.observeReview(task, task.review!, provider);
-    const readOptions = () => this.reviewReadOptions(task, task.review!);
+    const beforeCommentWrite = (old: ReviewComment) => (current: ReviewComment) => {
+      assertMayEdit();
+      requireCurrentComment(old);
+      if (reviewFindingDigest(current) !== reviewFindingDigest(old))
+        throw new AppError('draft_changed', 'The comment changed before editing.');
+    };
+    // GitHub checks the comment again if its node ID was absent from the draft read.
+    const refusedCommentWrite = (error: unknown) =>
+      !!original && error instanceof AppError && error.code === 'draft_changed';
+    const refresh = () => this.readObservedReview(task, handle, task.snapshot, provider);
     if (tool === 'add_comment') {
       const data = schemas.add_comment.parse(input),
-        marker = `${task.review.marker}:comment:${data.key}`;
+        marker = `${handle.marker}:comment:${data.key}`;
       if (
         data.path &&
         (!data.line || data.path.startsWith('/') || data.path.split('/').includes('..'))
@@ -700,7 +2404,7 @@ export class Broker {
           .prepare(
             "SELECT 1 FROM operations WHERE task_id=? AND id GLOB ? AND status='done' LIMIT 1",
           )
-          .get(task.id, `${task.review.marker}:${job.id}:set_summary:*`);
+          .get(task.id, `${handle.marker}:${job.id}:set_summary:*`);
         if (!priorWrite && !diagnosis)
           throw new AppError(
             'review_strategy_needed',
@@ -717,58 +2421,187 @@ export class Broker {
               startLine: data.startLine,
             }
           : undefined;
-      return this.outbox.perform(
+      const submittedBody = data.body + '\n\n' + tag(marker);
+      return this.outbox.perform<ReviewComment>(
         task.id,
         marker,
         data,
-        () =>
-          provider.createComment(prRef(task), task.review!, data.body, marker, location, {
-            ...readOptions(),
+        () => {
+          assertMayEdit();
+          return provider.createComment(prRef(task), handle, data.body, marker, location, {
+            ...this.reviewReadOptions(task, handle),
             onDraftCreated: (id) =>
               this.store.event(task.id, 'review.draft_comment_created', { marker, id }, job.id),
-          }),
+          });
+        },
         async () => {
           const found = (await refresh()).comments.find((c) => c.body.includes(tag(marker)));
           return found ? { found: true, value: found } : { found: false };
         },
+        refusedCommentWrite,
+        original
+          ? (added, newlyConfirmed) => {
+              noteDraftReceipt(newlyConfirmed);
+              const commentsKey = 'review.comments:' + this.reviewObservationKey(task, handle);
+              const comments = new Map(
+                this.store.setting<[string, CommentEvidence][]>(commentsKey),
+              );
+              // The mutation knows the native position from its input. REST does not return oldPath.
+              const written = added.location
+                ? { ...added, location: { ...added.location, oldPath: undefined } }
+                : added;
+              const evidence = comments.get(written.id);
+              const current = evidence?.comment ?? written;
+              const currentDigest = reviewFindingDigest(current);
+              const receiptDigest = reviewFindingDigest(written);
+              const superseded = new Set(evidence?.superseded);
+              // A recovered receipt can already contain the owner's edit. Keep the
+              // version submitted with the operation even if it was never listed.
+              superseded.add(reviewFindingDigest({ ...written, body: submittedBody }));
+              superseded.add(reviewFindingDigest({ ...current, body: submittedBody }));
+              superseded.add(receiptDigest);
+              superseded.delete(currentDigest);
+              comments.set(written.id, {
+                ...evidence,
+                comment: current,
+                superseded: [...superseded],
+                observedAfter: evidence?.observedAfter ?? this.observationSequence(task.id),
+              });
+              this.store.setSetting(commentsKey, [...comments]);
+              if (currentDigest !== receiptDigest) return;
+              confirmCheckedComment(written);
+              const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
+              if (lastSeen)
+                this.store.setSetting(seenKey, {
+                  ...lastSeen,
+                  comments: [
+                    ...lastSeen.comments.filter((comment) => comment.id !== added.id),
+                    evidence?.comment ?? written,
+                  ],
+                });
+            }
+          : undefined,
+        original ? { element: marker, after: reviewCommentDigest(submittedBody) } : undefined,
       );
     }
     if (tool === 'edit_comment') {
       const data = schemas.edit_comment.parse(input),
         old = snapshot.comments.find((c) => c.id === data.id);
       if (!old) throw new AppError('comment_not_owned', 'Comment is not part of this review', 404);
-      const marker = old.body.match(/<!-- daddyloop:[^>]+ -->/)?.[0];
+      const evidence = new Map(
+        this.store.setting<[string, CommentEvidence][]>(
+          'review.comments:' + this.reviewObservationKey(task, handle),
+        ),
+      ).get(old.id);
+      const recorded = receipt
+        ? (JSON.parse(String(receipt.result)) as ReviewComment | null)
+        : undefined;
+      const confirmedReplay = !!(
+        recorded &&
+        evidence &&
+        (evidence.observedAfter !== undefined
+          ? Number(receipt?.seq) > evidence.observedAfter
+          : followsLegacyWrite(evidence.comment.body, old.id)) &&
+        reviewFindingDigest({ ...old, ...recorded }) === reviewFindingDigest(old)
+      );
+      requireCurrentComment(old, confirmedReplay);
+      const previous = seen?.comments.find((comment) => comment.id === data.id)?.body;
+      const marker = (previous ?? old.body).match(/<!-- daddyloop:[^>]+ -->/)?.[0];
       const next = data.body + (marker ? `\n\n${marker}` : '');
+      const replay =
+        old.body === next &&
+        !!this.store.db
+          .prepare('SELECT 1 FROM operations WHERE task_id=? AND id=?')
+          .get(task.id, key);
+      if (original && receipt && old.body !== next)
+        throw new AppError('draft_changed', 'The comment changed after the recorded edit.');
+      if (!replay) requireSeenComment(old);
+      else if (!confirmedReplay && original) {
+        const earlier = seen?.comments.find((item) => item.id === old.id);
+        if (
+          !earlier ||
+          reviewFindingDigest({ ...earlier, body: old.body }) !== reviewFindingDigest(old)
+        )
+          throw new AppError('draft_changed', 'The comment position changed since you read it.');
+      }
       return this.observeDraftWrite(
         task,
         key,
         data.id,
         refresh,
         () =>
-          this.outbox.perform(
+          this.outbox.perform<ReviewComment>(
             task.id,
             key,
             data,
-            async () =>
-              old.body === next
-                ? old
-                : provider.updateComment(
-                    prRef(task),
-                    task.review!,
-                    data.id,
-                    next,
-                    old,
-                    readOptions(),
-                  ),
             async () => {
-              const found = (await refresh()).comments.find(
+              if (old.body === next) return old;
+              assertMayEdit();
+              return provider.updateComment(prRef(task), handle, data.id, next, old, {
+                ...this.reviewReadOptions(task, handle),
+                beforeCommentWrite: original ? beforeCommentWrite(old) : undefined,
+              });
+            },
+            async () => {
+              const found = (original ? snapshot : await refresh()).comments.find(
                 (c) => c.id === data.id && c.body === next,
               );
               return found ? { found: true, value: found } : { found: false };
             },
+            refusedCommentWrite,
+            original
+              ? (updated, newlyConfirmed) => {
+                  noteDraftReceipt(newlyConfirmed && (old.body !== next || replay));
+                  const written = { ...old, ...updated };
+                  const digest = reviewFindingDigest(written);
+                  const commentsKey = 'review.comments:' + this.reviewObservationKey(task, handle);
+                  const comments = new Map(
+                    this.store.setting<[string, CommentEvidence][]>(commentsKey),
+                  );
+                  const current = comments.get(old.id);
+                  const superseded = new Set(current?.superseded);
+                  if (
+                    current &&
+                    reviewFindingDigest(current.comment) !== digest &&
+                    (reviewHeader()?.terminalState ||
+                      current.observedAfter !== evidence?.observedAfter ||
+                      current.updatedAt !== evidence?.updatedAt ||
+                      (!confirmedReplay &&
+                        reviewFindingDigest(current.comment) !== reviewFindingDigest(old)))
+                  ) {
+                    superseded.add(digest);
+                    comments.set(old.id, { ...current, superseded: [...superseded] });
+                  } else {
+                    superseded.add(reviewFindingDigest(old));
+                    superseded.delete(digest);
+                    comments.set(old.id, {
+                      ...current,
+                      comment: written,
+                      superseded: [...superseded],
+                      observedAfter: this.observationSequence(task.id),
+                    });
+                    confirmCheckedComment(written);
+                    const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
+                    if (lastSeen)
+                      this.store.setSetting(seenKey, {
+                        ...lastSeen,
+                        comments: lastSeen.comments.map((comment) =>
+                          comment.id === written.id ? written : comment,
+                        ),
+                      });
+                  }
+                  this.store.setSetting(commentsKey, [...comments]);
+                }
+              : undefined,
+            original
+              ? {
+                  element: old.id,
+                  before: reviewCommentDigest(old.body),
+                  after: reviewCommentDigest(next),
+                }
+              : undefined,
           ),
-        (draft, result) =>
-          !!result && draft.comments.some((c) => c.id === data.id && c.body === result.body),
+        (draft, result) => draft.comments.some((c) => c.id === data.id && c.body === result.body),
       );
     }
     if (tool === 'remove_comment') {
@@ -776,29 +2609,69 @@ export class Broker {
       const old = snapshot.comments.find((c) => c.id === data.id);
       if (!old)
         throw new AppError('comment_not_owned', 'Comment is not part of this draft review', 404);
+      requireCurrentComment(old);
+      requireSeenComment(old);
       await this.observeDraftWrite(
         task,
         key,
         data.id,
         refresh,
         async () => {
-          const removal = await this.outbox.perform(
+          await this.outbox.perform(
             task.id,
             key,
             data,
             async () => {
-              await provider.deleteComment(prRef(task), task.review!, data.id, old, readOptions());
-              return { id: data.id, confirmed: true };
+              assertMayEdit();
+              await provider.deleteComment(prRef(task), handle, data.id, old, {
+                ...this.reviewReadOptions(task, handle),
+                beforeCommentWrite: original ? beforeCommentWrite(old) : undefined,
+              });
+              return { id: data.id, confirmed: ref.provider === 'github' };
             },
-            // A missing list entry cannot confirm the outcome of an interrupted deletion.
-            async () => ({ found: false }),
+            async () => {
+              // A list can omit an existing GitHub comment. Only a confirmed native
+              // deletion can create the receipt used to relax future reads.
+              if (ref.provider === 'github') return { found: false };
+              return {
+                found: !(await refresh()).comments.some((c) => c.id === data.id),
+                value: { id: data.id, confirmed: false },
+              };
+            },
+            refusedCommentWrite,
+            original ? (_, newlyConfirmed) => noteDraftReceipt(newlyConfirmed) : undefined,
           );
+          updateCheckedDraft(({ comments, ...draft }) => {
+            const { [data.id]: removed, ...remaining } = comments;
+            return { ...draft, comments: remaining };
+          });
+          // A confirmed removal through this tool is evidence that the ID may disappear.
+          this.store.transaction(() => {
+            const observationKey = this.reviewObservationKey(task, handle);
+            const observed = this.store.setting<{ snapshot: ReviewSnapshot; version: number }>(
+              observationKey,
+            );
+            if (observed?.snapshot.status === 'draft') {
+              observed.snapshot.comments = observed.snapshot.comments.filter(
+                (c) => c.id !== data.id,
+              );
+              this.store.setSetting(observationKey, { ...observed, version: observed.version + 1 });
+            }
+            const current = this.store.getTask(task.id);
+            if (
+              observed &&
+              current.review?.id === handle.id &&
+              current.snapshot?.status === 'draft'
+            ) {
+              current.snapshot.comments = current.snapshot.comments.filter((c) => c.id !== data.id);
+              this.store.saveTask(current);
+            }
+          });
           this.store.decision(task, {
             commentId: data.id,
             outcome: data.outcome,
             reason: data.reason,
           });
-          return removal;
         },
         (draft) => !draft.comments.some((comment) => comment.id === data.id),
       );
@@ -807,11 +2680,30 @@ export class Broker {
     const data = schemas.set_summary.parse(input);
     if (!data.body.trim())
       throw new AppError('empty_summary', 'Write the review summary before saving it.');
-    const matchesSummary = (draft: ReviewSnapshot) =>
-      draft.body ===
-      `${data.body}
-
-${tag(task.review!.marker)}`;
+    const next = `${data.body}\n\n${tag(handle.marker)}`;
+    const replay =
+      snapshot.body === next &&
+      !!this.store.db
+        .prepare('SELECT 1 FROM operations WHERE task_id=? AND id=?')
+        .get(task.id, key);
+    if (original && receipt && snapshot.body !== next)
+      throw new AppError('draft_changed', 'The summary changed after the recorded edit.');
+    const beforeWrite = original ? reviewHeader() : undefined;
+    const admitted = original ? (this.store.setting<ReviewSnapshot>(seenKey) ?? seen) : seen;
+    const matchesReceipt =
+      replaySummary === snapshot.body &&
+      header?.draftBody === beforeWrite?.draftBody &&
+      header?.observedAfter === beforeWrite?.observedAfter;
+    if (
+      original &&
+      (beforeWrite?.terminalState ||
+        beforeWrite?.concurrentDraftBodies?.length ||
+        (beforeWrite?.draftBody !== undefined &&
+          beforeWrite.draftBody !== snapshot.body &&
+          !matchesReceipt) ||
+        (!replay && admitted?.body !== snapshot.body))
+    )
+      throw new AppError('draft_changed', 'The draft summary changed during this review run.');
     await this.observeDraftWrite(
       task,
       key,
@@ -823,12 +2715,58 @@ ${tag(task.review!.marker)}`;
           key,
           data,
           async () => {
-            await provider.updateSummary(prRef(task), task.review!, data.body);
+            assertMayEdit();
+            await provider.updateSummary(prRef(task), handle, data.body);
             return null;
           },
-          async () => ({ found: matchesSummary(await refresh()), value: null }),
+          async () => {
+            const s = original ? snapshot : await refresh();
+            return s.body === next ? { found: true, value: null } : { found: false };
+          },
+          refusedCommentWrite,
+          original
+            ? (_, newlyConfirmed) => {
+                noteDraftReceipt(newlyConfirmed);
+                const current = reviewHeader() ?? {};
+                const superseded = new Set(current.superseded);
+                const written = reviewCommentDigest(next);
+                // The write receipt must not replace a newer observation made while it was in flight.
+                if (
+                  current.terminalState ||
+                  current.concurrentDraftBodies?.length ||
+                  (current.draftBody !== next &&
+                    (current.draftBody !== beforeWrite?.draftBody ||
+                      current.observedAfter !== beforeWrite?.observedAfter))
+                ) {
+                  if (current.draftBody !== next) {
+                    superseded.add(written);
+                    this.store.setSetting(headerKey, { ...current, superseded: [...superseded] });
+                  }
+                  return;
+                }
+                if (current.draftBody !== undefined)
+                  superseded.add(reviewCommentDigest(current.draftBody));
+                superseded.delete(written);
+                this.store.setSetting(headerKey, {
+                  ...current,
+                  draftBody: next,
+                  superseded: [...superseded],
+                  observedAfter: this.observationSequence(task.id),
+                });
+                updateCheckedDraft((draft) => ({ ...draft, bodyDigest: written }));
+                const lastSeen = this.store.setting<ReviewSnapshot>(seenKey) ?? seen;
+                if (lastSeen) this.store.setSetting(seenKey, { ...lastSeen, body: next });
+              }
+            : undefined,
+          original
+            ? {
+                element: 'summary',
+                before: reviewCommentDigest(snapshot.body),
+                after: reviewCommentDigest(next),
+              }
+            : undefined,
         ),
-      matchesSummary,
+      (draft) => draft.body === next,
     );
     return { summaryUpdated: true };
   }
@@ -909,6 +2847,26 @@ ${tag(task.review!.marker)}`;
         .get(task.id, marker + ':*:set_summary:*', digest, task.id, id);
     });
   }
+  matchesPublishedDraft(handle: ReviewHandle, snapshot?: ReviewSnapshot) {
+    if (!snapshot || !sameRevision(snapshot.revision, handle.revision)) return false;
+    return this.store.setting<string>(publishContentKey(handle)) === draftFingerprint(snapshot);
+  }
+
+  async reconcilePublicationAfterMerge(task: Task, observed?: ReviewSnapshot) {
+    const handle = task.review;
+    if (!handle || !this.hasReviewObservation(task, handle)) return;
+    const key = handle.marker + ':publish';
+    if (!this.pendingPublication(task, key)) return;
+    const snapshot = observed ?? (await this.readAttachedReview(task, handle, task.snapshot));
+    if (snapshot.status === 'published' && this.matchesPublishedDraft(handle, snapshot))
+      await this.confirmPublishedWrite(task, handle, snapshot);
+  }
+
+  private pendingPublication(task: Task, key: string) {
+    return this.store.db
+      .prepare("SELECT 1 FROM operations WHERE id=? AND task_id=? AND status='pending'")
+      .get(key, task.id);
+  }
 
   private verifyPublishedWrite(
     task: Task,
@@ -942,9 +2900,7 @@ ${tag(task.review!.marker)}`;
 
   async confirmPublishedWrite(task: Task, handle: ReviewHandle, publication: ReviewSnapshot) {
     const key = handle.marker + ':publish';
-    const pending = this.store
-      .pendingReviewWrites(task.id, handle.marker)
-      .some((row) => row.id === key);
+    const pending = !!this.pendingPublication(task, key);
     // The receipt settles the write. Releasing its content still requires a matching observation.
     this.verifyPublishedWrite(task, handle, publication, pending);
     if (!pending) return;
@@ -1400,6 +3356,11 @@ ${tag(task.review!.marker)}`;
       .get(task.id, key);
   }
 
+  private attachedSnapshot(task: Task, handle: ReviewHandle) {
+    if (task.review?.id === handle.id) return task.snapshot;
+    if (task.feedbackReview?.id === handle.id) return task.feedback;
+  }
+
   async observeReview(
     task: Task,
     handle: ReviewHandle,
@@ -1408,11 +3369,25 @@ ${tag(task.review!.marker)}`;
     observePrevious?: PublishedFindingObserver,
   ) {
     const trackVersions = this.trackPublishedVersions(task, handle);
-    const snapshot = await provider.getReview(
-      prRef(task),
+    const readOptions = this.reviewReadOptions(
+      task,
       handle,
-      this.reviewReadOptions(task, handle, options, true, observePrevious, trackVersions),
+      options,
+      true,
+      observePrevious,
+      trackVersions,
     );
+    const snapshot = this.hasReviewObservation(task, handle)
+      ? await this.readReviewObservation(
+          task,
+          handle,
+          this.attachedSnapshot(task, handle),
+          provider,
+          undefined,
+          false,
+          readOptions,
+        )
+      : await provider.getReview(prRef(task), handle, readOptions);
     this.rememberPublishedFindings(task, handle, snapshot);
     if (
       snapshot.status === 'published' &&
@@ -1838,6 +3813,8 @@ ${tag(task.review!.marker)}`;
         undefined,
         recheckMissing,
       );
+      if (handle && this.hasReviewObservation(task, handle))
+        await this.confirmReviewAccount(task, handle);
       if (
         snapshot.status === 'published' &&
         new Set(snapshot.comments.map(({ id }) => id)).size < (evidence?.minimumCount ?? 0)
@@ -1965,15 +3942,48 @@ ${tag(task.review!.marker)}`;
     observePrevious?: PublishedFindingObserver,
     checkpoint?: number,
   ): Promise<ReviewSnapshot> {
+    return this.withReviewWriteAdmission(task, undefined, (check, admission) =>
+      this.publishReview(task, check, admission, verifyFindings, observePrevious, checkpoint),
+    );
+  }
+
+  private async publishReview(
+    task: Task,
+    check: () => void,
+    admission: ReviewWriteAdmission,
+    verifyFindings?: (pr: PullRequest, snapshot: ReviewSnapshot) => Promise<void>,
+    observePrevious?: PublishedFindingObserver,
+    checkpoint?: number,
+  ): Promise<ReviewSnapshot> {
     const provider = this.provider(prRef(task));
     if (!task.review) throw new AppError('review_missing', 'No review to publish');
     const ref = prRef(task),
       handle = task.review;
+    const original = this.hasReviewObservation(task, handle);
     const key = handle.marker + ':publish';
+    const reviewed = task.reviewedDraft ?? task.snapshot;
+    const assertMayPublish = (draft: ReviewSnapshot) => {
+      this.assertReviewWritable(task);
+      check();
+      if (!original) return;
+      const latest = this.store.getTask(task.id);
+      if (
+        latest.generation !== task.generation ||
+        latest.review?.id !== handle.id ||
+        latest.state !== 'awaiting_publication' ||
+        (reviewed?.status === 'draft' && draftFingerprint(reviewed) !== draftFingerprint(draft)) ||
+        !this.matchesDraftObservation(task, handle, draft)
+      )
+        throw new AppError(
+          'draft_changed',
+          'The original GitHub review changed before publishing.',
+        );
+    };
     const read = async () => {
-      const pr = await provider.getPR(ref);
+      const pr = await this.readReviewPR(task, provider);
       if (
         !sameOpenTarget(task.pr, pr) ||
+        (original && (!sameReviewTarget(task.pr, pr) || this.draftBlocksReview(task, pr))) ||
         pr.head !== handle.revision.head ||
         (!verifyFindings && !sameRevision(pr, handle.revision))
       )
@@ -1981,19 +3991,49 @@ ${tag(task.review!.marker)}`;
           'stale_revision',
           'PR revision changed. This review cannot release feedback for the new revision.',
         );
-      const draft = await this.readCurrentReview(
-        task,
-        [],
-        provider,
-        observePrevious,
-        false,
-        ref.provider === 'github' && !!verifyFindings,
-      );
+      admission.revision ??= pr;
+      if (original) await this.confirmReviewAccount(task, handle, provider);
+      let draft = original
+        ? await this.readAttachedReview(task, handle, task.snapshot, provider)
+        : await this.readCurrentReview(
+            task,
+            [],
+            provider,
+            observePrevious,
+            false,
+            ref.provider === 'github' && !!verifyFindings,
+          );
       if (verifyFindings) await verifyFindings(pr, draft);
+      if (original) {
+        const fresh = await this.readReviewPR(task, provider);
+        await this.confirmReviewAccount(task, handle);
+        if (
+          !sameOpenTarget(pr, fresh) ||
+          !sameReviewTarget(pr, fresh) ||
+          !sameRevision(pr, fresh) ||
+          this.draftBlocksReview(task, fresh, pr) ||
+          this.store.getTask(task.id).generation !== task.generation
+        )
+          throw new AppError(
+            'draft_changed',
+            'The original GitHub review no longer applies to this task.',
+          );
+      }
+      if (original) {
+        const freshDraft = await this.readReviewObservation(task, handle, draft, provider);
+        if (draftFingerprint(freshDraft) !== draftFingerprint(draft))
+          throw new AppError(
+            'draft_changed',
+            'The original GitHub review changed before publishing.',
+          );
+        draft = freshDraft;
+      }
+      if (draft.status === 'draft') assertMayPublish(draft);
       return draft;
     };
     const draft = await read();
     if (draft.status === 'published') {
+      this.assertOpenReview(task);
       await this.confirmPublishedWrite(task, handle, draft);
       return draft;
     }
@@ -2011,23 +4051,23 @@ ${tag(task.review!.marker)}`;
           );
       });
     let preflightRefusal: unknown;
-    const beforePublish = () => {
-      if (checkpoint === undefined) return;
+    const beforePublish = (snapshot: ReviewSnapshot) => {
       try {
-        this.assertFindingCheckpoint(task.id, checkpoint);
+        assertMayPublish(snapshot);
+        if (checkpoint !== undefined) this.assertFindingCheckpoint(task.id, checkpoint);
       } catch (error) {
         preflightRefusal = error;
         throw error;
       }
     };
-    const send = async () => {
-      beforePublish();
+    const send = async (snapshot: ReviewSnapshot) => {
+      beforePublish(snapshot);
       await provider.publish(ref, handle, {
         ...this.reviewReadOptions(
           task,
           handle,
           {
-            expectedDraftIds: [...this.expectedDraftNotes(task, handle, [draft]).keys()],
+            expectedDraftIds: [...this.expectedDraftNotes(task, handle, [snapshot]).keys()],
           },
           true,
           (previous, comments, missingId) => {
@@ -2040,7 +4080,7 @@ ${tag(task.review!.marker)}`;
             }
           },
         ),
-        beforePublish,
+        beforePublish: () => beforePublish(snapshot),
         onPublishPreflightFailure: (error) => {
           preflightRefusal = error;
         },
@@ -2053,7 +4093,7 @@ ${tag(task.review!.marker)}`;
       { review: handle.id },
       async () => {
         if (ref.provider === 'github') saveBaseline(draft);
-        return send();
+        return send(draft);
       },
       async () => {
         const current = await read();
@@ -2092,7 +4132,7 @@ ${tag(task.review!.marker)}`;
           );
         // Submitting one review ID is a single native transition. Confirm its current state before repeating it.
         saveBaseline(current);
-        return { found: true, value: await send() };
+        return { found: true, value: await send(current) };
       },
       (error) =>
         (preflightRefusal !== undefined && error === preflightRefusal) ||

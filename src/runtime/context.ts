@@ -10,6 +10,7 @@ import { nativeReviewInstruction } from '../core/instructions.js';
 import { reviewDecisionContext } from '../core/review-decisions.js';
 import { coveragePage, reviewCoverage } from '../core/review-coverage.js';
 import { codexInputLimit } from './agent.js';
+import { sourcePublications, sourceReviewIndex } from './review-sources.js';
 import type { Store } from '../core/store.js';
 import { AppError, sameRevision, type Task, type Job, type ReviewSnapshot } from '../core/types.js';
 
@@ -113,7 +114,7 @@ export function buildContext(
     recovery.revision.head === task.revision?.head &&
     sameRevision(recovery.revision, fixFeedback.revision) &&
     recovery.fingerprint === feedbackFingerprint(fixFeedback);
-  const material = {
+  let material = {
     task: {
       title: task.title,
       kind: task.kind,
@@ -158,6 +159,7 @@ export function buildContext(
       : undefined,
     source: task.source,
     workerReport: report?.text ?? submittedReport,
+    sourceReviews: undefined as ReturnType<typeof sourceReviewIndex> | undefined,
     correctionReport:
       fixReport?.sender === 'agent' &&
       fixReport.role === 'author' &&
@@ -197,6 +199,7 @@ export function buildContext(
       ? {
           nativeReview: task.snapshot,
           previousPublishedFeedback: task.feedback,
+          earlierPublishedFeedback: task.earlierPublishedFeedback,
           earlierPublishedReviews: earlierPublishedReviews?.length
             ? earlierPublishedReviews
             : undefined,
@@ -267,19 +270,43 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
     context = { ...context, workerReport: undefined };
     remaining = budget(context);
   }
-  if (remaining < 0 && job.role === 'reviewer' && publishedReviews?.length) {
+  const compactPublishedHistory =
+    remaining < 0 && job.role === 'reviewer' && !!publishedReviews?.length;
+  if (compactPublishedHistory) {
     context = {
       ...context,
       nativeReview: task.snapshot?.status === 'published' ? undefined : task.snapshot,
       previousPublishedFeedback: undefined,
+      earlierPublishedFeedback: undefined,
       earlierPublishedReviews: undefined,
       publishedReviewHistory: {
-        publicationCount: publishedReviews.length,
+        publicationCount: publishedReviews!.length,
         instruction:
           'Use read_published_review for publications 0 through publicationCount - 1. Read every published finding needed for verification and report its native ID.',
       },
     };
     remaining = budget(context);
+  }
+  if (
+    (remaining < 0 || compactPublishedHistory) &&
+    ['review', 'verify_merge', 'fix'].includes(job.kind)
+  ) {
+    const publications = sourcePublications(task, job);
+    if (publications.length) {
+      context = {
+        ...context,
+        nativeReview: task.snapshot?.status === 'published' ? undefined : task.snapshot,
+        previousPublishedFeedback: undefined,
+        earlierPublishedFeedback: undefined,
+        publishedFeedback: undefined,
+        sourceReviews: sourceReviewIndex(publications),
+      };
+      remaining = budget(context);
+      if (remaining < 0) {
+        context = { ...context, sourceReviews: sourceReviewIndex(publications, false) };
+        remaining = budget(context);
+      }
+    }
   }
   if (remaining < 0) return render(context) + suffix;
   if (
@@ -304,7 +331,10 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
       break;
     }
   }
-  const prompt = render({ ...context, ...reviewDecisionContext(store, task, job.role, remaining) });
+  const prompt = render({
+    ...context,
+    ...reviewDecisionContext(store, task, job.role, remaining),
+  });
   const detailed = material.repeatedReviewCriteria?.current.findings.map(({ key }) => key);
   return appendReviewLessons(store, task, job, prompt, limit, detailed) + suffix;
 }

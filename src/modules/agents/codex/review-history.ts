@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { sourceReviewQuery, sourceReviewTool } from '../../../runtime/review-sources.js';
 import {
   publishedReviewQuery,
   publishedReviewTool,
@@ -55,6 +56,17 @@ export async function startReviewHistory(input: SessionInput) {
         annotations: { readOnlyHint: true },
       },
       (args) => read(publishedReviewTool.name, args),
+    );
+  }
+  if (input.tools?.some((tool) => tool.name === sourceReviewTool.name)) {
+    mcp.registerTool(
+      sourceReviewTool.name,
+      {
+        description: sourceReviewTool.description,
+        inputSchema: sourceReviewQuery,
+        annotations: { readOnlyHint: true },
+      },
+      (args) => read(sourceReviewTool.name, args),
     );
   }
   const transport = new WebStandardStreamableHTTPServerTransport({

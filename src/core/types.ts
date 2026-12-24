@@ -214,12 +214,15 @@ export interface ReviewHandle {
   nodeId?: string;
   marker: string;
   revision: Revision;
+  observedState?: 'published' | 'dismissed';
+  observedBody?: string;
   authorId?: string;
   createdAt?: string;
   baselineNoteId?: number;
 }
 export interface ReviewSnapshot {
   authorId?: string;
+  dismissed?: true;
   status: 'draft' | 'published' | 'missing' | 'partial';
   /** A known native review could not be read in full. */
   readUnavailable?: true;
@@ -274,7 +277,7 @@ export interface Task {
     reviewDispute?: 'daddy' | 'owner';
     pausedQuestion?: string;
   };
-  resourcePause?: { generation: number; at: string };
+  resourcePause?: { generation: number; at: string; reviewJobId?: string };
   id: string;
   title: string;
   requirements: string;
@@ -323,8 +326,8 @@ export interface Task {
   revision?: Revision;
   pr?: PullRequest;
   review?: ReviewHandle;
-  latestClarification?: { text: string; question?: string } | null;
-  openReviewQuestion?: { head: string; text: string };
+  latestClarification?: { text: string; question?: string; runId?: string } | null;
+  openReviewQuestion?: { head: string; text: string; runId?: string; revision?: Revision };
   partialReview?: {
     reviewId: string;
     runId: string;
@@ -354,12 +357,33 @@ export interface Task {
   authorBaseHead?: string;
   pendingAuthorHead?: string;
   publicationRetry?: { retryAt: number; delay: number };
+  /** Native review ID held until the initial draft is admitted. */
+  reviewAdmission?: string;
+  /** Original GitHub review bound to a read-only merge verification until completion. */
+  mergedReviewId?: string;
+  /** A queued or verified merge awaiting its final outcome, even when no review was created. */
+  mergeVerificationActive?: true;
+  /** An explicit review or merge request waiting for GitHub reads. */
+  mergeVerificationRequest?: {
+    kind: 'verify' | 'retry' | 'resume';
+    retryAt: number;
+    delay: number;
+    clarification?: string;
+    publicationReviewId?: string;
+    sourceReviewId?: string;
+  };
   draftStart?: {
     marker: string;
+    ref?: PRRef;
+    target?: Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl'>;
     owner?: string;
+    refusedMarker?: string;
     revision: Revision;
     retry: boolean;
     clarification?: string;
+    previousPublishedReview?: ReviewHandle;
+    mergeVerification?: Revision & { mergeCommit?: string };
+    mergeVerificationRequested?: 'verify' | 'retry';
     retryAt?: number;
     delay?: number;
   };
@@ -423,6 +447,13 @@ export interface Task {
   resumeState?: State;
   lastFeedbackHash?: string;
   feedback?: ReviewSnapshot;
+  /** The published review to reread before starting a conflict repair. */
+  conflictFeedbackReview?: ReviewHandle;
+  previousPublishedReview?: ReviewHandle;
+  earlierPublishedReviews?: ReviewHandle[];
+  earlierPublishedFeedback?: ReviewSnapshot[];
+  sourcePublishedFeedback?: ReviewSnapshot;
+  reviewedDraft?: ReviewSnapshot;
   feedbackReview?: ReviewHandle;
   completedReview?: { runId: string; reviewId: string; revision: Revision };
   createdAt: string;
@@ -468,6 +499,7 @@ export interface Decision {
   id: string;
   taskId: string;
   commentId?: string;
+  commentDigest?: string;
   commentVersion?: string;
   outcome: 'withdrawn' | 'deferred' | 'rejected' | 'accepted' | 'verified' | 'disputed';
   reason: string;
@@ -512,7 +544,16 @@ export interface Job {
   freshContextRetry?: boolean;
   timeoutRetry?: boolean;
   deferredResult?: AgentResult;
+  checkedDraft?: {
+    reviewId: string;
+    marker: string;
+    authorId?: string;
+    revision: Revision;
+    bodyDigest: string;
+    comments: Record<string, string>;
+  };
   deferredResultRunId?: string;
+  reconcileDraftReads?: AdmittedPR;
   deferredFixFeedback?: ReviewSnapshot | null;
   errorCode?: string;
   profile?: AgentProfile;

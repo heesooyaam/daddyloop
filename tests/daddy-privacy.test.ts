@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { Daddy } from '../src/core/daddy.js';
 import { Engine } from '../src/core/engine.js';
+import { Worker } from '../src/runtime/worker.js';
 import { Store } from '../src/core/store.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { GitHubRetryError } from '../src/providers/github-quota.js';
@@ -97,9 +98,41 @@ it('keeps unpublished native review and reviewer chat out of the coordination co
   }
 });
 
-it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ writer, retries }))))(
+it.each(
+  ['main', 'current'].flatMap((writer) =>
+    [0, 1, 2].flatMap((retries) =>
+      [
+        'unchanged',
+        'task pause',
+        'session pause',
+        ...(writer === 'main'
+          ? [
+              'old task pause',
+              'old session pause',
+              'old task resume',
+              'old direct',
+              'old chain task direct resume',
+              'old chain direct task direct session pause',
+              'old session resume',
+              ...[
+                'task task',
+                'task session',
+                'session task',
+                'session session',
+                'session task session',
+              ].flatMap((chain) => ['pause', 'resume'].map((end) => `old chain ${chain} ${end}`)),
+            ]
+          : []),
+      ].map((transition) => ({
+        writer,
+        retries,
+        transition,
+      })),
+    ),
+  ),
+)(
   'requires clarification after reopening a deferred review %j',
-  async ({ writer, retries }) => {
+  async ({ writer, retries, transition }) => {
     const f = daddyFixture(true);
     try {
       const group = f.daddy.create({
@@ -123,12 +156,15 @@ it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ wr
       const getPR = vi.spyOn(provider, 'getPR');
       vi.spyOn(f.checkouts, 'prepare').mockResolvedValue(f.dir);
       await f.engine.review(task.id);
-      // The main worker delivers the result and stores the request without a receipt.
+      // Older main persisted the request without a delivery receipt or a separate question.
       if (writer === 'main') {
         const complete = f.engine.completeJob.bind(f.engine);
-        vi.spyOn(f.engine, 'completeJob').mockImplementation((job, ...args) =>
-          complete({ ...job, deferredResult: undefined }, ...args),
-        );
+        vi.spyOn(f.engine, 'completeJob').mockImplementation(async (job, ...args) => {
+          await complete({ ...job, deferredResult: undefined }, ...args);
+          const stored = f.store.getTask(task.id);
+          delete stored.openReviewQuestion;
+          f.store.saveTask(stored);
+        });
       }
       const question = 'Which API decision was approved?';
       const result = {
@@ -180,15 +216,50 @@ it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ wr
       );
       expect(review.status).toBe('completed');
 
+      const oldPauses =
+        transition === 'old direct'
+          ? ['direct']
+          : transition.startsWith('old ')
+            ? transition
+                .replace(/^old (?:chain )?/, '')
+                .replace(/ (?:pause|resume)$/, '')
+                .split(' ')
+            : [];
+      const openWhilePaused = transition.endsWith('pause') && oldPauses.length > 0;
+      if (oldPauses.length) {
+        // Main does not record an open question when it changes the generation.
+        vi.spyOn(f.engine, 'preserveReviewQuestion').mockImplementation(() => {});
+        for (const [index, scope] of oldPauses.entries()) {
+          if (scope === 'direct') {
+            const [coordinator] = f.store.daddyJobs(group.id);
+            coordinator.generation = f.store.getGroup(group.id).generation;
+            await f.daddy.call(
+              coordinator,
+              'resume_task',
+              { taskId: task.id },
+              'old-direct-resume',
+              new AbortController().signal,
+            );
+            continue;
+          }
+          if (scope === 'task') await f.engine.action(task.id, 'pause');
+          else await f.daddy.pause(group.id);
+          if (openWhilePaused && index === oldPauses.length - 1) break;
+          if (scope === 'task') await f.engine.action(task.id, 'resume');
+          else await f.daddy.resume(group.id);
+        }
+      }
+
       const reopened = new Store(join(f.dir, 'state.sqlite'));
       try {
         const engine = new Engine(reopened, () => new DemoProvider(reopened));
         engine.recoverInterruptedJobs();
-        expect(reopened.getTask(task.id)).toMatchObject({
-          state: 'needs_input',
-          reason: question,
-          inputRequest: { runId: review.id, role: 'reviewer', generation: review.generation },
-        });
+        if (!transition.startsWith('old '))
+          expect(reopened.getTask(task.id)).toMatchObject({
+            state: 'needs_input',
+            reason: question,
+            inputRequest: { runId: review.id, role: 'reviewer', generation: review.generation },
+          });
         const daddy = new Daddy(
           engine,
           f.workspaces,
@@ -199,8 +270,26 @@ it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ wr
           catalogue,
           f.context,
         );
+        if (transition === 'task pause') {
+          await engine.action(task.id, 'pause');
+          await engine.action(task.id, 'resume');
+        } else if (transition === 'session pause') {
+          await daddy.pause(group.id);
+          await daddy.resume(group.id);
+        }
+        if (openWhilePaused && oldPauses.at(-1) === 'task') await engine.action(task.id, 'resume');
+        if (openWhilePaused && oldPauses.at(-1) === 'session') await daddy.resume(group.id);
         const [coordinator] = reopened.daddyJobs(group.id);
+        coordinator.generation = reopened.getGroup(group.id).generation;
         const signal = new AbortController().signal;
+        if (transition === 'old direct' || transition.includes('direct'))
+          await daddy.call(
+            coordinator,
+            'resume_task',
+            { taskId: task.id },
+            'new-direct-resume',
+            signal,
+          );
         const inspect = await daddy.call(
           coordinator,
           'read_task',
@@ -209,7 +298,7 @@ it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ wr
           signal,
         );
         expect.soft(inspect).toMatchObject({
-          task: { blocker: { question, head: result.checkedHead } },
+          task: { blocker: { question, head: result.checkedHead, runId: review.id } },
         });
         await expect
           .soft(
@@ -235,6 +324,34 @@ it.each(['main', 'current'].flatMap((writer) => [0, 1, 2].map((retries) => ({ wr
         expect(reopened.activeJobs(task.id)).toMatchObject([
           { kind: 'review', input: expect.stringContaining(clarification) },
         ]);
+        expect(reopened.getTask(task.id).latestClarification).toMatchObject({
+          text: clarification,
+          question,
+          runId: review.id,
+        });
+        const worker = new Worker(
+          engine,
+          f.checkouts,
+          f.agentRuntime,
+          f.agentRuntime,
+          healthy,
+          0,
+          1,
+        );
+        try {
+          await worker.tick();
+          await worker.waitForGroup(group.id);
+          expect(f.agentRuntime.run).toHaveBeenCalledTimes(2);
+          const input = f.agentRuntime.run.mock.lastCall![0];
+          expect(input.task.latestClarification).toMatchObject({
+            text: clarification,
+            question,
+            runId: review.id,
+          });
+          expect(input.prompt).toContain(question);
+        } finally {
+          await worker.stop();
+        }
       } finally {
         reopened.close();
       }

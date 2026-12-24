@@ -7,11 +7,9 @@ import {
   type Task,
 } from './types.js';
 
-export function samePullRequestTarget(
-  expected:
-    Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl'> | undefined,
-  current: PullRequest,
-) {
+type BranchTarget = Pick<PullRequest, 'branch' | 'targetBranch' | 'cloneUrl' | 'targetCloneUrl'>;
+
+function sameBranchTarget(expected: BranchTarget | undefined, current: BranchTarget) {
   return (
     !!expected &&
     current.branch === expected.branch &&
@@ -21,11 +19,8 @@ export function samePullRequestTarget(
   );
 }
 
-export function sameOpenTarget(
-  expected: Parameters<typeof samePullRequestTarget>[0],
-  current: PullRequest,
-) {
-  return current.state === 'open' && samePullRequestTarget(expected, current);
+export function samePullRequestTarget(expected: BranchTarget | undefined, current: BranchTarget) {
+  return sameBranchTarget(expected, current);
 }
 
 export function canVerifyMerge(task: Pick<Task, 'state' | 'pr'>) {
@@ -41,6 +36,27 @@ export function sameMergedRevision(expected: PullRequest, current: PullRequest) 
     current.mergeCommit === expected.mergeCommit &&
     samePullRequestTarget(expected, current) &&
     sameRevision(expected, current)
+  );
+}
+
+export function sameOpenTarget(expected: BranchTarget | undefined, current: PullRequest) {
+  return current.state === 'open' && sameBranchTarget(expected, current);
+}
+
+export function sameReviewTarget(expected: BranchTarget | undefined, current: BranchTarget) {
+  return sameBranchTarget(expected, current) && expected?.targetCloneUrl === current.targetCloneUrl;
+}
+
+// An open PR submitted for review as a draft can stay a draft. An owner
+// moving a ready PR back to draft must stop the current review.
+export function draftBlocksReview(
+  previous: Pick<PullRequest, 'draft'> | undefined,
+  current: Pick<PullRequest, 'draft' | 'state'>,
+  observedReady = false,
+) {
+  return (
+    current.draft === true &&
+    (current.state !== 'open' || previous?.draft !== true || observedReady)
   );
 }
 
@@ -122,6 +138,17 @@ const repairableStates = new Set<Task['state']>([
   'awaiting_merge',
   'complete',
 ]);
+export const confirmedAutoMergeConflict = (pr: PullRequest, enabled: boolean) =>
+  enabled && pr.draft === false && pr.mergeConflict === true;
+
+export function blocksIndependentReviewForConflict(task: Task, pr: PullRequest, enabled: boolean) {
+  return (
+    confirmedAutoMergeConflict(pr, enabled) &&
+    !needsFeedbackRecheck(task, pr) &&
+    (!task.pendingAuthorHead || task.pendingAuthorHead === pr.head)
+  );
+}
+
 const wait = (reason: string): PrAction => ({ kind: 'wait', reason });
 
 // Pure routing policy. All callers describe the observed work, independently of who noticed the PR.
@@ -156,8 +183,7 @@ export function nextPrAction(
     task.pr?.targetCloneUrl === pr.targetCloneUrl &&
     !task.inputRequest &&
     !needsFeedbackRecheck(task, pr);
-  const conflict =
-    !needsFeedbackRecheck(task, pr) && enabled && pr.draft === false && pr.mergeConflict === true;
+  const conflict = !needsFeedbackRecheck(task, pr) && confirmedAutoMergeConflict(pr, enabled);
   const waitingFix = (): PrAction => {
     if (pr.mergeable == null) return { kind: 'wait-mergeability' };
     return conflict
@@ -282,11 +308,10 @@ export function nextPrAction(
   )
     return wait('Waiting for queued worker instructions');
   if (
-    conflict &&
+    blocksIndependentReviewForConflict(task, pr, enabled) &&
     repairableStates.has(task.state) &&
     !jobs.length &&
-    (!task.review || task.snapshot?.status === 'published') &&
-    (!task.pendingAuthorHead || task.pendingAuthorHead === pr.head)
+    (!task.review || task.snapshot?.status === 'published')
   )
     return { kind: 'repair', preparation: 'clean' };
 

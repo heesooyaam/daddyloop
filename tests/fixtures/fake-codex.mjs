@@ -1023,7 +1023,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       return;
     }
     if (
-      ['input-limit', 'published-review-history'].includes(mode) &&
+      (mode.startsWith('input-limit') || mode === 'published-review-history') &&
       m.params.input[0].text.length > 1_048_576
     ) {
       send({
@@ -1191,6 +1191,55 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
               }
             }
             result = JSON.stringify({ ...JSON.parse(result), summary: JSON.stringify(found) });
+          }
+        } finally {
+          await client.close();
+        }
+      } catch (error) {
+        send({ id: m.id, error: { code: -32603, message: String(error) } });
+        return;
+      }
+    }
+    if (mode === 'input-limit-sources') {
+      try {
+        const { url, http_headers } = historyConfig;
+        const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
+          import('@modelcontextprotocol/sdk/client/index.js'),
+          import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+        ]);
+        const client = new Client({ name: 'test-codex-sources', version: '1' });
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(url), {
+            requestInit: { headers: http_headers },
+          }),
+        );
+        try {
+          const { tools } = await client.listTools();
+          if (!tools.some(({ name }) => name === 'read_source_review'))
+            throw new Error('The active Codex thread cannot read source reviews');
+          const expected = JSON.parse(process.argv[4]);
+          if (process.argv[5] === 'check-coverage') {
+            const coverage = await client.callTool({
+              name: 'check_review_coverage',
+              arguments: { verifiedCommentIds: expected.map(({ commentId }) => commentId) },
+            });
+            if (coverage.isError || JSON.parse(coverage.content[0].text).missingCount !== 0)
+              throw new Error('Review coverage did not account for the verified source findings');
+          }
+          for (const { publication, commentId, digest } of expected) {
+            const hash = createHash('sha256');
+            let offset = 0;
+            while (offset !== null) {
+              const reply = await client.callTool({
+                name: 'read_source_review',
+                arguments: { publication, commentId, offset },
+              });
+              if (reply.isError) throw new Error('Reading source review failed');
+              const page = JSON.parse(reply.content[0].text);
+              hash.update(page.markdown);
+              offset = page.nextOffset;
+            }
+            if (hash.digest('hex') !== digest) throw new Error('Source Markdown changed');
           }
         } finally {
           await client.close();

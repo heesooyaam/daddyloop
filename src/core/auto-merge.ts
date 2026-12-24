@@ -269,17 +269,30 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             return;
           }
           task.pr = pr;
-          record('merged', 'Merged on GitHub', pr.mergeCommit);
           engine.finishReviewedTask(task, 'Merged on GitHub');
+          if (task.state === 'complete') record('merged', 'Merged on GitHub', pr.mergeCommit);
+          else record('waiting', task.reason);
         });
       };
       try {
         const provider = engine.provider(ref);
-        const observed = await provider.getPR(ref);
+        const observed = await engine.broker.readReviewPR(task, provider);
+        if (await engine.conflictingObservedMerge(task, observed)) return;
         const pr = (await engine.retireIncludedFix(task, observed)) ?? observed;
-        if (pr.state === 'merged') {
-          const confirmed = await engine.recheckReviewedMerge(task, pr);
-          if (!confirmed.pr) return record('waiting', confirmed.reason);
+        const tracked = task.review && engine.broker.hasReviewObservation(task, task.review);
+        const acceptMerge = async (merged: PullRequest) => {
+          const confirmed = tracked
+            ? (await engine.acceptObservedMerge(task, merged))
+              ? {
+                  pr: task.pr,
+                  checkpoint: engine.broker.findingCheckpoint(task.id),
+                  reason: undefined,
+                }
+              : undefined
+            : await engine.recheckReviewedMerge(task, merged);
+          if (!confirmed) return;
+          if (!confirmed.pr)
+            return record('waiting', confirmed.reason ?? 'GitHub has not confirmed the merge');
           const fresh = confirmed.pr;
           if (
             fresh.mergeCommit &&
@@ -296,7 +309,8 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
           }
           settleMerged(fresh, confirmed.checkpoint, confirmed.reason);
           return;
-        }
+        };
+        if (pr.state === 'merged') return await acceptMerge(pr);
         if (pending)
           return record('uncertain', 'Waiting for GitHub to confirm the previous merge request');
         // The last observation uses fresh GitHub state after the provider has prepared the
@@ -310,6 +324,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             !sameRevision(latest.revision, revision)
           )
             return;
+          if (await engine.conflictingObservedMerge(latest, current)) return;
           const action = engine.prAction(latest, current, { nativeReview });
           switch (action.kind) {
             case 'repair':
@@ -340,18 +355,23 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
           return record('waiting', 'Auto-merge is unavailable for this provider');
         const send = await provider.prepareMerge(ref);
         const checkpoint = engine.broker.findingCheckpoint(task.id);
-        const [fresh, review] = await Promise.all([
-          provider.getPR(ref),
-          engine.broker.readCurrentReview(task, [], provider),
-        ]);
-        const final = await observe(fresh, review);
+        const fresh = await engine.broker.readReviewPR(task, provider);
+        if (await engine.conflictingObservedMerge(task, fresh)) return;
+        if (fresh.state === 'merged') return await acceptMerge(fresh);
+        const review = await engine.broker.readCurrentReview(task, [], provider);
+        const checked = tracked ? await engine.confirmOpenReviewSources(task, fresh) : fresh;
+        if (!checked) return;
+        const final = await observe(checked, review);
         if (final !== 'merge') return final === 'refresh';
         if (!(await engine.confirmReviewCompletion(task, fresh, review))) return;
         if (!(await engine.completedReviewFindingsCurrent(task)))
           return record('waiting', 'Published findings changed. Retry review before merging.');
-        const confirmed = await provider.getPR(ref);
+        const confirmed = await engine.broker.readReviewPR(task, provider);
+        if (await engine.conflictingObservedMerge(task, confirmed)) return;
+        if (confirmed.state === 'merged') return await acceptMerge(confirmed);
         const finalReview = await engine.broker.readCurrentReview(task, [], provider);
         const ready = await observe(confirmed, finalReview);
+
         if (ready !== 'merge') return ready === 'refresh';
         if (!(await engine.confirmReviewCompletion(task, confirmed, finalReview))) return;
         engine.broker.assertFindingCheckpoint(task.id, checkpoint);
@@ -365,7 +385,7 @@ export async function pollAutoMerge(engine: Engine, stopping: () => boolean) {
             return send(revision.head);
           },
           async () => {
-            const remote = await provider.getPR(ref);
+            const remote = await engine.broker.readReviewPR(task, provider);
             return remote.state === 'merged' &&
               sameRevision(remote, revision) &&
               samePullRequestTarget(task.pr, remote) &&

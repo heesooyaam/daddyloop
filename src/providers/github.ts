@@ -13,6 +13,7 @@ import type {
 import { AppError } from '../core/types.js';
 import { findingVersion } from '../core/review-decisions.js';
 import {
+  type PullRequestIdentity,
   type ReviewReadOptions,
   type ReviewPublishOptions,
   type ReviewProvider,
@@ -69,6 +70,7 @@ type GHComment = {
   original_line?: number;
   start_line?: number | null;
   original_start_line?: number | null;
+  updated_at?: string;
   side?: 'LEFT' | 'RIGHT';
   user?: { login: string };
 };
@@ -120,7 +122,10 @@ export class GitHubProvider implements ReviewProvider {
   reviewSteps(ref: PRRef, pr: PullRequest, root: string, signal: AbortSignal) {
     return githubReviewSteps(this.http, ref, pr, root, signal);
   }
-  async getPR(ref: PRRef): Promise<PullRequest> {
+  async getPR(
+    ref: PRRef,
+    observe?: (pr: PullRequestIdentity, revision?: Revision) => void,
+  ): Promise<PullRequest> {
     const pr = await this.http.request<{
       title: string;
       body: string;
@@ -133,12 +138,31 @@ export class GitHubProvider implements ReviewProvider {
       mergeable_state?: string;
       merge_commit_sha?: string;
     }>('GET', path(ref));
+    const identity: PullRequestIdentity = {
+      head: pr.head.sha,
+      branch: pr.head.ref,
+      targetBranch: pr.base.ref,
+      cloneUrl: pr.head.repo?.clone_url ?? '',
+      targetCloneUrl: pr.base.repo?.clone_url,
+      state: pr.merged ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
+      draft: pr.draft,
+      mergeCommit: pr.merged ? pr.merge_commit_sha : undefined,
+    };
+    observe?.(
+      identity,
+      pr.merged ? { head: identity.head, base: pr.base.sha, start: pr.base.sha } : undefined,
+    );
     const [status, checks, base] = await Promise.all([
       this.http.request<{
         statuses: { context: string; state: string; target_url?: string }[];
       }>('GET', `/repos/${ref.repo}/commits/${pr.head.sha}/status?per_page=100`),
       this.getChecks(ref, pr.head.sha),
-      pr.state === 'open' && !pr.merged ? this.targetHead(ref, pr.base.ref) : pr.base.sha,
+      pr.state === 'open' && !pr.merged
+        ? this.targetHead(ref, pr.base.ref).then((base) => {
+            observe?.(identity, { head: identity.head, base, start: base });
+            return base;
+          })
+        : pr.base.sha,
     ]);
     // The combined status endpoint only exposes one page of contexts. Read all statuses
     // and keep the latest status per context, including reruns of previously failed jobs.
@@ -171,20 +195,13 @@ export class GitHubProvider implements ReviewProvider {
     const passing = new Set(['success', 'neutral', 'skipped']);
     const pending = new Set(['pending', 'queued', 'in_progress', 'waiting', 'requested']);
     return {
-      head: pr.head.sha,
-      draft: pr.draft,
+      ...identity,
       mergeable: pr.mergeable == null ? null : pr.mergeable && pr.mergeable_state === 'clean',
       mergeConflict: pr.mergeable === false && pr.mergeable_state === 'dirty',
-      targetCloneUrl: pr.base.repo?.clone_url,
-      mergeCommit: pr.merged ? pr.merge_commit_sha : undefined,
       base,
       start: base,
       title: pr.title,
       body: pr.body ?? '',
-      branch: pr.head.ref,
-      targetBranch: pr.base.ref,
-      cloneUrl: pr.head.repo?.clone_url ?? '',
-      state: pr.merged ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
       checkDetails: details,
       checks: !details.length
         ? 'missing'
@@ -300,44 +317,86 @@ export class GitHubProvider implements ReviewProvider {
       authorId: String(review.user.id),
     };
   }
+  async reviewAccount() {
+    const user = await this.http.request<{ id: number }>('GET', '/user');
+    if (!Number.isSafeInteger(user?.id) || user.id <= 0)
+      throw new AppError('provider_shape', 'GitHub did not confirm the current account ID', 502);
+    return String(user.id);
+  }
+  async inspectReviewStart(
+    ref: PRRef,
+    marker: string,
+    owner: string,
+    observeMatch?: (handle: ReviewHandle) => void,
+    knownId?: string,
+    observeCandidate?: (handle: ReviewHandle) => void,
+  ) {
+    let match: ReviewHandle | undefined;
+    let occupied = false;
+    const observed = (review: GHReview): ReviewHandle => {
+      const observedState =
+        review.state === 'PENDING'
+          ? undefined
+          : review.state === 'DISMISSED'
+            ? 'dismissed'
+            : 'published';
+      return { ...this.handle(review, marker), observedState, observedBody: review.body };
+    };
+    await this.http.pages<GHReview>(`${path(ref)}/reviews`, (page) => {
+      for (const review of page) {
+        if (String(review.user?.id) !== owner) continue;
+        occupied ||= review.state === 'PENDING';
+        const id = String(review.id);
+        if (id !== (knownId ?? match?.id) && !(review.body ?? '').trimEnd().endsWith(tag(marker))) {
+          observeCandidate?.(observed(review));
+          continue;
+        }
+        if (match && match.id !== id)
+          throw new AppError(
+            'draft_changed',
+            'Multiple GitHub reviews carry the same draft marker.',
+          );
+        match = observed(review);
+        observeMatch?.(match);
+      }
+    });
+    return { match, occupied };
+  }
   async createReview(
     ref: PRRef,
     revision: Revision,
     marker: string,
     confirmOwner?: (owner: string) => Promise<void>,
   ) {
-    const { owner, reviews } = await this.ownReviews(ref).catch((error) => {
+    const owner = await this.reviewAccount().catch((error: unknown) => {
       if (error instanceof GitHubRetryError) throw error.beforeWrite();
       throw error;
     });
-    await confirmOwner?.(String(owner));
-    const matches = reviews.filter((r) => (r.body ?? '').trimEnd().endsWith(tag(marker)));
-    const existing = matches[0];
-    if (existing) {
+    const { match, occupied } = await this.inspectReviewStart(ref, marker, owner);
+    await confirmOwner?.(owner);
+    if (match) {
+      const snapshot = await this.getReview(ref, match);
       if (
-        matches.length !== 1 ||
-        existing.commit_id !== revision.head ||
-        existing.state !== 'PENDING'
+        snapshot.status !== 'draft' ||
+        snapshot.revision.head !== revision.head ||
+        snapshot.authorId !== owner ||
+        snapshot.body !== `Review in progress.\n\n${tag(marker)}` ||
+        snapshot.comments.length
       )
         throw new AppError(
           'draft_changed',
-          'The marked review was submitted or its revision changed. Inspect it before continuing.',
+          'The marked review changed. Its contents were preserved.',
         );
-      const comments = await this.http.pages<GHComment>(
-        `${path(ref)}/reviews/${existing.id}/comments`,
-      );
-      if (comments.length || existing.body !== `Review in progress.\n\n${tag(marker)}`)
-        throw new AppError(
-          'draft_changed',
-          'The recovered draft has been edited. Its contents have been preserved.',
-        );
-      return this.handle(existing, marker, revision);
+      return { ...match, revision };
     }
-    if (reviews.some((r) => r.state === 'PENDING'))
+    if (occupied)
       throw new AppError(
         'draft_occupied',
-        'A different pending GitHub review belongs to this account. Its contents have been preserved.',
+        'A different pending GitHub review occupies this account.',
       );
+    return this.postReview(ref, revision, marker, owner);
+  }
+  async postReview(ref: PRRef, revision: Revision, marker: string, owner: string) {
     // This POST creates only a draft. GitHub enforces one pending review per account and PR.
     let review: GHReview;
     try {
@@ -358,7 +417,8 @@ export class GitHubProvider implements ReviewProvider {
       throw error;
     }
     if (
-      review.user?.id !== owner ||
+      String(review?.user?.id) !== owner ||
+      !review?.id ||
       review.state !== 'PENDING' ||
       review.commit_id !== revision.head ||
       !(review.body ?? '').trimEnd().endsWith(tag(marker))
@@ -372,8 +432,14 @@ export class GitHubProvider implements ReviewProvider {
     options?: ReviewReadOptions,
   ): Promise<ReviewSnapshot> {
     try {
-      const [value, comments] = await this.reviewDetails(ref, review, options);
-      if (!matchesReview(review, value))
+      const { observeHeader, observeComments } = options ?? {};
+      const url = `${path(ref)}/reviews/${review.id}`;
+      const tracked = !!(observeHeader || observeComments);
+      const details = tracked ? undefined : await this.reviewDetails(ref, review, options);
+      const value = details?.[0] ?? (await this.http.request<GHReview>('GET', url));
+      if (!value || String(value.id) !== review.id)
+        throw new AppError('provider_shape', 'GitHub returned an unexpected review ID', 502);
+      if (!tracked && !matchesReview(review, value))
         return {
           status: 'partial',
           body: '',
@@ -381,19 +447,48 @@ export class GitHubProvider implements ReviewProvider {
           url: ref.url,
           revision: { ...review.revision, head: value.commit_id },
         };
-      return {
+      const header: ReviewSnapshot = {
         status:
           value.state === 'PENDING'
             ? 'draft'
             : value.state === 'DISMISSED'
               ? 'missing'
               : 'published',
+        ...(value.state === 'DISMISSED' ? { dismissed: true as const } : {}),
         body: value.body ?? '',
         authorId: String(value.user.id),
-        comments: comments.map(comment),
+        comments: [],
         url: value.html_url ?? ref.url,
         revision: { ...review.revision, head: value.commit_id },
       };
+      observeHeader?.(header);
+      const matches = matchesReview(review, value);
+      const published = matches && header.status === 'published';
+      if (tracked && published) options?.onPublicationConfirmed?.();
+      const comments =
+        details?.[1] ??
+        (await this.http.pages<GHComment>(url + '/comments', (page) => {
+          const findings = page.map(comment);
+          observeComments?.(
+            findings,
+            new Map(
+              page.flatMap((item) => {
+                const time = Date.parse(item.updated_at ?? '');
+                return Number.isFinite(time) ? [[String(item.id), time] as const] : [];
+              }),
+            ),
+          );
+          if (published) options?.onPublishedFindings?.(findings);
+          else if (matches && review.authorId && value.state === 'PENDING')
+            options?.onUnconfirmedFindings?.(
+              findings.map((item) => ({ id: item.id, version: findingVersion(item) })),
+            );
+        }));
+      const findings = comments.map(comment);
+      if (tracked && published) {
+        options?.onPublishedList?.(findings, 'all');
+      }
+      return { ...header, comments: findings };
     } catch (error) {
       if (reviewReadUnavailable(error))
         return {
@@ -456,6 +551,12 @@ export class GitHubProvider implements ReviewProvider {
     if (commentResult.status === 'rejected') throw commentResult.reason;
     return [reviewResult.value, commentResult.value] as const;
   }
+  async discardSupersededDraft(ref: PRRef, review: ReviewHandle, snapshot: ReviewSnapshot) {
+    await (
+      await this.prepareDiscardSupersededDraft(ref, review, snapshot)
+    )();
+  }
+
   async prepareDiscardSupersededDraft(
     ref: PRRef,
     review: ReviewHandle,
@@ -571,6 +672,7 @@ export class GitHubProvider implements ReviewProvider {
     options?: ReviewReadOptions,
   ) {
     const item = await this.draftComment(ref, review, id, current, options);
+    options?.beforeCommentWrite?.(item);
     const result = await this.mutation<{
       updatePullRequestReviewComment: {
         pullRequestReviewComment: { id: string; body: string; url: string };
@@ -596,6 +698,7 @@ export class GitHubProvider implements ReviewProvider {
     options?: ReviewReadOptions,
   ) {
     const item = await this.draftComment(ref, review, id, current, options);
+    options?.beforeCommentWrite?.(item);
     const result = await this.mutation<{
       deletePullRequestReviewComment: { clientMutationId: string };
     }>(

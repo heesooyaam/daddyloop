@@ -4567,7 +4567,8 @@ describe('opt-in GitHub merging', () => {
             next.daddy.chat(f.group.id, 'Check the blocker', 'check-blocker');
             await vi.waitFor(() => {
               next.daddy.tick();
-              expect(next.store.daddyJobs(f.group.id).at(-1)?.status).toBe('completed');
+              const check = next.store.daddyJobs(f.group.id).at(-1);
+              expect(check?.status, check?.error).toBe('completed');
             });
             await next.worker.tick();
             await next.worker.waitForGroup(f.group.id);
@@ -5470,7 +5471,7 @@ describe('opt-in GitHub merging', () => {
       t.pr = { ...t.pr!, head };
       t.revision = { ...t.revision!, head };
       t.reason = `Saved fix ${head} is on the PR. Inspect the earlier draft review ${old.id} before starting another review.`;
-      f.setRemote({ head, mergeConflict: true });
+      f.setRemote({ head });
       const key = 'demo-review:' + old.id,
         snapshot = await f.provider.getReview(prRef(t), created);
       const draft = {
@@ -7881,6 +7882,10 @@ it.each([
       expect(queued.state).toBe('reviewing');
       const handle = queued.review!;
       const ref = prRef(queued);
+      Object.assign(f.provider, {
+        targetAdvanced: async (_ref: typeof ref, prior: string, next: string) =>
+          prior === handle.revision.base && next === base,
+      });
       const advance = () => f.setRemote({ base, start: base });
       const finding = usingGitHub
         ? { id: String(nativeFinding.id) }
@@ -8785,8 +8790,7 @@ it.each([false, true])(
     const f = await setup(daddyFixture(true));
     const { id } = f.task;
     const publish = vi.spyOn(DemoProvider.prototype, 'publish');
-    const nativeGetPR = DemoProvider.prototype.getPR;
-    const readNativePR = vi.spyOn(DemoProvider.prototype, 'getPR');
+    const nativeGetPR = f.getPR.getMockImplementation()!;
     try {
       const head = 'f'.repeat(40);
       const { firstFinding } = await submitRevisionWithFinding(f, head);
@@ -8809,8 +8813,8 @@ it.each([false, true])(
       const key = 'demo-review:' + previous.id;
       publish.mockClear();
       let interrupted = false;
-      readNativePR.mockImplementation(async function (this: DemoProvider, ref) {
-        const pr = await nativeGetPR.call(this, ref);
+      f.getPR.mockImplementation(async (...args) => {
+        const pr = await nativeGetPR(...args);
         if (edit && !interrupted) {
           interrupted = true;
           const review = f.store.setting<import('../src/core/types.js').ReviewSnapshot>(key)!;
@@ -8833,7 +8837,6 @@ it.each([false, true])(
       expect(f.store.getTask(id).state, f.store.getTask(id).reason).toBe('complete');
       expect(publish).toHaveBeenCalledOnce();
     } finally {
-      readNativePR.mockRestore();
       publish.mockRestore();
       await f.close();
     }
@@ -8858,10 +8861,10 @@ it('refreshes newly published feedback when the owner edits during reconciliatio
     f.getPR.mockImplementation(async (...args) => {
       const pr = await readPR(...args);
       if (!updated) {
-        updated = true;
         const key = 'demo-review:' + task.review!.id;
         const review = f.store.setting<import('../src/core/types.js').ReviewSnapshot>(key)!;
-        expect(review.status).toBe('published');
+        if (review.status !== 'published') return pr;
+        updated = true;
         f.store.setSetting(key, {
           ...review,
           comments: [{ id: '56', body: 'Owner wording', url: task.ref.url + '#discussion_r56' }],
@@ -8871,6 +8874,7 @@ it('refreshes newly published feedback when the owner edits during reconciliatio
       return pr;
     });
     await f.engine.publish(id);
+    expect(updated).toBe(true);
     expect(f.store.getTask(id)).toMatchObject({
       state: 'fixing',
       feedback: { comments: [{ id: '56', body: 'Owner wording' }] },

@@ -6,7 +6,8 @@ import {
   unconfirmedFix,
 } from './pr-routing.js';
 import { createHash } from 'node:crypto';
-import { tag } from '../providers/provider.js';
+import { isDeepStrictEqual } from 'node:util';
+import { tag, type ReviewProvider } from '../providers/provider.js';
 import { draftFingerprint, publishContentKey } from './broker.js';
 import { matchesRecordedReplyText as matchesReplyText } from './security.js';
 import type { Store } from './store.js';
@@ -14,6 +15,8 @@ import { codexQuotaFailure } from './agent-quota.js';
 import {
   isTicket,
   requestsHumanInput,
+  prRef,
+  type PullRequest,
   sameRevision,
   type AgentResult,
   type Revision,
@@ -86,7 +89,155 @@ export function reviewTarget(task: Task) {
     .digest('hex');
 }
 
-export function savedCorrectionRun(store: Store, task: Task) {
+export function historicalPublicationChangeKey(
+  task: Task,
+  pr: PullRequest,
+  handle: ReviewHandle,
+  snapshot: ReviewSnapshot,
+) {
+  return (
+    'repair.historical-publication:' +
+    JSON.stringify([
+      task.id,
+      prRef(task),
+      pr.branch,
+      pr.targetBranch,
+      pr.targetCloneUrl,
+      handle.id,
+      handle.revision,
+      feedbackFingerprint(snapshot),
+    ])
+  );
+}
+
+// A missing ID can be an incomplete response. Only explicit changes can
+// invalidate the archived reference across subsequent reads.
+export async function readHistoricalPublication(
+  store: Store,
+  task: Task,
+  pr: PullRequest,
+  provider: ReviewProvider,
+  handle: ReviewHandle,
+  original: ReviewSnapshot,
+) {
+  const key = historicalPublicationChangeKey(task, pr, handle, original);
+  if (store.setting(key) === true) return;
+  // Record the need for a full read even if the CI repair is skipped on retry.
+  store.setSetting(key, 'incomplete');
+  if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
+
+  const originalComments = new Map(original.comments.map((comment) => [comment.id, comment]));
+  const matchesIdentity = (snapshot: ReviewSnapshot) =>
+    snapshot.authorId === handle.authorId && sameRevision(snapshot.revision, handle.revision);
+  const observeHeader = (snapshot: ReviewSnapshot) => {
+    if (!matchesIdentity(snapshot)) return false;
+    const published = snapshot.status === 'published';
+    if (snapshot.dismissed || (published && snapshot.body !== original.body))
+      store.setSetting(key, true);
+    return published;
+  };
+  const observeComments = (comments: ReviewComment[]) => {
+    if (
+      comments.some((comment) => {
+        const before = originalComments.get(comment.id);
+        return (
+          !before ||
+          before.body !== comment.body ||
+          !isDeepStrictEqual(before.location, comment.location) ||
+          before.resolved !== comment.resolved
+        );
+      })
+    )
+      store.setSetting(key, true);
+  };
+  let published = false;
+  const snapshot = await provider.getReview(prRef(task), handle, {
+    observeHeader: (header) => {
+      published = observeHeader(header);
+    },
+    observeComments: (comments) => {
+      if (published) observeComments(comments);
+    },
+  });
+  if (!observeHeader(snapshot)) return;
+  observeComments(snapshot.comments);
+  if (store.setting(key) === true) return;
+  const seen = new Set(snapshot.comments.map((comment) => comment.id));
+  const incomplete = original.comments.some(({ id }) => !seen.has(id));
+  if (provider.reviewAccount && (await provider.reviewAccount()) !== handle.authorId) return;
+  if (incomplete || store.setting(key) === true) return;
+  if (store.setting(key) === 'incomplete') store.setSetting(key, false);
+  return snapshot;
+}
+
+export function savedCorrectionPublication(
+  store: Store,
+  task: Task,
+  feedback: ReviewSnapshot,
+  conflictOnly = false,
+) {
+  if (!savedCorrectionRun(store, { ...task, feedback }, true, conflictOnly)) return;
+  return identifyPublishedFeedback(store, task, feedback);
+}
+
+// Identify the native publication for validation. A matching ID alone
+// does not authorize handing its findings to a worker.
+export function identifyPublishedFeedback(store: Store, task: Task, feedback: ReviewSnapshot) {
+  const fingerprint = feedbackFingerprint(feedback);
+  const matches = (snapshot?: ReviewSnapshot) =>
+    snapshot?.status === 'published' &&
+    sameRevision(snapshot.revision, feedback.revision) &&
+    feedbackFingerprint(snapshot) === fingerprint;
+  const ids = new Set<string>();
+  const archive = 'review.archive:' + task.id + ':';
+  for (const row of store.db
+    .prepare(
+      "SELECT data FROM events WHERE task_id=? AND type IN ('review.published','review.findings_published')",
+    )
+    .all(task.id)) {
+    const publication = JSON.parse(String(row.data)) as {
+      reviewId?: string;
+      snapshot?: ReviewSnapshot;
+      revision?: ReviewFixAttempt['before'];
+    };
+    if (
+      publication.reviewId &&
+      (matches(publication.snapshot) ||
+        (sameRevision(publication.revision, feedback.revision) &&
+          matches(store.setting<ReviewSnapshot>(archive + publication.reviewId))))
+    )
+      ids.add(publication.reviewId);
+  }
+  // A review published externally before worker admission may only have
+  // the archived snapshot and the original creation receipt.
+  for (const row of store.db
+    .prepare("SELECT id,result FROM operations WHERE task_id=? AND status='done' AND id GLOB ?")
+    .all(task.id, 'daddyloop:' + task.id + ':*')) {
+    const handle = JSON.parse(String(row.result)) as ReviewHandle | null;
+    if (
+      handle?.id &&
+      handle.marker === row.id &&
+      handle.authorId === feedback.authorId &&
+      sameRevision(handle.revision, feedback.revision) &&
+      matches(store.setting<ReviewSnapshot>(archive + handle.id))
+    )
+      ids.add(handle.id);
+  }
+  if (ids.size === 1)
+    return {
+      id: [...ids][0]!,
+      marker: '',
+      revision: feedback.revision,
+      authorId: feedback.authorId,
+    };
+}
+
+export function savedCorrectionRun(
+  store: Store,
+  task: Task,
+  includeConfirmedAncestor = false,
+  conflictOnly = false,
+) {
   const { feedback, revision, pr } = task;
   if (feedback?.status !== 'published' || !revision || !pr) return;
   const fingerprint = feedbackFingerprint(feedback);
@@ -136,12 +287,16 @@ export function savedCorrectionRun(store: Store, task: Task) {
         conflict?: boolean;
       };
       if (saved.target !== undefined && saved.target !== reviewTarget(task)) return false;
-      if (typeof saved.feedbackHead === 'string')
-        return (
-          saved.feedbackHead === reviewed.head &&
-          (!saved.feedbackRevision || sameRevision(saved.feedbackRevision, reviewed)) &&
-          saved.feedbackFingerprint === fingerprint
-        );
+      if (typeof saved.feedbackHead === 'string') {
+        if (
+          saved.feedbackHead !== reviewed.head ||
+          (saved.feedbackRevision && !sameRevision(saved.feedbackRevision, reviewed)) ||
+          saved.feedbackFingerprint !== fingerprint
+        )
+          return false;
+        if (!conflictOnly || saved.conflict) return true;
+      }
+
       const eventId = Number(edge.id);
       // A pure conflict repair can report its merge to the next reviewer.
       // It cannot claim to have resolved findings from a different review.
@@ -161,6 +316,7 @@ export function savedCorrectionRun(store: Store, task: Task) {
         }
       }
       if (saved.revision.head === reviewed.head) {
+        if (conflictOnly && !saved.conflict) return false;
         const published =
           releasedFeedback(
             store,
@@ -211,6 +367,19 @@ export function savedCorrectionRun(store: Store, task: Task) {
   }
   for (const receipt of candidates(revision.head)) {
     if (typeof receipt.run_id === 'string' && matchesPublication(receipt)) return receipt.run_id;
+  }
+  if (includeConfirmedAncestor) {
+    const publication = priorPublication.get(task.id, Number.MAX_SAFE_INTEGER);
+    const predecessor = includedSave.get(
+      task.id,
+      revision.head,
+      branch,
+      targetBranch,
+      Number(publication?.id ?? 0),
+      Number.MAX_SAFE_INTEGER,
+    );
+    if (typeof predecessor?.run_id === 'string' && matchesPublication(predecessor))
+      return predecessor.run_id;
   }
 }
 

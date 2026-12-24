@@ -797,6 +797,7 @@ it('retries a confirmed PR link after a temporary CI read failure, without pushi
     const saved = store.getTask(task.id);
     expect(saved).toMatchObject({
       state: 'submitting',
+      ref: task.ref,
       prLink: { ref: { number: 19 }, head: task.pendingAuthorHead },
     });
     engine.recoverInterruptedJobs();
@@ -805,6 +806,8 @@ it('retries a confirmed PR link after a temporary CI read failure, without pushi
     saved.prLink!.retryAt = Date.now() - 1;
     store.saveTask(saved);
     await workflow.submit(task.id, undefined, true);
+    const prUrl = 'https://github.com/test/repo/pull/19';
+    expect(get.mock.calls.map(([candidate]) => candidate.url)).toEqual([prUrl, prUrl]);
     expect(store.getTask(task.id)).toMatchObject({ state: 'queued', ref: { number: 19 } });
     expect(store.getTask(task.id).prLink).toBeUndefined();
     expect(creates).toBe(1);

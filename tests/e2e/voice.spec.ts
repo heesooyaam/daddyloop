@@ -17,8 +17,9 @@ test.use({
   },
 });
 
-async function startChat(page: Page, title: string) {
+async function startSession(page: Page, title: string) {
   const dialog = page.getByRole('dialog', { name: 'New daddy session', exact: true });
+  await dialog.getByLabel('Session name (optional)').fill(title);
   await dialog.getByRole('button', { name: 'Start session', exact: true }).click();
   await waitForVoiceSession(page, title);
 }
@@ -33,8 +34,7 @@ test('records a microphone phrase and leaves the transcript in the editable chat
   await page.getByRole('button', { name: 'Connect to workspace' }).click();
   await page.getByRole('button', { name: 'New session', exact: true }).click();
   await page.getByLabel('What should daddy do?').fill('Test dictation');
-  await page.getByLabel('Session name (optional)').fill('Voice session');
-  await startChat(page, 'Voice session');
+  await startSession(page, 'Voice session');
   const input = page.getByLabel('Message daddy');
   await input.fill('My draft:');
   let bytes = 0;
@@ -75,8 +75,7 @@ test('keeps dictation scoped to the current session and records a task after vis
   await page.getByRole('button', { name: 'Connect to workspace' }).click();
   for (const title of ['Earlier voice chat', 'Current voice chat']) {
     await page.getByRole('button', { name: 'New session', exact: true }).click();
-    await page.getByLabel('Session name (optional)').fill(title);
-    await startChat(page, title);
+    await startSession(page, title);
   }
   const sessions = page.getByRole('navigation', { name: 'Sessions' });
   await sessions.getByRole('button', { name: /Earlier voice chat/ }).click();
@@ -250,6 +249,9 @@ for (const exit of [
       await page.getByRole('button', { name: 'Agent limits', exact: true }).click();
       await page.getByRole('link', { name: 'Open limits page', exact: true }).click();
     };
+    await message.fill('Preserved text');
+    await expect(message).toHaveValue('Preserved text');
+    await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled();
     if (exit === 'browser history') {
       await visitLimitsFromHeader();
       await back.click();

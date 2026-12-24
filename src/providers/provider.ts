@@ -12,6 +12,9 @@ import {
 } from '../core/types.js';
 
 export interface ReviewReadOptions {
+  observeHeader?: (snapshot: ReviewSnapshot) => void;
+  observeComments?: (comments: ReviewComment[], updatedAt?: Map<string, number>) => void;
+  beforeCommentWrite?: (current: ReviewComment) => void;
   previousPublications?: readonly PublishedReviewRead[];
   publishedEvidence?: boolean;
   onPublicationConfirmed?: () => void;
@@ -35,8 +38,24 @@ export interface ReviewPublishOptions extends ReviewReadOptions {
   onPublishPreflightFailure?: (error: unknown) => void;
 }
 
+export type PullRequestIdentity = Pick<
+  PullRequest,
+  | 'head'
+  | 'branch'
+  | 'targetBranch'
+  | 'cloneUrl'
+  | 'targetCloneUrl'
+  | 'state'
+  | 'draft'
+  | 'mergeCommit'
+>;
+
 export interface ReviewProvider {
-  getPR(ref: PRRef): Promise<PullRequest>;
+  getPR(
+    ref: PRRef,
+    /** Reports PR state and any established comparison before the remaining metadata is read. */
+    observe?: (pr: PullRequestIdentity, revision?: Revision) => void,
+  ): Promise<PullRequest>;
   reviewSteps?(
     ref: PRRef,
     pr: PullRequest,
@@ -57,6 +76,21 @@ export interface ReviewProvider {
     confirmOwner?: (owner: string) => Promise<void>,
     publications?: readonly PublishedReviewRead[],
   ): Promise<ReviewHandle>;
+  /** Creation with the same marker and revision atomically returns the same review. */
+  readonly idempotentReviewCreation?: true;
+  reviewAccount?(): Promise<string>;
+  inspectReviewStart?(
+    ref: PRRef,
+    marker: string,
+    owner: string,
+    observeMatch?: (handle: ReviewHandle) => void,
+    knownId?: string,
+    observeCandidate?: (handle: ReviewHandle) => void,
+  ): Promise<{
+    match?: ReviewHandle;
+    occupied: boolean;
+  }>;
+  postReview?(ref: PRRef, revision: Revision, marker: string, owner: string): Promise<ReviewHandle>;
   getReview(ref: PRRef, review: ReviewHandle, options?: ReviewReadOptions): Promise<ReviewSnapshot>;
   prepareDiscardSupersededDraft?(
     ref: PRRef,

@@ -1,5 +1,6 @@
 import { quotaExhausted, quotaWaitReason } from '../../../core/agent-quota.js';
 import { startReviewHistory } from './review-history.js';
+import { sourceReviewTool } from '../../../runtime/review-sources.js';
 import { coverageTool } from '../../../core/review-coverage.js';
 import { publishedReviewTool, reviewDecisionTool } from '../../../core/review-decisions.js';
 import { codexExecutable } from './executable.js';
@@ -534,7 +535,8 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
     const isHistoryTool = (tool: { name: string }) =>
       tool.name === coverageTool.name ||
       tool.name === reviewDecisionTool.name ||
-      tool.name === publishedReviewTool.name;
+      tool.name === publishedReviewTool.name ||
+      tool.name === sourceReviewTool.name;
     try {
       if (input.signal.aborted) throw new AppError('run_cancelled', 'Run is already cancelled');
       const env = runEnvironment(input.processScope, deadline);
