@@ -2808,7 +2808,7 @@ function confirmedCIRepair(
   return confirmed;
 }
 
-/** Walk back to two real corrections, crossing only confirmed intermediate CI repairs. */
+/** Walk back to two real corrections through confirmed changes to the same PR. */
 export function repeatedReviewFindings(
   store: Store,
   task: Task,
@@ -2854,12 +2854,46 @@ export function repeatedReviewFindings(
   const recentHeads = new Set([head]);
   const target = reviewTarget(task)!;
   const saved = store.db
-    .prepare(`SELECT e.id,e.data,e.run_id,json_extract(j.data,'$.generation') AS generation FROM events e JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
+    .prepare(`SELECT e.id,e.data,e.run_id,j.status,json_extract(j.data,'$.generation') AS generation FROM events e JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
     WHERE e.task_id=? AND e.id<? AND e.type='author.fixes_saved' AND json_extract(e.data,'$.head')=?
     AND json_extract(e.data,'$.revision.head')!=? AND json_extract(j.data,'$.kind')='fix' AND json_extract(j.data,'$.role')='author'
     ORDER BY e.id DESC LIMIT 1`);
   while (keys.length && attempts.length < 2) {
-    const row = saved.get(task.id, cursor, head, head);
+    let row = saved.get(task.id, cursor, head, head);
+    if (!row && task.ref.provider === 'github') {
+      // retireIncludedFix verified ancestry and reread the PR. Follow its exact
+      // receipt, keeping the extra push out of the worker's diff and attempt count.
+      const inclusion = store.db
+        .prepare(
+          `SELECT id, json_extract(data,'$.receipt') AS receipt, json_extract(data,'$.saved') AS saved
+           FROM events WHERE task_id=? AND id<? AND type='author.confirmed_fix_included'
+             AND json_extract(data,'$.head')=? ORDER BY id DESC LIMIT 1`,
+        )
+        .get(task.id, cursor, head);
+      if (
+        !inclusion ||
+        typeof inclusion.saved !== 'string' ||
+        seen.has(inclusion.saved) ||
+        historyMoved(store, task.id, Number(inclusion.id), cursor, head, target)
+      )
+        return;
+      cursor = Number(inclusion.id);
+      head = inclusion.saved;
+      seen.add(head);
+      row = saved.get(task.id, cursor, head, head);
+      if (row?.id !== inclusion.receipt || row?.status !== 'completed') return;
+      // A publication before the extra push already judged the worker's commit.
+      // Do not attribute a later regression to that same correction.
+      if (
+        store.db
+          .prepare(
+            `SELECT 1 FROM events WHERE task_id=? AND id>? AND id<?
+             AND type IN ('review.published','review.findings_published') LIMIT 1`,
+          )
+          .get(task.id, row.id, cursor)
+      )
+        return;
+    }
     if (!row) return;
     const receipt: SavedFix = JSON.parse(String(row.data));
     if (seen.has(receipt.revision.head)) return;
