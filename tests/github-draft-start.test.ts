@@ -109,6 +109,7 @@ async function reviewFixture() {
     publication: undefined as 'accepted' | 'not accepted' | undefined,
     owner: 12,
     failAccountAfterOriginalComments: false,
+    onOriginalComments: undefined as (() => void) | undefined,
     failPRFollowUp: undefined as string | undefined,
     comparisonBase: undefined as string | undefined,
   };
@@ -184,6 +185,7 @@ async function reviewFixture() {
       const start = (Number(endpoint.searchParams.get('page') ?? 1) - 1) * 100;
       if (start && options.laterCommentsStatus !== 200)
         return new Response(null, { status: options.laterCommentsStatus });
+      if (pathname.endsWith('/123/comments')) options.onOriginalComments?.();
       if (pathname.endsWith('/123/comments') && options.failAccountAfterOriginalComments) {
         options.failAccountAfterOriginalComments = false;
         failAccount = true;
@@ -14696,16 +14698,32 @@ it.each([
         action,
         failure,
         publication,
+        mergeAt: undefined,
       })),
     ),
   ),
-  { action: 'retry', failure: 'PR then comments', publication: 'private' },
+  { action: 'retry', failure: 'PR then comments', publication: 'private', mergeAt: undefined },
+  ...(['before action', 'during wait'] as const).flatMap((publication) =>
+    (['first poll', 'comments', 'retargeted'] as const).map((mergeAt) => ({
+      action: 'retry',
+      failure: 'PR',
+      publication,
+      mergeAt,
+    })),
+  ),
+  { action: 'retry', failure: 'none', publication: 'before action', mergeAt: 'comments' },
+  { action: 'retry', failure: 'PR', publication: 'owner edit', mergeAt: 'retry after edit' },
+  { action: 'retry', failure: 'PR', publication: 'before action', mergeAt: 'completion' },
+  { action: 'retry', failure: 'PR', publication: 'before action', mergeAt: 'CI read' },
+  { action: 'retry', failure: 'PR', publication: 'private', mergeAt: 'lost receipt' },
+  { action: 'retry', failure: 'PR then comments', publication: 'during wait', mergeAt: 'comments' },
 ])(
-  'delivers the finished review after routing an open PR ($action, $failure, $publication)',
-  async ({ action, failure, publication }) => {
+  'delivers the finished review after routing an open PR ($action, $failure, $publication, $mergeAt)',
+  async ({ action, failure, publication, mergeAt }) => {
     const f = await reviewFixture();
     const { id } = f.task;
     const markdown = 'Original **finding**';
+    const retryAfterEdit = mergeAt === 'retry after edit';
     try {
       await f.engine.review(id);
       f.restart();
@@ -14716,7 +14734,8 @@ it.each([
       const initial = reviewer(f);
       initial.run.mockImplementationOnce(async ({ onTool }) => {
         await onTool('set_summary', { body: 'Reviewed' });
-        await onTool('add_comment', { key: 'note', body: markdown, path: 'a.ts', line: 4 });
+        if (mergeAt !== 'completion')
+          await onTool('add_comment', { key: 'note', body: markdown, path: 'a.ts', line: 4 });
         return { status: 'completed', checkedHead: f.remote.head, summary: 'Reviewed' };
       });
       try {
@@ -14734,10 +14753,69 @@ it.each([
       if (publication === 'owner edit') f.comments[0].body = 'Owner **edited**';
       if (failure !== 'none')
         vi.mocked(f.github.getPR).mockRejectedValueOnce(new AppError('provider_503', 'PR read'));
-      const request =
-        action === 'verify'
-          ? f.engine.action(id, 'verify-merge')
-          : f.engine.review(id, true, 'Keep my note');
+      const merge = () =>
+        Object.assign(f.remote, {
+          state: 'merged',
+          checks: 'passing',
+          mergeCommit: 'f'.repeat(40),
+          ...(mergeAt === 'retargeted' ? { targetBranch: 'release' } : {}),
+        });
+      const mergeDuringComments = () => {
+        f.options.onOriginalComments = undefined;
+        merge();
+        if (mergeAt === 'CI read') {
+          const pr = { ...f.remote };
+          vi.mocked(f.github.getPR).mockImplementationOnce(async (_ref, observe) => {
+            observe?.(pr, pr);
+            throw new AppError('provider_503', 'CI read after the merge response');
+          });
+        }
+      };
+      if (mergeAt === 'comments' && failure === 'none')
+        f.options.onOriginalComments = mergeDuringComments;
+      const replay = mergeAt === 'comments' && failure === 'PR' && publication === 'before action';
+      const request = (async () => {
+        if (action === 'verify') return f.engine.action(id, 'verify-merge');
+        if (!replay) return f.engine.review(id, true, 'Keep my note');
+        f.enableAutoMerge();
+        const group = f.store.getGroup('auto-merge');
+        f.store.saveGroup({ ...group, orchestrated: true, daddyState: 'active' });
+        f.store.setSetting('autoMerge.session:' + group.id, false);
+        const local = reviewer(f);
+        const daddy = new Daddy(
+          f.engine,
+          new WorkspaceRegistry(f.store, ['/tmp']),
+          new TicketWorkflow(f.engine, local.workspaces),
+          local.worker,
+          { runSession: vi.fn() },
+          () => local.resources,
+          catalogue,
+        );
+        try {
+          const retry = () =>
+            daddy.call(
+              {
+                id: 'coordinator',
+                groupId: group.id,
+                generation: group.generation,
+                trigger: 'user',
+                input: 'Retry the review',
+                status: 'running',
+                profile: group.daddy,
+                createdAt: group.createdAt,
+              },
+              'retry_review',
+              { taskId: id, clarification: 'Keep my note' },
+              'retry-at-publication',
+              new AbortController().signal,
+            );
+          const accepted = await retry();
+          expect(accepted).toMatchObject({ state: 'queued' });
+          await expect(retry()).resolves.toEqual(accepted);
+        } finally {
+          await local.worker.stop();
+        }
+      })();
       if (failure === 'none' && action === 'verify')
         await expect(request).rejects.toMatchObject({ code: 'merge_unconfirmed' });
       else if (failure === 'none' && publication !== 'before action')
@@ -14764,15 +14842,81 @@ it.each([
           f.store.saveTask(saved);
         }
       }
+      if (mergeAt === 'first poll') merge();
+      if (mergeAt && failure !== 'none' && mergeAt !== 'first poll' && !retryAfterEdit) {
+        if (f.store.getTask(id).state === 'queued') await f.engine.review(id);
+        expect(f.store.getTask(id).state).toBe('awaiting_publication');
+        if (mergeAt === 'lost receipt') {
+          f.options.publication = 'accepted';
+          const waiting = await f.engine.publish(id);
+          expect(waiting.publicationRetry).toBeDefined();
+          expect(
+            f.store.db.prepare("SELECT status FROM operations WHERE id GLOB '*:publish'").get(),
+          ).toEqual({ status: 'pending' });
+          waiting.publicationRetry!.retryAt = 0;
+          f.store.saveTask(waiting);
+        }
+        f.restart();
+        f.options.onOriginalComments =
+          mergeAt === 'completion'
+            ? () => {
+                if (f.store.events(id).some((event) => event.type === 'review.published'))
+                  mergeDuringComments();
+              }
+            : mergeDuringComments;
+      }
+      if (mergeAt === 'CI read') {
+        const interrupted = reviewer(f);
+        try {
+          await interrupted.worker.tick();
+          expect(interrupted.run).not.toHaveBeenCalled();
+        } finally {
+          await interrupted.worker.stop();
+        }
+        f.restart();
+        f.due();
+      }
       const next = reviewer(f);
+      let source: unknown;
+      if (mergeAt && mergeAt !== 'retargeted' && !retryAfterEdit)
+        next.run.mockImplementationOnce(async ({ onTool }) => {
+          if (mergeAt !== 'completion')
+            source = await onTool('read_source_review', { publication: 1, commentId: '457' });
+          return {
+            status: 'completed',
+            checkedHead: f.remote.head,
+            summary: 'Checked',
+            verifiedCommentIds: mergeAt === 'completion' ? [] : ['457'],
+          };
+        });
       try {
         await vi.waitFor(async () => {
           await next.worker.tick();
-          if (publication === 'owner edit') expect(f.store.getTask(id).state).toBe('needs_input');
+          if (publication === 'owner edit' || mergeAt === 'retargeted')
+            expect(f.store.getTask(id).state).toBe('needs_input');
           else expect(next.run).toHaveBeenCalledOnce();
         });
         expect(initial.run).toHaveBeenCalledOnce();
-        if (publication === 'owner edit') {
+        if (mergeAt === 'retargeted') {
+          expect(next.run).not.toHaveBeenCalled();
+        } else if (mergeAt && !retryAfterEdit) {
+          expect(next.run.mock.calls[0][0]).toMatchObject({
+            job: { kind: 'verify_merge' },
+            task: { review: { id: '123' }, latestClarification: { text: 'Keep my note' } },
+          });
+          await vi.waitFor(() =>
+            expect(f.store.getTask(id)).toMatchObject({
+              state: 'complete',
+              verifiedMerge: { mergeCommit: f.remote.mergeCommit, base: f.remote.base },
+            }),
+          );
+          if (mergeAt !== 'completion')
+            expect(source).toMatchObject({ markdown: expect.stringContaining(markdown) });
+          if (mergeAt === 'lost receipt')
+            expect(
+              f.store.db.prepare("SELECT status FROM operations WHERE id GLOB '*:publish'").get(),
+            ).toEqual({ status: 'done' });
+        } else if (publication === 'owner edit') {
           expect(next.run).not.toHaveBeenCalled();
           expect(f.reviews[0].state).toBe('PENDING');
           expect(f.comments[0].body).toBe('Owner **edited**');
@@ -14789,9 +14933,30 @@ it.each([
         expect(f.writeAttempts).toEqual([
           'POST',
           'PUT',
-          'POST',
+          ...(mergeAt === 'completion' ? [] : ['POST']),
           ...(publication === 'private' ? ['POST'] : []),
         ]);
+        if (retryAfterEdit) {
+          f.reviews[0].state = 'COMMENTED';
+          f.restart();
+          await f.engine.review(id, true, 'Keep the edited note');
+          const resumed = reviewer(f);
+          try {
+            await resumed.worker.tick();
+            await vi.waitFor(() => expect(resumed.run).toHaveBeenCalledOnce());
+            expect(resumed.run.mock.calls[0][0]).toMatchObject({
+              job: { kind: 'review' },
+              task: {
+                review: { id: '124' },
+                feedback: { comments: [{ id: '457', body: 'Owner **edited**' }] },
+                latestClarification: { text: 'Keep the edited note' },
+              },
+            });
+            expect(f.posts).toHaveLength(2);
+          } finally {
+            await resumed.worker.stop();
+          }
+        }
       } finally {
         await next.worker.stop();
       }

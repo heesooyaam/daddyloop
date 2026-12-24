@@ -2824,12 +2824,12 @@ export class Broker {
     return this.store.setting<string>(publishContentKey(handle)) === draftFingerprint(snapshot);
   }
 
-  async reconcilePublicationAfterMerge(task: Task) {
+  async reconcilePublicationAfterMerge(task: Task, observed?: ReviewSnapshot) {
     const handle = task.review;
     if (!handle || !this.hasReviewObservation(task, handle)) return;
     const key = handle.marker + ':publish';
     if (!this.pendingPublication(task, key)) return;
-    const snapshot = await this.readAttachedReview(task, handle, task.snapshot);
+    const snapshot = observed ?? (await this.readAttachedReview(task, handle, task.snapshot));
     if (snapshot.status === 'published' && this.matchesPublishedDraft(handle, snapshot))
       await this.confirmPublishedWrite(task, handle, snapshot);
   }
