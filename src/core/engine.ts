@@ -8503,11 +8503,12 @@ export class Engine {
         );
       if (task.publicationRetry && task.publicationRetry.retryAt > Date.now()) return task;
       try {
-        if (
-          (task.previousPublishedReview || task.reviewedDraft) &&
-          !(await this.confirmOpenReviewSources(task, await this.broker.readReviewPR(task)))
-        )
-          return task;
+        if (task.previousPublishedReview || task.reviewedDraft) {
+          const pr = await this.broker.readReviewPR(task);
+          const verification = await this.resumePublicationMerge(task, pr);
+          if (verification) return verification;
+          if (!(await this.confirmOpenReviewSources(task, pr))) return task;
+        }
         if (task.partialReview) return await this.releaseReviewFindings(task);
         let checkpoint = this.broker.findingCheckpoint(id);
         if (!(await this.confirmCompletedReview(task))) return task;

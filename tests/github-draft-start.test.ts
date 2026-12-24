@@ -14714,6 +14714,7 @@ it.each([
   { action: 'retry', failure: 'none', publication: 'before action', mergeAt: 'comments' },
   { action: 'retry', failure: 'PR', publication: 'owner edit', mergeAt: 'retry after edit' },
   { action: 'retry', failure: 'PR', publication: 'before action', mergeAt: 'completion' },
+  { action: 'retry', failure: 'PR', publication: 'before action', mergeAt: 'updated after resume' },
   { action: 'retry', failure: 'PR', publication: 'before action', mergeAt: 'CI read' },
   { action: 'retry', failure: 'PR', publication: 'private', mergeAt: 'lost receipt' },
   { action: 'retry', failure: 'PR then comments', publication: 'during wait', mergeAt: 'comments' },
@@ -14723,6 +14724,7 @@ it.each([
     const f = await reviewFixture();
     const { id } = f.task;
     const markdown = 'Original **finding**';
+    const updated = 'Updated **after publication**';
     const retryAfterEdit = mergeAt === 'retry after edit';
     try {
       await f.engine.review(id);
@@ -14857,13 +14859,16 @@ it.each([
           f.store.saveTask(waiting);
         }
         f.restart();
-        f.options.onOriginalComments =
-          mergeAt === 'completion'
-            ? () => {
-                if (f.store.events(id).some((event) => event.type === 'review.published'))
-                  mergeDuringComments();
-              }
-            : mergeDuringComments;
+        if (mergeAt === 'updated after resume') {
+          merge();
+          f.comments[0].body = updated;
+          await f.engine.publish(id);
+        } else if (mergeAt === 'completion') {
+          f.options.onOriginalComments = () => {
+            if (f.store.events(id).some((event) => event.type === 'review.published'))
+              mergeDuringComments();
+          };
+        } else f.options.onOriginalComments = mergeDuringComments;
       }
       if (mergeAt === 'CI read') {
         const interrupted = reviewer(f);
@@ -14911,7 +14916,11 @@ it.each([
             }),
           );
           if (mergeAt !== 'completion')
-            expect(source).toMatchObject({ markdown: expect.stringContaining(markdown) });
+            expect(source).toMatchObject({
+              markdown: expect.stringContaining(
+                mergeAt === 'updated after resume' ? updated : markdown,
+              ),
+            });
           if (mergeAt === 'lost receipt')
             expect(
               f.store.db.prepare("SELECT status FROM operations WHERE id GLOB '*:publish'").get(),
