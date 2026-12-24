@@ -166,6 +166,74 @@ it.each([
   },
 );
 
+it.each(['unchanged', 'owner edit'] as const)(
+  'applies decisions on an earlier publication only to the version the reviewer received (%s)',
+  async (change) => {
+    const f = await fixture();
+    try {
+      const { engine, task, store } = f;
+      const outcomes = ['withdrawn', 'deferred', 'rejected'];
+      const publish = (id: string, ids: string[]) => {
+        const revision = { ...task.revision!, head: id };
+        const handle = { id, revision, marker: 'marker-' + id };
+        const snapshot: ReviewSnapshot = {
+          status: 'published',
+          revision,
+          body: 'Published',
+          url: task.ref.url,
+          comments: ids.map((commentId) => ({
+            id: commentId,
+            body: 'Old text',
+            url: task.ref.url,
+          })),
+        };
+        store.setSetting('demo-review:' + id, snapshot);
+        store.event(task.id, 'review.published', { reviewId: id, handle, snapshot });
+        engine.setFeedback(task, snapshot, handle);
+        return snapshot;
+      };
+      const earlier = publish('first', ['1', '2', '3']);
+      publish('latest', ['4']);
+      store.saveTask(task);
+      await engine.review(task.id);
+      const job = store.claim()!;
+      const pinned = store.getTask(task.id);
+      const evidence = await engine.refreshFindingEvidence(pinned, job);
+      store.saveJob(job);
+      const input = { verifiedCommentIds: ['4'] };
+      expect(checkReviewCoverage(store, pinned, evidence, input).missingCount).toBe(3);
+      if (change === 'owner edit') {
+        earlier.comments[0].body = 'Updated by the owner';
+        store.setSetting('demo-review:first', earlier);
+      }
+      for (const [index, outcome] of outcomes.entries())
+        await engine.broker.call(job, 'record_decision', {
+          commentId: String(index + 1),
+          outcome,
+          reason: 'Reviewed the earlier publication',
+        });
+      expect(checkReviewCoverage(store, pinned, evidence, input).missingCount).toBe(0);
+      await engine.completeJob(job, f.result(input));
+      expect(store.getTask(task.id).state).toBe(
+        change === 'owner edit' ? 'needs_input' : 'awaiting_publication',
+      );
+      expect(checkReviewCoverage(store, pinned, [earlier], {}).missingCount).toBe(
+        change === 'owner edit' ? 1 : 0,
+      );
+      store.saveJob({ ...job, status: 'completed' });
+      await expect(
+        engine.broker.call(job, 'record_decision', {
+          commentId: '4',
+          outcome: 'withdrawn',
+          reason: 'Late reply from the finished run',
+        }),
+      ).rejects.toMatchObject({ code: 'stale_run' });
+    } finally {
+      f.store.close();
+    }
+  },
+);
+
 it('pages the unanswered findings and only credits matching decisions', async () => {
   const f = await fixture();
   try {

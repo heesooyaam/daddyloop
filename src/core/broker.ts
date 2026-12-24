@@ -628,6 +628,34 @@ export class Broker {
       );
     if (tool === 'record_decision') {
       const data = schemas.record_decision.parse(input);
+      // The latest feedback and the current draft do not contain older findings.
+      // Bind their disposition to the published version pinned for this run.
+      const id = data.commentId;
+      if (
+        job.kind === 'review' &&
+        job.role === 'reviewer' &&
+        id &&
+        ['withdrawn', 'deferred', 'rejected'].includes(data.outcome) &&
+        job.findingVersions &&
+        Object.hasOwn(job.findingVersions, id)
+      ) {
+        const run = this.store.job(job.id);
+        if (
+          run?.status !== 'running' ||
+          run.taskId !== task.id ||
+          run.generation !== task.generation ||
+          run.role !== 'reviewer' ||
+          run.kind !== 'review' ||
+          !run.nativeReviewMarker ||
+          run.nativeReviewMarker !== task.review?.marker ||
+          run.findingVersions?.[id] !== job.findingVersions[id]
+        )
+          throw new AppError(
+            'stale_run',
+            'The published finding is no longer pinned to this review.',
+          );
+        return this.store.decision(task, { ...data, commentVersion: job.findingVersions[id] });
+      }
       if (job.role === 'author' && !['disputed', 'accepted'].includes(data.outcome))
         throw new AppError(
           'role_forbidden',
