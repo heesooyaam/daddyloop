@@ -882,6 +882,83 @@ it('ignores a repeated read, unrelated criteria and a revision without both conf
   }
 });
 
+it.each(['first', 'second', 'unconfirmed', 'moved target'] as const)(
+  'keeps the worker commit in the architect history when another push includes it (%s)',
+  async (position) => {
+    const { f, task, remote, claimed, finish, current, review, fix } = await scenario({
+      provider: 'github',
+      authorId: 'owner',
+      legacy: false,
+    });
+    const saved = 'c'.repeat(40);
+    const included = 'd'.repeat(40);
+    const ref = prRef(task);
+    const additionalPush = async () => {
+      const job = claimed();
+      const before = current();
+      const feedback = await remote.getReview(ref, before.review!);
+      expect(await f.engine.admitReviewWork(job, feedback, before.pr!)).toBe(true);
+      await f.engine.completeJob(
+        job,
+        { status: 'completed', checkedHead: before.revision!.head, summary: 'Worker fix' },
+        async () => saved,
+      );
+      finish(job);
+      await f.engine.submitSavedFix(task.id, async (_, head) => {
+        f.store.setSetting('demo-pr:147', { ...before.pr, head, checks: 'pending' });
+      });
+      await f.engine.review(task.id);
+      expect(current()).toMatchObject({
+        state: 'awaiting_review_checks',
+        revision: { head: saved },
+      });
+      Object.assign(remote, {
+        targetAdvanced: async (_ref: unknown, from: string, to: string) =>
+          from === saved && to === included,
+      });
+      f.store.setSetting('demo-pr:147', { ...before.pr, head: included });
+      await f.engine.reconcile(task.id);
+      expect(f.store.events(task.id).some((e) => e.type === 'author.confirmed_fix_included')).toBe(
+        true,
+      );
+      if (position === 'unconfirmed')
+        f.store.db
+          .prepare("DELETE FROM events WHERE task_id=? AND type='author.confirmed_fix_included'")
+          .run(task.id);
+      if (position === 'moved target')
+        f.store.event(task.id, 'revision.changed', {
+          revision: current().revision,
+          target: 'elsewhere',
+        });
+    };
+    try {
+      await review('deliver', 'First failure');
+      if (position === 'first') await additionalPush();
+      else await fix('First correction');
+      const secondBase = current().revision!.head;
+      await review('deliver', 'Second failure');
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+      if (position === 'first') await fix('Second correction');
+      else await additionalPush();
+      await review('deliver', 'Still failing');
+      if (position === 'unconfirmed' || position === 'moved target') {
+        expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix' }]);
+        return;
+      }
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'plan' }]);
+      const pinned = current();
+      const evidence = recoveryEvidence(f.store, pinned, pinned.reviewRecovery!);
+      expect(evidence.fixes.map((attempt) => attempt.to)).toEqual(
+        position === 'first' ? [saved, pinned.revision!.head] : [secondBase, saved],
+      );
+      expect(evidence.current.revision.head).toBe(pinned.revision!.head);
+      expect(evidence.fixes[1].from).toBe(secondBase);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it.each([
   'between',
   'latest',
