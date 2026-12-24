@@ -30,7 +30,8 @@ function countTask(taskId, events, creations, jobs) {
   const publications = new Map();
   let findingKeys = 0;
   let repeatedFindingKeys = 0;
-  let previousKeys = new Set();
+  let longestFindingStreak = 0;
+  let previousStreaks = new Map();
   const taskJobs = jobs.all(taskId);
   const jobsById = new Map(taskJobs.map((job) => [job.id, job]));
   const startedRuns = new Set(taskJobs.filter(hasConfirmedStart).map((job) => job.id));
@@ -122,16 +123,18 @@ function countTask(taskId, events, creations, jobs) {
         if (publications.get(event.reviewId) !== 'review.published') {
           publications.set(event.reviewId, event.type);
           if (event.type === 'review.published') {
-            const keys = new Set();
+            const streaks = new Map();
             for (const comment of JSON.parse(event.publishedComments ?? '[]')) {
               const key = findingKey(taskId, comment);
-              if (key !== undefined) keys.add(key);
+              if (key === undefined || streaks.has(key)) continue;
+              const previousLength = previousStreaks.get(key) ?? 0;
+              if (previousLength > 0) repeatedFindingKeys++;
+              const length = previousLength + 1;
+              streaks.set(key, length);
+              longestFindingStreak = Math.max(longestFindingStreak, length);
             }
-            findingKeys += keys.size;
-            for (const key of keys) {
-              if (previousKeys.has(key)) repeatedFindingKeys++;
-            }
-            previousKeys = keys;
+            findingKeys += streaks.size;
+            previousStreaks = streaks;
           }
         }
       // Publication also ends the active draft.
@@ -172,6 +175,7 @@ function countTask(taskId, events, creations, jobs) {
     partialReviews: publications.size - fullReviews,
     findingKeys,
     repeatedFindingKeys,
+    longestFindingStreak,
     fixRuns,
   };
 }
