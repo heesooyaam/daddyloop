@@ -4,7 +4,7 @@ import { Worker } from '../src/runtime/worker.js';
 import { DemoRuntime } from '../src/runtime/demo.js';
 import { Workspaces } from '../src/runtime/workspaces.js';
 import { fixture } from './helpers.js';
-import { taskSession } from '../src/runtime/agent.js';
+import { codexInputLimit, taskSession } from '../src/runtime/agent.js';
 import { daddyFixture } from './daddy-fixture.js';
 import { DemoProvider } from '../src/providers/demo.js';
 
@@ -56,6 +56,7 @@ it.each(['same head', 'different head', 'cancelled during lookup'])(
           jobId: 9,
           runner: 'ubuntu-24.04',
           commands: ['npm ci', 'npm run check'],
+          commandDurationsSeconds: [null, 1271],
         };
       });
       Object.assign(f.provider, { reviewSteps: read });
@@ -72,9 +73,68 @@ it.each(['same head', 'different head', 'cancelled during lookup'])(
         expect(f.current().state).toBe('paused');
         return;
       }
-      const input = taskSession(f.run.mock.calls[0][0]);
+      expect(f.run).toHaveBeenCalledOnce();
+      const runInput = f.run.mock.calls[0][0];
+      const input = taskSession(runInput);
       expect(input.prompt).toContain('fresh checks');
       expect(input.prompt.includes('"jobId":9')).toBe(change === 'same head');
+      expect(input.prompt.includes('"commandDurationsSeconds":[null,1271]')).toBe(
+        change === 'same head',
+      );
+      if (change === 'same head') {
+        expect(input.prompt).toContain('remaining turn time');
+        expect(input.prompt).toContain('measured in CI');
+        expect(input.prompt).not.toMatch(/started_at|completed_at/);
+
+        const { commandDurationsSeconds, ...push } = runInput.reviewSteps!;
+        const probe = { ...runInput, prompt: '', reviewSteps: push };
+        const plain = taskSession(probe).prompt;
+        const timed = taskSession(runInput).prompt.slice(0, -runInput.prompt.length);
+        for (const [prefix, expected] of [
+          [timed, timed],
+          [plain, plain],
+        ] as const) {
+          const prompt = 'p'.repeat(codexInputLimit - prefix.length);
+          expect(taskSession({ ...runInput, prompt }).prompt).toBe(expected + prompt);
+        }
+        const prompt = 'p'.repeat(codexInputLimit - plain.length + 1);
+        expect(taskSession({ ...runInput, prompt }).prompt).toBe(prompt);
+
+        const evidenceSize = (name: string, timings = {}) =>
+          JSON.stringify({
+            head: push.head,
+            successfulChecks: [...Array(10).fill('x'.repeat(85)), name],
+            push: { ...push, ...timings },
+          }).length;
+        for (const timings of [{ commandDurationsSeconds }, {}]) {
+          const tail = 'y'.repeat(1200 - evidenceSize('', timings));
+          expect(tail.length).toBeGreaterThan(0);
+          expect(tail.length).toBeLessThan(120);
+          for (const overflow of [false, true]) {
+            const name = overflow ? tail + 'y' : tail;
+            const sized = {
+              ...runInput,
+              task: {
+                ...runInput.task,
+                pr: {
+                  ...runInput.task.pr!,
+                  checkDetails: [...Array(10).fill('x'.repeat(85)), name].map((check) => ({
+                    name: check,
+                    status: 'success' as const,
+                  })),
+                },
+              },
+            };
+            const rendered = taskSession(sized).prompt;
+            const expectTimings = 'commandDurationsSeconds' in timings && !overflow;
+            if (expectTimings) expect(rendered).toContain('"commandDurationsSeconds":[null,1271]');
+            else expect(rendered).toBe(taskSession({ ...sized, reviewSteps: push }).prompt);
+            expect(rendered === runInput.prompt).toBe(
+              !('commandDurationsSeconds' in timings) && overflow,
+            );
+          }
+        }
+      }
       expect(input.instructions).toContain('independently locate the permanent repository test');
     } finally {
       await f.worker.stop();

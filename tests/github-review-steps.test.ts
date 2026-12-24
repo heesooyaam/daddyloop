@@ -83,7 +83,27 @@ function provider(sha = head) {
       'Run npm ci',
       'Run npm run check',
       'Run npm run test:e2e',
-    ].map((name, index) => ({ ...success, name, number: index + 1 })),
+    ].map((name, index) => ({
+      ...success,
+      name,
+      number: index + 1,
+      started_at: [
+        '2026-12-23T23:59:47Z',
+        '2026-12-23T23:59:48Z',
+        '2026-12-23T23:59:50Z',
+        '2026-12-23T23:59:53Z',
+        '2026-12-24T00:00:03Z',
+        '2026-12-24T00:21:14Z',
+      ][index] as unknown,
+      completed_at: [
+        '2026-12-23T23:59:48Z',
+        '2026-12-23T23:59:50Z',
+        '2026-12-23T23:59:53Z',
+        '2026-12-24T00:00:03Z',
+        '2026-12-24T00:21:14Z',
+        '2026-12-24T00:25:44Z',
+      ][index] as unknown,
+    })),
   };
   const pr: PullRequest = {
     head: sha,
@@ -120,7 +140,7 @@ function provider(sha = head) {
 it('matches successful push steps to the pinned workflow even with identically named PR jobs', async () => {
   writeFileSync(path, source.replace('npm run check', 'npm run unrelated'));
   const f = provider();
-  expect(await f.read()).toMatchObject({
+  expect(await f.read()).toEqual({
     head,
     workflow,
     attempt: 2,
@@ -129,10 +149,38 @@ it('matches successful push steps to the pinned workflow even with identically n
     runner: 'ubuntu-24.04',
     container: 'node:24',
     commands: ['npm ci', 'npm run check', 'npm run test:e2e'],
+    commandDurationsSeconds: [10, 1271, 270],
   });
+  expect(f.request).toHaveBeenCalledTimes(3);
   // A later rerun must not use a previous attempt's successful job.
   f.run.run_attempt++;
   expect(await f.read()).toBeUndefined();
+});
+
+it.each([
+  ['2026-12-24T00:00:03Z', 0],
+  ['2026-12-23T23:59:59Z', null],
+  ['2027-02-29T00:00:00Z', null],
+  ['2026-12-24T00:21:14+00:00', null],
+  [42, null],
+  [null, null],
+  [undefined, null],
+])('keeps command order with step completion %s', async (completed, seconds) => {
+  const f = provider();
+  f.job.steps[4].completed_at = completed;
+  expect(await f.read()).toMatchObject({
+    commands: ['npm ci', 'npm run check', 'npm run test:e2e'],
+    commandDurationsSeconds: [10, seconds, 270],
+  });
+  expect(f.request).toHaveBeenCalledTimes(3);
+});
+
+it('keeps confirmed commands when all step starts are missing', async () => {
+  const f = provider();
+  for (const step of f.job.steps) step.started_at = undefined;
+  const result = await f.read();
+  expect(result?.commands).toEqual(['npm ci', 'npm run check', 'npm run test:e2e']);
+  expect(result).not.toHaveProperty('commandDurationsSeconds');
 });
 
 it('drops successful steps if a rerun starts while the evidence is being read', async () => {
@@ -142,11 +190,19 @@ it('drops successful steps if a rerun starts while the evidence is being read', 
   f.run.run_attempt++;
   expect(await f.read()).toBeUndefined();
   expect(f.request).toHaveBeenCalledTimes(3);
+  f.job.run_attempt = f.run.run_attempt;
+  f.job.steps[4].completed_at = '2026-12-24T00:20:03Z';
+  expect(await f.read()).toMatchObject({
+    attempt: 3,
+    commandDurationsSeconds: [10, 1200, 270],
+  });
+  expect(f.request).toHaveBeenCalledTimes(6);
 });
 
 it.each([
   'skip',
   'duplicate',
+  'out of order',
   'wrong head',
   'foreign repo',
   'pull request',
@@ -156,6 +212,7 @@ it.each([
   const f = provider();
   if (kind === 'skip') f.job.steps[4].conclusion = 'skipped';
   if (kind === 'duplicate') f.job.steps.push({ ...f.job.steps[4], number: 9 });
+  if (kind === 'out of order') f.job.steps[4].number = 7;
   if (kind === 'wrong head') f.job.head_sha = 'another';
   if (kind === 'foreign repo') f.run.head_repository.full_name = 'elsewhere/repo';
   if (kind === 'pull request') f.run.event = 'pull_request';

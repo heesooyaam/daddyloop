@@ -175,6 +175,8 @@ export interface ReviewSteps {
   runner: string;
   container?: string;
   commands: string[];
+  /** Seconds in command order, with null for a step without a usable measurement. */
+  commandDurationsSeconds?: (number | null)[];
 }
 
 export function assertDraft(snapshot: ReviewSnapshot) {
