@@ -42,6 +42,16 @@ interface Run {
   status: string;
   conclusion: string;
 }
+
+interface JobStep {
+  name: string;
+  number: number;
+  status: string;
+  conclusion: string;
+  started_at?: unknown;
+  completed_at?: unknown;
+}
+
 interface Job {
   id: number;
   name: string;
@@ -51,11 +61,25 @@ interface Job {
   status: string;
   conclusion: string;
   html_url: string;
-  steps: { name: string; number: number; status: string; conclusion: string }[];
+  steps: JobStep[];
 }
 
 const succeeded = (value: { status: string; conclusion: string }) =>
   value.status === 'completed' && value.conclusion === 'success';
+
+function stepTime(value: unknown) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) return;
+  const time = Date.parse(value);
+  // Date.parse can normalize invalid calendar dates.
+  if (Number.isFinite(time) && new Date(time).toISOString() === value.replace('Z', '.000Z'))
+    return time;
+}
+
+function stepDurationSeconds(step: JobStep) {
+  const start = stepTime(step.started_at);
+  const end = stepTime(step.completed_at);
+  return start !== undefined && end !== undefined && end >= start ? (end - start) / 1000 : null;
+}
 
 // Match only simple, literal npm workflows. A step can give itself an arbitrary
 // display name, so verify its command in the Git blob and its outcome in Actions.
@@ -94,6 +118,7 @@ async function commandsAtHead(text: string, job: Job) {
   }
   if (commands[0] !== 'npm ci' || commands.length < 2) return;
   let previous = 0;
+  const commandDurationsSeconds: (number | null)[] = [];
   for (const name of names) {
     const matches = job.steps.filter((s) => s.name === 'Run ' + name);
     if (
@@ -104,12 +129,16 @@ async function commandsAtHead(text: string, job: Job) {
     )
       return;
     previous = matches[0].number;
+    if (name.startsWith('npm ')) commandDurationsSeconds.push(stepDurationSeconds(matches[0]));
   }
   const image = selected.container;
   return {
     runner: selected['runs-on'],
     container: typeof image === 'string' ? image : image?.image,
     commands,
+    ...(commandDurationsSeconds.some((seconds) => seconds !== null) && {
+      commandDurationsSeconds,
+    }),
   };
 }
 
