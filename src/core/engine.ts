@@ -627,7 +627,7 @@ export class Engine {
             );
           assertReviewNotDismissed(native);
           if (native.status === 'published' && retry)
-            publication = await this.readHeldPublication(task, pr, native);
+            publication = await this.readHeldPublication(task, pr, native, request === 'retry');
         } catch (error) {
           const dismissed = error instanceof AppError && error.code === 'draft_dismissed';
           if (!dismissed && !isDraftStartRetry(error)) throw error;
@@ -666,6 +666,14 @@ export class Engine {
           return this.enqueueReview(task, retry, clarification, pr);
         }
         const latestPR = publication.pr;
+        if (latestPR.state === 'merged')
+          return this.verifyMergeAfterLookup(
+            task,
+            latestPR,
+            request,
+            clarification,
+            entryGroupGeneration,
+          );
         if (confirmedAutoMergeConflict(latestPR, autoMergeEnabled(this.store, task))) {
           const action = this.prAction({ ...task, state: 'queued', snapshot: native }, latestPR);
           if (action.kind === 'repair') {
@@ -812,15 +820,14 @@ export class Engine {
           return task;
         }
         pr = original.pr;
-        if (pr.state === 'merged') {
-          if (
-            (await this.reviewRoutingConflict(task, pr, request, clarification)) ||
-            !this.currentReviewStart(task) ||
-            (task.groupId && this.store.getGroup(task.groupId).generation !== entryGroupGeneration)
-          )
-            return this.store.getTask(id);
-          return this.queueMergeVerification(task, pr, false, clarification, request);
-        }
+        if (pr.state === 'merged')
+          return this.verifyMergeAfterLookup(
+            task,
+            pr,
+            request,
+            clarification,
+            entryGroupGeneration,
+          );
         if (original.snapshot.status === 'published') {
           this.handOffPublishedReview(task, pr, attached, original.snapshot, clarification, retry);
           entryGeneration = task.generation;
@@ -1344,6 +1351,25 @@ export class Engine {
     });
   }
 
+  private async verifyMergeAfterLookup(
+    task: Task,
+    pr: PullRequest,
+    request: 'verify' | 'retry' | undefined,
+    clarification: string | undefined,
+    groupGeneration: number | undefined,
+  ) {
+    const current = () =>
+      this.currentReviewStart(task) &&
+      (!task.groupId || this.store.getGroup(task.groupId).generation === groupGeneration);
+    if (
+      !current() ||
+      (await this.reviewRoutingConflict(task, pr, request, clarification)) ||
+      !current()
+    )
+      return this.store.getTask(task.id);
+    return this.queueMergeVerification(task, pr, false, clarification, request);
+  }
+
   private async reviewRoutingConflict(
     task: Task,
     pr: PullRequest,
@@ -1536,21 +1562,20 @@ export class Engine {
       );
       const account = handle && (await this.broker.readReviewAccount(task, this.provider(ref)));
       const pr = await this.broker.readReviewPR(task, provider);
+      const followRetry = request === 'retry' && !approval && (!handle || account === intent.owner);
       if (
-        !handle &&
-        source &&
+        (followRetry || (!handle && source)) &&
         pr.state === 'merged' &&
         pr.head === intent.revision.head &&
         sameReviewTarget(target, pr)
-      ) {
-        if (
-          !current() ||
-          (await this.reviewRoutingConflict(task, pr, request, intent.clarification)) ||
-          !current()
-        )
-          return this.store.getTask(task.id);
-        return await this.queueMergeVerification(task, pr, false, intent.clarification, request);
-      }
+      )
+        return await this.verifyMergeAfterLookup(
+          task,
+          pr,
+          request,
+          intent.clarification,
+          groupGeneration,
+        );
       const localDraft = !!(
         handle &&
         !provider.reviewAccount &&

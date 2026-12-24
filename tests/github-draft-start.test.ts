@@ -11322,9 +11322,18 @@ it.each([
     entry,
     failure: 'compare' as const,
   })),
+  ...(['bound', 'unbound'] as const).flatMap((origin) =>
+    (['none', 'status'] as const).map((failure) => ({
+      origin,
+      entry: 'retry' as const,
+      failure,
+      mergeDuringLookup: true,
+    })),
+  ),
 ])(
-  'delivers the merge request after a comparison failure ($origin, $entry, $failure)',
-  async ({ origin, entry, failure }) => {
+  'delivers the merge request after a comparison failure ($origin, $entry, $failure, late=$mergeDuringLookup)',
+  async (scenario) => {
+    const { origin, entry, failure } = scenario;
     const f = await reviewFixture();
     const { id } = f.task;
     const base = f.remote.base;
@@ -11407,6 +11416,12 @@ it.each([
       vi.mocked(f.github.getPR).mockRestore();
       vi.mocked(f.github.targetAdvanced).mockRestore();
       f.options.comparisonBase = base;
+      if ('mergeDuringLookup' in scenario) {
+        if (origin === 'unbound') f.due();
+        // Only the first PR read sees the open branch. Lookup of review 123
+        // overlaps the merge, so its follow-up read sees the merged revision.
+        vi.spyOn(f.github, 'getPR').mockResolvedValueOnce({ ...f.remote });
+      }
       Object.assign(f.remote, {
         state: 'merged',
         mergeCommit: 'f'.repeat(40),
