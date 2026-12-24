@@ -2882,6 +2882,17 @@ export function repeatedReviewFindings(
       seen.add(head);
       row = saved.get(task.id, cursor, head, head);
       if (row?.id !== inclusion.receipt || row?.status !== 'completed') return;
+      // A publication before the extra push already judged the worker's commit.
+      // Do not attribute a later regression to that same correction.
+      if (
+        store.db
+          .prepare(
+            `SELECT 1 FROM events WHERE task_id=? AND id>? AND id<?
+             AND type IN ('review.published','review.findings_published') LIMIT 1`,
+          )
+          .get(task.id, row.id, cursor)
+      )
+        return;
     }
     if (!row) return;
     const receipt: SavedFix = JSON.parse(String(row.data));

@@ -179,7 +179,7 @@ A finding covered by the previous plan cannot trigger another architect run on t
 
 When a worker repairs CI between two corrections, [recurrence detection](../../src/core/review-recovery.ts) can follow those commits. The service checks the assignment, branches, push and observed commit. A CI repair preserves the chain without counting as a correction. An unknown transition stops the search.
 
-For example, the worker pushes fix B and the same PR advances to C before review. If the [service confirms](../../src/core/engine.ts) that C includes B, the architect sees the worker's changes through B and the findings on C. The extra push does not count as another worker attempt. Review and CI check C.
+For example, the worker pushes fix B and the same PR advances to C before review publication. If the [service confirms](../../src/core/engine.ts) that C includes B, the architect sees the worker's changes through B and the findings on C. The extra push does not count as another worker attempt. Review and CI check C. A full or partial review already published on B prevents this attribution.
 
 The service records each automatic request to the architect with its revision and published findings. A repeated request recovers the confirmed handoff. If the evidence is missing, the service pauses this task and notifies the owner in Telegram.
 
