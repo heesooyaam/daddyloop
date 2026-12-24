@@ -2146,6 +2146,137 @@ test('edits the review round limit and rejects a stale task card', async ({ page
   await expect(edit('No limit')).toBeVisible();
 });
 
+for (const [locale, roundLabel] of [
+  ['en', 'Review round'],
+  ['ru', 'Раунд ревью'],
+] as const) {
+  test(`shows live review rounds in the task list and open report (${locale})`, async ({
+    page,
+  }) => {
+    const t = translator(locale);
+    await login(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const group = await sessionFixture(page, 'Review round display');
+    const session = '/api/daddy/sessions/' + group.id;
+    const created = await page.request.post(session + '/tasks', {
+      headers: { 'X-daddyloop-Request': '1' },
+      data: { requirements: 'Review the search change', requestId: randomUUID() },
+    });
+    expect(created.status()).toBe(201);
+    const { id } = await created.json();
+    const board = (await (await page.request.get(session)).json()) as DaddyBoard;
+    const task = board.tasks.find((entry) => entry.id === id)!;
+    const ref = { ...task.ref, kind: undefined, url: 'https://github.com/fixture/planning/pull/1' };
+    const revision = { head: 'a'.repeat(40), base: 'b'.repeat(40), start: 'b'.repeat(40) };
+    const status = 'Waiting for GitHub to confirm the previous merge request';
+    const reason = 'Waiting for CI before review';
+    let round: number | undefined;
+    let state: typeof task.state = 'awaiting_review_checks';
+    await page.route('**/api/preferences', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), locale } });
+    });
+    await page.route('**/api/status', async (route) => {
+      const response = await route.fetch();
+      const status = await response.json();
+      await route.fulfill({
+        response,
+        json: { ...status, preferences: { ...status.preferences, locale } },
+      });
+    });
+    await page.route('**' + session, (route) =>
+      route.fulfill({
+        json: {
+          ...board,
+          tasks: [
+            {
+              ...task,
+              ref,
+              revision,
+              state,
+              round,
+              reason,
+              statusLabel: state === 'complete' ? 'Complete' : status,
+              reviewRoundLimit: 15,
+            },
+          ],
+        },
+      }),
+    );
+    let detailReads = 0;
+    let releaseDetails: (() => void) | undefined;
+    const delayedDetails = new Promise<void>((resolve) => {
+      releaseDetails = resolve;
+    });
+    await page.route('**/api/tasks/' + id, async (route) => {
+      detailReads++;
+      const detailState = state;
+      const response = await route.fetch();
+      const detail = await response.json();
+      if (detailState === 'complete') await delayedDetails;
+      await route.fulfill({
+        response,
+        json: {
+          ...detail,
+          task: {
+            ...detail.task,
+            ref,
+            revision,
+            state: detailState,
+            round: 0,
+            reviewRoundLimit: 15,
+            title: detailState === 'complete' ? 'Completed report' : task.title,
+          },
+        },
+      });
+    });
+    await page.goto('/#session/' + group.id);
+    await page.reload();
+    await page
+      .locator('.daddy-mobile-tabs')
+      .getByRole('button', { name: t('Tasks') })
+      .click();
+    const item = page.locator('.daddy-work-item').filter({ hasText: task.title });
+    await expect(item).toContainText(t(status));
+    await expect(item).not.toContainText(roundLabel);
+    expect(detailReads).toBe(0);
+    await item.click();
+    const report = page.getByRole('dialog');
+    await expect(report.getByRole('heading', { name: task.title, exact: true })).toBeVisible();
+    await expect(report).toContainText(t(reason));
+    await expect(report.locator('.daddy-task-meta')).not.toContainText(roundLabel);
+    await expect(
+      report.getByRole('button', { name: t('Review round limit') + ' · 15' }),
+    ).toBeEnabled();
+    for (const number of [1, 2]) {
+      round = number;
+      await expect(report.locator('.daddy-task-meta')).toContainText(roundLabel + ' ' + number);
+      await expect(item.locator('.daddy-work-state')).toContainText(roundLabel + ' ' + number);
+      await expect(report).toContainText(t(status));
+      expect(detailReads).toBe(1);
+    }
+    state = 'complete';
+    try {
+      await expect(report.locator('.daddy-status-pill')).toHaveText(t('Complete'));
+      await expect.poll(() => detailReads).toBe(2);
+      await expect(report).toContainText(roundLabel + ' 2');
+    } finally {
+      releaseDetails?.();
+    }
+    await expect(report.getByRole('heading', { name: 'Completed report' })).toBeVisible();
+    await expect(report).toContainText(roundLabel + ' 2');
+    await expect(
+      report.getByRole('button', { name: t('Review round limit') + ' · 15' }),
+    ).toHaveCount(0);
+    await report.getByRole('button', { name: t('Close'), exact: true }).click();
+    await expect(item).toContainText(roundLabel + ' 2');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+    expect(await item.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  });
+}
+
 test('an open task report follows live confirmation stages', async ({ page }) => {
   await login(page);
   const group = await sessionFixture(page, 'Live task report');

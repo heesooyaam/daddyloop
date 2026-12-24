@@ -80,6 +80,7 @@ import {
   checkWaiverReasonLimit,
   profileText,
   taskReference,
+  visibleReviewRound,
 } from '../core/task-activity.js';
 
 const stamp = (value: string) =>
@@ -972,6 +973,7 @@ export function DaddyWorkspace({ api }: { api: DaddyApi }) {
                 </div>
                 <div className="daddy-work-items">
                   {workItems?.map((task) => {
+                    const round = visibleReviewRound(task);
                     const workspaceName =
                       state.workspaces.find((workspace) => workspace.id === task.workspaceId)
                         ?.name ?? board.workspace?.name;
@@ -995,7 +997,11 @@ export function DaddyWorkspace({ api }: { api: DaddyApi }) {
                           ) : (
                             <span className="daddy-work-dot" aria-hidden="true" />
                           )}
-                          {t(task.statusLabel)}
+                          <span className="daddy-work-label">
+                            {t(task.statusLabel)}
+                            {round !== undefined &&
+                              ' · ' + t('Review round {number}', { number: round })}
+                          </span>
                         </span>
                         {task.queueDetail && (
                           <small className="daddy-muted">{t(task.queueDetail)}</small>
@@ -2053,7 +2059,9 @@ function TaskReport({
   const request = live?.workerRequest ?? value?.task.workerRequest;
   const worker = slot?.number ?? request?.slot;
   const profile = slot ? live?.worker : request?.profile;
-  const ref = live?.ref ?? value?.task.ref;
+  const displayTask = live ?? value?.task;
+  const round = displayTask && visibleReviewRound(displayTask);
+  const ref = displayTask?.ref;
   const prUrl = ref && ref.kind !== 'ticket' ? safeUrl(ref.url) : undefined;
   useEffect(() => {
     if (!connected || !live) return;
@@ -2123,13 +2131,14 @@ function TaskReport({
             <span className="daddy-status-pill">
               {t(live?.statusLabel ?? activityStatus({ task: value.task }))}
             </span>
+            {round !== undefined && <span>{t('Review round {number}', { number: round })}</span>}
             {worker !== undefined && <span>{t('Worker {number}', { number: worker })}</span>}
             {profile && <span>{profileText(profile)}</span>}
           </div>
           <p>{t(live?.reason ?? activityReason(value.task))}</p>
           {board && live && live.state !== 'complete' && !board.group.deletion && (
             <TaskReviewLimitSettings
-              key={id}
+              key={'review-limit:' + id}
               api={api}
               board={board}
               task={value.task}
@@ -2146,7 +2155,7 @@ function TaskReport({
               ? value.task.planning || live.state === 'discussing'
               : value.task.kind === 'code' && !value.task.reportOnly) && (
               <TaskArchitectSettings
-                key={id}
+                key={'architect:' + id}
                 api={api}
                 board={board}
                 taskId={id}
