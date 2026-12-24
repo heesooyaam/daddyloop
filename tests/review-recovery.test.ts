@@ -108,7 +108,12 @@ async function scenario(native?: {
   const finish = (job: Job) =>
     f.store.saveJob({ ...job, status: 'completed', finishedAt: new Date().toISOString() });
   const current = () => f.store.getTask(task.id);
-  const review = async (key: string | string[] | undefined, text = '', waitForCI = false) => {
+  const review = async (
+    key: string | string[] | undefined,
+    text = '',
+    waitForCI = false,
+    status: 'completed' | 'incomplete' = 'completed',
+  ) => {
     await f.engine.review(task.id);
     const t = current(),
       job = claimed();
@@ -126,7 +131,7 @@ async function scenario(native?: {
         line: 10 + t.round,
       });
     await f.engine.completeJob(job, {
-      status: 'completed',
+      status,
       checkedHead: t.revision!.head,
       summary: text || 'Verified with the regression test',
       verifiedCommentIds: key
@@ -211,6 +216,226 @@ it('sets the architect of a native code task only from its current card', async 
 });
 
 const previousFixHint = 'Previous confirmed review fix';
+
+async function workerPrompt(f: ReturnType<typeof daddyFixture>, groupId: string) {
+  const calls = f.agentRuntime.run.mock.calls.length;
+  f.agentRuntime.run.mockImplementationOnce(async ({ task }) => ({
+    status: 'needs_input',
+    checkedHead: task.revision!.head,
+    summary: 'Worker reached',
+    question: 'Which queue owns the correction?',
+  }));
+  await vi.waitFor(async () => {
+    await f.worker.tick();
+    await f.worker.waitForGroup(groupId);
+    expect(f.agentRuntime.run).toHaveBeenCalledTimes(calls + 1);
+  });
+  const input = f.agentRuntime.run.mock.calls[calls][0];
+  expect(input.job.kind).toBe('fix');
+  return taskSession(input).prompt;
+}
+
+it.each(['complete', 'first', 'second', 'both', 'different key', 'third'] as const)(
+  'delivers the previous fix after partial findings are published (%s)',
+  async (partial) => {
+    const { f, task, group, current, review, fix } = await scenario({
+      provider: 'github',
+      authorId: 'owner',
+      legacy: false,
+    });
+    try {
+      let from = current().revision!.head;
+      await review(
+        'deliver',
+        'Earlier published example',
+        false,
+        partial === 'first' || partial === 'both' ? 'incomplete' : 'completed',
+      );
+      const oldId = current().feedback!.comments[0].id;
+      await fix('First correction');
+      if (partial === 'third') {
+        from = current().revision!.head;
+        await review('deliver', 'Second published example');
+        await fix('Second correction');
+      }
+      const to = current().revision!.head;
+      await review(
+        partial === 'different key' ? 'ordering' : 'deliver',
+        'Current published example',
+        false,
+        ['second', 'both', 'different key', 'third'].includes(partial) ? 'incomplete' : 'completed',
+      );
+      expect(current().feedback?.status).toBe('published');
+      const publication = f.store
+        .events(task.id)
+        .findLast((event) =>
+          ['review.published', 'review.findings_published'].includes(event.type),
+        );
+      expect(publication?.type).toBe(
+        ['second', 'both', 'different key', 'third'].includes(partial)
+          ? 'review.findings_published'
+          : 'review.published',
+      );
+      const prompt = await workerPrompt(f, group.id);
+      expect(prompt).toContain('Current published example');
+      expect(prompt).not.toContain('Earlier published example');
+      expect(prompt).not.toContain(JSON.stringify(oldId));
+      const pair = JSON.stringify({ criteria: ['deliver'], from, to });
+      expect(prompt.split(previousFixHint)).toHaveLength(partial === 'different key' ? 1 : 2);
+      if (partial !== 'different key') expect(prompt).toContain(pair);
+      expect(
+        f.store.events(task.id).filter((e) => e.type === 'review.architect_requested'),
+      ).toHaveLength(0);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  { point: 'ordinary' },
+  { point: 'PR delivery' },
+  { point: 'PR delivery', missing: 'confirmation' },
+  { point: 'review delivery' },
+  { point: 'review delivery', missing: 'fingerprint' },
+  { point: 'review delivery', pauseAgain: true },
+  { point: 'saved' },
+  { point: 'CI queued' },
+  { point: 'CI queued', provider: 'gitlab' },
+  { point: 'CI queued', provider: 'arcadia' },
+  { point: 'CI queued', missing: 'assignment' },
+  { point: 'CI delivery' },
+  { point: 'CI saved' },
+] as const)('delivers the previous fix after a session resume (%j)', async (variant) => {
+  const { point } = variant;
+  const missing = 'missing' in variant ? variant.missing : undefined;
+  const { f, task, group, peer, current, remote, review, fix } = await scenario({
+    provider: variant.provider ?? 'github',
+    authorId: 'owner',
+    legacy: false,
+  });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    f.store.saveTask({ ...peer, state: 'paused' });
+    const from = current().revision!.head;
+    await review('deliver', 'Earlier published example');
+    let to = 'e'.repeat(40);
+    const ci = point.startsWith('CI');
+    if (ci) {
+      await fix('First correction');
+      to = current().revision!.head;
+      f.store.setSetting('demo-pr:147', { ...current().pr, checks: 'failing' });
+      await f.engine.review(task.id);
+      expect(current().ciRepairRevision?.head).toBe(to);
+    }
+    const head = ci ? '5'.repeat(40) : to;
+    const original = f.store.activeJobs(task.id)[0];
+    const commit = vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue(head);
+    const resume = async () => {
+      await f.daddy.pause(group.id);
+      const reopened = new Store(join(f.dir, 'state.sqlite'));
+      try {
+        new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
+      } finally {
+        reopened.close();
+      }
+      await f.daddy.resume(group.id);
+    };
+    const tick = async () => {
+      await f.worker.tick();
+      await f.worker.waitForGroup(group.id);
+    };
+    if (point === 'CI queued') await resume();
+    const unavailable = () =>
+      new GitHubRetryError(
+        'github_read_unavailable',
+        'Read failed (HTTP 503)',
+        Date.now() + 60_000,
+        false,
+        503,
+      );
+    f.agentRuntime.run.mockImplementationOnce(async (input) => {
+      expect(taskSession(input).prompt).not.toContain(previousFixHint);
+      if (point === 'PR delivery' || point === 'CI delivery')
+        vi.spyOn(remote, 'getPR').mockRejectedValueOnce(unavailable());
+      if (point === 'review delivery')
+        vi.spyOn(remote, 'getReview').mockRejectedValueOnce(unavailable());
+      return {
+        status: 'completed',
+        checkedHead: input.task.revision!.head,
+        summary: 'Save the correction',
+      };
+    });
+    await tick();
+    if (point.endsWith('delivery')) {
+      expect(commit).not.toHaveBeenCalled();
+      expect(f.store.job(original.id)).toMatchObject({
+        status: 'queued',
+        deferredResult: { status: 'completed' },
+      });
+      await resume();
+      if ('pauseAgain' in variant) await resume();
+      vi.setSystemTime(Date.now() + 65_000);
+      await tick();
+    }
+    expect(current().state, current().reason).toBe('awaiting_push');
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+    const submit = vi.fn(async (_: Task, sha: string) => {
+      f.store.setSetting('demo-pr:147', { ...current().pr, head: sha, checks: 'passing' });
+    });
+    if (point.endsWith('saved')) {
+      vi.spyOn(remote, 'getPR').mockRejectedValueOnce(unavailable());
+      await expect(f.engine.submitSavedFix(task.id, submit)).rejects.toMatchObject({
+        code: 'github_read_unavailable',
+      });
+      expect(submit).not.toHaveBeenCalled();
+      await resume();
+    }
+    await f.engine.submitSavedFix(task.id, submit);
+    await f.engine.submitSavedFix(task.id, submit);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(current().revision?.head).toBe(head);
+    const save = f.store
+      .events(task.id)
+      .filter((event) => event.type === 'author.fixes_saved')
+      .at(-1)!;
+    expect(save.data).toMatchObject({ head });
+    expect(
+      f.store
+        .events(task.id)
+        .filter(
+          (event) =>
+            event.type === 'author.fix_confirmed' &&
+            (event.data as { receiptId: number }).receiptId === save.id,
+        ),
+    ).toHaveLength(1);
+    await review('deliver', 'Current published example');
+    // Drop one receipt at a time after the real workflow reaches the next fix.
+    if (missing === 'confirmation')
+      f.store.db
+        .prepare(
+          "DELETE FROM events WHERE task_id=? AND type='author.fix_confirmed' AND json_extract(data,'$.receiptId')=?",
+        )
+        .run(task.id, save.id);
+    else if (missing === 'assignment')
+      f.store.db
+        .prepare("DELETE FROM events WHERE task_id=? AND run_id=? AND type='job.queued'")
+        .run(task.id, original.id);
+    else if (missing === 'fingerprint')
+      f.store.db
+        .prepare("UPDATE events SET data=json_set(data,'$.feedbackFingerprint','other') WHERE id=?")
+        .run(save.id);
+    const prompt = await workerPrompt(f, group.id);
+    expect(prompt).toContain('Current published example');
+    expect(prompt).not.toContain('Earlier published example');
+    expect(prompt.split(previousFixHint)).toHaveLength(missing ? 1 : 2);
+    if (!missing) expect(prompt).toContain(JSON.stringify({ criteria: ['deliver'], from, to }));
+  } finally {
+    vi.useRealTimers();
+    await f.close();
+  }
+});
 
 it.each(['first fix', 'repeated', 'different key', 'unconfirmed'] as const)(
   'gives the worker the previous confirmed diff for the repeated criterion (%s)',
