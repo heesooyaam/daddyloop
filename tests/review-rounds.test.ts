@@ -201,6 +201,7 @@ it.each([
           fullReviews: 1,
           findingKeys: 1,
           repeatedFindingKeys: 0,
+          longestFindingStreak: 1,
         });
       }
 
@@ -345,7 +346,7 @@ it('keeps rollback-mode changes out of the report until commit', () => {
   }
 });
 
-it('counts finding keys in first full publication order, comparing only adjacent full reviews', () => {
+it('counts finding keys and streaks in first full publication order', () => {
   const dir = mkdtempSync(join(tmpdir(), 'daddy-review-findings-'));
   const file = join(dir, 'fixture.sqlite');
   const expected = [];
@@ -361,34 +362,61 @@ it('counts finding keys in first full publication order, comparing only adjacent
         keys.map((key) => ({
           body: `PRIVATE_TEXT\n\n<!-- daddyloop:${id}:0:1:comment:${key} -->`,
         }));
+      const full = (taskId: string, reviewId: string, keys?: string[]) =>
+        store.event(taskId, 'review.published', {
+          reviewId,
+          snapshot: keys && { comments: comments(taskId, keys) },
+        });
+      const partial = (taskId: string, reviewId: string) =>
+        store.event(taskId, 'review.findings_published', {
+          reviewId,
+          snapshot: { comments: comments(taskId, ['B']) },
+        });
       for (const between of ['none', 'partial', 'clean', 'missing']) {
-        for (const replay of [false, true]) {
+        for (const replay of ['none', 'same', 'changed']) {
           const taskId = `${between}-${replay}`;
           task(taskId);
-          const full = (reviewId: string, keys?: string[]) =>
-            store.event(taskId, 'review.published', {
-              reviewId,
-              snapshot: keys && { comments: comments(taskId, keys) },
-            });
-          full('r1', ['A', 'A', 'B']);
-          if (between === 'partial')
-            store.event(taskId, 'review.findings_published', {
-              reviewId: 'r3',
-              snapshot: { comments: comments(taskId, ['B']) },
-            });
-          if (between === 'clean') full('gap', []);
-          if (between === 'missing') full('gap');
-          full('r2', ['A', 'C']);
-          if (replay) full('r1', ['D']);
-          full('r3', ['A', 'B']);
+          full(taskId, 'r1', ['A', 'A', 'B']);
+          if (between === 'partial') partial(taskId, 'r3');
+          if (between === 'clean') full(taskId, 'gap', []);
+          if (between === 'missing') full(taskId, 'gap');
+          full(taskId, 'r2', ['A', 'C']);
+          if (replay !== 'none') full(taskId, 'r1', replay === 'same' ? ['A', 'A', 'B'] : ['D']);
+          full(taskId, 'r3', ['A', 'B']);
+          const resetsStreak = between === 'clean' || between === 'missing';
           expected.push({
             taskId,
-            fullReviews: between === 'clean' || between === 'missing' ? 4 : 3,
+            fullReviews: resetsStreak ? 4 : 3,
             partialReviews: 0,
             findingKeys: 6,
-            repeatedFindingKeys: between === 'clean' || between === 'missing' ? 1 : 2,
+            repeatedFindingKeys: resetsStreak ? 1 : 2,
+            longestFindingStreak: resetsStreak ? 2 : 3,
           });
         }
+      }
+
+      const streakCases = [
+        { id: 'single', reviews: [['A', 'A']], counts: [1, 0, 1] },
+        { id: 'different-keys', reviews: [['A'], ['A', 'B'], ['B']], counts: [4, 2, 2] },
+        { id: 'key-absent', reviews: [['A'], ['B'], ['A']], counts: [3, 0, 1] },
+        { id: 'earlier-maximum', reviews: [['A'], ['A'], [], ['A']], counts: [3, 1, 2] },
+        { id: 'first-full-order', reviews: [['A'], ['A'], ['B']], counts: [3, 1, 2] },
+      ];
+      for (const { id, reviews, counts } of streakCases) {
+        task(id);
+        for (const [index, keys] of reviews.entries()) {
+          if (id === 'first-full-order' && index === 1) partial(id, 'r3');
+          full(id, `r${index + 1}`, keys);
+        }
+        const [findingKeys, repeatedFindingKeys, longestFindingStreak] = counts;
+        expected.push({
+          taskId: id,
+          fullReviews: reviews.length,
+          partialReviews: 0,
+          findingKeys,
+          repeatedFindingKeys,
+          longestFindingStreak,
+        });
       }
 
       const commentCases = [
@@ -430,6 +458,7 @@ it('counts finding keys in first full publication order, comparing only adjacent
           partialReviews: 0,
           findingKeys: key ? 2 : 0,
           repeatedFindingKeys: key ? 1 : 0,
+          longestFindingStreak: key ? 2 : 0,
         });
       }
     } finally {
@@ -442,7 +471,7 @@ it('counts finding keys in first full publication order, comparing only adjacent
       expected.sort((a, b) => a.taskId.localeCompare(b.taskId)),
     );
     expect(output).not.toMatch(
-      /PRIVATE_|BODY_KEY|FALLBACK_KEY|FOREIGN_KEY|EMBEDDED_KEY|daddyloop:/,
+      /PRIVATE_|BODY_KEY|FALLBACK_KEY|FOREIGN_KEY|EMBEDDED_KEY|daddyloop:|"[A-D]"/,
     );
     expect(runReport(file, 'session')).toBe(output);
     expect(readFileSync(file)).toEqual(before);
@@ -589,6 +618,7 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           partialReviews: 1,
           findingKeys: 0,
           repeatedFindingKeys: 0,
+          longestFindingStreak: 0,
           fixRuns: 2,
         },
       ],
@@ -602,6 +632,7 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           partialReviews: 0,
           findingKeys: 0,
           repeatedFindingKeys: 0,
+          longestFindingStreak: 0,
           fixRuns: 0,
         },
         {
@@ -613,6 +644,7 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           partialReviews: 0,
           findingKeys: 0,
           repeatedFindingKeys: 0,
+          longestFindingStreak: 0,
           fixRuns: 0,
         },
         {
@@ -624,6 +656,7 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           partialReviews: 0,
           findingKeys: 0,
           repeatedFindingKeys: 0,
+          longestFindingStreak: 0,
           fixRuns: 0,
         },
       ],
@@ -642,6 +675,7 @@ it('reports confirmed review rounds and actual fix starts from a read-only sessi
           partialReviews: 0,
           findingKeys: 0,
           repeatedFindingKeys: 0,
+          longestFindingStreak: 0,
           fixRuns: 0,
         },
       ],
