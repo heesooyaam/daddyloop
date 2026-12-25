@@ -292,7 +292,27 @@ it.each(['complete', 'first', 'second', 'both', 'different key', 'third'] as con
   },
 );
 
-it.each([
+it.each<{
+  point: string;
+  provider?: 'github' | 'gitlab' | 'arcadia';
+  quota?: number;
+  handoff?:
+    | 'session after quota'
+    | 'task before quota'
+    | 'task after quota'
+    | 'session then task'
+    | 'task then worker'
+    | 'task twice then session';
+  question?: 'before' | 'after' | 'twice';
+  pauseQuestion?: boolean;
+  pause?: 'before' | 'waiting' | 'both' | 'none';
+  pauseAgain?: boolean;
+  reviewer?: 'before' | 'paused' | 'resumed';
+  worker?: 'queued' | 'running';
+  differentKey?: boolean;
+  missing?:
+    'confirmation' | 'fingerprint' | 'assignment' | 'quota link' | 'question link' | 'pause link';
+}>([
   { point: 'ordinary' },
   { point: 'PR delivery' },
   { point: 'PR delivery', missing: 'confirmation' },
@@ -323,12 +343,44 @@ it.each([
   { point: 'CI queued', quota: 1, pause: 'none' },
   { point: 'CI delivery' },
   { point: 'CI saved' },
-] as const)('delivers the previous fix after a session resume (%j)', async (variant) => {
-  const { point } = variant;
-  const missing = 'missing' in variant ? variant.missing : undefined;
-  const quota = variant.quota ?? 0;
-  const workerChange = variant.worker;
-  const reviewerChange = variant.reviewer;
+  ...(['github', 'gitlab', 'arcadia'] as const).flatMap((provider) =>
+    (['CI direct', 'CI delivery', 'CI saved'] as const).flatMap((point) =>
+      (
+        [
+          { quota: 1, handoff: 'session after quota' },
+          { quota: 1, handoff: 'task before quota' },
+          { quota: 1, handoff: 'task after quota' },
+          { question: 'before' },
+          { quota: 1, question: 'before' },
+          { quota: 1, question: 'after' },
+        ] as const
+      ).map((handoff) => ({ point, provider, ...handoff })),
+    ),
+  ),
+  { point: 'CI saved', quota: 1, handoff: 'session then task', provider: 'arcadia' },
+  { point: 'CI delivery', quota: 1, handoff: 'task then worker' },
+  { point: 'CI direct', quota: 2, handoff: 'task after quota' },
+  { point: 'CI saved', quota: 1, handoff: 'task twice then session', provider: 'arcadia' },
+  { point: 'CI direct', quota: 1, handoff: 'task after quota', missing: 'quota link' },
+  { point: 'CI delivery', quota: 1, handoff: 'task after quota', missing: 'pause link' },
+  { point: 'CI direct', question: 'before', pauseQuestion: true },
+  { point: 'CI saved', quota: 1, handoff: 'task after quota', question: 'after' },
+  { point: 'CI direct', quota: 1, question: 'twice', provider: 'gitlab' },
+  { point: 'CI direct', question: 'before', missing: 'question link' },
+  { point: 'CI direct', question: 'before', missing: 'assignment' },
+  { point: 'CI direct', question: 'before', missing: 'confirmation' },
+  { point: 'CI direct', question: 'before', differentKey: true },
+])('delivers the previous fix after a session resume (%j)', async (variant) => {
+  const {
+    point,
+    missing,
+    quota = 0,
+    worker: workerChange,
+    reviewer: reviewerChange,
+    handoff,
+    question,
+    pause = 'none',
+  } = variant;
   const { f, task, group, peer, current, remote, review, fix } = await scenario({
     provider: variant.provider ?? 'github',
     draft: quota ? false : undefined,
@@ -390,6 +442,52 @@ it.each([
       await f.worker.tick();
       await f.worker.waitForGroup(group.id);
     };
+    let coordinatorCall = 0;
+    const coordinate = async (...actions: ('pause_task' | 'resume_task' | 'message_worker')[]) => {
+      f.daddy.chat(group.id, 'Continue the CI repair');
+      const coordinator = f.store.daddyJobs(group.id).at(-1)!;
+      for (const action of actions) {
+        await f.daddy.call(
+          coordinator,
+          action,
+          {
+            taskId: task.id,
+            ...(action === 'pause_task' && { reason: 'Pause this repair' }),
+            ...(action === 'message_worker' && { instruction: 'Use queue A' }),
+          },
+          action + '-' + ++coordinatorCall,
+          new AbortController().signal,
+        );
+        if (action === 'pause_task') {
+          expect(current().state).toBe('paused');
+          if (handoff === 'task twice then session') {
+            const reopened = new Store(join(f.dir, 'state.sqlite'));
+            try {
+              new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
+            } finally {
+              reopened.close();
+            }
+          }
+        }
+      }
+    };
+    const askAndAnswer = async () => {
+      f.agentRuntime.run.mockResolvedValueOnce({
+        status: 'needs_input',
+        checkedHead: to,
+        question: 'Which queue owns the correction?',
+        summary: 'Waiting for an answer',
+      });
+      await tick();
+      expect(current()).toMatchObject({
+        state: 'needs_input',
+        reason: 'Which queue owns the correction?',
+      });
+      if (variant.pauseQuestion) await resume();
+      await coordinate('message_worker');
+      expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', input: 'Use queue A' }]);
+      expect(commit).not.toHaveBeenCalled();
+    };
     const changeWorker = async (force: boolean) => {
       const profile = { engine: 'codex', model: 'gpt-5.6-sol', effort: 'medium' } as const;
       expect(
@@ -399,21 +497,20 @@ it.each([
         }),
       ).toMatchObject({ restarted: force });
     };
-    if (workerChange === 'queued') await changeWorker(false);
-    if (workerChange === 'running') {
+    const replaceRunningWorker = async () => {
       f.agentRuntime.run.mockImplementationOnce(async ({ task: input }) => {
         await changeWorker(true);
         return { status: 'completed', checkedHead: input.revision!.head, summary: 'Cancelled' };
       });
       await tick();
       expect(commit).not.toHaveBeenCalled();
-    }
-    if (
-      point === 'CI queued' &&
-      (quota ? ['before', 'both'].includes(variant.pause!) : !workerChange)
-    ) {
+    };
+    if (workerChange === 'queued') await changeWorker(false);
+    if (workerChange === 'running') await replaceRunningWorker();
+    if (point === 'CI queued' && (quota ? ['before', 'both'].includes(pause) : !workerChange)) {
       await resume();
     }
+    if (question === 'before' || question === 'twice') await askAndAnswer();
     for (let failure = 0; failure < quota; failure++) {
       f.agentRuntime.run.mockRejectedValueOnce(
         new AppError(
@@ -424,12 +521,32 @@ it.each([
       await vi.waitFor(async () => {
         await tick();
         expect(f.agentRuntime.run).toHaveBeenCalledTimes(
-          failure + 1 + Number(workerChange === 'running'),
+          failure +
+            1 +
+            Number(workerChange === 'running') +
+            Number(question === 'before' || question === 'twice'),
         );
         expect(current().state, current().reason).toBe('needs_input');
       });
-      if (failure === 0 && ['waiting', 'both'].includes(variant.pause!)) await resume();
+      if (failure === 0 && ['waiting', 'both'].includes(pause)) await resume();
+      if (handoff === 'task before quota') await coordinate('pause_task', 'resume_task');
       vi.setSystemTime(Date.now() + 65_000);
+    }
+    if (quota && (handoff || question)) {
+      await vi.waitFor(async () => {
+        await f.engine.recoverQuotaJob(task.id);
+        expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', status: 'queued' }]);
+      });
+      if (handoff === 'session then task') await resume();
+      if (handoff && handoff !== 'session after quota' && handoff !== 'task before quota') {
+        await coordinate('pause_task', 'resume_task');
+        if (handoff === 'task twice then session') {
+          await coordinate('pause_task', 'resume_task');
+          await resume();
+        }
+      } else if (handoff === 'session after quota') await resume();
+      if (handoff === 'task then worker') await replaceRunningWorker();
+      if (question === 'after' || question === 'twice') await askAndAnswer();
     }
     const unavailable = () =>
       new GitHubRetryError(
@@ -451,7 +568,7 @@ it.each([
         summary: 'Save the correction',
       };
     });
-    if (quota)
+    if (quota && !handoff && !question)
       await vi.waitFor(async () => {
         await tick();
         expect(current().state, current().reason).toBe('awaiting_push');
@@ -459,19 +576,23 @@ it.each([
     else await tick();
     if (point.endsWith('delivery')) {
       expect(commit).not.toHaveBeenCalled();
-      expect(f.store.job(original.id)).toMatchObject({
+      const delivery = f.agentRuntime.run.mock.lastCall![0].job.id;
+      expect(f.store.job(delivery)).toMatchObject({
         status: 'queued',
         deferredResult: { status: 'completed' },
       });
       await resume();
-      if ('pauseAgain' in variant) await resume();
+      if (variant.pauseAgain) await resume();
       vi.setSystemTime(Date.now() + 65_000);
       await tick();
     }
     expect(current().state, current().reason).toBe('awaiting_push');
     expect(commit).toHaveBeenCalledTimes(1);
     expect(f.agentRuntime.run).toHaveBeenCalledTimes(
-      1 + quota + Number(workerChange === 'running'),
+      1 +
+        quota +
+        Number(workerChange === 'running' || handoff === 'task then worker') +
+        (question === 'twice' ? 2 : Number(Boolean(question))),
     );
     const submit = vi.fn(async (_: Task, sha: string) => {
       f.store.setSetting('demo-pr:147', { ...current().pr, head: sha, checks: 'passing' });
@@ -488,11 +609,14 @@ it.each([
     await f.engine.submitSavedFix(task.id, submit);
     expect(submit).toHaveBeenCalledTimes(1);
     expect(current().revision?.head).toBe(head);
-    const save = f.store
+    const saves = f.store
       .events(task.id)
-      .filter((event) => event.type === 'author.fixes_saved')
-      .at(-1)!;
-    expect(save.data).toMatchObject({ head });
+      .filter(
+        (event) =>
+          event.type === 'author.fixes_saved' && (event.data as { head: string }).head === head,
+      );
+    expect(saves).toHaveLength(1);
+    const [save] = saves;
     expect(
       f.store
         .events(task.id)
@@ -521,6 +645,18 @@ it.each([
     else if (missing === 'quota link')
       f.store.db
         .prepare("DELETE FROM events WHERE task_id=? AND type='job.quota_resumed'")
+        .run(task.id);
+    else if (missing === 'question link')
+      f.store.db
+        .prepare(
+          "UPDATE events SET data=json_set(data,'$.inputRunId','other') WHERE task_id=? AND type='task.state' AND json_extract(data,'$.inputRunId')=?",
+        )
+        .run(task.id, original.id);
+    else if (missing === 'pause link')
+      f.store.db
+        .prepare(
+          "DELETE FROM events WHERE task_id=? AND type='task.state' AND json_extract(data,'$.state')='fixing' AND json_extract(data,'$.previousState')='paused'",
+        )
         .run(task.id);
     const prompt = await workerPrompt(f, group.id);
     expect(prompt).toContain('Current published example');
