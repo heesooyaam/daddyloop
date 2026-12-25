@@ -618,7 +618,7 @@ export class Workspaces {
           }
         }
         const dirty = await run(['status', '--porcelain'], target);
-        if (dirty)
+        if (dirty && !(await this.matchesSavedTicketFix(task, target, current, signal)))
           throw new AppError(
             'workspace_dirty',
             `Author workspace contains uncommitted changes: ${target}. Inspect them before updating the revision.`,
@@ -632,7 +632,11 @@ export class Workspaces {
             `Author workspace has unpushed or diverging commits: ${target}. Reconcile them manually.`,
           );
         }
-        await run(['checkout', '--detach', task.revision.head], target);
+        if (dirty) {
+          // The index already contains this exact commit. Detach just this worktree,
+          // leaving the ticket branch, index and working files untouched.
+          await run(['update-ref', '--no-deref', 'HEAD', task.revision.head, current], target);
+        } else await run(['checkout', '--detach', task.revision.head], target);
       }
     }
     if (role === 'author') {
@@ -644,6 +648,50 @@ export class Workspaces {
       task.reviewerWorktree = target;
     }
     return target;
+  }
+  private async matchesSavedTicketFix(
+    task: Task,
+    cwd: string,
+    current: string,
+    signal?: AbortSignal,
+  ) {
+    const head = task.revision?.head;
+    const branch = task.ticketRepository?.branch;
+    if (
+      !head ||
+      task.pr?.head !== head ||
+      task.pendingAuthorHead !== head ||
+      task.pendingFix ||
+      task.fixSave ||
+      task.authorBaseHead !== current ||
+      branch !== 'daddyloop/' + task.id ||
+      task.pr.branch !== branch
+    )
+      return false;
+    const run = (args: string[]) => git(args, cwd, {}, signal);
+    const dir = await run(['rev-parse', '--absolute-git-dir']);
+    if (
+      ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'].some(
+        (name) => existsSync(join(dir, name)),
+      )
+    )
+      return false;
+    // commitFix records a private ref but deliberately never advances an attached branch.
+    return (
+      (await run(['symbolic-ref', '-q', 'HEAD']).catch(() => '')) === 'refs/heads/' + branch &&
+      (await run(['show', '-s', '--format=%P', head])) === current &&
+      !!(await run([
+        'for-each-ref',
+        '--count=1',
+        '--points-at',
+        head,
+        '--format=%(refname)',
+        'refs/daddyloop/fixes/',
+      ])) &&
+      !(await run(['diff', '--cached', '--name-only', '--ignore-submodules=none', head])) &&
+      !(await run(['diff', '--name-only', '--ignore-submodules=none'])) &&
+      !(await run(['ls-files', '--others', '--exclude-standard']))
+    );
   }
   private async savedConflictMerge(cwd: string, head: string, base: string, signal?: AbortSignal) {
     // A restart can occur between creating the merge commit and recording its SHA.
