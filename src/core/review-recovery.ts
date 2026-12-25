@@ -2914,13 +2914,17 @@ export function sessionPauseRestored(
 
 export const ciFixReason = 'Worker assigned to fix failing CI';
 
-// Session restoration queues the replacement between the pause and restored
-// task states. The firstAttemptId alone also occurs on other kinds of retry.
-function* sessionFixPredecessors(store: Store, task: Task, job: Job, head: string, before: number) {
-  if (!task.groupId || !job.firstAttemptId) return;
+// A job's firstAttemptId identifies its family, not the preceding handoff.
+function* fixPredecessors(store: Store, task: Task, job: Job, head: string, before: number) {
+  if (job.groupId !== task.groupId || !job.firstAttemptId) return;
   const jobs = store.jobs(task.id);
   const queue = store.db.prepare(
-    `SELECT min(id) AS id FROM events WHERE task_id=? AND run_id=? AND type='job.queued'`,
+    `SELECT id,data FROM events WHERE task_id=? AND run_id=? AND type='job.queued'
+     ORDER BY id LIMIT 1`,
+  );
+  const quotaResume = store.db.prepare(
+    `SELECT id,data FROM events WHERE task_id=? AND run_id=? AND type='job.quota_resumed'
+     AND id>? AND id<? ORDER BY id LIMIT 1`,
   );
   const states = (order: 'ASC' | 'DESC', compare: '<' | '>') =>
     store.db.prepare(
@@ -2932,50 +2936,87 @@ function* sessionFixPredecessors(store: Store, task: Task, job: Job, head: strin
   const target = reviewTarget(task)!;
   let current = job;
   while (current.firstAttemptId) {
-    const queued = Number(queue.get(task.id, current.id)?.id);
-    if (!queued || queued >= before) return;
-    const pause = previousState.get(task.id, queued);
-    const resume = nextState.get(task.id, queued);
-    if (!pause || !resume || Number(resume.id) >= before) return;
-    const paused = JSON.parse(String(pause.data));
-    const resumed = JSON.parse(String(resume.data));
-    const prior = previousState.get(task.id, Number(pause.id));
-    const running = prior && JSON.parse(String(prior.data));
-    if (
-      paused.state !== 'paused' ||
-      paused.reason !== 'Paused with the session' ||
-      paused.generation !== current.generation ||
-      resumed.state !== 'fixing' ||
-      resumed.generation !== current.generation ||
-      running?.state !== resumed.state ||
-      running.reason !== resumed.reason ||
-      running.generation !== current.generation - 1 ||
-      (running.head !== undefined && running.head !== head) ||
-      !sessionPauseRestored(store, task.groupId, Number(pause.id), Number(resume.id), before)
-    )
-      return;
-    const [previous, ambiguous] = jobs.filter(
-      (candidate) =>
-        candidate.groupId === task.groupId &&
-        current.groupId === task.groupId &&
-        candidate.groupGeneration !== undefined &&
-        candidate.groupGeneration + 1 === current.groupGeneration &&
-        candidate.generation + 1 === current.generation &&
-        candidate.kind === 'fix' &&
-        candidate.role === 'author' &&
-        candidate.status === 'cancelled' &&
-        candidate.input === current.input &&
-        (candidate.firstAttemptId ?? candidate.id) === current.firstAttemptId,
-    );
-    if (!previous || ambiguous) return;
-    const priorQueue = Number(queue.get(task.id, previous.id)?.id);
+    const entry = queue.get(task.id, current.id);
+    if (!entry || Number(entry.id) >= before) return;
+    const queued = Number(entry.id);
+    const assignment = JSON.parse(String(entry.data));
+    const retry = quotaResume.get(task.id, current.id, queued, before);
+    const sameFix = (candidate: Job) =>
+      candidate.groupId === task.groupId &&
+      candidate.kind === 'fix' &&
+      candidate.role === 'author' &&
+      (candidate.firstAttemptId ?? candidate.id) === current.firstAttemptId;
+
+    let previous: Job | undefined;
+    let boundary = queued;
+    if (assignment.replaces) {
+      previous = jobs.find(
+        (candidate) => candidate.id === assignment.replaces && sameFix(candidate),
+      );
+      if (
+        !previous ||
+        previous.status !== 'cancelled' ||
+        previous.input !== current.input ||
+        previous.generation !== assignment.previousGeneration ||
+        current.generation !== assignment.generation ||
+        current.generation !== previous.generation + 1
+      )
+        return;
+    } else if (retry) {
+      const { previousRun } = JSON.parse(String(retry.data));
+      previous = jobs.find((candidate) => candidate.id === previousRun && sameFix(candidate));
+      if (
+        !previous ||
+        !codexQuotaFailure(previous) ||
+        current.quotaStoppedAt !== (previous.finishedAt ?? previous.createdAt) ||
+        previous.generation > current.generation
+      )
+        return;
+    } else {
+      // Session restoration queues the replacement between the pause and restored
+      // states. A shared reviewer change can independently advance the group.
+      // Replacing a running worker advances the task in its queue entry, so the
+      // preceding task.state may still belong to an earlier worker.
+      if (!task.groupId) return;
+      const pause = previousState.get(task.id, queued);
+      const resume = nextState.get(task.id, queued);
+      if (!pause || !resume || Number(resume.id) >= before) return;
+      const paused = JSON.parse(String(pause.data));
+      const resumed = JSON.parse(String(resume.data));
+      const prior = previousState.get(task.id, Number(pause.id));
+      const running = prior && JSON.parse(String(prior.data));
+      if (
+        paused.state !== 'paused' ||
+        paused.reason !== 'Paused with the session' ||
+        paused.generation !== current.generation ||
+        resumed.state !== 'fixing' ||
+        resumed.generation !== current.generation ||
+        running?.state !== resumed.state ||
+        running.reason !== resumed.reason ||
+        !(running.generation < current.generation) ||
+        (running.head !== undefined && running.head !== head) ||
+        !sessionPauseRestored(store, task.groupId, Number(pause.id), Number(resume.id), before)
+      )
+        return;
+      const [cancelled, ambiguous] = jobs.filter(
+        (candidate) =>
+          sameFix(candidate) &&
+          candidate.generation + 1 === current.generation &&
+          candidate.status === 'cancelled' &&
+          candidate.input === current.input,
+      );
+      if (!cancelled || ambiguous) return;
+      previous = cancelled;
+      boundary = Number(pause.id);
+    }
+    const priorQueue = queue.get(task.id, previous.id);
     if (
       !priorQueue ||
-      priorQueue >= Number(pause.id) ||
-      historyMoved(store, task.id, priorQueue, before, head, target)
+      Number(priorQueue.id) >= boundary ||
+      historyMoved(store, task.id, Number(priorQueue.id), before, head, target)
     )
       return;
-    before = Number(pause.id);
+    before = boundary;
     yield { job: previous, before };
     current = previous;
   }
@@ -2991,7 +3032,7 @@ function resumedFixFeedback(
   if (receipt.conflict || !receipt.reviewId || !receipt.feedbackFingerprint) return;
   const job = store.job(attempt.runId);
   if (!job) return;
-  const predecessors = sessionFixPredecessors(store, task, job, attempt.before.head, saved);
+  const predecessors = fixPredecessors(store, task, job, attempt.before.head, saved);
   const first = predecessors.next();
   if (first.done) return;
   const pending = first.value.job;
@@ -3033,7 +3074,7 @@ function confirmedCIRepair(
   attempt: ReviewFixAttempt,
   saved: number,
   before: number,
-  followSessionResume: boolean,
+  followHandoffs: boolean,
 ) {
   const taskId = task.id;
   const completed = store.job(attempt.runId);
@@ -3045,7 +3086,7 @@ function confirmedCIRepair(
   )
     return false;
   const original =
-    completed.quotaStoppedAt && completed.firstAttemptId
+    !followHandoffs && completed.quotaStoppedAt && completed.firstAttemptId
       ? store.job(completed.firstAttemptId)
       : undefined;
   // The quota retry has its own save and push, but its assignment belongs to the original run.
@@ -3077,8 +3118,8 @@ function confirmedCIRepair(
   if (
     !hasAssignment(assigned, saved) &&
     !(
-      followSessionResume &&
-      [...sessionFixPredecessors(store, task, completed, attempt.before.head, saved)].some(
+      followHandoffs &&
+      [...fixPredecessors(store, task, completed, attempt.before.head, saved)].some(
         ({ job, before }) => hasAssignment(job, before),
       )
     )

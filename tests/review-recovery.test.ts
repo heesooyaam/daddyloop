@@ -296,7 +296,12 @@ it.each([
   { point: 'ordinary' },
   { point: 'PR delivery' },
   { point: 'PR delivery', missing: 'confirmation' },
+  { point: 'PR delivery', reviewer: 'before' },
+  { point: 'PR delivery', reviewer: 'paused' },
+  { point: 'PR delivery', reviewer: 'resumed', differentKey: true },
   { point: 'review delivery' },
+  { point: 'review delivery', reviewer: 'resumed' },
+  { point: 'review delivery', reviewer: 'paused', missing: 'fingerprint' },
   { point: 'review delivery', missing: 'fingerprint' },
   { point: 'review delivery', pauseAgain: true },
   { point: 'saved' },
@@ -304,17 +309,47 @@ it.each([
   { point: 'CI queued', provider: 'gitlab' },
   { point: 'CI queued', provider: 'arcadia' },
   { point: 'CI queued', missing: 'assignment' },
+  { point: 'CI queued', reviewer: 'paused' },
+  { point: 'CI delivery', reviewer: 'resumed' },
+  { point: 'CI queued', worker: 'queued' },
+  { point: 'CI queued', worker: 'running' },
+  { point: 'CI queued', worker: 'running', missing: 'assignment' },
+  { point: 'CI queued', worker: 'running', quota: 1, pause: 'before' },
+  { point: 'CI queued', quota: 1, pause: 'before' },
+  { point: 'CI queued', quota: 2, pause: 'before' },
+  { point: 'CI queued', quota: 2, pause: 'waiting' },
+  { point: 'CI queued', quota: 2, pause: 'both' },
+  { point: 'CI queued', quota: 2, pause: 'both', missing: 'quota link' },
+  { point: 'CI queued', quota: 1, pause: 'none' },
   { point: 'CI delivery' },
   { point: 'CI saved' },
 ] as const)('delivers the previous fix after a session resume (%j)', async (variant) => {
   const { point } = variant;
   const missing = 'missing' in variant ? variant.missing : undefined;
+  const quota = variant.quota ?? 0;
+  const workerChange = variant.worker;
+  const reviewerChange = variant.reviewer;
   const { f, task, group, peer, current, remote, review, fix } = await scenario({
     provider: variant.provider ?? 'github',
+    draft: quota ? false : undefined,
     authorId: 'owner',
     legacy: false,
   });
   vi.useFakeTimers({ toFake: ['Date'] });
+  if (quota)
+    f.engine.codexQuota = new CodexQuota(f.store, {
+      read: async () => ({
+        engine: 'codex',
+        name: 'Codex',
+        source: 'fixture',
+        available: true,
+        stale: false,
+        ordinaryUsageAllowed: true,
+        retrievedAt: new Date().toISOString(),
+        buckets: [],
+        resets: { availableCount: null, canUse: false, credits: [] },
+      }),
+    });
   try {
     f.store.saveTask({ ...peer, state: 'paused' });
     const from = current().revision!.head;
@@ -331,8 +366,17 @@ it.each([
     const head = ci ? '5'.repeat(40) : to;
     const original = f.store.activeJobs(task.id)[0];
     const commit = vi.spyOn(f.checkouts, 'commitFix').mockResolvedValue(head);
+    const changeReviewer = async () => {
+      const { daddy } = f.store.getGroup(group.id);
+      await f.daddy.settings(group.id, {
+        profiles: { daddy: { ...daddy, effort: daddy.effort === 'medium' ? 'high' : 'medium' } },
+        forceDaddy: true,
+      });
+    };
     const resume = async () => {
+      if (reviewerChange === 'before') await changeReviewer();
       await f.daddy.pause(group.id);
+      if (reviewerChange === 'paused') await changeReviewer();
       const reopened = new Store(join(f.dir, 'state.sqlite'));
       try {
         new Engine(reopened, () => new DemoProvider(reopened)).recoverInterruptedJobs();
@@ -340,12 +384,53 @@ it.each([
         reopened.close();
       }
       await f.daddy.resume(group.id);
+      if (reviewerChange === 'resumed') await changeReviewer();
     };
     const tick = async () => {
       await f.worker.tick();
       await f.worker.waitForGroup(group.id);
     };
-    if (point === 'CI queued') await resume();
+    const changeWorker = async (force: boolean) => {
+      const profile = { engine: 'codex', model: 'gpt-5.6-sol', effort: 'medium' } as const;
+      expect(
+        await f.daddy.configureWorker(group.id, 1, profile, {
+          force,
+          expectedTaskId: force ? task.id : undefined,
+        }),
+      ).toMatchObject({ restarted: force });
+    };
+    if (workerChange === 'queued') await changeWorker(false);
+    if (workerChange === 'running') {
+      f.agentRuntime.run.mockImplementationOnce(async ({ task: input }) => {
+        await changeWorker(true);
+        return { status: 'completed', checkedHead: input.revision!.head, summary: 'Cancelled' };
+      });
+      await tick();
+      expect(commit).not.toHaveBeenCalled();
+    }
+    if (
+      point === 'CI queued' &&
+      (quota ? ['before', 'both'].includes(variant.pause!) : !workerChange)
+    ) {
+      await resume();
+    }
+    for (let failure = 0; failure < quota; failure++) {
+      f.agentRuntime.run.mockRejectedValueOnce(
+        new AppError(
+          'incomplete_turn',
+          'Codex turn failed: {"codexErrorInfo":"usageLimitExceeded"}',
+        ),
+      );
+      await vi.waitFor(async () => {
+        await tick();
+        expect(f.agentRuntime.run).toHaveBeenCalledTimes(
+          failure + 1 + Number(workerChange === 'running'),
+        );
+        expect(current().state, current().reason).toBe('needs_input');
+      });
+      if (failure === 0 && ['waiting', 'both'].includes(variant.pause!)) await resume();
+      vi.setSystemTime(Date.now() + 65_000);
+    }
     const unavailable = () =>
       new GitHubRetryError(
         'github_read_unavailable',
@@ -366,7 +451,12 @@ it.each([
         summary: 'Save the correction',
       };
     });
-    await tick();
+    if (quota)
+      await vi.waitFor(async () => {
+        await tick();
+        expect(current().state, current().reason).toBe('awaiting_push');
+      });
+    else await tick();
     if (point.endsWith('delivery')) {
       expect(commit).not.toHaveBeenCalled();
       expect(f.store.job(original.id)).toMatchObject({
@@ -380,7 +470,9 @@ it.each([
     }
     expect(current().state, current().reason).toBe('awaiting_push');
     expect(commit).toHaveBeenCalledTimes(1);
-    expect(f.agentRuntime.run).toHaveBeenCalledTimes(1);
+    expect(f.agentRuntime.run).toHaveBeenCalledTimes(
+      1 + quota + Number(workerChange === 'running'),
+    );
     const submit = vi.fn(async (_: Task, sha: string) => {
       f.store.setSetting('demo-pr:147', { ...current().pr, head: sha, checks: 'passing' });
     });
@@ -410,7 +502,7 @@ it.each([
             (event.data as { receiptId: number }).receiptId === save.id,
         ),
     ).toHaveLength(1);
-    await review('deliver', 'Current published example');
+    await review(variant.differentKey ? 'ordering' : 'deliver', 'Current published example');
     // Drop one receipt at a time after the real workflow reaches the next fix.
     if (missing === 'confirmation')
       f.store.db
@@ -426,11 +518,16 @@ it.each([
       f.store.db
         .prepare("UPDATE events SET data=json_set(data,'$.feedbackFingerprint','other') WHERE id=?")
         .run(save.id);
+    else if (missing === 'quota link')
+      f.store.db
+        .prepare("DELETE FROM events WHERE task_id=? AND type='job.quota_resumed'")
+        .run(task.id);
     const prompt = await workerPrompt(f, group.id);
     expect(prompt).toContain('Current published example');
     expect(prompt).not.toContain('Earlier published example');
-    expect(prompt.split(previousFixHint)).toHaveLength(missing ? 1 : 2);
-    if (!missing) expect(prompt).toContain(JSON.stringify({ criteria: ['deliver'], from, to }));
+    const expected = !missing && !variant.differentKey;
+    expect(prompt.split(previousFixHint)).toHaveLength(expected ? 2 : 1);
+    if (expected) expect(prompt).toContain(JSON.stringify({ criteria: ['deliver'], from, to }));
   } finally {
     vi.useRealTimers();
     await f.close();
