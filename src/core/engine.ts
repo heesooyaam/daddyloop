@@ -15,6 +15,7 @@ import {
 import { sameTicketRequirements } from './ticket-workflow.js';
 import { attestReviewLesson, savePublishedLesson } from './review-lessons.js';
 import {
+  answeredFixReason,
   cancelledReviewPlan,
   ciFixReason,
   feedbackFingerprint,
@@ -8643,7 +8644,7 @@ export class Engine {
   private queueAnsweredFix(task: Task, text: string, actionId?: string) {
     this.rememberClarification(task, text);
     task.resumeState = 'fixing';
-    this.state(task, 'fixing', 'Continuing the fix with the answer from the session');
+    this.state(task, 'fixing', answeredFixReason);
     this.store.enqueue(task, 'author', 'fix', text, actionId);
   }
   async chat(
