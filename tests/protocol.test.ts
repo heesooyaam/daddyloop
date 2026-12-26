@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
+import { prRef } from '../src/core/types.js';
 import { fixture } from './helpers.js';
 it('captures the executable for a running turn and reads the new selection only on the next turn', async () => {
   const f = await fixture();
@@ -199,13 +200,22 @@ it.each(['malformed', 'exit'])(
   },
 );
 
-it('applies separate role models and efforts on thread start, resume and every turn', async () => {
+it('delivers current role instructions, model and effort on thread start and resume', async () => {
   const f = await fixture(),
     dir = mkdtempSync(join(tmpdir(), 'daddyloop-protocol-test-'));
   try {
-    for (const role of ['author', 'reviewer'] as const) {
+    let planningThread: string | undefined;
+    for (const [kind, role, rule] of [
+      ['plan', 'author', 'identify a source of inputs and the expected outcome'],
+      ['implement', 'author', 'run the same small sample before and after'],
+      ['fix', 'author', 'run the same small sample before and after'],
+      ['review', 'reviewer', 'independently choose a check at the same boundary'],
+    ] as const) {
       const model = role === 'author' ? 'gpt-5.6-sol' : 'gpt-6-astra',
-        log = join(dir, role + '.jsonl');
+        log = join(dir, kind + '.jsonl');
+      const resumedThread =
+        kind === 'implement' ? planningThread : kind === 'review' ? 'thread-fixture' : undefined;
+      const method = resumedThread ? 'thread/resume' : 'thread/start';
       const runtime = new CodexRuntime({
         executable: process.execPath,
         args: [resolve('tests/fixtures/fake-codex.mjs'), 'happy', log],
@@ -213,12 +223,16 @@ it('applies separate role models and efforts on thread start, resume and every t
       });
       const task = {
         ...f.task,
-        ...(role === 'reviewer' ? { reviewerThreadId: 'thread-fixture' } : {}),
+        ...(kind === 'plan' || kind === 'implement'
+          ? { ref: { ...prRef(f.task), kind: 'ticket' as const, key: 'verification' } }
+          : {}),
+        ...(kind === 'implement' ? { authorThreadId: resumedThread } : {}),
+        ...(kind === 'review' ? { reviewerThreadId: resumedThread } : {}),
       };
       const job = {
         ...f.job(),
         role,
-        kind: role === 'author' ? ('fix' as const) : ('review' as const),
+        kind,
         profile: { engine: 'codex' as const, model, effort: 'max' as const },
         instructions: { prompt: `Custom ${role} instructions for this task.` },
       };
@@ -228,7 +242,9 @@ it('applies separate role models and efforts on thread start, resume and every t
         cwd: process.cwd(),
         prompt: 'Test',
         signal: new AbortController().signal,
-        onSession: () => {},
+        onSession: (thread) => {
+          if (kind === 'plan') planningThread = thread;
+        },
         onEvent: () => {},
         onTool: async () => ({}),
       });
@@ -236,27 +252,25 @@ it('applies separate role models and efforts on thread start, resume and every t
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line));
-      expect(
-        packets.find(
-          (packet) => packet.method === (role === 'reviewer' ? 'thread/resume' : 'thread/start'),
-        ).params.model,
-      ).toBe(model);
-      expect(packets.find((packet) => packet.method === 'turn/start').params).toMatchObject({
+      if (kind === 'plan') expect(planningThread).toBeTruthy();
+      const threadRequest = packets.find((packet) => packet.method === method);
+      expect(threadRequest.params.model).toBe(model);
+      const turns = packets.filter((packet) => packet.method === 'turn/start');
+      expect(turns).toHaveLength(1);
+      expect(turns[0].params).toMatchObject({
         model,
         effort: 'max',
       });
-      const instructions = packets.find(
-        (packet) => packet.method === (role === 'reviewer' ? 'thread/resume' : 'thread/start'),
-      ).params.developerInstructions;
+      const instructions = threadRequest.params.developerInstructions;
       expect(instructions).toContain(job.instructions.prompt);
-      expect(instructions).toContain(
-        role === 'author'
-          ? 'extend that table to other sources'
-          : 'independently find another source of the same outcome',
-      );
+      expect.soft(instructions).toContain(rule);
+      if (kind === 'fix') expect(instructions).toContain('extend that table to other sources');
+      if (kind === 'review')
+        expect(instructions).toContain('independently find another source of the same outcome');
       const injected = packets.find((packet) => packet.method === 'thread/inject_items');
-      if (role === 'reviewer') {
-        expect(injected.params.threadId).toBe('thread-fixture');
+      if (resumedThread) {
+        expect(threadRequest.params.threadId).toBe(resumedThread);
+        expect(injected.params.threadId).toBe(resumedThread);
         expect(injected.params.items[0]).toMatchObject({
           type: 'message',
           role: 'developer',
@@ -264,10 +278,10 @@ it('applies separate role models and efforts on thread start, resume and every t
         });
         expect(injected.params.items[0].content[0].text).toBe(instructions);
         expect(instructions).toContain('~/.tokens');
-        expect(packets.indexOf(injected)).toBeLessThan(
-          packets.findIndex((packet) => packet.method === 'turn/start'),
-        );
+        expect(packets.indexOf(injected)).toBeLessThan(packets.indexOf(turns[0]));
       } else expect(injected).toBeUndefined();
+      if (kind === 'implement')
+        expect(instructions).not.toContain('identify a source of inputs and the expected outcome');
     }
   } finally {
     f.store.close();
