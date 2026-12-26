@@ -345,7 +345,9 @@ const compoundPatterns = [
 const compoundPatternJson = JSON.stringify(compoundPatterns);
 
 const reviewQualifiers = new Set(['outstanding', 'remaining']);
-const reviewQualifierJson = JSON.stringify([...reviewQualifiers]);
+const reviewArtifacts = new Set(['finding', 'findings', 'thread', 'threads']);
+const contextWords = new Set([...reviewQualifiers, ...reviewArtifacts]);
+const contextWordJson = JSON.stringify([...contextWords]);
 
 function wordSpellings(text: string) {
   return text.replace(/([a-z])([A-Z])/g, '$1 $2').match(/[\p{L}\p{N}]+/gu) ?? [];
@@ -353,37 +355,38 @@ function wordSpellings(text: string) {
 
 // Keep inline labels and emphasis visible. Block boundaries and punctuation
 // still separate words, and link destinations and raw HTML provide no evidence.
+function visibleText(node: Nodes): string {
+  switch (node.type) {
+    case 'text':
+      return node.value.replace(/\r?\n/g, ' ');
+    case 'inlineCode':
+    case 'code':
+      return node.value;
+    case 'paragraph':
+    case 'heading':
+    case 'emphasis':
+    case 'strong':
+    case 'link':
+    case 'linkReference':
+      return node.children.map(visibleText).join('');
+    default:
+      return 'children' in node ? node.children.map(visibleText).join('\n') : '\n';
+  }
+}
+
 function visibleProse(markdown: string) {
-  const visible = (node: Nodes): string => {
-    switch (node.type) {
-      case 'text':
-        return node.value.replace(/\r?\n/g, ' ');
-      case 'inlineCode':
-      case 'code':
-        return node.value;
-      case 'paragraph':
-      case 'heading':
-      case 'emphasis':
-      case 'strong':
-      case 'link':
-      case 'linkReference':
-        return node.children.map(visible).join('');
-      default:
-        return 'children' in node ? node.children.map(visible).join('\n') : '\n';
-    }
-  };
-  return visible(fromMarkdown(markdown));
+  return visibleText(fromMarkdown(markdown));
 }
 
 function compoundTokens(text: string) {
-  const tokens: { word: string; gap: string; end: number }[] = [];
+  const tokens: { spelling: string; word: string; gap: string; end: number }[] = [];
   let end = 0;
   for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
     let start = match.index;
     for (const spelling of match[0].split(/(?<=[a-z])(?=[A-Z])/g)) {
       const gap = text.slice(end, start);
       end = start + spelling.length;
-      tokens.push({ word: spelling.toLowerCase(), gap, end });
+      tokens.push({ spelling, word: spelling.toLowerCase(), gap, end });
       start = end;
     }
   }
@@ -415,25 +418,31 @@ const recipient = /^(?:authors?|reviewers?|maintainers?|owners?|me|you|us|him|he
 
 const auxiliary = /^(?:is|are|was|were|has|have|had)$/;
 const transitionAdjunct =
-  /^(?:on|in|at|before|after|during|under|when|while|within|without|again|per|over|by|until|upon)\b|^and[ \t]+back\b/i;
-const timeInterval = /^every[ \t]+(?:\d+|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b/i;
+  /^(?:(?:on|in|at|for|before|after|during|under|when|while|within|without|again|once|twice|per|over|by|until|upon|\p{L}+ly)\b|and[ \t]+back\b)/iu;
+const timeInterval =
+  /^every[ \t]+(?:(?:\d+|[a-z]+(?:[- ][a-z]+)*)[ \t]+)?(?:milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b/i;
+const literalValue = /^(?:\d+$|["'“‘])/u;
+const codeWithNumber = /^(?=[\p{L}\p{N}_-]*\p{N})[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*$/u;
+const identifierValue = /[\p{N}_]|\p{Ll}\p{Lu}|^[\p{Lu}]+(?:-[\p{Lu}]+)*$/u;
+const purposeVerb =
+  /^(?:(?:re-?)?(?:build|run|enable|test|check|deploy|generate)|merge|address|resolve|fix|review|verify|update|apply|publish|submit)$/;
 
 function valueTransition(afterFrom: string) {
   const match = transition.exec(afterFrom);
   if (!match || recipient.test(match[1])) return false;
+  const [, source, destination] = match;
+  // Numbers, quoted values and codes cannot be the verb of a purpose clause.
+  if (literalValue.test(destination) || codeWithNumber.test(destination)) return true;
   const tail = afterFrom.slice(match[0].length).replace(/^[ \t]+/, '');
-  if (!tail || /^[.,!?;:)\r\n]/.test(tail)) return true;
-
-  // With a word as the destination, a following object makes it a purpose
-  // verb even if it is hyphenated. Read the continuation before deciding.
   const next = tail.match(/^\p{L}+/u)?.[0].toLowerCase() ?? '';
+  if (auxiliary.test(next) || modal.test(next)) return true;
+  // An infinitive may be followed by an object or an adjunct. Neither
+  // "merge the patch" nor "merge without conflicts" supplies a value.
+  if (!literalValue.test(source) && purposeVerb.test(destination)) return false;
+  if (!tail || /^[.,!?;:)\r\n]/.test(tail)) return true;
+  if (transitionAdjunct.test(tail) || timeInterval.test(tail)) return true;
   return (
-    auxiliary.test(next) ||
-    modal.test(next) ||
-    transitionAdjunct.test(tail) ||
-    timeInterval.test(tail) ||
-    // A number or quoted literal cannot be the verb of a purpose clause.
-    /^(?:\d+$|["'“‘])/u.test(match[2])
+    identifierValue.test(source) && identifierValue.test(destination) && !objectPrefix.test(next)
   );
 }
 
@@ -513,15 +522,41 @@ function reviewObjectIndex(tokens: ProseTokens, i: number) {
   }
 }
 
+const causative = /^(?:have|help|let)$/;
+const namePart = /^\p{Lu}(?:\p{Ll}|$)/u;
+const nameJoiner = /^[-_'’]*$/;
+
 function reviewVerbComplement(tokens: ProseTokens, i: number) {
   if (!followingWord(tokens, i)) return false;
-  const previous = tokens[i - 1]?.word ?? '';
+  let actor = i - 1;
+  if (tokens[actor]?.word === 'help') return true;
+  while (actor > 0) {
+    const { gap, spelling } = tokens[actor];
+    const separateNamePart =
+      followingWord(tokens, actor) &&
+      namePart.test(spelling) &&
+      namePart.test(tokens[actor - 1].spelling);
+    if (!nameJoiner.test(gap) && !separateNamePart) break;
+    actor--;
+  }
   return (
-    previous === 'help' ||
-    (!objectPrefix.test(previous) &&
-      !!followingWord(tokens, i - 1) &&
-      /^(?:have|help|let)$/.test(tokens[i - 2]?.word ?? ''))
+    actor > 0 &&
+    !!followingWord(tokens, actor) &&
+    !objectPrefix.test(tokens[actor].word) &&
+    causative.test(tokens[actor - 1].word)
   );
+}
+
+const reviewModifier = /^(?:code|other|related|unresolved|open|requested|suggested)$/;
+
+function technicalContextWord(tokens: ProseTokens, i: number) {
+  if (reviewArtifacts.has(tokens[i].word))
+    return tokens[i - 1]?.word !== 'review' || !followingWord(tokens, i);
+  // A qualifier belongs to its noun. A later predicate such as "changes"
+  // in "remaining balance changes" cannot retroactively make it review prose.
+  let index = i + 1;
+  while (reviewModifier.test(followingWord(tokens, index) ?? '')) index++;
+  return !reviewObject.test(followingWord(tokens, index) ?? '');
 }
 
 function technicalUse(tokens: ProseTokens, i: number) {
@@ -568,15 +603,25 @@ function precedingNounModifier(tokens: ProseTokens, i: number, object: string | 
 function qualifiedNames(markdown: string) {
   const names = new Set<string>();
   if (!markdown.includes('.') && !/\ball\b/i.test(markdown)) return names;
-  const text = visibleProse(markdown);
   const member =
     /(?<![\p{L}\p{N}_$@./\\-])[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)+(?![\p{L}\p{N}_$@/\\-])/gu;
-  for (const [name] of text.matchAll(member)) {
-    const parts = new Set(wordSpellings(name).map((part) => part.toLowerCase()));
-    if (parts.size >= 2 && [...parts].some((part) => stop.has(part))) names.add(name);
-  }
-  for (const [, operator] of text.matchAll(/\b(union|intersect|except)[ \t]+all\b/gi))
-    names.add(operator.toLowerCase() + ' all');
+  const visit = (node: Nodes) => {
+    if (node.type === 'code' || node.type === 'paragraph' || node.type === 'heading') {
+      const text = visibleText(node);
+      for (const [name] of text.matchAll(member)) {
+        const parts = new Set(wordSpellings(name).map((part) => part.toLowerCase()));
+        if (parts.size >= 2 && [...parts].some((part) => stop.has(part))) names.add(name);
+      }
+      const operator =
+        node.type === 'code'
+          ? /\b(union|intersect|except)\s+all\b/gi
+          : /\b(union|intersect|except)[ \t]+all\b/gi;
+      for (const [, name] of text.matchAll(operator)) names.add(name.toLowerCase() + ' all');
+    } else if ('children' in node) {
+      node.children.forEach(visit);
+    }
+  };
+  visit(fromMarkdown(markdown));
   return names;
 }
 
@@ -592,7 +637,7 @@ function proseEvidence(text: string) {
       requestTerms.set(first.word, requestTerms.get(first.word) === true || !isReviewAction);
     if (
       (contextualActions.has(first.word) && technicalUse(tokens, i)) ||
-      (reviewQualifiers.has(first.word) && reviewObjectIndex(tokens, i) === undefined)
+      (contextWords.has(first.word) && technicalContextWord(tokens, i))
     )
       subjects.add(first.word);
 
@@ -625,7 +670,7 @@ function fieldWords(text: string, evidence?: ReturnType<typeof proseEvidence>) {
   const spellings = wordSpellings(text);
   evidence ??= spellings.some((token) => {
     const word = token.toLowerCase();
-    return requestNoun.test(word) || contextualActions.has(word) || reviewQualifiers.has(word);
+    return requestNoun.test(word) || contextualActions.has(word) || contextWords.has(word);
   })
     ? proseEvidence(visibleProse(text))
     : undefined;
@@ -633,7 +678,7 @@ function fieldWords(text: string, evidence?: ReturnType<typeof proseEvidence>) {
   for (const token of spellings) {
     const word = token.toLowerCase();
     if (word.length < 3 || word.length > 50 || stop.has(word) || /^\d+$/.test(word)) continue;
-    if (reviewQualifiers.has(word) && !evidence?.subjects.has(word)) continue;
+    if (contextWords.has(word) && !evidence?.subjects.has(word)) continue;
     words.set(
       word,
       (reviewVocabulary.has(word) && httpMethods.has(token)) || words.get(word) === true,
@@ -688,7 +733,7 @@ type SearchTerm = [
 function wordTerms(text: string): SearchTerm[] {
   const { words, evidence } = fieldWords(text);
   return Array.from(words, ([word, intrinsicSubject]) => [
-    reviewVocabulary.has(word) || reviewQualifiers.has(word) ? 'review-word' : 'word',
+    reviewVocabulary.has(word) || contextWords.has(word) ? 'review-word' : 'word',
     word,
     intrinsicSubject || evidence?.subjects.has(word),
     evidence?.requestTerms.get(word),
@@ -974,7 +1019,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         SELECT h.lesson_id,count(*) AS hits,sum(h.weight) AS score,
           max(h.kind='word' OR (h.subject AND t.term IS NOT NULL)) AS has_subject
         FROM hits h LEFT JOIN technical_words t ON t.id=h.lesson_id AND t.term=h.term
-        WHERE h.term NOT IN (SELECT value FROM json_each($reviewQualifiers))
+        WHERE h.term NOT IN (SELECT value FROM json_each($contextWords))
           OR (h.subject AND t.term IS NOT NULL)
         GROUP BY h.lesson_id
       )
@@ -988,7 +1033,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
       ...scope,
       $query: JSON.stringify([...explicit, ...paths, ...keys, ...words]),
       $compoundPatterns: compoundPatternJson,
-      $reviewQualifiers: reviewQualifierJson,
+      $contextWords: contextWordJson,
     });
   const matches = [];
   let bytes = 0;

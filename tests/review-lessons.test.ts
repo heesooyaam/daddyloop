@@ -1673,6 +1673,11 @@ const purposeProfiles = [false, true].flatMap((legacy) => [
       'protocol',
       'roles',
       'members',
+      'transition-roles',
+      'stored-transition-roles',
+      'stored-mixed-roles',
+      'noun-heads',
+      'wrapped-operators',
     ] as const
   ).map((usage) => ({
     legacy,
@@ -1743,6 +1748,16 @@ it.each(purposeProfiles)(
     ];
     const reportedChange = 'Request code change from 503 to 200 was ignored.';
     const states = (tail: string) => `Request code changes from pending to ready ${tail}.`;
+    const alicePurpose = 'Request code changes from Alice to merge without conflicts.';
+    const aliceWithObject = 'Request code changes from Alice to merge the patch without conflicts.';
+    const timedTransition = symbolic + ' for ten seconds.';
+    const annePurpose = purposeVariants[3];
+    const addressDelegation = (verb: string, person: string) =>
+      `Please ${verb} ${person} address the changes requested by the reviewer.`;
+    const findings = 'Please address the remaining review findings.';
+    const threads = 'Please resolve the outstanding review threads.';
+    const sql = (separator: string) =>
+      '```sql\nSELECT x FROM a UNION' + separator + 'ALL SELECT x FROM b\n```';
     const idioms = [
       ['Promise.all', 'Promise.all rejected before the second upload finished.', base],
       ['Promise.any', 'Promise.any resolved while other uploads were pending.', base],
@@ -1766,6 +1781,51 @@ it.each(purposeProfiles)(
           'request change ignored timestamp incorrectly allowed replay',
         ],
       ],
+      'transition-roles': [technical],
+      'stored-transition-roles': [
+        technical,
+        [
+          token,
+          alicePurpose + stale,
+          'request changes alice merge conflicts stale token remained valid logout',
+        ],
+        [
+          clock,
+          timedTransition + replay,
+          'retry request changes abc xyz seconds timestamp incorrectly allowed replay',
+        ],
+      ],
+      'stored-mixed-roles': [
+        technical,
+        [
+          clock,
+          timedTransition + ' ' + annePurpose + replay,
+          'retry request changes abc xyz seconds anne marie enable timestamp incorrectly allowed replay',
+        ],
+        [
+          format,
+          annePurpose + ' ' + timedTransition + replay,
+          'retry request changes abc xyz seconds anne marie enable timestamp incorrectly allowed replay',
+        ],
+      ],
+      'noun-heads': [
+        [
+          base,
+          'The remaining balance decreases when a refund is issued.',
+          'remaining balance decreases refund issued',
+        ],
+        [
+          clock,
+          'The remaining balance changes when the purchase is refunded. The outstanding balance changes after each payment.',
+          'remaining outstanding balance changes purchase refunded payment',
+        ],
+        [
+          token,
+          findings + ' ' + threads + ' ' + addressDelegation('have', 'Anne-Marie') + stale,
+          'address resolve remaining outstanding findings threads anne marie changes requested stale token remained valid logout',
+        ],
+      ],
+      'wrapped-operators': [[clock, idioms[3][1], 'union all duplicated rows schema migration']],
       members: [
         [
           base,
@@ -1836,8 +1896,10 @@ it.each(purposeProfiles)(
             ' ' +
             suggestedAddress +
             ' Please have Dana address the changes requested by the reviewer.' +
+            ' ' +
+            addressDelegation('have', 'Jean-Luc') +
             stale,
-          'address all changes requested reviewer suggested dana stale token remained valid logout',
+          'address all changes requested reviewer suggested dana jean luc stale token remained valid logout',
         ],
         [
           address,
@@ -1896,6 +1958,11 @@ it.each(purposeProfiles)(
         query: [base],
         clause: [base],
         roles: keys(clock, base),
+        'transition-roles': [base],
+        'stored-transition-roles': keys(clock, base),
+        'stored-mixed-roles': ordered,
+        'noun-heads': [],
+        'wrapped-operators': [],
         members: [],
         review: [base],
         values: ordered,
@@ -1935,6 +2002,57 @@ it.each(purposeProfiles)(
           ),
         );
       if (usage === 'roles') examples.push(['stale token', [token]], ['timestamp replay', [clock]]);
+      if (usage === 'transition-roles')
+        examples.push(
+          [aliceWithObject, []],
+          [alicePurpose, []],
+          ...[
+            'build without warnings',
+            'merge within a day',
+            'merge by Friday',
+            'rerun after lunch',
+          ].map((action): [string, string[]] => [
+            `Request code changes from Alice to ${action}.`,
+            [],
+          ]),
+          ...[
+            'every 10 seconds',
+            'every ten seconds',
+            'within ten seconds',
+            'for ten seconds',
+            'twice',
+            'immediately',
+            'each retry',
+          ].map((tail): [string, string[]] => [symbolic + ' ' + tail + '.', [base]]),
+          ['On retry, request code changes from XYZ-2 to ABC-1 every twenty seconds.', [base]],
+          ['On retry, request code changes from abc-1 to xyz-2 each retry.', [base]],
+          [`${alicePurpose} ${timedTransition}`, [base]],
+          [`${timedTransition} ${alicePurpose}`, [base]],
+        );
+      if (usage === 'stored-transition-roles')
+        examples.push(['stale token', [token]], ['timestamp replay', [clock]]);
+      if (usage === 'stored-mixed-roles') examples.push(['timestamp replay', keys(clock, format)]);
+      if (usage === 'noun-heads')
+        examples.push(
+          ['remaining balance', keys(base, clock)],
+          ['outstanding balance', [clock]],
+          ['balance', []],
+          [findings, []],
+          [threads, []],
+          ['Please address the review findings.', []],
+          ['Please resolve the review threads.', []],
+          ['IP address changes', []],
+          ['stale token', [token]],
+        );
+      if (usage === 'wrapped-operators')
+        examples.push(
+          [sql(' '), [clock]],
+          [sql('\n'), [clock]],
+          ['UNION ALL', [clock]],
+          ['UNION', []],
+          ['UNION\n\nALL', []],
+          ['```sql\nUNION\n```\n\n```sql\nALL\n```', []],
+        );
       if (usage === 'members')
         examples.push(
           ...idioms.map(([phrase, , key]): [string, string[]] => [phrase, [key]]),
@@ -2004,6 +2122,11 @@ it.each(purposeProfiles)(
           ['Please promptly address the remaining changes.', []],
           ['Please help address the requested changes.', []],
           ['Please have Alice address the changes requested by the reviewer.', []],
+          ...['have', 'let', 'help'].flatMap((verb) =>
+            ['Anne', 'Anne-Marie', 'Anne Smith', 'Anne O’Neill'].map(
+              (person): [string, string[]] => [addressDelegation(verb, person), []],
+            ),
+          ),
           ['Please have the address changes inspected.', keys(address, clock)],
           ['IP address changes', keys(address, clock)],
           ['server address changes', keys(address, clock)],
@@ -2090,6 +2213,10 @@ it.each(purposeProfiles)(
             qualifiedAddress,
             numeric + ' within seconds.',
             transition('ABC-1', 'XYZ-2'),
+            alicePurpose,
+            timedTransition,
+            findings,
+            sql('\n'),
           ].includes(row.body ?? '')
         )
           conflictCases.push({ taskId: correction.id, fix, expectedKeys: row.expectedKeys });
