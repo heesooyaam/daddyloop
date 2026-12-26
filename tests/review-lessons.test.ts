@@ -187,7 +187,7 @@ it.each([
 ])('matches published lesson keys and content ($key, legacy=$legacy)', async ({ key, legacy }) => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов. A new commit arrived. В новом коммите воркер изменил код. Пожалуйста, проверь изменения. Изменения проверены. A request timeout interrupted delivery.';
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов. A new commit arrived. В новом коммите воркер изменил код. Пожалуйста, проверь изменения. Изменения проверены. A request timeout interrupted delivery. In the previous merge request a stale session survived logout. A failed docker pull left a stale image in the runner. После выхода из профиля код подтверждения оставался действительным.';
   const lesson = { ...meta, key };
   const lessonKeys = (prompt: string) => {
     const json = prompt
@@ -232,6 +232,20 @@ it.each([
       ['Автора попросили исправить комментарий к коду', false],
       ['отзыва токенов', true],
       ['доставка публикации', true],
+    ] as const;
+    const mixedVocabulary = [
+      ['проверь изменения', false],
+      ['проверь изменения в новом коммите', false],
+      ['изменения в коммите', false],
+      ['Review this merge', false],
+      ['Review this merge request', false],
+      ['docker', false],
+      ['docker pull', true],
+      ['`docker pull`', true],
+      ['подтверждения', false],
+      ['код подтверждения', true],
+      ['request timeout', true],
+      ['timeout request', true],
     ] as const;
     const coordinates = [
       [':8', true],
@@ -295,12 +309,15 @@ it.each([
         body,
         expected,
       })),
-      ...[reviewVocabulary[0], reviewVocabulary[3], reviewVocabulary[6]].flatMap(
-        ([phrase, expected]) => [
-          { requirements: phrase, expected },
-          { requirements: '', body: phrase, expected },
-        ],
-      ),
+      ...[
+        reviewVocabulary[0],
+        reviewVocabulary[3],
+        reviewVocabulary[6],
+        ...mixedVocabulary,
+      ].flatMap(([phrase, expected]) => [
+        { requirements: phrase, expected },
+        { requirements: '', body: phrase, expected },
+      ]),
       ...[coordinates[0], coordinates[3], coordinates[4], coordinates[6]].flatMap(
         ([suffix, expected]) => {
           const phrase = 'Проверь ' + meta.test + suffix;
@@ -314,6 +331,10 @@ it.each([
       { requirements: '', body: 'Проверь `' + lesson.key + '`', expected: true },
       { requirements: 'Review this pull', body: 'Review this request', expected: false },
       { requirements: 'доставка', body: 'публикации', expected: true },
+      { requirements: 'проверь изменения', body: 'в новом коммите', expected: false },
+      { requirements: 'в новом коммите', body: 'проверь изменения', expected: false },
+      { requirements: 'docker', body: 'pull', expected: true },
+      { requirements: 'pull', body: 'docker', expected: true },
       ...criteria
         .filter(([criterion]) => ['schema-cache', lesson.key, 'schema'].includes(criterion))
         .flatMap(([key, expected]) => [
@@ -498,6 +519,7 @@ it.each([
         ...quotes,
         ...wording,
         ...reviewVocabulary,
+        ...mixedVocabulary,
         ...ranges,
       ]) {
         checkPrompt(

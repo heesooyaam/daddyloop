@@ -178,9 +178,9 @@ export async function attestReviewLesson(
 
 const stop = new Set(
   `after before with from this that when then into only original current check checks tests test
-   src core spec docs issue task code repo github gitlab daddy daddyloop worker file the and
+   src core spec docs issue task repo github gitlab daddy daddyloop worker file the and
    review reviews reviewer reviewers reviewed reviewing
-   pull pulls author authors authored new latest previous prior next please
+   author authors authored new latest previous prior next please
    comment comments commented commenting fix fixes fixed fixing
    for nor not but yet because although though while whereas unless whether since until
    about above across against along among around below beneath beside between beyond
@@ -224,12 +224,25 @@ const stop = new Set(
    исправлен исправлена исправлено исправлены исправленный исправленная исправленные
    автор автора автору автором авторе авторы авторов авторам авторами авторах
    комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
-   код кода коду кодом коде коды кодов кодам кодами кодах
    ревью ревьюер ревьюера ревьюеру ревьюером ревьюере ревьюеры ревьюеров ревьюерам ревьюерами ревьюерах
    замечание замечания замечанию замечанием замечании замечаний замечаниям замечаниями замечаниях`.split(
     /\s+/,
   ),
 );
+
+// These words describe routine review activity but can also name part of a
+// technical subject (for example, a database commit). Keep them in the index.
+// A set of matches consisting entirely of these words cannot select a lesson.
+const reviewVocabulary = new Set(
+  `pull pulls pulled pulling merge merges merged merging request requests requested requesting
+   commit commits committed committing change changes changed changing code codes
+   код кода коду кодом коде коды кодов кодам кодами кодах
+   коммит коммита коммиту коммитом коммите коммиты коммитов коммитам коммитами коммитах
+   изменение изменения изменению изменением изменении изменений изменениям изменениями изменениях
+   изменить изменять изменил изменила изменило изменили изменен изменена изменено изменены
+   изменён изменённый измененный`.split(/\s+/),
+);
+
 function wordTokens(text: string) {
   const words =
     text
@@ -239,7 +252,14 @@ function wordTokens(text: string) {
   return [...new Set(words.filter((w) => w.length <= 50 && !stop.has(w) && !/^\d+$/.test(w)))];
 }
 
-type SearchTerm = [kind: 'path' | 'key' | 'word', value: string];
+type SearchTerm = [kind: 'path' | 'key' | 'word' | 'review-word', value: string];
+
+function wordTerms(text: string): SearchTerm[] {
+  return wordTokens(text).map((word) => [
+    reviewVocabulary.has(word) ? 'review-word' : 'word',
+    word,
+  ]);
+}
 
 const pathStart = /^[\p{L}\p{M}\p{N}_@./\\-]/u;
 const pathEnd = /[\p{L}\p{M}\p{N}_@./\\-]$/u;
@@ -321,7 +341,7 @@ function textTerms(
     )
       keys.push(['key', name]);
   }
-  for (const word of wordTokens(field)) words.push(['word', word]);
+  words.push(...wordTerms(field));
 }
 
 export function savePublishedLesson(store: Store, task: Task) {
@@ -425,7 +445,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   const words: SearchTerm[] = [];
   const addCriterion = (key: string) => {
     explicit.push(['key', key]);
-    for (const word of wordTokens(key)) words.push(['word', word]);
+    words.push(...wordTerms(key));
   };
   for (const field of taskFields) if (field) textTerms(field, knownPaths, keys, paths, words);
   for (const key of task.reviewRecovery?.criteria ?? []) addCriterion(key);
@@ -434,7 +454,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
     const path = comment.location?.path;
     if (repoPath(path)) {
       explicit.push(['path', path]);
-      for (const word of wordTokens(path)) words.push(['word', word]);
+      words.push(...wordTerms(path));
     }
     const body = comment.body.replace(/<!-- daddyloop:[^\s<>]+ -->\s*$/, '');
     textTerms(body.slice(0, 240), knownPaths, keys, paths, words);
@@ -454,24 +474,25 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         FROM json_each($query)
       ), query AS (
         SELECT kind,term FROM input
-        WHERE kind='word'
+        WHERE kind IN ('word','review-word')
           OR kind='key' AND term IN (SELECT criterion FROM eligible)
           OR kind='path' AND term IN (SELECT path FROM known_paths)
         GROUP BY kind,term ORDER BY min(position) LIMIT 96
       ), words AS (
-        SELECT lesson_id, count(*) AS hits, sum(weight) AS score
-        FROM review_lesson_terms
-        WHERE repository=$repository AND term IN (SELECT term FROM query WHERE kind='word')
+        SELECT lesson_id, count(*) AS hits, sum(weight) AS score, max(q.kind='word') AS has_subject
+        FROM review_lesson_terms t
+        JOIN query q ON q.term=t.term AND q.kind IN ('word','review-word')
+        WHERE t.repository=$repository
         GROUP BY lesson_id
       ), paths AS (SELECT term FROM query WHERE kind='path'),
       candidates AS (
-        SELECT l.data,l.id,l.confirmed_at,w.hits,coalesce(w.score,0) AS score,
+        SELECT l.data,l.id,l.confirmed_at,w.hits,w.has_subject,coalesce(w.score,0) AS score,
           (l.component IN (SELECT term FROM paths) OR l.test IN (SELECT term FROM paths)) AS exact_path,
           l.criterion IN (SELECT term FROM query WHERE kind='key') AS exact_key
         FROM eligible l
         LEFT JOIN words w ON w.lesson_id=l.id
       )
-      SELECT data FROM candidates WHERE exact_path OR exact_key OR hits>=2 AND score>=2
+      SELECT data FROM candidates WHERE exact_path OR exact_key OR (hits>=2 AND score>=2 AND has_subject)
       ORDER BY exact_path DESC,exact_key DESC,score DESC,confirmed_at DESC,id LIMIT 3`,
     )
     .all({
