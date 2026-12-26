@@ -182,8 +182,10 @@ it('reuses only independently reviewed, published lessons on completed revisions
 it('matches published lesson keys and content, excluding review vocabulary on either index', async () => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы.';
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет доступен статус. При повторных ревью в исправлениях виден статус.';
   const lesson = { ...meta, key: 'reviewer-timeout' };
+  const references = (count: number) =>
+    Array.from({ length: count }, (_, i) => 'T-' + (i + 1)).join(' ');
   let stopped = false;
   try {
     await stage(annotated(text, lesson));
@@ -196,7 +198,7 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
       repoPath: source.repoPath,
       groupId: source.groupId,
       workspaceId: source.workspaceId,
-      requirements: '',
+      requirements: references(120),
     });
     f.store.saveTask({ ...correction, title: 'Новая задача' });
     await f.engine.review(correction.id);
@@ -231,6 +233,11 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         ['проверить все тарифы', false],
         ['есть ли в этом списке скидки', false],
         ['при проверке ревьюером', false],
+        ['при первом ревью и исправлении замечаний', false],
+        ['при повторном ревью и исправлении замечаний', false],
+        ['когда будет готов отчёт', false],
+        ['будет готов отчёт', false],
+        ['при повторных ревью и исправлениях замечаний', false],
         ['доставка уже', false],
         ['доставка доставка', false],
         ['доставка публикации', true],
@@ -262,6 +269,40 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         attempts: [],
         runId: job.id,
       };
+      const current = store.getTask(correction.id);
+      for (const [prefix, path, boundary, expected] of [
+        ['', meta.component, 94, true],
+        ['обнови ' + meta.component, 'src/order.ts', 93, true],
+        ['доставка публикации', 'src/order.ts', 91, true],
+        ['', 'src/order.ts', 95, false],
+      ] as const) {
+        const feedback = {
+          ...published,
+          comments: published.comments.map((comment) => ({
+            ...comment,
+            body: comment.body.replace(lesson.key, 'widgets'),
+            marker: comment.marker?.replace(lesson.key, 'widgets'),
+            location: { path, line: 1, side: 'RIGHT' as const },
+          })),
+        };
+        for (const count of [boundary, boundary + 1, 120]) {
+          const requirements = [prefix, references(count)].join(' ');
+          const prompt = promptFor(store, { ...current, requirements, feedback }, fix);
+          expect(prompt).toContain('Очередь зависает');
+          expect(prompt).toContain('T-' + count);
+          expect.soft(prompt.includes(text), `${path} / ${prefix} / ${count}`).toBe(expected);
+        }
+      }
+      const prose = Array.from({ length: 100 }, (_, i) => 'маркер' + i).join(' ');
+      for (const [requirements, expected] of [
+        ['доставка публикации ' + prose, true],
+        [prose + ' доставка публикации', false],
+        [prose + '\n' + meta.component, true],
+      ] as const) {
+        expect
+          .soft(promptFor(store, { ...ticket, requirements }, job).includes(text))
+          .toBe(expected);
+      }
       for (const [key, expected] of [
         [lesson.key, true],
         ['timeout', false],
@@ -278,7 +319,6 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
           job,
         );
         expect.soft(fromRecovery.includes(text), 'recovery ' + key).toBe(expected);
-        const current = store.getTask(correction.id);
         const feedback =
           key === lesson.key
             ? current.feedback!
@@ -323,6 +363,12 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         этом: 1,
         проверке: 1,
         ревьюером: 1,
+        повторном: 1,
+        повторных: 1,
+        исправлении: 1,
+        исправлениях: 1,
+        когда: 1,
+        будет: 1,
         reviewer: 4,
         'path:src/queue.ts': 12,
         'path:tests/queue.test.ts': 12,
@@ -353,6 +399,7 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
       expect(input.job.id).toBe(fix.id);
       const prompt = taskSession(input).prompt;
       expect(prompt).toContain('Очередь зависает');
+      expect(prompt).toContain('T-120');
       expect.soft(prompt).toContain(text);
       expect(readIndex(reopened.store)).toEqual(before);
     } finally {
@@ -531,6 +578,7 @@ it.each(
   'ranks the exact component $component and test $test ahead of higher word scores (legacy=$legacy)',
   async (paths) => {
     const { f, source, target, job, lookup, stage, close } = await lessonFixture();
+    let reopened: Store | undefined;
     try {
       await stage(annotated(note, paths));
       await f.engine.publish(source.id);
@@ -555,7 +603,7 @@ it.each(
         const data = {
           ...JSON.parse(String(saved.data)),
           key: 'session-branch-status-history-storage-' + i,
-          component: 'src/Queue.ts',
+          component: paths.component === 'LICENSE' ? 'behavior.ts' : 'src/Queue.ts',
           test: 'tests/Queue.test.ts',
           text: 'Long but relevant receipt observation. '.repeat(8),
         };
@@ -582,7 +630,10 @@ it.each(
         title: 'session branch status history storage',
         requirements: '',
       };
-      expect(lookup(competing).map((l) => l.key)).toEqual([
+      if (paths.legacy) reopened = new Store(join(f.dir, 'state.sqlite'));
+      const reader = reopened ?? f.store;
+      const ranked = (task = target) => lookup(task, reader);
+      expect(ranked(competing).map((l) => l.key)).toEqual([
         'session-branch-status-history-storage-0',
         'session-branch-status-history-storage-1',
         'session-branch-status-history-storage-2',
@@ -593,8 +644,8 @@ it.each(
         paths.component + ':32',
         paths.test + ':7:1',
       ]) {
-        const prompt = promptFor(f.store, { ...competing, requirements: path }, job);
-        const matches = lookup({ ...competing, requirements: path });
+        const prompt = promptFor(reader, { ...competing, requirements: path }, job);
+        const matches = ranked({ ...competing, requirements: path });
         expect(matches).toHaveLength(3);
         expect.soft(matches[0]?.component, path).toBe(paths.component);
         const excerpt = JSON.stringify(matches);
@@ -602,18 +653,65 @@ it.each(
         expect(prompt).toContain(excerpt);
       }
       if (paths.component === 'LICENSE') {
-        expect(lookup({ ...competing, requirements: 'license' })[0]?.component).not.toBe('LICENSE');
-        expect(lookup({ ...competing, requirements: 'LICENSES' })[0]?.component).not.toBe(
+        const body = 'Виджет не появился';
+        const feedback: Task['feedback'] = {
+          status: 'published',
+          revision: target.revision!,
+          url: target.ref.url,
+          body: '',
+          comments: [
+            {
+              id: '1',
+              url: target.ref.url + '#comment-1',
+              body,
+              location: { path: paths.test, line: 1, side: 'RIGHT' },
+            },
+          ],
+        };
+        for (const task of [
+          { ...competing, requirements: 'проверь LICENSE:32' },
+          { ...competing, requirements: 'проверь `' + paths.test + '`' },
+          { ...competing, requirements: 'проверь файл\n' + paths.test },
+          { ...competing, feedback },
+          {
+            ...competing,
+            feedback: {
+              ...feedback,
+              comments: feedback.comments.map((comment) => ({
+                ...comment,
+                body: body + '\n' + paths.test,
+                location: undefined,
+              })),
+            },
+          },
+        ]) {
+          expect
+            .soft(ranked(task)[0]?.component, task.requirements || 'published path')
+            .toBe('LICENSE');
+          expect.soft(promptFor(reader, task, job)).toContain(note);
+        }
+        expect(ranked({ ...competing, requirements: 'behavior.ts' })[0]?.component).toBe(
+          'behavior.ts',
+        );
+        for (const task of [
+          { ...competing, title: 'Новая задача', requirements: paths.test },
+          { ...competing, title: 'Новая задача', feedback },
+        ]) {
+          expect(ranked(task).map((l) => l.component)).toEqual(['LICENSE']);
+        }
+        expect(ranked({ ...competing, requirements: 'license' })[0]?.component).not.toBe('LICENSE');
+        expect(ranked({ ...competing, requirements: 'LICENSES' })[0]?.component).not.toBe(
           'LICENSE',
         );
       }
       const text = 'The user’s complete acceptance criteria.';
       target.requirements = paths.component;
-      expect(appendReviewLessons(f.store, target, job, text, text.length + 3)).toBe(text);
-      expect(appendReviewLessons(f.store, target, job, text, 5000)).toContain(note);
+      expect(appendReviewLessons(reader, target, job, text, text.length + 3)).toBe(text);
+      expect(appendReviewLessons(reader, target, job, text, 5000)).toContain(note);
       f.store.db.prepare('DELETE FROM tasks WHERE id=?').run(source.id);
-      expect(lookup().some((l) => l.key === meta.key)).toBe(false);
+      expect(ranked().some((l) => l.key === meta.key)).toBe(false);
     } finally {
+      reopened?.close();
       await close();
     }
   },
