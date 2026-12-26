@@ -1660,6 +1660,7 @@ it.each(clauseProfiles)(
 
 const purposeProfiles = [false, true].flatMap((legacy) => [
   ...batchDeliveryProfiles([{ legacy, usage: 'query' as const }]),
+  ...batchDeliveryProfiles([{ legacy, usage: 'clause' as const }]),
   ...(
     [
       'review',
@@ -1670,6 +1671,8 @@ const purposeProfiles = [false, true].flatMap((legacy) => [
       'symbols',
       'addresses',
       'protocol',
+      'roles',
+      'members',
     ] as const
   ).map((usage) => ({
     legacy,
@@ -1715,8 +1718,74 @@ it.each(purposeProfiles)(
       transition('ABC-1', 'XYZ-2') + replay,
       'retry request changes abc xyz timestamp incorrectly allowed replay',
     ];
+    const personPurpose = (person: string, action: string, object: string) =>
+      `Request code changes from ${person} to ${action} ${object}.`;
+    const purposeVariants = [
+      ...['Anne', 'Anne-Marie'].flatMap((person) =>
+        ['enable', 're-enable'].map((action) => personPurpose(person, action, 'the tests')),
+      ),
+      personPurpose('QA', 're-enable', 'the tests'),
+      personPurpose('dev1', 're-enable', 'the tests'),
+      personPurpose('ops2', 're-run', 'checks'),
+      personPurpose('ops2', 're-run', 'every check'),
+    ];
+    const reviewVariants = [
+      'Please review and then request a full code review.',
+      'Request another code review.',
+      'Please review and also request code changes.',
+      'Please promptly request code changes.',
+      'Please check the patch and immediately request code changes.',
+    ];
+    const reviewWithModifiers = [
+      'Please resolve the outstanding review comments.',
+      'Please address the remaining review comments.',
+      'Please review all changes.',
+    ];
+    const reportedChange = 'Request code change from 503 to 200 was ignored.';
+    const states = (tail: string) => `Request code changes from pending to ready ${tail}.`;
+    const idioms = [
+      ['Promise.all', 'Promise.all rejected before the second upload finished.', base],
+      ['Promise.any', 'Promise.any resolved while other uploads were pending.', base],
+      ['jobs.every', 'jobs.every() skipped missing entries.', token],
+      ['UNION ALL', 'UNION ALL duplicated rows after the schema migration.', clock],
+      ['Promise.race', 'Promise.race returned a timeout.', token],
+    ] as const;
     const lessons = {
       query: [technical],
+      clause: [technical],
+      roles: [
+        technical,
+        [
+          token,
+          [...purposeVariants, ...reviewVariants].join(' ') + stale,
+          'request changes anne marie enable tests stale token remained valid logout',
+        ],
+        [
+          clock,
+          reportedChange + replay,
+          'request change ignored timestamp incorrectly allowed replay',
+        ],
+      ],
+      members: [
+        [
+          base,
+          idioms[0][1] + ' ' + idioms[1][1],
+          'promise all any rejected upload resolved pending',
+        ],
+        [
+          token,
+          idioms[2][1] +
+            ' ' +
+            idioms[4][1] +
+            ' jobs.all timed out. cachedPromise.all settled late. Promise.allSettled was missed.',
+          'jobs every skipped entries promise race timeout all timed out',
+        ],
+        [
+          clock,
+          idioms[3][1] + ' ' + reviewWithModifiers.join(' ') + replay,
+          'union all duplicated rows schema migration outstanding remaining timestamp replay',
+        ],
+      ],
       review: [
         technical,
         withPurpose,
@@ -1762,8 +1831,12 @@ it.each(purposeProfiles)(
         ],
         [
           token,
-          qualifiedAddress + ' ' + suggestedAddress + stale,
-          'address all changes requested reviewer suggested stale token remained valid logout',
+          qualifiedAddress +
+            ' ' +
+            suggestedAddress +
+            ' Please have Dana address the changes requested by the reviewer.' +
+            stale,
+          'address all changes requested reviewer suggested dana stale token remained valid logout',
         ],
         [
           address,
@@ -1820,6 +1893,9 @@ it.each(purposeProfiles)(
       const keys = (...selected: string[]) => ordered.filter((key) => selected.includes(key));
       const requestKeys = {
         query: [base],
+        clause: [base],
+        roles: keys(clock, base),
+        members: [],
         review: [base],
         values: ordered,
         numbers: ordered,
@@ -1834,6 +1910,39 @@ it.each(purposeProfiles)(
         [question, requestKeys],
         ['Request code changes.', []],
       ];
+      if (usage === 'clause')
+        examples.push(
+          ...[...purposeVariants, ...reviewVariants].map((phrase): [string, string[]] => [
+            phrase,
+            [],
+          ]),
+          [`${purposeVariants[3]} ${question}`, requestKeys],
+          [`${question} ${purposeVariants[3]}`, requestKeys],
+          ['request', []],
+          ['code', []],
+        );
+      if (usage === 'clause')
+        examples.push(
+          [reportedChange, [base]],
+          ['The ' + reportedChange.replace(/^Request/, 'request'), [base]],
+          ['Request code change from 200 to 503 was ignored.', [base]],
+          ['Request code change from 503 to 200.', [base]],
+          ['Request code changes from 503 to 200.', [base]],
+          ['Request code records changes in the queue.', [base]],
+          ...['in seconds', 'within seconds', 'and back', 'after a timeout'].map(
+            (tail): [string, string[]] => [states(tail), [base]],
+          ),
+        );
+      if (usage === 'roles') examples.push(['stale token', [token]], ['timestamp replay', [clock]]);
+      if (usage === 'members')
+        examples.push(
+          ...idioms.map(([phrase, , key]): [string, string[]] => [phrase, [key]]),
+          ...reviewWithModifiers.map((phrase): [string, string[]] => [phrase, []]),
+          ['Promise all', []],
+          ['cachedPromise.all', [token]],
+          ['every', []],
+          ['timestamp replay', [clock]],
+        );
       if (usage === 'query' || usage === 'review')
         examples.push(
           [short, []],
@@ -1884,6 +1993,9 @@ it.each(purposeProfiles)(
           ['Please address the changes.', []],
           [suggestedAddress, []],
           ['Please promptly address the remaining changes.', []],
+          ['Please help address the requested changes.', []],
+          ['Please have Alice address the changes requested by the reviewer.', []],
+          ['Please have the address changes inspected.', keys(address, clock)],
           ['IP address changes', keys(address, clock)],
           ['server address changes', keys(address, clock)],
           ['stale token', [token]],
@@ -1963,6 +2075,8 @@ it.each(purposeProfiles)(
           !row.requirements &&
           [
             purpose,
+            purposeVariants[3],
+            reportedChange,
             sequenced,
             qualifiedAddress,
             numeric + ' within seconds.',
