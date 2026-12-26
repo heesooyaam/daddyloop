@@ -108,6 +108,9 @@ export function executionInstructions(input: SessionInput) {
 
 function regressionTestInstructions({ task, job }: AgentInput) {
   if (task.kind !== 'code' || task.reportOnly) return '';
+  const repositoryExamples =
+    ' When changing a filtering, parsing or selection rule, use suitable inputs from repository code, tests or examples.' +
+    ' Exclude live data, other tasks’ history and secrets. If no suitable repository examples exist, check the requirements as usual and state the limits of the check.';
   const outcomes =
     ' Trace each action in scope (e.g. edit or remove) from its real entry point through callers to the observable outcome and a passing control.' +
     ' For branches or retries, vary a guard input, lookup field or repeat count held fixed in the examples. Pair reachable cases differing only there and predict what must stay the same and what must change.' +
@@ -116,7 +119,9 @@ function regressionTestInstructions({ task, job }: AgentInput) {
     return (
       outcomes +
       ' For branching, continuation or recovery, work back from the outcome to find every reachable source and path. If fields or events carry the same meaning, try to preserve it in one place before adding heuristics.' +
-      ' Map independent conditions to outcomes. Track who receives saved work and how often. Keep single-path checks simple.'
+      ' Map independent conditions to outcomes. Track who receives saved work and how often. Keep single-path checks simple.' +
+      repositoryExamples +
+      ' For this comparison, identify a source of inputs and the expected outcome in the plan.'
     );
   const combinations =
     ' When applicable, compare the pair at the final consumer before testing event orders.' +
@@ -139,6 +144,9 @@ function regressionTestInstructions({ task, job }: AgentInput) {
       (correctingFindings
         ? ' Reproduce the finding and rerun affected previously passing cases with identical inputs before and after in isolation. Compare the observable result of each case. One distinguishing passing case can suffice for a simple fix.'
         : ' Compare identical inputs and controls before and after in isolation.') +
+      repositoryExamples +
+      ' For this comparison, run the same small sample before and after the implementation or fix, before handing it off for review. Focus on inputs where the changed rule can affect the result and include a passing control.' +
+      ' Compare exact results at the final consumer for additions, omissions and replacements even when counts agree. Then group differences by cause, check them against the requirements, fix confirmed regressions and keep a minimal distinguishing test.' +
       ' Fix the shared cause at the first divergence and related downstream failures, then rerun past the first failure. Check affected callers and retain minimal distinguishing cases.' +
       (correctingFindings
         ? ' Resolve regressions in still-required behavior before handoff. Start summary with the per-case comparison, including finding IDs, test path, command, inputs and before/after results. Distinguish repaired failures, preserved successes and newly failing cases. Explain changed requirements and why any comparisons were unavailable. Leave unavailable comparisons unverified.'
@@ -151,6 +159,8 @@ function regressionTestInstructions({ task, job }: AgentInput) {
       outcomes +
       ' For branching, continuation or recovery, independently find another source of the same outcome and check all distinct reachable paths together in this review. Derive independent conditions from the contract and code to find missed combinations. On corrections, distinguish a new regression from a prior coverage gap.' +
       combinations +
+      repositoryExamples +
+      ' For this comparison, independently choose a check at the same boundary. Run it and include a case whose result should stay the same.' +
       ' If a failure hides later steps, try a reachable control. Give the last step reached and remaining check in the same finding. Mark untested outcomes unverified.' +
       ' Before accepting a behavior change or verifying a published finding, independently locate the permanent repository test, run it on the pinned revision, and reproduce the expected failure on pre-fix code in isolation. For a required test that is missing or would also pass on the broken code, leave one blocking native finding per criterion with input, expected result and passing control. The worker owns fixes and tests. For documentation-only changes verify the text and relevant checks.'
     );

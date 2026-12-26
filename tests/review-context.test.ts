@@ -1085,6 +1085,45 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     expect(corrected.revision?.head).not.toBe(initial.revision?.head);
     expect(repeat.input).toContain('Check the correction on the pinned revision');
     const correction = session(corrected, repeat);
+    const repositoryComparison = 'When changing a filtering, parsing or selection rule';
+    const unpublishedFix = session({ ...fixing, feedback: undefined }, author);
+    for (const turn of [plan, implementation, firstReview, fix, unpublishedFix, correction]) {
+      expect.soft(turn.instructions).toContain(repositoryComparison);
+      expect.soft(turn.instructions).toContain('code, tests or examples');
+      expect.soft(turn.instructions).toContain('live data, other tasks’ history and secrets');
+      expect
+        .soft(turn.instructions)
+        .toContain('check the requirements as usual and state the limits');
+    }
+    expect
+      .soft(plan.instructions)
+      .toContain('identify a source of inputs and the expected outcome');
+    for (const turn of [implementation, fix, unpublishedFix]) {
+      expect.soft(turn.instructions).toContain('run the same small sample before and after');
+      expect
+        .soft(turn.instructions)
+        .toContain('additions, omissions and replacements even when counts agree');
+      expect.soft(turn.instructions).toContain('group differences by cause');
+      expect.soft(turn.instructions).toContain('check them against the requirements');
+      expect
+        .soft(turn.instructions)
+        .toContain('fix confirmed regressions and keep a minimal distinguishing test');
+    }
+    for (const turn of [firstReview, correction]) {
+      expect.soft(turn.instructions).toContain('independently choose a check at the same boundary');
+      expect.soft(turn.instructions).toContain('include a case whose result should stay the same');
+    }
+    for (const turn of [
+      reportPlan,
+      session({ ...fixing, reportOnly: true }, author),
+      session({ ...initial, kind: 'plan' }, first),
+      session(fixing, { ...author, kind: 'chat' }),
+      session({ ...initial, reportOnly: true }, first),
+    ]) {
+      expect(turn.instructions).not.toContain(repositoryComparison);
+    }
+    expect(plan.instructions).not.toContain('run the same small sample before and after');
+    expect(firstReview.instructions).not.toContain('fix confirmed regressions');
     for (const turn of [
       plan,
       implementation,

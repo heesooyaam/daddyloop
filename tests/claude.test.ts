@@ -42,6 +42,9 @@ it('routes Claude tools, structured output, model/effort and native resume throu
     expect(options?.systemPrompt).toMatchObject({
       append: expect.stringContaining('independently find another source of the same outcome'),
     });
+    expect(options?.systemPrompt).toMatchObject({
+      append: expect.stringContaining('independently choose a check at the same boundary'),
+    });
     expect(options?.sandbox).toEqual({ enabled: false });
     expect(options?.permissionMode).toBe('bypassPermissions');
     expect(options?.allowDangerouslySkipPermissions).toBe(true);
