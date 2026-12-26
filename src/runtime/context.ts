@@ -2,7 +2,7 @@ import { appendReviewLessons } from '../core/review-lessons.js';
 import {
   publishedFixFeedback,
   feedbackFingerprint,
-  confirmedCorrectionStart,
+  confirmedCorrectionForReview,
   previousReviewFix,
   recoveryEvidence,
   relatedArchitecturePlans,
@@ -89,8 +89,8 @@ export function buildContext(
     job.taskId === task.id &&
     job.generation === task.generation;
   const correctionHasFindings = correction && !!task.feedback?.comments.length;
-  const correctionStart =
-    reviewingCode && !correctionHasFindings ? confirmedCorrectionStart(store, task) : undefined;
+  const confirmedCorrection =
+    reviewingCode && !correctionHasFindings ? confirmedCorrectionForReview(store, task) : undefined;
   const report = reportReview
     ? store
         .messages(task.id)
@@ -270,10 +270,12 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
               ' For a newly discovered failure, compare the last reviewed head when practical and identify whether this fix introduced it or earlier coverage missed it. If an acceptance criterion still fails, explain why the last approach missed it and propose a different approach with a discriminating check in set_summary before adding its finding. Starting with the third review, do this before adding further findings even if the keys changed. Perform this diagnosis within this review turn. Reuse verified unchanged scenarios only if a complete earlier review covers the same PR and target and its head is an ancestor. Check affected paths and new regressions on the current revision. If the baseline, scope or previous coverage cannot be verified, inspect the full change.',
           ]
         : []),
-      ...(reviewingCode && (correctionHasFindings || correctionStart)
+      ...(reviewingCode && (correctionHasFindings || confirmedCorrection)
         ? [
             'Independently rerun a key previously passing case affected by the fix on the current revision. Compare its observable result with the same input on the earlier version.' +
-              (correctionStart ? ` The confirmed correction started at ${correctionStart}.` : '') +
+              (confirmedCorrection?.start
+                ? ` The confirmed correction started at ${confirmedCorrection.start}.`
+                : '') +
               ' Treat the worker’s comparison as a lead and report any unavailable baseline or check as unverified.',
           ]
         : []),

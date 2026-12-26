@@ -3386,13 +3386,7 @@ function* confirmedFixHistory(store: Store, task: Task, headAtReview: string) {
     );
     if (!confirmed) return;
     if (historyMoved(store, task.id, Number(confirmed.id), cursor, receipt.head, target)) return;
-    const attempt: ReviewFixAttempt = {
-      runId: String(row.run_id),
-      before: receipt.revision,
-      after: receipt.head,
-      reviewId: receipt.reviewId,
-      ...(receipt.feedbackRevision && { feedbackRevision: receipt.feedbackRevision }),
-    };
+    const attempt = reviewFixAttempt(receipt, String(row.run_id));
     yield { receipt, attempt, savedId: Number(row.id), cursor };
     seen.add(attempt.before.head);
     head = attempt.before.head;
@@ -3400,29 +3394,89 @@ function* confirmedFixHistory(store: Store, task: Task, headAtReview: string) {
   }
 }
 
-// The earlier publication may have changed since the worker received it.
-// This evidence only selects the review instructions, never its source text.
-export function confirmedCorrectionStart(store: Store, task: Task) {
+function reviewFixAttempt(receipt: SavedFix, runId: string): ReviewFixAttempt {
+  return {
+    runId,
+    before: receipt.revision,
+    after: receipt.head,
+    reviewId: receipt.reviewId,
+    ...(receipt.feedbackRevision && { feedbackRevision: receipt.feedbackRevision }),
+  };
+}
+
+function fixReceivedPublishedFindings(
+  store: Store,
+  task: Task,
+  receipt: SavedFix,
+  attempt: ReviewFixAttempt,
+  savedId: number,
+) {
+  const feedback =
+    releasedFeedback(
+      store,
+      task.id,
+      { ...attempt, runId: receipt.resultRunId ?? attempt.runId },
+      false,
+      savedId,
+    ) ?? resumedFixFeedback(store, task, attempt, receipt, savedId);
+  return (
+    !!feedback?.comments.length &&
+    receipt.feedbackHead === feedback.revision.head &&
+    receipt.feedbackFingerprint === feedbackFingerprint(feedback)
+  );
+}
+
+// Use the journal to select review instructions even if the native publication
+// has since changed. This does not supply the publication or report.
+export function confirmedCorrectionForReview(
+  store: Store,
+  task: Task,
+): { start?: string } | undefined {
   if (!task.revision) return;
   for (const { receipt, attempt, savedId } of confirmedFixHistory(
     store,
     task,
     task.revision.head,
   )) {
-    const feedback =
-      releasedFeedback(
-        store,
-        task.id,
-        { ...attempt, runId: receipt.resultRunId ?? attempt.runId },
-        false,
-        savedId,
-      ) ?? resumedFixFeedback(store, task, attempt, receipt, savedId);
-    if (
-      feedback?.comments.length &&
-      receipt.feedbackHead === feedback.revision.head &&
-      receipt.feedbackFingerprint === feedbackFingerprint(feedback)
+    if (fixReceivedPublishedFindings(store, task, receipt, attempt, savedId))
+      return { start: attempt.before.head };
+  }
+
+  // A no-change CI repair can clear the pending head before the branch moves.
+  // The confirmed fix still calls for a comparison in the current review cycle,
+  // but the comparison needs a confirmed chain to name the starting commit.
+  const target = reviewTarget(task);
+  if (!target) return;
+  const rows = store.db
+    .prepare(
+      `SELECT saved.id,saved.data,saved.run_id
+      FROM events confirmed JOIN events saved
+        ON saved.id=json_extract(confirmed.data,'$.receiptId') AND saved.task_id=confirmed.task_id
+      WHERE confirmed.task_id=$task AND confirmed.type='author.fix_confirmed'
+        AND saved.type='author.fixes_saved' AND saved.id<confirmed.id
+        AND json_extract(saved.data,'$.target')=$target
+        AND json_extract(saved.data,'$.head')=json_extract(confirmed.data,'$.revision.head')
+        AND json_extract(saved.data,'$.head')!=json_extract(saved.data,'$.revision.head')
+        AND saved.id>coalesce((
+          SELECT max(id) FROM events WHERE task_id=$task AND
+            (type IN ('ticket.pr_connected','review.published') OR
+             (type='revision.changed' AND json_extract(data,'$.target')!=$target))
+        ),0)
+      ORDER BY confirmed.id DESC`,
     )
-      return attempt.before.head;
+    .all({ task: task.id, target });
+  for (const row of rows) {
+    const receipt: SavedFix = JSON.parse(String(row.data));
+    if (
+      fixReceivedPublishedFindings(
+        store,
+        task,
+        receipt,
+        reviewFixAttempt(receipt, String(row.run_id)),
+        Number(row.id),
+      )
+    )
+      return {};
   }
 }
 

@@ -12273,6 +12273,8 @@ type RoutedRetryCase = [
     readBackoff?: 'header' | 'comments';
     keepFailing?: boolean;
     replay?: 'edited' | 'unchanged';
+    advance?: 'before CI' | 'after CI';
+    reopenBeforeReview?: boolean;
     duringRefresh?: 'edit draft' | 'publish draft' | 'retarget' | 'unchanged';
     createStatus?: 200 | 502;
   }?,
@@ -12300,6 +12302,16 @@ it.each<RoutedRetryCase>([
       undefined,
       { history, retry },
     ]),
+  ),
+  ...(['unchanged', 'summary', 'edited'] as const).flatMap((history) =>
+    (['before CI', 'after CI'] as const).flatMap((advance) =>
+      [false, true].map<RoutedRetryCase>((reopenBeforeReview) => [
+        'conflict then CI repeated',
+        'immediate',
+        undefined,
+        { history, retry: 'next review', advance, reopenBeforeReview },
+      ]),
+    ),
   ),
   ...(['empty list', 'partial list'] as const).flatMap((history) =>
     (['next review', 'next merge', 'new head'] as const).map<RoutedRetryCase>((retry) => [
@@ -12357,6 +12369,7 @@ it.each<RoutedRetryCase>([
   ]),
 ])(routedRetryCase, async (route, timing, checks?, repeatedRead?) => {
   const history = repeatedRead?.history;
+  const advance = repeatedRead?.advance;
   const f = await reviewFixture();
   try {
     f.enableAutoMerge();
@@ -12426,6 +12439,13 @@ it.each<RoutedRetryCase>([
     }
 
     if (route.startsWith('conflict then CI')) {
+      if (advance) {
+        f.remote.checks = 'pending';
+        expect(await f.engine.review(f.task.id)).toMatchObject({
+          state: 'awaiting_review_checks',
+          pendingFix: undefined,
+        });
+      }
       f.remote.checks = 'failing';
       const unchanged =
         route === 'conflict then CI with unchanged source' || history === 'unchanged';
@@ -12440,6 +12460,7 @@ it.each<RoutedRetryCase>([
       }
       if (history === '503 before header') f.options.directReadFailure = true;
       if (history === 'summary') f.reviews[0].body = 'Superseding summary';
+      if (advance === 'before CI') f.remote.head = 'd'.repeat(40);
       if (history === 'added')
         f.comments.push({ id: 789, body: 'Later finding', html_url: f.task.ref.url });
       if (checks) {
@@ -12505,7 +12526,7 @@ it.each<RoutedRetryCase>([
       try {
         await ci.worker.tick();
         await vi.waitFor(() =>
-          expect(f.store.getTask(f.task.id).state).toBe(
+          expect(f.store.getTask(f.task.id).state, f.store.getTask(f.task.id).reason).toBe(
             history && !nextReview
               ? 'paused'
               : newHead
@@ -12556,12 +12577,12 @@ it.each<RoutedRetryCase>([
           history === '503 before header' ||
           (history === 'read backoff' && repeatedRead?.replay === 'unchanged');
         f.reviews[0].state = 'COMMENTED';
-        f.reviews[0].body = originalSummary;
+        if (!advance) f.reviews[0].body = originalSummary;
         if (incomplete) {
           f.comments.splice(0, f.comments.length, ...originalComments);
           if (repeatedRead?.replay === 'edited')
             f.comments[0] = { ...f.comments[0], body: 'Edited after omission' };
-        } else if (history !== 'read backoff') {
+        } else if (!advance && history !== 'read backoff') {
           f.comments[0].body = '**Original finding**';
           f.comments.splice(1);
         }
@@ -12572,7 +12593,11 @@ it.each<RoutedRetryCase>([
             await f.engine.submitSavedFix(f.task.id, async (_task, head) => {
               f.remote.head = head;
             });
-          f.restart();
+          if (advance === 'after CI') {
+            expect(f.store.getTask(f.task.id).pendingAuthorHead).toBeUndefined();
+            f.remote.head = 'd'.repeat(40);
+          }
+          if (repeatedRead?.reopenBeforeReview !== false) f.restart();
           if (nextMerge) {
             Object.assign(f.remote, { state: 'merged', mergeCommit: 'f'.repeat(40) });
             await f.engine.reconcile(f.task.id);
@@ -12681,10 +12706,20 @@ it.each<RoutedRetryCase>([
                 .soft(prompt)
                 .toContain('report any unavailable baseline or check as unverified');
               if (!eligible) {
-                expect(prompt).toContain(`The confirmed correction started at ${beforeFix}.`);
+                if (advance === 'after CI')
+                  expect(prompt).not.toContain('The confirmed correction started at');
+                else expect(prompt).toContain(`The confirmed correction started at ${beforeFix}.`);
                 expect(prompt).not.toContain('"correctionReport"');
               }
               expect(f.writeAttempts.filter((method) => method === 'POST')).toHaveLength(2);
+              if (advance) {
+                expect(input.task.revision?.head).toBe('d'.repeat(40));
+                const events = f.store.events(f.task.id);
+                expect(events.filter(({ type }) => type === 'author.submitted')).toHaveLength(1);
+                expect(events.some(({ type }) => type === 'author.confirmed_fix_included')).toBe(
+                  advance === 'before CI',
+                );
+              }
             }
             expect(input.task.feedback?.comments[0]?.body).toBe(
               eligible ? '**Original finding**' : undefined,
@@ -12699,6 +12734,23 @@ it.each<RoutedRetryCase>([
             if (!nextMerge) {
               await f.engine.publish(f.task.id);
               expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+              // The completed review closes this correction cycle.
+              if (
+                advance === 'after CI' &&
+                history === 'summary' &&
+                repeatedRead?.reopenBeforeReview
+              ) {
+                f.remote.head = 'f'.repeat(40);
+                await f.engine.review(f.task.id, true);
+                await next.worker.tick();
+                await vi.waitFor(() => expect(next.run).toHaveBeenCalledTimes(2));
+                const followup = next.run.mock.calls[1][0];
+                expect(followup.job.kind).toBe('review');
+                expect(followup.task.revision?.head).toBe(f.remote.head);
+                expect(taskSession(followup).prompt).not.toContain(
+                  'Independently rerun a key previously passing case',
+                );
+              }
             }
             expect(f.store.setting('review.archive:' + f.task.id + ':123')).toMatchObject({
               comments: [
