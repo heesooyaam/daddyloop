@@ -388,13 +388,19 @@ const adjoining = /^[ \t_-]*$/;
 function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   const { gap, word } = tokens[i];
   const previous = tokens[i - 1]?.word;
+  // An address can take a comma. Don't carry it into the next sentence.
+  if (
+    previous &&
+    /^(?:please|reviewers?|authors?)$/.test(previous) &&
+    (adjoining.test(gap) || /^[ \t]*,[ \t]*$/.test(gap))
+  )
+    return true;
   if (previous && adjoining.test(gap)) {
     // A review name or a subject/auxiliary identifies a different use of "request".
-    return /^(?:pull|merge|reviewers?|authors?|please|i|we|you|he|she|they|can|could|will|would|should|must|may|might)$/.test(
+    return /^(?:pull|merge|i|we|you|he|she|they|can|could|will|would|should|must|may|might)$/.test(
       previous,
     );
   }
-  if (previous === 'please' && /^[ \t]*,[ \t]*$/.test(gap)) return true;
   // A standalone imperative can omit both the subject and "please".
   const code = tokens[i + 1];
   const object = tokens[i + 2];
@@ -406,7 +412,7 @@ function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
     code?.word === 'code' &&
     /^[ \t]+$/.test(code.gap) &&
     object !== undefined &&
-    /^(?:changes|edits|fixes)$/.test(object.word) &&
+    /^(?:reviews?|changes|edits|fixes)$/.test(object.word) &&
     /^[ \t]+$/.test(object.gap) &&
     (!after || sentenceBreak.test(after.gap))
   );
