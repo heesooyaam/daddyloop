@@ -1661,6 +1661,7 @@ it.each(clauseProfiles)(
 const purposeProfiles = [false, true].flatMap((legacy) => [
   ...batchDeliveryProfiles([{ legacy, usage: 'query' as const }]),
   ...batchDeliveryProfiles([{ legacy, usage: 'clause' as const }]),
+  ...batchDeliveryProfiles([{ legacy, usage: 'transition-roles' as const }]),
   ...(
     [
       'review',
@@ -1673,7 +1674,6 @@ const purposeProfiles = [false, true].flatMap((legacy) => [
       'protocol',
       'roles',
       'members',
-      'transition-roles',
       'stored-transition-roles',
       'stored-mixed-roles',
       'stored-mixed-state-roles',
@@ -1681,6 +1681,13 @@ const purposeProfiles = [false, true].flatMap((legacy) => [
       'alternate-purpose',
       'alternate-state',
       'alternate-purpose-and-state',
+      'archive-pending',
+      'archive-Pending',
+      'backup-pending',
+      'backup-Pending',
+      'mixed-timed-state',
+      'predicate-boundaries',
+      'rejected-requests',
       'noun-heads',
       'wrapped-operators',
     ] as const
@@ -1761,6 +1768,24 @@ it.each(purposeProfiles)(
     const compilePurpose = requestPurpose('compile cleanly');
     const returningState = (to: string, from = 'pending', article = '') =>
       `On retry, ${article}request code changes from ${from} to ${to} and back.`;
+    const archivePurpose = requestPurpose('test and archive the database');
+    const backupPurpose = requestPurpose('test and back up the database');
+    const stateInterval = (from: string, tail = 'every ten seconds', to = 'ready', article = '') =>
+      `On retry, ${article}request code changes from ${from} to ${to} ${tail}.`;
+    const blockingCalls = [
+      'Blocking calls delayed responses.',
+      'Blocking calls delayed comments.',
+      'Blocking calls delayed review comments.',
+    ];
+    const balanceReview = 'The remaining balance appears below the review comments.';
+    const rejectedRussian = 'GitHub отклонил запрос автослияния (HTTP 403).';
+    const rejectedEnglish = 'The server rejected the request due to an invalid signature.';
+    const matrix = {
+      'archive-pending': [archivePurpose, stateInterval('pending')],
+      'archive-Pending': [archivePurpose, stateInterval('Pending')],
+      'backup-pending': [backupPurpose, stateInterval('pending')],
+      'backup-Pending': [backupPurpose, stateInterval('Pending')],
+    } as const;
     const combinedLessons = (purposeText: string, transitionText: string) =>
       [
         technical,
@@ -1783,6 +1808,11 @@ it.each(purposeProfiles)(
       ['accepted', 'changes'],
       ['rejected', 'changes'],
       ['author', 'dismissed'],
+      ['отклонит', 'правки'],
+      ['запросит', 'изменения'],
+      ['одобрит', 'изменения'],
+      ['примет', 'правки'],
+      ['запрашивает', 'изменения'],
     ];
     const addressDelegation = (verb: string, person: string) =>
       `Please ${verb} ${person} address the changes requested by the reviewer.`;
@@ -1797,6 +1827,10 @@ it.each(purposeProfiles)(
         'Anne van Dyke',
         'Anne M. Smith',
         'Anne and Bob',
+        'Alice or Bob',
+        'Anne, Bob and Carol',
+        'Anne, Bob, or Carol',
+        'Alice or Bob and Carol',
         'QA Team',
         '@alice',
       ].flatMap((person) => withAndWithoutPlease('have', person)),
@@ -1873,6 +1907,45 @@ it.each(purposeProfiles)(
           format,
           annePurpose + ' ' + returningState('review') + replay,
           'retry request changes pending back anne marie enable timestamp incorrectly allowed replay',
+        ],
+      ],
+      'archive-pending': combinedLessons(...matrix['archive-pending']),
+      'archive-Pending': combinedLessons(...matrix['archive-Pending']),
+      'backup-pending': combinedLessons(...matrix['backup-pending']),
+      'backup-Pending': combinedLessons(...matrix['backup-Pending']),
+      'mixed-timed-state': [
+        technical,
+        [
+          clock,
+          stateInterval('Pending') + ' ' + archivePurpose + replay,
+          'request changes pending ready seconds timestamp replay',
+        ],
+        [
+          format,
+          archivePurpose + ' ' + stateInterval('Pending') + replay,
+          'request changes pending ready seconds timestamp replay',
+        ],
+      ],
+      'predicate-boundaries': [
+        [
+          base,
+          blockingCalls[0] + ' The remaining balance appears below the feedback.',
+          'blocking calls delayed responses remaining balance appears feedback',
+        ],
+        [clock, blockingCalls[1], 'blocking calls delayed comments'],
+        [
+          format,
+          blockingCalls[2] + ' ' + balanceReview,
+          'blocking calls delayed review comments remaining balance appears',
+        ],
+      ],
+      'rejected-requests': [
+        [base, rejectedRussian, 'github отклонил запрос автослияния'],
+        [token, rejectedEnglish + stale, 'server rejected request invalid signature stale token'],
+        [
+          format,
+          'Автор отклонил правки. The author rejected changes.',
+          'автор отклонил правки author rejected changes',
         ],
       ],
       'noun-heads': [
@@ -1981,6 +2054,10 @@ it.each(purposeProfiles)(
             withAndWithoutPlease('have', 'Anne M. Smith').join(' ') +
             ' ' +
             withAndWithoutPlease('let', '@alice').join(' ') +
+            ' ' +
+            addressDelegation('have', 'Alice or Bob') +
+            ' ' +
+            addressDelegation('have', 'Anne, Bob and Carol') +
             stale,
           'address all changes requested reviewer suggested dana jean luc anne smith stale token remained valid logout',
         ],
@@ -2010,10 +2087,10 @@ it.each(purposeProfiles)(
       activity: [
         [
           token,
-          'Доставка публикации. Автор принял правки. Автор отклонил правки. Автор запросил изменения. Автор одобрил изменения. The author rejected changes. The author dismissed the review. ' +
+          'Доставка публикации. Автор принял правки. Автор отклонил правки. Автор запросил изменения. Автор одобрил изменения. Автор отклонит правки. Автор запросит изменения. Автор одобрит изменения. Автор примет правки. Автор запрашивает изменения. The author rejected changes. The author dismissed the review. ' +
             'The author accepted the changes and resolved the review comments. The reviewer closed comments. Please resolve all review comments. The author accepted all changes and closed all comments. Автор принял все правки и ответил на комментарий.' +
             stale,
-          'author accepted changes resolved comments reviewer closed please resolve all автор принял все правки ответил комментарий отклонил запросил одобрил изменения rejected dismissed доставка публикации stale token remained valid logout',
+          'author accepted changes resolved comments reviewer closed please resolve all автор принял все правки ответил комментарий отклонил запросил одобрил изменения отклонит запросит одобрит примет запрашивает rejected dismissed доставка публикации stale token remained valid logout',
         ],
         [
           format,
@@ -2050,6 +2127,13 @@ it.each(purposeProfiles)(
         'alternate-purpose-and-state': keys(clock, base),
         'stored-mixed-roles': ordered,
         'stored-mixed-state-roles': ordered,
+        'archive-pending': keys(clock, base),
+        'archive-Pending': keys(clock, base),
+        'backup-pending': keys(clock, base),
+        'backup-Pending': keys(clock, base),
+        'mixed-timed-state': ordered,
+        'predicate-boundaries': [],
+        'rejected-requests': [],
         'noun-heads': [],
         'wrapped-operators': [],
         members: [],
@@ -2094,6 +2178,27 @@ it.each(purposeProfiles)(
       if (usage === 'transition-roles')
         examples.push(
           [aliceWithObject, []],
+          [archivePurpose, []],
+          [backupPurpose, []],
+          ...['Alice', 'Anne-Marie', 'QA', 'dev1'].flatMap((actor): [string, string[]][] =>
+            [
+              'compile cleanly',
+              'compile the patch cleanly',
+              'build and back up the artifacts',
+              'test and then back up the database',
+            ].map((action) => [requestPurpose(action, actor), []]),
+          ),
+          ...['pending', 'Pending'].flatMap((from): [string, string[]][] =>
+            ['every ten seconds', 'within seconds'].map((tail) => [
+              stateInterval(from, tail),
+              [base],
+            ]),
+          ),
+          [stateInterval('Pending', 'every ten seconds', 'Ready'), [base]],
+          [stateInterval('Pending', 'every ten seconds', 'ready', 'the '), [base]],
+          [stateInterval('pending', 'and back to pending', 'review'), [base]],
+          [stateInterval('pending', 'and then back to pending', 'review'), [base]],
+          [stateInterval('Queued', 'and then back to Queued', 'review'), [base]],
           ...[
             'build cleanly',
             'compile cleanly',
@@ -2151,6 +2256,26 @@ it.each(purposeProfiles)(
         examples.push(['stale token', [token]], ['timestamp replay', [clock]]);
       if (usage === 'stored-mixed-roles' || usage === 'stored-mixed-state-roles')
         examples.push(['timestamp replay', keys(clock, format)]);
+      if (Object.hasOwn(matrix, usage))
+        examples.push(['stale token', [token]], ['timestamp replay', [clock]]);
+      if (usage === 'mixed-timed-state') examples.push(['timestamp replay', keys(clock, format)]);
+      if (usage === 'predicate-boundaries')
+        examples.push(
+          ['blocking calls', ordered],
+          [blockingCalls[2], keys(format, clock, base)],
+          ['remaining balance', keys(base, format)],
+          [balanceReview, keys(base, format)],
+          ['Please address the blocking review comments.', []],
+        );
+      if (usage === 'rejected-requests')
+        examples.push(
+          ['Сервер отклонил запрос', [base]],
+          ['запрос автослияния', [base]],
+          ['HTTP request rejected', [token]],
+          ['stale token', [token]],
+          ['отклонил правки', []],
+          ['rejected changes', []],
+        );
       if (usage === 'noun-heads')
         examples.push(
           ...['comments', 'findings', 'threads'].flatMap((object) =>
@@ -2342,6 +2467,8 @@ it.each(purposeProfiles)(
             transition('ABC-1', 'XYZ-2'),
             alicePurpose,
             compilePurpose,
+            backupPurpose,
+            stateInterval('Pending'),
             returningState('review'),
             timedTransition,
             findings,

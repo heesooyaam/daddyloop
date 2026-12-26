@@ -318,6 +318,12 @@ const contextualActions = new Set(
    запросить запроси запросите запросил запросила запросило запросили запрошен запрошена запрошено запрошены
    одобрить одобри одобрите одобрил одобрила одобрило одобрили одобрен одобрена одобрено одобрены
    одобрять одобряю одобряешь одобряет одобряем одобряете одобряют одобрял одобряла одобряло одобряли
+   приму примешь примет примем примете примут
+   отклоню отклонишь отклонит отклоним отклоните отклонят
+   запрошу запросишь запросит запросим запросите запросят
+   запрашивать запрашиваю запрашиваешь запрашивает запрашиваем запрашиваете запрашивают
+   запрашивал запрашивала запрашивало запрашивали запрашивай запрашивайте
+   одобрю одобришь одобрит одобрим одобрите одобрят
    закрыть закрой закройте закрыл закрыла закрыло закрыли закрыт закрыта закрыто закрыты
    закрывать закрываю закрывает закрывают закрывал закрывала закрывали`.split(/\s+/),
 );
@@ -422,13 +428,19 @@ const transition = new RegExp(
 );
 const recipient = /^(?:authors?|reviewers?|maintainers?|owners?|me|you|us|him|her|them)$/i;
 
-const properName = /^\p{Lu}\p{Ll}+(?:[-'’]\p{Lu}\p{Ll}+)*$/u;
-const returnToSource = /^and[ \t]+back\b/i;
+const possibleRecipient = /^(?:\p{Lu}\p{Ll}+(?:-\p{Lu}\p{Ll}+)*|\p{Lu}{2,}|[a-z]+\d+)$/u;
+const bareVerb = /^[a-z]+(?:-[a-z]+)*$/;
+const mannerAdverb = /^\p{L}+ly\b/iu;
+const clauseEnd = /^(?:$|[.,!?;:)\r\n])/;
+const returnToSource = new RegExp(
+  `^and[ \t]+(?:then[ \t]+)?back(?:[ \t]+to[ \t]+(${value}))?[ \t]*(?=$|[.,!?;:)\r\n])`,
+  'iu',
+);
 const auxiliary = /^(?:is|are|was|were|has|have|had)$/;
 const transitionAdjunct =
   /^(?:on|in|at|for|before|after|during|under|when|while|within|without|again|once|twice|per|over|by|until|upon|\p{L}+ly)\b/iu;
 const timeInterval =
-  /^every[ \t]+(?:(?:\d+|[a-z]+(?:[- ][a-z]+)*)[ \t]+)?(?:milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b/i;
+  /^(?:every|within|for)[ \t]+(?:(?:\d+|[a-z]+(?:[- ][a-z]+)*)[ \t]+)?(?:milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b/i;
 const literalValue = /^(?:\d+$|["'“‘])/u;
 const codeWithNumber = /^(?=[\p{L}\p{N}_-]*\p{N})[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*$/u;
 const identifierValue = /[\p{N}_]|\p{Ll}\p{Lu}|^[\p{Lu}]+(?:-[\p{Lu}]+)*$/u;
@@ -444,17 +456,19 @@ function valueTransition(afterFrom: string) {
   const tail = afterFrom.slice(match[0].length).replace(/^[ \t]+/, '');
   const next = tail.match(/^\p{L}+/u)?.[0].toLowerCase() ?? '';
   if (auxiliary.test(next) || modal.test(next)) return true;
-  // The return qualifies the whole pair, including states named after actions.
-  if (returnToSource.test(tail)) return true;
+  // A return closes the clause or explicitly points back to its source.
+  // A phrasal verb such as "back up" still has its own continuation.
+  const back = returnToSource.exec(tail);
+  if (back && (!back[1] || back[1].toLowerCase() === source.toLowerCase())) return true;
 
-  // With a named recipient and a bare verb, an object or an adverb
-  // describes the purpose. It cannot turn the verb into a value.
-  const bareVerb = /^[a-z]+(?:-[a-z]+)*$/;
-  if (properName.test(source) && bareVerb.test(destination)) return false;
-  // Ambiguous bare words still use the ordinary purpose and value cues.
   if (!literalValue.test(source) && purposeVerb.test(destination)) return false;
-  if (!tail || /^[.,!?;:)\r\n]/.test(tail)) return true;
-  if (transitionAdjunct.test(tail) || timeInterval.test(tail)) return true;
+  // A measured interval qualifies the transition even for title-cased states.
+  if (timeInterval.test(tail)) return true;
+  if (bareVerb.test(destination) && possibleRecipient.test(source)) {
+    const namedPerson = /\p{Lu}\p{Ll}/u.test(source);
+    if (namedPerson || mannerAdverb.test(tail)) return false;
+  }
+  if (clauseEnd.test(tail) || transitionAdjunct.test(tail)) return true;
   return (
     identifierValue.test(source) && identifierValue.test(destination) && !objectPrefix.test(next)
   );
@@ -537,7 +551,6 @@ function reviewArtifactHead(tokens: ProseTokens, index: number, word: string) {
 }
 
 function reviewObjectIndex(tokens: ProseTokens, i: number, qualifier = false) {
-  let possibleNoun = false;
   for (let index = i + 1; index < tokens.length; index++) {
     const word = followingWord(tokens, index);
     if (!word || phraseEnd.test(word) || auxiliary.test(word) || modal.test(word)) break;
@@ -546,14 +559,16 @@ function reviewObjectIndex(tokens: ProseTokens, i: number, qualifier = false) {
       if (head && (reviewObject.test(head) || reviewArtifactHead(tokens, index + 1, head)))
         return index + 1;
     }
-    if (reviewObject.test(word)) return qualifier && possibleNoun ? undefined : index;
-    if (qualifier && !reviewModifier.test(word) && !reviewQualifiers.has(word)) possibleNoun = true;
+    if (reviewObject.test(word)) return index;
+    // Once we reach a different noun, any review object farther along
+    // belongs to another part of the clause.
+    if (qualifier && !reviewModifier.test(word) && !reviewQualifiers.has(word)) break;
   }
 }
 
 const causative = /^(?:have|help|let)$/;
 const namePart = /^(?:\p{Lu}\p{Ll}+|\p{Lu}+)$/u;
-const nameParticle = /^(?:van|von|de|da|di|del|der|den|la|le|and)$/;
+const nameParticle = /^(?:van|von|de|da|di|del|der|den|la|le|and|or)$/;
 const nameJoiner = /^[-_'’]*$/;
 
 function reviewActorStart(tokens: ProseTokens, i: number) {
@@ -572,7 +587,9 @@ function reviewActorStart(tokens: ProseTokens, i: number) {
     const continuesName =
       startsNamePart &&
       (namePart.test(previous.spelling) || nameParticle.test(previous.word)) &&
-      (/^[ \t]+$/.test(gap) || (/^\p{Lu}$/u.test(previous.spelling) && /^\.[ \t]+$/.test(gap)));
+      (/^[ \t]+$/.test(gap) ||
+        (comma.test(gap) && namePart.test(previous.spelling)) ||
+        (/^\p{Lu}$/u.test(previous.spelling) && /^\.[ \t]+$/.test(gap)));
     if (!nameJoiner.test(gap) && !continuesName) break;
     actor--;
   }
@@ -586,6 +603,9 @@ function technicalContextWord(tokens: ProseTokens, i: number) {
   // in "remaining balance changes" cannot retroactively make it review prose.
   return reviewObjectIndex(tokens, i, true) === undefined;
 }
+
+const protocolMessage =
+  /^(?:requests?|responses?|запрос(?:а|у|ом|е|ы|ов|ам|ами|ах)?|ответ(?:а|у|ом|е|ы|ов|ам|ами|ах)?)$/;
 
 function technicalUse(tokens: ProseTokens, i: number, takesReviewObject: boolean) {
   const { word } = tokens[i];
@@ -607,6 +627,9 @@ function technicalUse(tokens: ProseTokens, i: number, takesReviewObject: boolean
   // "changes" from the imperative with "changes" as its object.
   if (/^address(?:es)?$/.test(word) && precedingNounModifier(tokens, i, object)) return true;
   if (takesReviewObject) return false;
+  if (object && protocolMessage.test(object)) return true;
+  if (word === 'rejected' && protocolMessage.test(previous ?? '') && followingWord(tokens, i))
+    return true;
   return object && object.length >= 3 && !stop.has(object) && !reviewVocabulary.has(object);
 }
 
