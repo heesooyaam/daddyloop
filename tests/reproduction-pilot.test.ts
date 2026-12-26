@@ -2545,6 +2545,7 @@ it.each([
         if (unlinkedRepair && repairing) {
           expect(input.task.feedback).toBeUndefined();
           expect(input.prompt).not.toContain('Use it as a regression reference');
+          expect(session.instructions).not.toContain('rerun affected previously passing cases');
           return result('CI rerun succeeded without source changes', input.task.revision!.head);
         }
         const feedback = input.task.feedback!;
@@ -2557,6 +2558,7 @@ it.each([
         expect(session.instructions).toContain(workerPrompt);
         expect(session.instructions.includes(selection)).toBe(pilot);
         expect(session.instructions).not.toContain(reviewerPrompt);
+        expect(session.instructions).toContain('rerun affected previously passing cases');
         if (checkpointed && !input.task.fixingMergeConflict) {
           setRemote({
             base: versions.upstream,

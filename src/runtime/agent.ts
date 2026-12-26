@@ -2,6 +2,7 @@ import { withReviewChecks } from './review-ci.js';
 import type { ReviewSteps } from '../providers/provider.js';
 import { reviewDecisionTool } from '../core/review-decisions.js';
 import { coverageTool } from '../core/review-coverage.js';
+import { publishedFixFeedback } from '../core/review-recovery.js';
 import { z } from 'zod';
 import { withInstructions } from '../core/instructions.js';
 import type { Job, Task, AgentResult, AgentProfile, RunTurnUsage } from '../core/types.js';
@@ -121,14 +122,29 @@ function regressionTestInstructions({ task, job }: AgentInput) {
     ' When applicable, compare the pair at the final consumer before testing event orders.' +
     ' For recovery, trace a successful run, then in isolation inject one interruption at a time at each relevant call or handoff, including repeated calls. Follow retry or resume through delivery, even after refusal. Check for lost work, duplicate runs and extra writes.' +
     ' In fast tables cover all reachable combinations. Reuse tests and generate missing cases temporarily. For event orders, extend only valid prefixes with eligible events. For costly checks group equivalent inputs and prioritize risky pairs. Count cases reaching the final check and report gaps.';
-  if (job.role === 'author' && (job.kind === 'implement' || job.kind === 'fix'))
+  if (job.role === 'author' && (job.kind === 'implement' || job.kind === 'fix')) {
+    // Conflict resolution can also receive a confirmed earlier review as a regression reference.
+    const feedback =
+      publishedFixFeedback(task, job) ??
+      (job.kind === 'fix' && task.fixingMergeConflict && task.feedback?.status === 'published'
+        ? task.feedback
+        : undefined);
+    const correctingFindings = !!feedback?.comments.length;
     return (
       ' For each behavior change or behavioral finding fixed, add, extend or reuse a permanent automated regression test at the real entry point.' +
       outcomes +
       ' For branching, continuation or recovery, run one small table before first review across distinct paths to the same outcome, including the normal path. On fixes, extend that table to other sources of the outcome, including handoff to another run. Cross two or three independent conditions when they interact.' +
       combinations +
-      ' Assert the final outcome before editing. Compare identical inputs and controls before and after in isolation. Fix the shared cause at the first divergence and related downstream failures, then rerun past the first failure. Check affected callers and retain minimal distinguishing cases. Lead with issue or finding IDs, test path, command, conditions and results before and after. For unchanged behavior describe the relevant checks.'
+      ' Assert the final outcome before editing.' +
+      (correctingFindings
+        ? ' Reproduce the finding and rerun affected previously passing cases with identical inputs before and after in isolation. Compare the observable result of each case. One distinguishing passing case can suffice for a simple fix.'
+        : ' Compare identical inputs and controls before and after in isolation.') +
+      ' Fix the shared cause at the first divergence and related downstream failures, then rerun past the first failure. Check affected callers and retain minimal distinguishing cases.' +
+      (correctingFindings
+        ? ' Resolve regressions in still-required behavior before handoff. Start summary with the per-case comparison, including finding IDs, test path, command, inputs and before/after results. Distinguish repaired failures, preserved successes and newly failing cases. Explain changed requirements and why any comparisons were unavailable. Leave unavailable comparisons unverified.'
+        : ' Lead with issue or finding IDs, test path, command, conditions and results before and after. For unchanged behavior describe the relevant checks.')
     );
+  }
   if (job.role === 'reviewer' && job.kind === 'review' && task.ref.kind !== 'ticket')
     return (
       ' Check every promised outcome.' +
