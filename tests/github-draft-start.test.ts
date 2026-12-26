@@ -12261,6 +12261,43 @@ it.each([
   },
 );
 
+async function runFollowupFix(
+  f: Awaited<ReturnType<typeof reviewFixture>>,
+  { head, summary, finding }: { head: string; summary: string; finding?: string },
+) {
+  const before = f.remote.head;
+  const changed = head !== before;
+  const repair = reviewer(f);
+  vi.spyOn(repair.workspaces, 'commitFix').mockResolvedValue(head);
+  repair.run.mockResolvedValue({ status: 'completed', summary, checkedHead: before });
+  try {
+    await repair.worker.tick();
+    await vi.waitFor(() =>
+      expect(f.store.getTask(f.task.id).state).toBe(
+        changed ? 'awaiting_push' : 'awaiting_review_checks',
+      ),
+    );
+    expect(repair.run).toHaveBeenCalledTimes(1);
+    const input = repair.run.mock.calls[0][0];
+    expect(input.job.kind).toBe('fix');
+    expect(input.task.revision?.head).toBe(before);
+    expect((input.task.feedback?.comments ?? []).map(({ body }) => body)).toEqual(
+      finding ? [finding] : [],
+    );
+    expect(
+      taskSession(input).instructions.includes('rerun affected previously passing cases'),
+    ).toBe(!!finding);
+    if (changed) {
+      await f.engine.submitSavedFix(f.task.id, async (_task, saved) => {
+        expect(saved).toBe(head);
+        f.remote.head = saved;
+      });
+    }
+  } finally {
+    await repair.worker.stop();
+  }
+}
+
 const routedRetryCase = 'carries retry clarification through %s PR routing (%s) %s %j';
 type RoutedRetryCase = [
   string,
@@ -12275,6 +12312,9 @@ type RoutedRetryCase = [
     replay?: 'edited' | 'unchanged';
     advance?: 'before CI' | 'after CI';
     reopenBeforeReview?: boolean;
+    followupCI?: 'new commit' | 'same commit';
+    lostPublicationReply?: boolean;
+    newFinding?: boolean;
     duringRefresh?: 'edit draft' | 'publish draft' | 'retarget' | 'unchanged';
     createStatus?: 200 | 502;
   }?,
@@ -12313,6 +12353,42 @@ it.each<RoutedRetryCase>([
       ]),
     ),
   ),
+  ...(['before CI', 'after CI', undefined] as const).flatMap((advance) =>
+    (['new commit', 'same commit'] as const).flatMap((followupCI) =>
+      [false, true].map<RoutedRetryCase>((reopenBeforeReview) => [
+        'conflict then CI repeated',
+        'immediate',
+        undefined,
+        { history: 'summary', retry: 'next review', advance, reopenBeforeReview, followupCI },
+      ]),
+    ),
+  ),
+  ...(['before CI', 'after CI'] as const).map<RoutedRetryCase>((advance) => [
+    'conflict then CI repeated',
+    'immediate',
+    undefined,
+    {
+      history: 'summary',
+      retry: 'next review',
+      advance,
+      reopenBeforeReview: true,
+      followupCI: 'new commit',
+      lostPublicationReply: true,
+    },
+  ]),
+  [
+    'conflict then CI repeated',
+    'immediate',
+    undefined,
+    {
+      history: 'summary',
+      retry: 'next review',
+      advance: 'before CI',
+      reopenBeforeReview: true,
+      followupCI: 'new commit',
+      newFinding: true,
+    },
+  ],
   ...(['empty list', 'partial list'] as const).flatMap((history) =>
     (['next review', 'next merge', 'new head'] as const).map<RoutedRetryCase>((retry) => [
       'conflict then CI repeated',
@@ -12577,12 +12653,12 @@ it.each<RoutedRetryCase>([
           history === '503 before header' ||
           (history === 'read backoff' && repeatedRead?.replay === 'unchanged');
         f.reviews[0].state = 'COMMENTED';
-        if (!advance) f.reviews[0].body = originalSummary;
+        if (!advance && !repeatedRead?.followupCI) f.reviews[0].body = originalSummary;
         if (incomplete) {
           f.comments.splice(0, f.comments.length, ...originalComments);
           if (repeatedRead?.replay === 'edited')
             f.comments[0] = { ...f.comments[0], body: 'Edited after omission' };
-        } else if (!advance && history !== 'read backoff') {
+        } else if (!advance && !repeatedRead?.followupCI && history !== 'read backoff') {
           f.comments[0].body = '**Original finding**';
           f.comments.splice(1);
         }
@@ -12732,13 +12808,22 @@ it.each<RoutedRetryCase>([
               ),
             );
             if (!nextMerge) {
-              await f.engine.publish(f.task.id);
-              expect(f.store.getTask(f.task.id).state).toBe('awaiting_merge');
+              if (repeatedRead?.lostPublicationReply) f.options.publication = 'accepted';
+              const published = await f.engine.publish(f.task.id);
+              if (repeatedRead?.lostPublicationReply) {
+                expect(published.publicationRetry).toBeDefined();
+                expect(f.reviews[1].state).toBe('COMMENTED');
+                published.publicationRetry!.retryAt = 0;
+                f.store.saveTask(published);
+              } else {
+                expect(published.state).toBe('awaiting_merge');
+              }
               // The completed review closes this correction cycle.
               if (
                 advance === 'after CI' &&
                 history === 'summary' &&
-                repeatedRead?.reopenBeforeReview
+                repeatedRead?.reopenBeforeReview &&
+                !repeatedRead.followupCI
               ) {
                 f.remote.head = 'f'.repeat(40);
                 await f.engine.review(f.task.id, true);
@@ -12760,6 +12845,97 @@ it.each<RoutedRetryCase>([
             });
           } finally {
             await next.worker.stop();
+          }
+          if (repeatedRead?.followupCI) {
+            if (repeatedRead.lostPublicationReply) {
+              const writes = [...f.writeAttempts];
+              f.restart();
+              expect((await f.engine.publish(f.task.id)).state).toBe('awaiting_merge');
+              expect(f.writeAttempts).toEqual(writes);
+            }
+            expect(
+              f.store.events(f.task.id).filter(({ type }) => type === 'review.published'),
+            ).toHaveLength(1);
+            const beforeCI = f.remote.head;
+            const savesCommit = repeatedRead.followupCI === 'new commit';
+            const ciHead = savesCommit ? 'f'.repeat(40) : beforeCI;
+            f.remote.base = f.remote.start = 'c'.repeat(40);
+            f.remote.checks = 'failing';
+            await f.engine.review(f.task.id, true);
+            await runFollowupFix(f, { head: ciHead, summary: 'Fix unrelated CI' });
+            if (repeatedRead.reopenBeforeReview) f.restart();
+            f.remote.checks = 'passing';
+            const followup = reviewer(f);
+            const newFinding = 'Preserve the newly published case';
+            followup.run.mockImplementationOnce(async ({ onTool }) => {
+              await onTool('set_summary', { body: 'Reviewed the separate CI repair' });
+              if (repeatedRead.newFinding) {
+                f.thirdComments.push({ id: 800, body: newFinding, html_url: f.task.ref.url });
+                await onTool('read_review', {}, 'findings');
+              }
+              return {
+                status: 'completed',
+                summary: 'Reviewed the separate CI repair',
+                checkedHead: ciHead,
+              };
+            });
+            try {
+              await followup.worker.tick();
+              await vi.waitFor(() =>
+                expect(f.store.getTask(f.task.id).state).toBe('awaiting_publication'),
+              );
+              expect(followup.run).toHaveBeenCalledTimes(1);
+              const input = followup.run.mock.calls[0][0];
+              expect(input.job.kind).toBe('review');
+              expect(input.task.review?.id).toBe('125');
+              expect(input.task.revision).toMatchObject({ head: ciHead, base: f.remote.base });
+              const { prompt } = taskSession(input);
+              if (savesCommit) expect(prompt).toContain('"correctionReport": "Fix unrelated CI"');
+              else expect(prompt).not.toContain('"correctionReport"');
+              expect(prompt).not.toContain('**Original finding**');
+              expect(prompt).not.toContain('Superseding summary');
+              expect(f.posts).toHaveLength(3);
+              expect(
+                f.store.events(f.task.id).filter(({ type }) => type === 'author.submitted'),
+              ).toHaveLength(savesCommit ? 2 : 1);
+              expect
+                .soft(prompt)
+                .not.toContain('Independently rerun a key previously passing case');
+              expect
+                .soft(prompt)
+                .not.toContain(`The confirmed correction started at ${beforeFix}.`);
+            } finally {
+              await followup.worker.stop();
+            }
+            if (repeatedRead.newFinding) {
+              await f.engine.publish(f.task.id);
+              const head = 'a'.repeat(39) + 'b';
+              await runFollowupFix(f, {
+                head,
+                summary: 'Fixed the new finding',
+                finding: newFinding,
+              });
+              f.restart();
+              const nextCycle = reviewer(f);
+              try {
+                await nextCycle.worker.tick();
+                await vi.waitFor(() => expect(nextCycle.run).toHaveBeenCalledTimes(1));
+                const input = nextCycle.run.mock.calls[0][0];
+                expect(input.task.review?.id).toBe('126');
+                expect(input.task.revision?.head).toBe(head);
+                const { prompt } = taskSession(input);
+                expect(prompt).toContain(newFinding);
+                expect(prompt).toContain('Independently rerun a key previously passing case');
+                expect(prompt).toContain('"correctionReport": "Fixed the new finding"');
+                expect(prompt).not.toContain(`The confirmed correction started at ${beforeFix}.`);
+                expect(f.posts).toHaveLength(4);
+                expect(
+                  f.store.events(f.task.id).filter(({ type }) => type === 'author.submitted'),
+                ).toHaveLength(3);
+              } finally {
+                await nextCycle.worker.stop();
+              }
+            }
           }
           return;
         }
