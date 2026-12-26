@@ -189,7 +189,7 @@ const stop = new Set(
    shall should will would your yours our ours their theirs them they its his her hers
    you she him what where why how whom whoever myself yourself himself herself
    itself ourselves yourselves themselves these those whose which who whatever whenever wherever
-   than also any some more most each
+   than also all any every some more most each
    both either neither other another there here very just such too
    для при или эта это эти этот этой этих этом этим этими как что чтобы после перед если когда
    пока хотя хоть либо однако зато поскольку поэтому потому отчего причём причем нежели
@@ -234,6 +234,7 @@ const reviewVocabulary = new Set(
    commit commits committed committing change changes changed changing code codes
    author authors authored comment comments commented commenting fix fixes fixed fixing
    make makes made making ask asks asked asking approve approves approved approving
+   suggest suggests suggested suggesting
    push pushes pushed pushing open opens opened opening send sends sent sending
    update updates updated updating submit submits submitted submitting
    receive receives received receiving get gets got gotten getting
@@ -413,14 +414,19 @@ function followingWord(tokens: ProseTokens, index: number) {
 const bareValue = String.raw`[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*`;
 const value = `(?:${bareValue}|"${bareValue}"|'${bareValue}'|“${bareValue}”|‘${bareValue}’)`;
 const transition = new RegExp(
-  `^[ \t]+(${value})[ \t]+to[ \t]+${value}(?=$|[ \t\r\n.,!?;:)])`,
+  `^[ \t]+(${value})[ \t]+to[ \t]+(${value})(?=$|[ \t\r\n.,!?;:)])`,
   'iu',
 );
 const recipient = /^(?:authors?|reviewers?|maintainers?|owners?|me|you|us|him|her|them)$/i;
 
+const numericValue = /^["'“‘]?\d+["'”’]?$/;
+
 function valueTransition(afterFrom: string) {
   const match = transition.exec(afterFrom);
   if (!match || recipient.test(match[1])) return false;
+  // Two numbers already establish a transition. The rest describes when
+  // or how it happens and cannot turn the destination into an infinitive.
+  if (numericValue.test(match[1]) && numericValue.test(match[2])) return true;
   // A value can end the clause or take an adjunct. A following object, as
   // in "to address review comments", makes this a purpose instead.
   const tail = afterFrom.slice(match[0].length);
@@ -429,10 +435,25 @@ function valueTransition(afterFrom: string) {
   );
 }
 
-function coordinatedReview(tokens: ProseTokens, i: number) {
-  if (followingWord(tokens, i - 1) !== 'and' || !followingWord(tokens, i)) return false;
-  let start = i - 2;
-  while (start > 0 && followingWord(tokens, start)) start--;
+const clauseBreak = /[,;:\r\n]|[.!?][ \t]/;
+const sequenceAdverb = /^(?:then|next|finally)$/;
+
+function continuedReview(tokens: ProseTokens, i: number) {
+  if (!followingWord(tokens, i)) return false;
+  let previous = i - 1;
+  while (sequenceAdverb.test(tokens[previous]?.word ?? '')) {
+    if (previous === 0 || clauseBreak.test(tokens[previous].gap)) return true;
+    if (!followingWord(tokens, previous)) return false;
+    previous--;
+  }
+  const conjunction = tokens[previous];
+  if (
+    conjunction?.word !== 'and' ||
+    (!followingWord(tokens, previous) && !comma.test(conjunction.gap))
+  )
+    return false;
+  let start = previous - 1;
+  while (start > 0 && !clauseBreak.test(tokens[start].gap)) start--;
   return /^(?:please|review|check|approve|inspect|verify)$/.test(tokens[start]?.word ?? '');
 }
 
@@ -450,15 +471,12 @@ function reviewRequest(text: string, tokens: ProseTokens, i: number) {
     (adjoining.test(gap) || comma.test(gap))
   )
     return true;
-  const coordinated = previous === 'and' && coordinatedReview(tokens, i);
-  if (previous && adjoining.test(gap) && !coordinated) {
+  const continued = continuedReview(tokens, i);
+  if (previous && adjoining.test(gap) && !continued) {
     return /^(?:i|we|you|he|she|they)$/.test(previous) || modal.test(previous);
   }
   // An imperative can start a clause or follow a coordinated review action.
-  if (
-    word !== 'request' ||
-    (previous && !/[.!?:;\n]/.test(gap) && !comma.test(gap) && !coordinated)
-  )
+  if (word !== 'request' || (previous && !/[.!?:;\n]/.test(gap) && !comma.test(gap) && !continued))
     return false;
   const following = (index: number) => followingWord(tokens, index);
   // Find the object of the imperative, including "a code review" and "changes to the code".
@@ -467,7 +485,7 @@ function reviewRequest(text: string, tokens: ProseTokens, i: number) {
   const canBeCodeSubject = index === i + 1 && following(index) === 'code';
   if (following(index) === 'code') index++;
   const object = following(index);
-  if (!object || !/^(?:reviews?|changes|edits|fixes)$/.test(object)) return false;
+  if (!object || !/^(?:reviews?|changes?|edits?|fix(?:es)?)$/.test(object)) return false;
   // An auxiliary here makes the preceding words a subject ("Request code changes are delayed").
   const predicate = following(index + 1) ?? '';
   if (/^(?:is|are|was|were|has|have|had)$/.test(predicate) || modal.test(predicate)) return false;
@@ -480,25 +498,53 @@ function reviewRequest(text: string, tokens: ProseTokens, i: number) {
   );
 }
 
+const reviewObject =
+  /^(?:reviews?|comments?|feedback|changes?|edits?|fix(?:es)?|прав(?:ка|ки|ке|ку|кой|ок|кам|ками|ках)|комментар(?:ий|ия|ию|ием|ии|иев|иям|иями|иях))$/;
+const phraseEnd = /^(?:and|or|then|but|from|to|of|for|by|on|when|while|и|или|но|для|после|когда)$/;
+const objectPrefix = /^(?:a|an|the|all|any|each|every|both|все|всё|эти)$/;
+
+function takesReviewObject(tokens: ProseTokens, i: number) {
+  for (let index = i + 1; index < tokens.length; index++) {
+    const word = followingWord(tokens, index);
+    if (!word || phraseEnd.test(word)) return false;
+    if (reviewObject.test(word)) return true;
+  }
+  return false;
+}
+
 function technicalUse(tokens: ProseTokens, i: number) {
-  let index = i + 1;
-  if (determiner.test(followingWord(tokens, index) ?? '')) index++;
-  const object = followingWord(tokens, index);
-  if (object && object.length >= 3 && !stop.has(object) && !reviewVocabulary.has(object))
-    return true;
-  // A modifier can identify "address" as a noun even when "changes" is weak.
-  // Leave imperative "address comments" weak even after a named actor.
-  const { gap, word } = tokens[i];
+  const { word } = tokens[i];
   const previous = tokens[i - 1]?.word;
+  const next = tokens[i + 1];
+  if (next && /^codes?$/.test(next.word) && identifierGap.test(next.gap)) return true;
+  if (
+    word === 'accepted' &&
+    /^[1-5]\d{2}$/.test(previous ?? '') &&
+    /^(?:responses?|status|codes?)$/.test(followingWord(tokens, i + 1) ?? '') &&
+    followingWord(tokens, i)
+  )
+    return true;
+
+  let index = i + 1;
+  while (objectPrefix.test(followingWord(tokens, index) ?? '')) index++;
+  const object = followingWord(tokens, index);
+  // A noun modifier or a preceding article distinguishes the subject of
+  // "changes" from the imperative with "changes" as its object.
+  if (/^address(?:es)?$/.test(word) && precedingNounModifier(tokens, i, object)) return true;
+  if (takesReviewObject(tokens, i)) return false;
+  return object && object.length >= 3 && !stop.has(object) && !reviewVocabulary.has(object);
+}
+
+function precedingNounModifier(tokens: ProseTokens, i: number, object: string | undefined) {
+  const previous = tokens[i - 1]?.word;
+  if (!previous || !adjoining.test(tokens[i].gap)) return false;
+  if (determiner.test(previous)) return followingWord(tokens, i + 1) === 'changes';
   return (
-    /^address(?:es)?$/.test(word) &&
-    previous &&
     previous.length >= 2 &&
-    adjoining.test(gap) &&
     !stop.has(previous) &&
     !reviewVocabulary.has(previous) &&
     !recipient.test(previous) &&
-    !/^(?:to|of|in|on|at|is|as|be|do|if|so|we|he)$/.test(previous) &&
+    !/^(?:to|of|in|on|at|is|as|be|do|if|so|we|he|now|first|again)$|ly$/.test(previous) &&
     !/^(?:reviews?|comments?|feedback)$/.test(object ?? '')
   );
 }

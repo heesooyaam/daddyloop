@@ -1660,11 +1660,13 @@ it.each(clauseProfiles)(
 
 const purposeProfiles = [false, true].flatMap((legacy) => [
   ...batchDeliveryProfiles([{ legacy, usage: 'query' as const }]),
-  ...(['review', 'values', 'mixed', 'activity'] as const).map((usage) => ({
-    legacy,
-    usage,
-    batch: undefined,
-  })),
+  ...(['review', 'values', 'mixed', 'activity', 'numbers', 'addresses', 'protocol'] as const).map(
+    (usage) => ({
+      legacy,
+      usage,
+      batch: undefined,
+    }),
+  ),
 ]);
 
 it.each(purposeProfiles)(
@@ -1682,6 +1684,10 @@ it.each(purposeProfiles)(
     const question = 'Should requestCode be optional?';
     const transition = (from: string, to: string, article = '') =>
       `On retry, ${article}request code changes from ${from} to ${to}.`;
+    const numeric = 'On retry, request code changes from 503 to 200';
+    const sequenced = 'Please review and then request code changes.';
+    const qualifiedAddress = 'Please address all changes requested by the reviewer.';
+    const suggestedAddress = 'Please address the suggested changes.';
     const stale = ' A stale token remained valid after logout.';
     const replay = ' The timestamp incorrectly allowed replay.';
     const technical: [string, string, string] = [
@@ -1691,8 +1697,8 @@ it.each(purposeProfiles)(
     ];
     const withPurpose: [string, string, string] = [
       token,
-      purpose + stale,
-      'request changes author address comments stale token remained valid logout',
+      purpose + ' ' + sequenced + stale,
+      'request changes author address comments please stale token remained valid logout',
     ];
     const withValue: [string, string, string] = [
       clock,
@@ -1716,12 +1722,59 @@ it.each(purposeProfiles)(
         ],
       ],
       mixed: [technical, withPurpose, withValue],
+      numbers: [
+        technical,
+        [
+          clock,
+          numeric + ' within seconds.' + replay,
+          'retry request changes seconds timestamp incorrectly allowed replay',
+        ],
+        [
+          format,
+          numeric + '.' + replay,
+          'retry request changes timestamp incorrectly allowed replay',
+        ],
+      ],
+      addresses: [
+        [
+          clock,
+          'The address changes when DHCP renews the lease.' + replay,
+          'address changes dhcp renews lease timestamp incorrectly allowed replay',
+        ],
+        [
+          token,
+          qualifiedAddress + ' ' + suggestedAddress + stale,
+          'address all changes requested reviewer suggested stale token remained valid logout',
+        ],
+        [
+          address,
+          'IP address changes invalidate the session.',
+          'address changes invalidate session',
+        ],
+      ],
+      protocol: [
+        [
+          token,
+          'The client lost the closeCode during the handshake.' + stale,
+          'client lost close during handshake stale token remained valid logout',
+        ],
+        [
+          clock,
+          'The server returned a 202 Accepted response.' + replay,
+          'server returned accepted response timestamp incorrectly allowed replay',
+        ],
+        [
+          format,
+          'The author accepted all changes and closed all comments.' + stale,
+          'author accepted all changes closed comments stale token remained valid logout',
+        ],
+      ],
       activity: [
         [
           token,
-          'The author accepted the changes and resolved the review comments. The reviewer closed comments. Автор принял правки и ответил на комментарий.' +
+          'The author accepted the changes and resolved the review comments. The reviewer closed comments. Please resolve all review comments. The author accepted all changes and closed all comments. Автор принял все правки и ответил на комментарий.' +
             stale,
-          'author accepted changes resolved comments reviewer closed автор принял правки ответил комментарий stale token remained valid logout',
+          'author accepted changes resolved comments reviewer closed please resolve all автор принял все правки ответил комментарий stale token remained valid logout',
         ],
         [
           format,
@@ -1750,6 +1803,9 @@ it.each(purposeProfiles)(
         query: [base],
         review: [base],
         values: ordered,
+        numbers: ordered,
+        addresses: [],
+        protocol: [],
         mixed: keys(clock, base),
         activity: [],
       }[usage];
@@ -1766,6 +1822,8 @@ it.each(purposeProfiles)(
           ['Request code changes from reviewers to fix the tests.', []],
           ['Before merge: request code review.', []],
           ['Please review and request code changes.', []],
+          [sequenced, []],
+          ['Please review, then request code changes.', []],
           ['stale token', usage === 'query' ? [] : [token, format]],
           [purpose + ' ' + question, [base]],
           [question + ' ' + purpose, [base]],
@@ -1774,6 +1832,7 @@ it.each(purposeProfiles)(
         examples.push(
           ['Request code changes from Alice to address review comments.', []],
           ['Please review the patch and request code changes.', []],
+          ['Please review the patch, and then request a code change.', []],
           [transition('ABC', 'XYZ-2'), [base]],
           [transition('ABC-1', 'XYZ-2'), [base]],
           [transition('ABC_1', 'XYZ-2'), [base]],
@@ -1781,12 +1840,40 @@ it.each(purposeProfiles)(
           [transition('pendingState', 'readyState'), [base]],
           [transition('XYZ-2', 'ABC-1'), [base]],
           [transition('ABC-1', 'XYZ-2', 'the '), [base]],
-          ['On retry, request code changes from 503 to 200 again.', [base]],
+          ...[
+            'again',
+            'in seconds',
+            'within seconds',
+            'without a restart',
+            'every minute',
+            'and back',
+          ].map((tail): [string, string[]] => [numeric + ' ' + tail + '.', [base]]),
           ['On retry, request code changes from ABC-1 to XYZ-2\n\nRetest.', [base]],
           ['On retry, request code changes from ABC-1. To XYZ-2.', []],
           ['The report lists response codes and request code changes.', [base]],
         );
-      if (usage === 'values') examples.push(['timestamp replay', keys(clock, format)]);
+      if (usage === 'values' || usage === 'numbers')
+        examples.push(['timestamp replay', keys(clock, format)]);
+      if (usage === 'addresses')
+        examples.push(
+          ['Please address changes requested by the reviewer.', []],
+          [qualifiedAddress, []],
+          ['Please address the changes.', []],
+          [suggestedAddress, []],
+          ['Please promptly address the remaining changes.', []],
+          ['IP address changes', keys(address, clock)],
+          ['server address changes', keys(address, clock)],
+          ['stale token', [token]],
+          ['timestamp replay', [clock]],
+        );
+      if (usage === 'protocol')
+        examples.push(
+          ['closeCode', [token]],
+          ['close_code', [token]],
+          ['202 Accepted response', [clock]],
+          ['The author accepted all changes.', []],
+          ['The author closed all comments.', []],
+        );
       if (usage === 'mixed')
         examples.push(
           ['stale token', [token]],
@@ -1799,6 +1886,10 @@ it.each(purposeProfiles)(
           ['accepted changes', []],
           ['resolved comments', []],
           ['closed comments', []],
+          ['Please resolve all review comments.', []],
+          ['The author accepted all changes.', []],
+          ['The author closed all comments.', []],
+          ['Автор принял все правки.', []],
           ['address review comments', []],
           ['Please ' + purpose.toLowerCase(), []],
           ['We address changes.', []],
@@ -1845,7 +1936,16 @@ it.each(purposeProfiles)(
       const conflictCases = [];
       for (const [i, row] of deliveries.entries()) {
         const { correction, fix } = await queueCorrection(row, i);
-        if (!row.requirements && [purpose, transition('ABC-1', 'XYZ-2')].includes(row.body ?? ''))
+        if (
+          !row.requirements &&
+          [
+            purpose,
+            sequenced,
+            qualifiedAddress,
+            numeric + ' within seconds.',
+            transition('ABC-1', 'XYZ-2'),
+          ].includes(row.body ?? '')
+        )
           conflictCases.push({ taskId: correction.id, fix, expectedKeys: row.expectedKeys });
       }
       const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
