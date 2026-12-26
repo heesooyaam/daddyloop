@@ -103,9 +103,9 @@ async function lessonFixture() {
     input: 'Plan the correction',
   };
   const lookup = (q = target, s = f.store) => matchingReviewLessons(s, q, job) ?? [];
-  const stage = async (body: string) => {
-    await f.engine.review(source.id);
-    const review = f.store.claim((j) => j.taskId === source.id)!;
+  const stage = async (body: string, taskId = source.id) => {
+    await f.engine.review(taskId);
+    const review = f.store.claim((j) => j.taskId === taskId)!;
     await f.engine.broker.call(review, 'set_summary', { body });
     await f.engine.completeJob(review, {
       status: 'completed',
@@ -113,7 +113,7 @@ async function lessonFixture() {
       summary: 'Verified the committed tests independently.',
     });
     f.store.saveJob({ ...review, status: 'completed' });
-    return f.store.getTask(source.id);
+    return f.store.getTask(taskId);
   };
   const close = async (keepDatabase = false) => {
     await f.close(keepDatabase);
@@ -187,7 +187,7 @@ it.each([
 ])('matches published lesson keys and content ($key, legacy=$legacy)', async ({ key, legacy }) => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов. A new commit arrived. В новом коммите воркер изменил код. Пожалуйста, проверь изменения. Изменения проверены. A request timeout interrupted delivery. In the previous merge request a stale session survived logout. A failed docker pull left a stale image in the runner. После выхода из профиля код подтверждения оставался действительным.';
+    'Автор письма получил замечание и ответил. Ревьюер оставил комментарий. Она оставила комментарий. The reviewer left a comment. Verification code remained valid. Access code expired. при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов. A new commit arrived. В новом коммите воркер изменил код. Пожалуйста, проверь изменения. Изменения проверены. A request timeout interrupted delivery. In the previous merge request a stale session survived logout. A failed docker pull left an image. Код подтверждения оставался действительным.';
   const lesson = { ...meta, key };
   const lessonKeys = (prompt: string) => {
     const json = prompt
@@ -247,6 +247,24 @@ it.each([
       ['request timeout', true],
       ['timeout request', true],
     ] as const;
+    const subjectPairs = [
+      ['автор', 'получил замечание', false],
+      ['ревьюер оставил', 'комментарий', false],
+      ['автор', 'ответил', false],
+      ['оставила', 'комментарий', false],
+      ['The reviewer left', 'a comment', false],
+      ['автор', 'письма', true],
+      ['получил', 'письма', true],
+      ['verification', 'code', true],
+      ['access', 'code', true],
+      ['expired', 'sessions', true],
+    ] as const;
+    const subjectCases = subjectPairs.flatMap(([first, second, expected]) => [
+      { requirements: first + ' ' + second, expected },
+      { requirements: '', body: second + ' ' + first, expected },
+      { requirements: first, body: second, expected },
+      { requirements: second, body: first, expected },
+    ]);
     const coordinates = [
       [':8', true],
       [':8:2', true],
@@ -335,6 +353,15 @@ it.each([
       { requirements: 'в новом коммите', body: 'проверь изменения', expected: false },
       { requirements: 'docker', body: 'pull', expected: true },
       { requirements: 'pull', body: 'docker', expected: true },
+      ...subjectCases.filter(
+        ({ requirements, body }) =>
+          ['verification code', 'автор получил замечание', 'автор письма'].includes(requirements) ||
+          (requirements === 'ревьюер оставил' && body === 'комментарий') ||
+          (requirements === 'комментарий' && body === 'ревьюер оставил') ||
+          body === 'code verification',
+      ),
+      { requirements: 'verification', expected: false },
+      { requirements: '', body: 'code', expected: false },
       ...criteria
         .filter(([criterion]) => ['schema-cache', lesson.key, 'schema'].includes(criterion))
         .flatMap(([key, expected]) => [
@@ -533,6 +560,13 @@ it.each([
           'finding text: ' + phrase,
         );
       }
+      for (const { requirements, body, expected } of subjectCases) {
+        checkPrompt(
+          { ...current, requirements, feedback: body ? withFinding(body) : unrelatedFeedback },
+          expected,
+          [requirements, body].filter(Boolean).join(' / '),
+        );
+      }
       for (const [key, expected] of criteria) {
         const input = { ...current, requirements: '' };
         checkPrompt(
@@ -633,7 +667,8 @@ it.each([
       }
     };
     check(f.store);
-    // The old writer kept these words. Reopen SQLite without rewriting or republishing the lesson.
+    // The base writer kept these words but omitted English "code" from the index.
+    // Leave the published data intact before reopening SQLite.
     if (legacy)
       f.store.db.prepare('UPDATE review_lessons SET terms=json_patch(terms,?) WHERE task_id=?').run(
         JSON.stringify({
@@ -693,6 +728,14 @@ it.each([
         }),
         source.id,
       );
+    if (legacy)
+      f.store.db
+        .prepare("UPDATE review_lessons SET terms=json_remove(terms,'$.code') WHERE task_id=?")
+        .run(source.id);
+    const indexedCode = f.store.db.prepare(
+      "SELECT weight FROM review_lesson_terms WHERE term='code'",
+    );
+    expect(indexedCode.get()?.weight).toBe(legacy ? undefined : 1);
     const readIndex = (store: Store) => store.db.prepare('SELECT * FROM review_lesson_terms').all();
     const before = readIndex(f.store);
     const jobs = f.store.jobs().length;
@@ -748,6 +791,59 @@ it.each([
   } finally {
     if (stopped) rmSync(f.dir, { recursive: true, force: true });
     else await close();
+  }
+});
+
+it('ranks matches from both index generations using the published word weights', async () => {
+  const { f, source, target, job, head, provider, stage, close } = await lessonFixture();
+  const keys = ['code-login', 'retry-payload', 'decoder-failure'];
+  let reopened: Store | undefined;
+  try {
+    await stage(
+      annotated('The verification code remains valid after logout.', { ...meta, key: keys[0] }),
+    );
+    await f.engine.publish(source.id);
+    for (const [i, text] of [
+      'The verification code expires after logout.',
+      'The verification step must decode an expired payload.',
+    ].entries()) {
+      const number = 170 + i;
+      const ref = { ...prRef(source), number, url: source.ref.url.replace(/169$/, String(number)) };
+      const pr = await provider.getPR(ref);
+      f.store.setSetting('demo-pr:' + number, { ...pr, head });
+      const task = await f.engine.create({
+        ref,
+        repoPath: source.repoPath,
+        groupId: f.daddy.create({ workspaceId: f.workspace.id }).id,
+        workspaceId: source.workspaceId,
+        requirements: 'Correct the verification behavior',
+      });
+      f.store.saveTask({ ...task, reviewerWorktree: source.repoPath });
+      await stage(annotated(text, { ...meta, key: keys[i + 1] }), task.id);
+      await f.engine.publish(task.id);
+    }
+    const input = { ...target, title: '', requirements: 'verification code' };
+    const selected = (store: Store) => {
+      const prompt = promptFor(store, input, job);
+      const json = prompt
+        .split('Published lessons from other tasks in this repository')[1]
+        ?.split('\n')[1];
+      return json ? JSON.parse(json).map((lesson: { key: string }) => lesson.key) : [];
+    };
+    expect(selected(f.store)).toEqual(keys.slice(0, 2));
+    f.store.db
+      .prepare("UPDATE review_lessons SET terms=json_remove(terms,'$.code') WHERE task_id=?")
+      .run(source.id);
+    reopened = new Store(join(f.dir, 'state.sqlite'));
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect(selected(reopened)).toEqual(keys.slice(0, 2));
+    expect(
+      reopened.db.prepare("SELECT count(*) AS n FROM review_lesson_terms WHERE term='code'").get()
+        ?.n,
+    ).toBe(1);
+  } finally {
+    reopened?.close();
+    await close();
   }
 });
 

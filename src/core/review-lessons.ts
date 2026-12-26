@@ -236,6 +236,9 @@ const reviewVocabulary = new Set(
    make makes made making ask asks asked asking approve approves approved approving
    push pushes pushed pushing open opens opened opening send sends sent sending
    update updates updated updating submit submits submitted submitting
+   receive receives received receiving get gets got gotten getting
+   leave leaves left leaving reply replies replied replying
+   answer answers answered answering respond responds responded responding
    автор автора автору автором авторе авторы авторов авторам авторами авторах
    комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
    воркер воркера воркеру воркером воркере воркеры воркеров воркерам воркерами воркерах
@@ -247,6 +250,13 @@ const reviewVocabulary = new Set(
    отправить отправь отправьте отправил отправила отправили отправлен отправлена отправлены
    обновить обнови обновите обновил обновила обновили обновлён обновлен обновлена обновлены
    попросить попросил попросила попросили
+   получить получил получила получило получили получен получена получено получены
+   получать получаю получает получаем получаете получают получал получала получали
+   получу получишь получит получим получите получат
+   оставить оставь оставьте оставил оставила оставило оставили оставлен оставлена оставлено оставлены
+   оставлять оставляю оставляет оставляем оставляют оставлял оставляла оставляли
+   ответить ответь ответьте ответил ответила ответило ответили ответит ответят
+   отвечать отвечаю отвечает отвечаем отвечают отвечал отвечала отвечали
    код кода коду кодом коде коды кодов кодам кодами кодах
    коммит коммита коммиту коммитом коммите коммиты коммитов коммитам коммитами коммитах
    изменение изменения изменению изменением изменении изменений изменениям изменениями изменениях
@@ -261,6 +271,24 @@ function wordTokens(text: string) {
       .toLowerCase()
       .match(/[\p{L}\p{N}]{3,}/gu) ?? [];
   return [...new Set(words.filter((w) => w.length <= 50 && !stop.has(w) && !/^\d+$/.test(w)))];
+}
+
+function lessonWordWeights(lesson: Lesson) {
+  const terms: Record<string, number> = Object.create(null);
+  for (const term of wordTokens(lesson.text)) terms[term] = 1;
+  for (const term of wordTokens([lesson.key, lesson.component, lesson.test].join(' ')))
+    terms[term] = 4;
+  return terms;
+}
+
+const lessonWordFunctions = new WeakSet<Store['db']>();
+
+function registerLessonWordWeights(db: Store['db']) {
+  if (lessonWordFunctions.has(db)) return;
+  db.function('lesson_word_weights', { deterministic: true, directOnly: true }, (data) =>
+    JSON.stringify(lessonWordWeights(JSON.parse(String(data)))),
+  );
+  lessonWordFunctions.add(db);
 }
 
 type SearchTerm = [kind: 'path' | 'key' | 'word' | 'review-word', value: string];
@@ -389,9 +417,6 @@ export function savePublishedLesson(store: Store, task: Task) {
   const data = JSON.stringify({ ...lesson, head: proof.revision.head, review: reviewUrl.href });
   // An entry that could never be sent must not replace a usable lesson with the same key.
   if (lessonBytes(data) > lessonBudget) return;
-  const terms: Record<string, number> = Object.create(null);
-  for (const t of wordTokens(lesson.text)) terms[t] = 1;
-  for (const t of wordTokens([lesson.key, lesson.component, lesson.test].join(' '))) terms[t] = 4;
   const saved = store.db
     .prepare(
       `INSERT INTO review_lessons(repository,id,task_id,review_id,head,confirmed_at,data,terms) VALUES(?,?,?,?,?,?,?,?)
@@ -406,7 +431,7 @@ export function savePublishedLesson(store: Store, task: Task) {
       proof.revision.head,
       proof.at,
       data,
-      JSON.stringify(terms),
+      JSON.stringify(lessonWordWeights(lesson)),
     );
   if (saved.changes)
     store.event(task.id, 'review.lesson_saved', {
@@ -474,6 +499,9 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   if (!explicit.length && !paths.length && !keys.length && !words.length) return;
   // Validate exact identifiers before the limit, then keep ordinary words in
   // source order within the remaining slots.
+  // Older indexes can lack words that are now usable alongside a subject.
+  // Read those words from the published lesson only for otherwise viable candidates.
+  registerLessonWordWeights(store.db);
   const rows = store.db
     .prepare(
       `WITH eligible AS (${eligible}
@@ -489,21 +517,44 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
           OR kind='key' AND term IN (SELECT criterion FROM eligible)
           OR kind='path' AND term IN (SELECT path FROM known_paths)
         GROUP BY kind,term ORDER BY min(position) LIMIT 96
-      ), words AS (
-        SELECT lesson_id, count(*) AS hits, sum(weight) AS score, max(q.kind='word') AS has_subject
-        FROM review_lesson_terms t
-        JOIN query q ON q.term=t.term AND q.kind IN ('word','review-word')
-        WHERE t.repository=$repository
-        GROUP BY lesson_id
-      ), paths AS (SELECT term FROM query WHERE kind='path'),
-      candidates AS (
-        SELECT l.data,l.id,l.confirmed_at,w.hits,w.has_subject,coalesce(w.score,0) AS score,
-          (l.component IN (SELECT term FROM paths) OR l.test IN (SELECT term FROM paths)) AS exact_path,
+      ), indexed_hits AS MATERIALIZED (
+        SELECT t.lesson_id,q.term,q.kind,t.weight
+        FROM query q JOIN review_lesson_terms t ON t.term=q.term AND t.repository=$repository
+        JOIN eligible l ON l.id=t.lesson_id
+        WHERE q.kind IN ('word','review-word')
+      ), exact_matches AS (
+        SELECT l.*,
+          (l.component IN (SELECT term FROM query WHERE kind='path')
+            OR l.test IN (SELECT term FROM query WHERE kind='path')) AS exact_path,
           l.criterion IN (SELECT term FROM query WHERE kind='key') AS exact_key
         FROM eligible l
-        LEFT JOIN words w ON w.lesson_id=l.id
+      ), missing_review_words AS MATERIALIZED (
+        SELECT l.id,q.term
+        FROM exact_matches l CROSS JOIN query q
+        WHERE q.kind='review-word'
+          AND (l.exact_path OR l.exact_key OR l.id IN (
+            SELECT lesson_id FROM indexed_hits WHERE kind='word'
+          ))
+          AND NOT EXISTS (
+            SELECT 1 FROM review_lesson_terms t
+            WHERE t.repository=$repository AND t.lesson_id=l.id AND t.term=q.term
+          )
+      ), saved_words AS MATERIALIZED (
+        SELECT l.id,lesson_word_weights(l.data) AS weights
+        FROM eligible l
+        WHERE l.id IN (SELECT id FROM missing_review_words)
+      ), hits AS (
+        SELECT lesson_id,kind,weight FROM indexed_hits
+        UNION ALL
+        SELECT s.id,'review-word',w.value
+        FROM saved_words s CROSS JOIN json_each(s.weights) w
+        JOIN missing_review_words m ON m.id=s.id AND m.term=w.key
+      ), words AS (
+        SELECT lesson_id,count(*) AS hits,sum(weight) AS score,max(kind='word') AS has_subject
+        FROM hits GROUP BY lesson_id
       )
-      SELECT data FROM candidates WHERE exact_path OR exact_key OR (hits>=2 AND score>=2 AND has_subject)
+      SELECT l.data FROM exact_matches l LEFT JOIN words w ON w.lesson_id=l.id
+      WHERE exact_path OR exact_key OR (hits>=2 AND score>=2 AND has_subject)
       ORDER BY exact_path DESC,exact_key DESC,score DESC,confirmed_at DESC,id LIMIT 3`,
     )
     .all({
