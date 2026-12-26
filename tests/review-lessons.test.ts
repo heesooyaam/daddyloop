@@ -179,11 +179,16 @@ it('reuses only independently reviewed, published lessons on completed revisions
   }
 });
 
-it('matches published lesson keys and content, excluding review vocabulary on either index', async () => {
+it.each([
+  { key: 'reviewer-timeout', legacy: true },
+  { key: 'signOut', legacy: false },
+  { key: 'signOut', legacy: true },
+  { key: 'reviewerTimeout', legacy: true },
+])('matches published lesson keys and content ($key, legacy=$legacy)', async ({ key, legacy }) => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок.';
-  const lesson = { ...meta, key: 'reviewer-timeout' };
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов.';
+  const lesson = { ...meta, key };
   const lessonKeys = (prompt: string) => {
     const json = prompt
       .split('Published lessons from other tasks in this repository')[1]
@@ -207,6 +212,30 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
       ['Ему и мне нравится музыка', false],
       ['доставка публикации', true],
     ] as const;
+    const reviewVocabulary = [
+      ['Review this pull request', false],
+      ['Review this pull', false],
+      ['Review this request', false],
+      ['Автор исправил замечания ревьюера', false],
+      ['Автор проверил замечания ревьюера', false],
+      ['Исправил замечания ревьюера', false],
+      ['В комментарии к коду', false],
+      ['В комментарии', false],
+      ['К коду', false],
+      ['Автора попросили исправить комментарий к коду', false],
+      ['отзыва токенов', true],
+      ['доставка публикации', true],
+    ] as const;
+    const coordinates = [
+      [':8', true],
+      [':8:2', true],
+      ['#L8-L12', true],
+      [':8-12', true],
+      [':8:2-12:4', true],
+      [':8-12:4', true],
+      ['.bak:8-12', false],
+      ['-draft:8-12', false],
+    ] as const;
     const boundaries = [meta.test, meta.test + ':8:2', meta.test + '.bak'].flatMap((path, i) =>
       ['**', '*', '_', '~~'].flatMap(
         (mark) =>
@@ -226,6 +255,9 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
     const criteria = [
       ['schema-cache', true],
       [lesson.key, true],
+      ['signIn', false],
+      ['sign', false],
+      ['out', false],
       ['schema', false],
       ['cache', false],
       ['timeout', false],
@@ -256,10 +288,31 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         body,
         expected,
       })),
-      ...criteria.slice(0, 3).flatMap(([key, expected]) => [
-        { requirements: '', key, expected },
-        { requirements: '', body: 'Inspect ' + key, expected },
-      ]),
+      ...[reviewVocabulary[0], reviewVocabulary[3], reviewVocabulary[6]].flatMap(
+        ([phrase, expected]) => [
+          { requirements: phrase, expected },
+          { requirements: '', body: phrase, expected },
+        ],
+      ),
+      ...[coordinates[0], coordinates[3], coordinates[4], coordinates[6]].flatMap(
+        ([suffix, expected]) => {
+          const phrase = 'Проверь ' + meta.test + suffix;
+          return [
+            { requirements: phrase, expected },
+            { requirements: '', body: phrase, expected },
+          ];
+        },
+      ),
+      { requirements: lesson.key, expected: true },
+      { requirements: '', body: 'Проверь `' + lesson.key + '`', expected: true },
+      { requirements: 'Review this pull', body: 'Review this request', expected: false },
+      { requirements: 'доставка', body: 'публикации', expected: true },
+      ...criteria
+        .filter(([criterion]) => ['schema-cache', lesson.key, 'schema'].includes(criterion))
+        .flatMap(([key, expected]) => [
+          { requirements: '', key, expected },
+          { requirements: '', body: 'Inspect ' + key, expected },
+        ]),
     ];
     const queued = new Map<string, { expected: boolean; body: string; requirements: string }>();
     const queueCorrection = async (row: CorrectionCase, i: number) => {
@@ -392,7 +445,7 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
       }
       for (const count of [94, 95, 96]) {
         const words = Array.from({ length: count }, (_, i) => 'маркер' + i).join(' ');
-        for (const key of [lesson.key, 'worker-timeout', '']) {
+        for (const key of [lesson.key, 'worker-timeout', 'signIn', '']) {
           for (const requirements of [key + ' ' + words, words + ' ' + key]) {
             expect
               .soft(promptFor(store, { ...ticket, requirements }, job).includes(text), requirements)
@@ -424,7 +477,22 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
           .soft(lessonKeys(promptFor(store, task, fix)), variant)
           .toEqual(expected ? [lesson.key] : []);
       };
-      for (const [phrase, expected] of [...boundaries, ...quotes, ...wording]) {
+      const ranges = coordinates.flatMap(([suffix, expected]) =>
+        ['Проверь ', '**Проверь '].map(
+          (prefix) =>
+            [
+              prefix + meta.test + suffix + (prefix.startsWith('*') ? '.**' : ''),
+              expected,
+            ] as const,
+        ),
+      );
+      for (const [phrase, expected] of [
+        ...boundaries,
+        ...quotes,
+        ...wording,
+        ...reviewVocabulary,
+        ...ranges,
+      ]) {
         checkPrompt(
           { ...current, requirements: phrase, feedback: unrelatedFeedback },
           expected,
@@ -537,46 +605,54 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
     };
     check(f.store);
     // The old writer kept these words. Reopen SQLite without rewriting or republishing the lesson.
-    f.store.db.prepare('UPDATE review_lessons SET terms=json_patch(terms,?) WHERE task_id=?').run(
-      JSON.stringify({
-        без: 1,
-        отдельной: 1,
-        ревью: 1,
-        уже: 1,
-        только: 1,
-        того: 1,
-        проверить: 1,
-        все: 1,
-        есть: 1,
-        этом: 1,
-        проверке: 1,
-        ревьюером: 1,
-        повторном: 1,
-        повторных: 1,
-        исправлении: 1,
-        исправлениях: 1,
-        когда: 1,
-        будет: 1,
-        пока: 1,
-        хотя: 1,
-        for: 1,
-        not: 1,
-        между: 1,
-        через: 1,
-        задаче: 1,
-        тестами: 1,
-        задачах: 1,
-        тестом: 1,
-        reviewer: 4,
-        these: 1,
-        those: 1,
-        мне: 1,
-        ему: 1,
-        'path:src/queue.ts': 12,
-        'path:tests/queue.test.ts': 12,
-      }),
-      source.id,
-    );
+    if (legacy)
+      f.store.db.prepare('UPDATE review_lessons SET terms=json_patch(terms,?) WHERE task_id=?').run(
+        JSON.stringify({
+          без: 1,
+          отдельной: 1,
+          ревью: 1,
+          уже: 1,
+          только: 1,
+          того: 1,
+          проверить: 1,
+          все: 1,
+          есть: 1,
+          этом: 1,
+          проверке: 1,
+          ревьюером: 1,
+          повторном: 1,
+          повторных: 1,
+          исправлении: 1,
+          исправлениях: 1,
+          когда: 1,
+          будет: 1,
+          пока: 1,
+          хотя: 1,
+          for: 1,
+          not: 1,
+          между: 1,
+          через: 1,
+          задаче: 1,
+          тестами: 1,
+          задачах: 1,
+          тестом: 1,
+          reviewer: 4,
+          ...(key === 'signOut' ? { out: 4 } : {}),
+          pull: 1,
+          request: 1,
+          автор: 1,
+          исправил: 1,
+          комментарии: 1,
+          коду: 1,
+          these: 1,
+          those: 1,
+          мне: 1,
+          ему: 1,
+          'path:src/queue.ts': 12,
+          'path:tests/queue.test.ts': 12,
+        }),
+        source.id,
+      );
     const readIndex = (store: Store) => store.db.prepare('SELECT * FROM review_lesson_terms').all();
     const before = readIndex(f.store);
     const jobs = f.store.jobs().length;
@@ -867,6 +943,8 @@ it.each(
         paths.test,
         paths.component + ':32',
         paths.test + ':7:1',
+        paths.test + ':7-12',
+        paths.test + ':7:1-12:4',
       ]) {
         const prompt = promptFor(reader, { ...competing, requirements: path }, job);
         const matches = ranked({ ...competing, requirements: path });

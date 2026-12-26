@@ -180,6 +180,8 @@ const stop = new Set(
   `after before with from this that when then into only original current check checks tests test
    src core spec docs issue task code repo github gitlab daddy daddyloop worker file the and
    review reviews reviewer reviewers reviewed reviewing
+   pull pulls request requests author authors authored
+   comment comments commented commenting fix fixes fixed fixing
    for nor not but yet because although though while whereas unless whether since until
    about above across against along among around below beneath beside between beyond
    despite down during near off onto out outside over past per through throughout toward
@@ -215,6 +217,11 @@ const stop = new Set(
    проверка проверки проверку проверке проверкой проверкою проверок проверкам проверками проверках
    проверить проверять проверил проверила проверили проверено
    исправление исправления исправлению исправлением исправлении исправлений исправлениям исправлениями исправлениях
+   исправить исправлять исправил исправила исправило исправили исправлял исправляла исправляли
+   исправлен исправлена исправлено исправлены исправленный исправленная исправленные
+   автор автора автору автором авторе авторы авторов авторам авторами авторах
+   комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
+   код кода коду кодом коде коды кодов кодам кодами кодах
    ревью ревьюер ревьюера ревьюеру ревьюером ревьюере ревьюеры ревьюеров ревьюерам ревьюерами ревьюерах
    замечание замечания замечанию замечанием замечании замечаний замечаниям замечаниями замечаниях`.split(
     /\s+/,
@@ -233,7 +240,8 @@ type SearchTerm = [kind: 'path' | 'key' | 'word', value: string];
 
 const pathStart = /^[\p{L}\p{M}\p{N}_@./\\-]/u;
 const pathEnd = /[\p{L}\p{M}\p{N}_@./\\-]$/u;
-const lineSuffix = /^:\d+(?::\d+)?/;
+const lineSuffix = /^:\d+(?::\d+)?(?:-\d+(?::\d+)?)?/;
+const compoundCriterion = /[-_]|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/;
 
 // Keep offsets into the original field. Only actual Markdown delimiters
 // count as markup, so an underscore in a filename still belongs to the name.
@@ -303,7 +311,7 @@ function textTerms(
     const name = match[0].replace(/\.+$/, '');
     if (
       criterionKey.test(name) &&
-      /[-_]/.test(name) &&
+      compoundCriterion.test(name) &&
       !consumed.subarray(match.index, match.index + name.length).includes(1)
     )
       keys.push(['key', name]);
