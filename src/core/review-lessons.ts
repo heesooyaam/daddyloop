@@ -180,7 +180,7 @@ const stop = new Set(
   `after before with from this that when then into only original current check checks tests test
    src core spec docs issue task code repo github gitlab daddy daddyloop worker file the and
    review reviews reviewer reviewers reviewed reviewing
-   pull pulls request requests author authors authored
+   pull pulls author authors authored new latest previous prior next please
    comment comments commented commenting fix fixes fixed fixing
    for nor not but yet because although though while whereas unless whether since until
    about above across against along among around below beneath beside between beyond
@@ -215,7 +215,10 @@ const stop = new Set(
    тест теста тесту тестом тесте тесты тестов тестам тестами тестах
    тестирование тестирования тестированию тестированием тестировании
    проверка проверки проверку проверке проверкой проверкою проверок проверкам проверками проверках
-   проверить проверять проверил проверила проверили проверено
+   проверить проверять проверил проверила проверили проверено проверь проверьте
+   проверен проверена проверены пожалуйста
+   новый новая новое новые нового новой новому новым новую новою новом новыми новых
+   воркер воркера воркеру воркером воркере воркеры воркеров воркерам воркерами воркерах
    исправление исправления исправлению исправлением исправлении исправлений исправлениям исправлениями исправлениях
    исправить исправлять исправил исправила исправило исправили исправлял исправляла исправляли
    исправлен исправлена исправлено исправлены исправленный исправленная исправленные
@@ -241,13 +244,15 @@ type SearchTerm = [kind: 'path' | 'key' | 'word', value: string];
 const pathStart = /^[\p{L}\p{M}\p{N}_@./\\-]/u;
 const pathEnd = /[\p{L}\p{M}\p{N}_@./\\-]$/u;
 const lineSuffix = /^:\d+(?::\d+)?(?:-\d+(?::\d+)?)?/;
-const compoundCriterion = /[-_]|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/;
+const compoundCriterion = /[-_]|[a-z][A-Z]|[A-Z]{2}[a-z]|[a-zA-Z]\d|\d[a-zA-Z]/;
 
 // Keep offsets into the original field. Only actual Markdown delimiters
 // count as markup, so an underscore in a filename still belongs to the name.
-function emphasisDelimiters(field: string) {
+function markdownSignals(field: string) {
   const offsets = new Set<number>();
+  const codeNames = new Set<string>();
   const visit = (node: Nodes) => {
+    if (node.type === 'inlineCode' && criterionKey.test(node.value)) codeNames.add(node.value);
     if (node.type === 'emphasis' || node.type === 'strong') {
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
@@ -261,8 +266,8 @@ function emphasisDelimiters(field: string) {
     }
     if ('children' in node) node.children.forEach(visit);
   };
-  if (/[*_]/.test(field)) visit(fromMarkdown(field));
-  return offsets;
+  if (/[*_`]/.test(field)) visit(fromMarkdown(field));
+  return { offsets, codeNames };
 }
 
 function mentionedPaths(text: string, knownPaths: readonly string[], markup: ReadonlySet<number>) {
@@ -302,7 +307,7 @@ function textTerms(
   paths: SearchTerm[],
   words: SearchTerm[],
 ) {
-  const markup = emphasisDelimiters(field);
+  const { offsets: markup, codeNames } = markdownSignals(field);
   const { selected, consumed } = mentionedPaths(field, knownPaths, markup);
   for (const { path } of selected) paths.push(['path', path]);
   // Scan inside quotes and code spans, preserving the offsets of names.
@@ -311,7 +316,7 @@ function textTerms(
     const name = match[0].replace(/\.+$/, '');
     if (
       criterionKey.test(name) &&
-      compoundCriterion.test(name) &&
+      (compoundCriterion.test(name) || codeNames.has(name)) &&
       !consumed.subarray(match.index, match.index + name.length).includes(1)
     )
       keys.push(['key', name]);

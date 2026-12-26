@@ -75,6 +75,8 @@ After a pause, a late architect reply can target an older run. Match the run, re
 
 For new tasks in the same workspace, repository and source scope, the service searches SQLite by paths, criteria and symptoms. The architect, worker and reviewer receive up to three matches. Their combined JSON, including paths, revisions and review links, uses at most 2400 UTF-8 bytes of the space remaining after the task and its decision history. If a single entry exceeds 2400 bytes, the service skips it and keeps any previous lesson. The published review stays intact. The agent verifies applicability on its current revision.
 
+For example, a reference to tests/queue.test.ts:8-12 selects the lesson for that file ahead of a match on general terms. Exact paths are case-sensitive. Published finding keys and the architect’s recorded criteria are matched directly. In prose, use an identifier such as signOut or retry-cache, or format a single-word key as inline code. Ordinary text needs two distinct matching words. The search skips common English and Russian words from a fixed list. A match suggests a check and cannot resolve a finding.
+
 ## When a fix keeps missing the same criterion
 
 For example, the same retry can lose a saved comment in the worker and later in the publication code. When the published GitHub review omits line numbers, the service looks up the original file, line and diff side in confirmed comment writes. It shows the architect, worker and reviewer where to compare the same criterion across up to three reviewed commits. These locations describe the original versions. The current diff and published feedback determine what to verify.

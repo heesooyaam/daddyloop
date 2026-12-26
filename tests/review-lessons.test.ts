@@ -187,7 +187,7 @@ it.each([
 ])('matches published lesson keys and content ($key, legacy=$legacy)', async ({ key, legacy }) => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов.';
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов. A new commit arrived. В новом коммите воркер изменил код. Пожалуйста, проверь изменения. Изменения проверены. A request timeout interrupted delivery.';
   const lesson = { ...meta, key };
   const lessonKeys = (prompt: string) => {
     const json = prompt
@@ -214,6 +214,13 @@ it.each([
     ] as const;
     const reviewVocabulary = [
       ['Review this pull request', false],
+      ['previous pull request', false],
+      ['A new commit', false],
+      ['в новом коммите', false],
+      ['воркер изменил код', false],
+      ['пожалуйста проверь изменения', false],
+      ['изменения проверены', false],
+      ['request timeout', true],
       ['Review this pull', false],
       ['Review this request', false],
       ['Автор исправил замечания ревьюера', false],
@@ -639,6 +646,17 @@ it.each([
           reviewer: 4,
           ...(key === 'signOut' ? { out: 4 } : {}),
           pull: 1,
+          new: 1,
+          commit: 1,
+          новом: 1,
+          коммите: 1,
+          воркер: 1,
+          изменил: 1,
+          код: 1,
+          пожалуйста: 1,
+          проверь: 1,
+          изменения: 1,
+          проверены: 1,
           request: 1,
           автор: 1,
           исправил: 1,
@@ -1069,6 +1087,46 @@ it.each(
       expect(ranked().some((l) => l.key === meta.key)).toBe(false);
     } finally {
       reopened?.close();
+      await close();
+    }
+  },
+);
+
+it.each(['open123', 'signout'])(
+  'uses exact lesson key %s without inferring criteria from plain prose',
+  async (key) => {
+    const { f, target, job, source, stage, close } = await lessonFixture();
+    try {
+      await stage(annotated(note, { ...meta, key }));
+      await f.engine.publish(source.id);
+      const task = { ...target, title: '', requirements: '' };
+      const fix = { ...job, kind: 'fix' as const };
+      const prompt = (input: Task) => promptFor(f.store, input, fix);
+      for (const [phrase, expected] of [
+        ['Inspect `' + key + '`', true],
+        ['Inspect ' + key, key === 'open123'],
+        ['Inspect `' + key + '2`', false],
+      ] as const) {
+        expect
+          .soft(prompt({ ...task, requirements: phrase }).includes(note), phrase)
+          .toBe(expected);
+        expect
+          .soft(
+            prompt({
+              ...task,
+              feedback: {
+                status: 'published',
+                body: '',
+                url: task.ref.url,
+                revision: task.revision!,
+                comments: [{ id: '4', body: phrase, url: task.ref.url }],
+              },
+            }).includes(note),
+            phrase,
+          )
+          .toBe(expected);
+      }
+    } finally {
       await close();
     }
   },
