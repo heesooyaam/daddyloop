@@ -1651,6 +1651,7 @@ it('distinguishes review activity across tenses from a method or a specific subj
     'Воркер вносит правки, сделает коммит и отправит изменения. Автор обновляет комментарий.',
     'Автор публикует отзыв и проверит изменения. Воркер исправляет код.',
     'The reviewer wrote a comment. Authors post a comment. A POST request failed.',
+    'The author checked the code changes. Type checking did not handle checked exceptions.',
     'Автор письма отправит уведомление.',
   ].join(' ');
   try {
@@ -1669,6 +1670,10 @@ it('distinguishes review activity across tenses from a method or a specific subj
       ['исправляет', 'код', false],
       ['wrote', 'comment', false],
       ['post', 'comment', false],
+      ['checked', 'code', false],
+      ['checking', 'changes', false],
+      ['checked', 'exceptions', true],
+      ['type', 'checking', true],
       ['POST', 'request', true],
       ['отправит', 'уведомление', true],
       ['автор', 'письма', true],

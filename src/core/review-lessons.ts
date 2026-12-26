@@ -240,7 +240,7 @@ const reviewVocabulary = new Set(
    leave leaves left leaving reply replies replied replying
    answer answers answered answering respond responds responded responding
    add adds added adding publish publishes published publishing feedback response responses
-   write writes writing wrote written post posts posted posting
+   write writes writing wrote written post posts posted posting checked checking
    edit edits edited editing delete deletes deleted deleting remove removes removed removing
    автор автора автору автором авторе авторы авторов авторам авторами авторах
    комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
