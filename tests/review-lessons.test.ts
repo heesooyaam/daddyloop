@@ -822,8 +822,10 @@ async function checkDeliveredLessons(
     const row = queued.get(input.job.id);
     if (!row) throw new Error('Unexpected correction job: ' + input.job.id);
     const prompt = taskSession(input).prompt;
-    expect(prompt).toContain(row.body);
-    expect(prompt).toContain(row.requirements);
+    for (const text of [row.body, row.requirements]) {
+      const serialized = JSON.stringify(text).slice(1, -1);
+      expect(prompt.includes(text) || prompt.includes(serialized), text).toBe(true);
+    }
     expect
       .soft(lessonKeys(prompt), row.body + ' ' + row.requirements)
       .toEqual(row.expectedKeys ?? (row.expected ? [key] : []));
@@ -1641,6 +1643,245 @@ it.each(clauseProfiles)(
       const reopened = daddyFixture(true, 1, f.dir);
       try {
         await checkDeliveredLessons(reopened, f.dir, head, queued, '');
+        expect(reopened.store.db.prepare(index).all()).toEqual(before);
+        for (const taskId of taskIds)
+          expect(
+            reopened.store.events(taskId).filter((e) => e.type === 'review.lesson_saved'),
+          ).toHaveLength(1);
+      } finally {
+        await reopened.close(true);
+      }
+    } finally {
+      if (stopped) rmSync(f.dir, { recursive: true, force: true });
+      else await close();
+    }
+  },
+);
+
+const purposeProfiles = [false, true].flatMap((legacy) => [
+  ...batchDeliveryProfiles([{ legacy, usage: 'query' as const }]),
+  ...(['review', 'values', 'mixed', 'activity'] as const).map((usage) => ({
+    legacy,
+    usage,
+    batch: undefined,
+  })),
+]);
+
+it.each(purposeProfiles)(
+  'distinguishes review purposes from value transitions after restart (legacy=$legacy, usage=$usage, batch=$batch)',
+  async ({ legacy, usage, batch }) => {
+    const fixture = await lessonFixture();
+    const { f, target, job, close, head } = fixture;
+    const base = 't5-cache';
+    const token = 't6-token';
+    const clock = 't7-clock';
+    const format = 't8-format';
+    const address = 't9-network';
+    const short = 'Request code changes from the author.';
+    const purpose = 'Request code changes from the author to address review comments.';
+    const question = 'Should requestCode be optional?';
+    const transition = (from: string, to: string, article = '') =>
+      `On retry, ${article}request code changes from ${from} to ${to}.`;
+    const stale = ' A stale token remained valid after logout.';
+    const replay = ' The timestamp incorrectly allowed replay.';
+    const technical: [string, string, string] = [
+      base,
+      'The server accepted the request code despite an expired session.',
+      'accepted despite expired request server session',
+    ];
+    const withPurpose: [string, string, string] = [
+      token,
+      purpose + stale,
+      'request changes author address comments stale token remained valid logout',
+    ];
+    const withValue: [string, string, string] = [
+      clock,
+      transition('ABC-1', 'XYZ-2') + replay,
+      'retry request changes abc xyz timestamp incorrectly allowed replay',
+    ];
+    const lessons = {
+      query: [technical],
+      review: [
+        technical,
+        withPurpose,
+        [format, short + stale, 'request changes author stale token remained valid logout'],
+      ],
+      values: [
+        technical,
+        withValue,
+        [
+          format,
+          transition('ABC', 'XYZ') + replay,
+          'retry request changes abc xyz timestamp incorrectly allowed replay',
+        ],
+      ],
+      mixed: [technical, withPurpose, withValue],
+      activity: [
+        [
+          token,
+          'The author accepted the changes and resolved the review comments. The reviewer closed comments. Автор принял правки и ответил на комментарий.' +
+            stale,
+          'author accepted changes resolved comments reviewer closed автор принял правки ответил комментарий stale token remained valid logout',
+        ],
+        [
+          format,
+          purpose + stale,
+          'request changes author address comments stale token remained valid logout',
+        ],
+        [
+          address,
+          'IP address changes invalidate the session.',
+          'address changes invalidate session',
+        ],
+      ],
+    } satisfies Record<string, [string, string, string][]>;
+    let stopped = false;
+    try {
+      const taskIds = await publishTechnicalLessons(fixture, lessons[usage], legacy);
+      const ordered = f.store.db
+        .prepare(
+          "SELECT json_extract(data,'$.key') AS key FROM review_lessons WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY confirmed_at DESC,id",
+        )
+        .all(JSON.stringify(taskIds))
+        .map((row) => String(row.key));
+      expect(ordered).toHaveLength(taskIds.length);
+      const keys = (...selected: string[]) => ordered.filter((key) => selected.includes(key));
+      const requestKeys = {
+        query: [base],
+        review: [base],
+        values: ordered,
+        mixed: keys(clock, base),
+        activity: [],
+      }[usage];
+      const examples: [string, string[]][] = [
+        ['requestCode', requestKeys],
+        [question, requestKeys],
+        ['Request code changes.', []],
+      ];
+      if (usage === 'query' || usage === 'review')
+        examples.push(
+          [short, []],
+          [purpose, []],
+          ['Request code changes from the author to fix the tests.', []],
+          ['Request code changes from reviewers to fix the tests.', []],
+          ['Before merge: request code review.', []],
+          ['Please review and request code changes.', []],
+          ['stale token', usage === 'query' ? [] : [token, format]],
+          [purpose + ' ' + question, [base]],
+          [question + ' ' + purpose, [base]],
+        );
+      if (usage === 'query')
+        examples.push(
+          ['Request code changes from Alice to address review comments.', []],
+          ['Please review the patch and request code changes.', []],
+          [transition('ABC', 'XYZ-2'), [base]],
+          [transition('ABC-1', 'XYZ-2'), [base]],
+          [transition('ABC_1', 'XYZ-2'), [base]],
+          [transition('“ABC-1”', '“XYZ-2”'), [base]],
+          [transition('pendingState', 'readyState'), [base]],
+          [transition('XYZ-2', 'ABC-1'), [base]],
+          [transition('ABC-1', 'XYZ-2', 'the '), [base]],
+          ['On retry, request code changes from 503 to 200 again.', [base]],
+          ['On retry, request code changes from ABC-1 to XYZ-2\n\nRetest.', [base]],
+          ['On retry, request code changes from ABC-1. To XYZ-2.', []],
+          ['The report lists response codes and request code changes.', [base]],
+        );
+      if (usage === 'values') examples.push(['timestamp replay', keys(clock, format)]);
+      if (usage === 'mixed')
+        examples.push(
+          ['stale token', [token]],
+          ['timestamp replay', [clock]],
+          ['Before merge, request code review.', []],
+        );
+      if (usage === 'activity')
+        examples.push(
+          ['принял правки', []],
+          ['accepted changes', []],
+          ['resolved comments', []],
+          ['closed comments', []],
+          ['address review comments', []],
+          ['Please ' + purpose.toLowerCase(), []],
+          ['We address changes.', []],
+          ['IP address changes', [address]],
+          ['Address review comments. IP address changes.', [address]],
+          ['IP address changes. Address review comments.', [address]],
+          ['stale token', [token, format]],
+        );
+      const cases: CorrectionCase[] = examples.flatMap(([phrase, expectedKeys]) => [
+        { requirements: phrase, expected: false, expectedKeys },
+        { requirements: '', body: phrase, expected: false, expectedKeys },
+      ]);
+      if (usage === 'activity') {
+        for (const [first, second] of [
+          ['accepted', 'changes'],
+          ['resolved', 'comments'],
+          ['принял', 'правки'],
+        ]) {
+          cases.push({ requirements: first, body: second, expected: false, expectedKeys: [] });
+          cases.push({ requirements: second, body: first, expected: false, expectedKeys: [] });
+        }
+      } else {
+        cases.push({
+          requirements: 'request',
+          body: 'code',
+          expected: false,
+          expectedKeys: requestKeys,
+        });
+        cases.push({
+          requirements: 'code',
+          body: 'request',
+          expected: false,
+          expectedKeys: requestKeys,
+        });
+        cases.push({
+          requirements: '',
+          key: 'request-code',
+          expected: false,
+          expectedKeys: requestKeys,
+        });
+      }
+      const { queued, queueCorrection } = lessonCorrections(fixture);
+      const deliveries = batch === undefined ? cases : deliveryCases(cases, batch);
+      const conflictCases = [];
+      for (const [i, row] of deliveries.entries()) {
+        const { correction, fix } = await queueCorrection(row, i);
+        if (!row.requirements && [purpose, transition('ABC-1', 'XYZ-2')].includes(row.body ?? ''))
+          conflictCases.push({ taskId: correction.id, fix, expectedKeys: row.expectedKeys });
+      }
+      const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
+      const before = f.store.db.prepare(index).all();
+      await close(true);
+      stopped = true;
+      const reopened = daddyFixture(true, 1, f.dir);
+      try {
+        await checkDeliveredLessons(reopened, f.dir, head, queued, '');
+        for (const { taskId, fix, expectedKeys } of conflictCases) {
+          const task = reopened.store.getTask(taskId);
+          const conflict = {
+            ...task,
+            feedback: undefined,
+            fixingMergeConflict: true,
+            conflictFeedback: { reviewId: task.review!.id, snapshot: task.feedback! },
+          };
+          expect.soft(lessonKeys(promptFor(reopened.store, conflict, fix))).toEqual(expectedKeys);
+        }
+        const recovered: Task = {
+          ...target,
+          title: '',
+          requirements: '',
+          feedback: undefined,
+          reviewRecovery: {
+            reviewId: 'earlier-review',
+            revision: target.revision!,
+            branch: 'work',
+            targetBranch: 'main',
+            fingerprint: 'earlier-feedback',
+            attempts: [],
+            runId: job.id,
+            criteria: ['request-code'],
+          },
+        };
+        expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(requestKeys);
         expect(reopened.store.db.prepare(index).all()).toEqual(before);
         for (const taskId of taskIds)
           expect(

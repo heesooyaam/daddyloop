@@ -304,6 +304,18 @@ for (const [bases, endings] of reviewActions) {
   }
 }
 
+// These verbs need local evidence before counting as the subject of a lesson.
+const contextualActions = new Set(
+  `accept accepts accepted accepting resolve resolves resolved resolving
+   address addresses addressed addressing close closes closed closing
+   принять прими примите принял приняла приняло приняли принят принята принято приняты
+   принимать принимаю принимаешь принимает принимаем принимаете принимают принимай принимайте
+   принимал принимала принимало принимали
+   закрыть закрой закройте закрыл закрыла закрыло закрыли закрыт закрыта закрыто закрыты
+   закрывать закрываю закрывает закрывают закрывал закрывала закрывали`.split(/\s+/),
+);
+for (const word of contextualActions) reviewVocabulary.add(word);
+
 const httpMethods = new Set([
   'GET',
   'HEAD',
@@ -369,14 +381,15 @@ function visibleProse(markdown: string) {
 }
 
 function compoundTokens(text: string) {
-  const tokens: { word: string; gap: string }[] = [];
+  const tokens: { word: string; gap: string; end: number }[] = [];
   let end = 0;
   for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
     let start = match.index;
     for (const spelling of match[0].split(/(?<=[a-z])(?=[A-Z])/g)) {
-      tokens.push({ word: spelling.toLowerCase(), gap: text.slice(end, start) });
-      start += spelling.length;
-      end = start;
+      const gap = text.slice(end, start);
+      end = start + spelling.length;
+      tokens.push({ word: spelling.toLowerCase(), gap, end });
+      start = end;
     }
   }
   return tokens;
@@ -387,8 +400,43 @@ const adjoining = /^[ \t_-]*$/;
 const identifierGap = /^[-_]*$/;
 const comma = /^[ \t]*,[ \t]*$/;
 const modal = /^(?:can|could|will|would|should|must|may|might)$/;
+const determiner = /^(?:a|an|the)$/;
+type ProseTokens = ReturnType<typeof compoundTokens>;
 
-function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
+function followingWord(tokens: ProseTokens, index: number) {
+  const token = tokens[index];
+  return token && /^[ \t]+$/.test(token.gap) ? token.word : undefined;
+}
+
+// Parse operands before splitting them into index words. An internal joiner
+// belongs to a value, while a clause boundary cannot supply its destination.
+const bareValue = String.raw`[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*`;
+const value = `(?:${bareValue}|"${bareValue}"|'${bareValue}'|“${bareValue}”|‘${bareValue}’)`;
+const transition = new RegExp(
+  `^[ \t]+(${value})[ \t]+to[ \t]+${value}(?=$|[ \t\r\n.,!?;:)])`,
+  'iu',
+);
+const recipient = /^(?:authors?|reviewers?|maintainers?|owners?|me|you|us|him|her|them)$/i;
+
+function valueTransition(afterFrom: string) {
+  const match = transition.exec(afterFrom);
+  if (!match || recipient.test(match[1])) return false;
+  // A value can end the clause or take an adjunct. A following object, as
+  // in "to address review comments", makes this a purpose instead.
+  const tail = afterFrom.slice(match[0].length);
+  return /^(?:[ \t]*(?:$|[\r\n.,!?;:)])|[ \t]+(?:on|in|at|before|after|during|under|when|while|again)\b)/i.test(
+    tail,
+  );
+}
+
+function coordinatedReview(tokens: ProseTokens, i: number) {
+  if (followingWord(tokens, i - 1) !== 'and' || !followingWord(tokens, i)) return false;
+  let start = i - 2;
+  while (start > 0 && followingWord(tokens, start)) start--;
+  return /^(?:please|review|check|approve|inspect|verify)$/.test(tokens[start]?.word ?? '');
+}
+
+function reviewRequest(text: string, tokens: ProseTokens, i: number) {
   const { gap, word } = tokens[i];
   const previous = tokens[i - 1]?.word;
   const code = tokens[i + 1];
@@ -396,26 +444,26 @@ function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   // A joined field name stays a noun even after a modal verb such as "can".
   if (code && /^codes?$/.test(code.word) && identifierGap.test(code.gap)) return false;
 
-  // An address can take a comma. Don't carry it into the next sentence.
   if (
     previous &&
     /^(?:please|reviewers?|authors?)$/.test(previous) &&
     (adjoining.test(gap) || comma.test(gap))
   )
     return true;
-  if (previous && adjoining.test(gap)) {
+  const coordinated = previous === 'and' && coordinatedReview(tokens, i);
+  if (previous && adjoining.test(gap) && !coordinated) {
     return /^(?:i|we|you|he|she|they)$/.test(previous) || modal.test(previous);
   }
-  // An imperative can start a clause after a comma, as in "Before merge, request ...".
-  if (word !== 'request' || (previous && !/[.!?\n]/.test(gap) && !comma.test(gap))) return false;
-  // Find the object of the imperative. Both "request a code review" and
-  // "request changes to the code" refer to a review action.
-  const following = (index: number) => {
-    const token = tokens[index];
-    return token && /^[ \t]+$/.test(token.gap) ? token.word : undefined;
-  };
+  // An imperative can start a clause or follow a coordinated review action.
+  if (
+    word !== 'request' ||
+    (previous && !/[.!?:;\n]/.test(gap) && !comma.test(gap) && !coordinated)
+  )
+    return false;
+  const following = (index: number) => followingWord(tokens, index);
+  // Find the object of the imperative, including "a code review" and "changes to the code".
   let index = i + 1;
-  if (/^(?:a|an|the)$/.test(following(index) ?? '')) index++;
+  if (determiner.test(following(index) ?? '')) index++;
   const canBeCodeSubject = index === i + 1 && following(index) === 'code';
   if (following(index) === 'code') index++;
   const object = following(index);
@@ -423,22 +471,52 @@ function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   // An auxiliary here makes the preceding words a subject ("Request code changes are delayed").
   const predicate = following(index + 1) ?? '';
   if (/^(?:is|are|was|were|has|have|had)$/.test(predicate) || modal.test(predicate)) return false;
-  // "Changes" can also be the verb. A source and destination in the same
-  // clause distinguish a value transition from a request with just a recipient.
-  if (canBeCodeSubject && object === 'changes' && predicate === 'from' && following(index + 2)) {
-    for (let cursor = index + 3; following(cursor); cursor++) {
-      if (following(cursor) === 'to' && following(cursor + 1)) return false;
-    }
-  }
-  return true;
+  // A value transition makes "changes" a predicate of "request code".
+  return !(
+    canBeCodeSubject &&
+    object === 'changes' &&
+    predicate === 'from' &&
+    valueTransition(text.slice(tokens[index + 1].end))
+  );
 }
 
-function technicalCompounds(text: string): [string, string][] {
+function technicalUse(tokens: ProseTokens, i: number) {
+  let index = i + 1;
+  if (determiner.test(followingWord(tokens, index) ?? '')) index++;
+  const object = followingWord(tokens, index);
+  if (object && object.length >= 3 && !stop.has(object) && !reviewVocabulary.has(object))
+    return true;
+  // A modifier can identify "address" as a noun even when "changes" is weak.
+  // Leave imperative "address comments" weak even after a named actor.
+  const { gap, word } = tokens[i];
+  const previous = tokens[i - 1]?.word;
+  return (
+    /^address(?:es)?$/.test(word) &&
+    previous &&
+    previous.length >= 2 &&
+    adjoining.test(gap) &&
+    !stop.has(previous) &&
+    !reviewVocabulary.has(previous) &&
+    !recipient.test(previous) &&
+    !/^(?:to|of|in|on|at|is|as|be|do|if|so|we|he)$/.test(previous) &&
+    !/^(?:reviews?|comments?|feedback)$/.test(object ?? '')
+  );
+}
+
+function proseEvidence(text: string) {
   const tokens = compoundTokens(text);
   const compounds: [string, string][] = [];
-  for (let i = 0; i + 1 < tokens.length; i++) {
-    const first = tokens[i];
+  const subjects = new Set<string>();
+  const requestTerms = new Map<string, boolean>();
+  for (const [i, first] of tokens.entries()) {
+    const isRequest = requestNoun.test(first.word);
+    const isReviewAction = isRequest && reviewRequest(text, tokens, i);
+    if (isRequest)
+      requestTerms.set(first.word, requestTerms.get(first.word) === true || !isReviewAction);
+    if (contextualActions.has(first.word) && technicalUse(tokens, i)) subjects.add(first.word);
+
     const second = tokens[i + 1];
+    if (!second || isReviewAction) continue;
     if (
       !adjoining.test(second.gap) ||
       !compoundPatterns.some(
@@ -446,15 +524,11 @@ function technicalCompounds(text: string): [string, string][] {
       )
     )
       continue;
-    if (requestNoun.test(first.word)) {
-      if (reviewRequest(tokens, i)) continue;
-      // The singular attributive noun works with or without a determiner.
-      // In prose "requests" is not that modifier, but it can occur in an identifier.
-      if (first.word === 'requests' && !identifierGap.test(second.gap)) continue;
-    }
+    // In prose the plural "requests" isn't an attributive modifier.
+    if (first.word === 'requests' && !identifierGap.test(second.gap)) continue;
     compounds.push([first.word, second.word]);
   }
-  return compounds;
+  return { compounds, subjects, requestTerms };
 }
 
 function lessonWords(lesson: Lesson) {
@@ -481,10 +555,16 @@ function registerLessonWords(db: Store['db']) {
   db.function('lesson_words', { deterministic: true, directOnly: true }, (data) => {
     const lesson: Lesson = JSON.parse(String(data));
     const words = lessonWords(lesson);
-    const compounds = [visibleProse(lesson.text), lesson.key, lesson.component, lesson.test]
-      .flatMap(technicalCompounds)
+    const evidence = [visibleProse(lesson.text), lesson.key, lesson.component, lesson.test].map(
+      proseEvidence,
+    );
+    const compounds = evidence
+      .flatMap(({ compounds }) => compounds)
       .filter(([first, second]) => words.weights[first] && words.weights[second]);
-    return JSON.stringify({ ...words, compounds });
+    const subjects = new Set(words.methods);
+    for (const field of evidence)
+      for (const word of field.subjects) if (words.weights[word]) subjects.add(word);
+    return JSON.stringify({ weights: words.weights, subjects: [...subjects], compounds });
   });
   lessonWordFunctions.add(db);
 }
@@ -492,28 +572,22 @@ function registerLessonWords(db: Store['db']) {
 type SearchTerm = [
   kind: 'path' | 'key' | 'word' | 'review-word',
   value: string,
-  method?: boolean,
+  subject?: boolean,
   compound?: boolean,
 ];
 
 function wordTerms(text: string): SearchTerm[] {
   const words = wordTokens(text);
-  const compoundRequests = new Map<string, boolean>();
-  if (words.has('request') || words.has('requests')) {
-    const visible = compoundTokens(visibleProse(text));
-    for (const [i, { word }] of visible.entries()) {
-      if (requestNoun.test(word))
-        compoundRequests.set(
-          word,
-          compoundRequests.get(word) === true || !reviewRequest(visible, i),
-        );
-    }
-  }
+  const evidence = [...words.keys()].some(
+    (word) => requestNoun.test(word) || contextualActions.has(word),
+  )
+    ? proseEvidence(visibleProse(text))
+    : undefined;
   return Array.from(words, ([word, method]) => [
     reviewVocabulary.has(word) ? 'review-word' : 'word',
     word,
-    method,
-    compoundRequests.get(word),
+    method || evidence?.subjects.has(word),
+    evidence?.requestTerms.get(word),
   ]);
 }
 
@@ -726,17 +800,17 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         SELECT component AS path FROM eligible UNION SELECT test FROM eligible
       ), input AS (
         SELECT key AS position,json_extract(value,'$[0]') AS kind,
-          json_extract(value,'$[1]') AS term,json_extract(value,'$[2]') AS method,
+          json_extract(value,'$[1]') AS term,json_extract(value,'$[2]') AS subject,
           coalesce(json_extract(value,'$[3]'),1) AS compound
         FROM json_each($query)
       ), query AS (
-        SELECT kind,term,max(method) AS method,max(compound) AS compound FROM input
+        SELECT kind,term,max(subject) AS subject,max(compound) AS compound FROM input
         WHERE kind IN ('word','review-word')
           OR kind='key' AND term IN (SELECT criterion FROM eligible)
           OR kind='path' AND term IN (SELECT path FROM known_paths)
         GROUP BY kind,term ORDER BY min(position) LIMIT 96
       ), indexed_hits AS MATERIALIZED (
-        SELECT t.lesson_id,q.term,q.kind,t.weight,q.method
+        SELECT t.lesson_id,q.term,q.kind,t.weight,q.subject
         FROM query q JOIN review_lesson_terms t ON t.term=q.term AND t.repository=$repository
         JOIN eligible l ON l.id=t.lesson_id
         WHERE q.kind IN ('word','review-word')
@@ -755,12 +829,12 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
           l.criterion IN (SELECT term FROM query WHERE kind='key') AS exact_key
         FROM eligible l
       ), missing_review_words AS MATERIALIZED (
-        SELECT l.id,q.term,q.method
+        SELECT l.id,q.term,q.subject
         FROM exact_matches l CROSS JOIN query q
         WHERE q.kind='review-word'
           AND (l.exact_path OR l.exact_key OR l.id IN (
             SELECT lesson_id FROM compound_candidates
-            UNION SELECT lesson_id FROM indexed_hits WHERE kind='word' OR method
+            UNION SELECT lesson_id FROM indexed_hits WHERE kind='word' OR subject
           ))
           AND NOT EXISTS (
             SELECT 1 FROM review_lesson_terms t
@@ -770,16 +844,16 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         SELECT l.id,lesson_words(l.data) AS words
         FROM eligible l
         WHERE l.id IN (SELECT id FROM missing_review_words)
-          OR l.id IN (SELECT lesson_id FROM indexed_hits WHERE method)
+          OR l.id IN (SELECT lesson_id FROM indexed_hits WHERE subject)
           OR l.id IN (SELECT lesson_id FROM compound_candidates)
       ), hits AS (
-        SELECT lesson_id,term,kind,weight,method FROM indexed_hits
+        SELECT lesson_id,term,kind,weight,subject FROM indexed_hits
         UNION ALL
-        SELECT s.id,w.key,'review-word',w.value,m.method
+        SELECT s.id,w.key,'review-word',w.value,m.subject
         FROM saved_words s CROSS JOIN json_each(s.words,'$.weights') w
         JOIN missing_review_words m ON m.id=s.id AND m.term=w.key
       ), technical_words AS (
-        SELECT s.id,m.value AS term FROM saved_words s CROSS JOIN json_each(s.words,'$.methods') m
+        SELECT s.id,m.value AS term FROM saved_words s CROSS JOIN json_each(s.words,'$.subjects') m
       ), technical_compounds AS (
         SELECT DISTINCT s.id
         FROM saved_words s CROSS JOIN json_each(s.words,'$.compounds') c
@@ -787,7 +861,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
           AND q.second_term=json_extract(c.value,'$[1]')
       ), words AS (
         SELECT h.lesson_id,count(*) AS hits,sum(h.weight) AS score,
-          max(h.kind='word' OR (h.method AND t.term IS NOT NULL)) AS has_subject
+          max(h.kind='word' OR (h.subject AND t.term IS NOT NULL)) AS has_subject
         FROM hits h LEFT JOIN technical_words t ON t.id=h.lesson_id AND t.term=h.term
         GROUP BY h.lesson_id
       )
