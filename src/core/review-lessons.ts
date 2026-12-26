@@ -182,16 +182,24 @@ const stop = new Set(
    для при или эта это эти этот этой этих этом этим этими как что чтобы после перед если когда
    без уже ещё еще только даже также тоже того тому тем тех его свое своё все всё всех всем есть
    быть был была было были буду будешь будет будем будете будут теперь
-   отдельный отдельная отдельное отдельные отдельной отдельного отдельном отдельных отдельно
-   первый первая первое первые первой первого первом первых
+   отдельный отдельная отдельное отдельные отдельного отдельной отдельному отдельным
+   отдельную отдельною отдельном отдельными отдельных отдельно
+   первый первая первое первые первой первого первому первым первую первою первом первыми первых
    повторный повторная повторное повторные повторного повторной повторному повторным
    повторную повторною повторном повторными повторных
-   тест теста тесты тестов задача задачи задачу
-   проверка проверки проверку проверке проверкой проверок проверками проверках
+   близ вокруг вдоль возле внутри вне вместо вопреки вслед вследствие кроме между мимо
+   над напротив около под помимо посредством против ради сквозь среди согласно через
+   благодаря относительно вдобавок ввиду наподобие
+   задача задачи задаче задачу задачей задачею задач задачам задачами задачах
+   тест теста тесту тестом тесте тесты тестов тестам тестами тестах
+   тестирование тестирования тестированию тестированием тестировании
+   проверка проверки проверку проверке проверкой проверкою проверок проверкам проверками проверках
    проверить проверять проверил проверила проверили проверено
    исправление исправления исправлению исправлением исправлении исправлений исправлениям исправлениями исправлениях
-   ревью ревьюер ревьюера ревьюеру ревьюером ревьюере ревьюеры ревьюеров ревьюерам ревьюерами
-   замечание замечания замечаний замечанием замечаниями замечаниях`.split(/\s+/),
+   ревью ревьюер ревьюера ревьюеру ревьюером ревьюере ревьюеры ревьюеров ревьюерам ревьюерами ревьюерах
+   замечание замечания замечанию замечанием замечании замечаний замечаниям замечаниями замечаниях`.split(
+    /\s+/,
+  ),
 );
 function wordTokens(text: string) {
   const words =
@@ -202,27 +210,60 @@ function wordTokens(text: string) {
   return [...new Set(words.filter((w) => w.length <= 50 && !stop.has(w) && !/^\d+$/.test(w)))];
 }
 
-type SearchTerm = [kind: 'path' | 'key' | 'word', value: string, wholeLinePath?: string];
+type SearchTerm = [kind: 'path' | 'key' | 'word', value: string];
 
-const lineSuffix = /:\d+(?::\d+)?$/;
+const pathStart = /^[\p{L}\p{M}\p{N}_@./\\-]/u;
+const pathEnd = /[\p{L}\p{M}\p{N}_@./\\-]$/u;
+const lineSuffix = /^:\d+(?::\d+)?/;
+const sentencePeriod = /^\.(?=$|[\s)\]}'"`])/;
 
-function textTerms(field: string, scanKeys: boolean, paths: SearchTerm[], terms: SearchTerm[]) {
-  for (const line of field.split(/\r?\n/)) {
-    const whole = line.trim().replace(lineSuffix, '');
-    const wholePath = repoPath(whole) ? whole : undefined;
-    if (wholePath) paths.push(['path', wholePath]);
-    // Read a quoted file name as one mention, even if it contains spaces.
-    for (const [mention, quoted] of line.matchAll(
-      /`([^`]+)`|[\p{L}\p{N}_@./\\-]+(?::\d+(?::\d+)?)?/gu,
-    )) {
-      const name = quoted ?? mention.replace(/\.+$/, '');
-      const path = name.replace(lineSuffix, '');
-      if (repoPath(path) && (quoted || path !== name || /[./]/.test(path)))
-        paths.push(['path', path, wholePath]);
-      if (scanKeys && criterionKey.test(name) && /[-_]/.test(name)) terms.push(['key', name]);
-      for (const word of wordTokens(name)) terms.push(['word', word]);
+function mentionedPaths(text: string, knownPaths: readonly string[]) {
+  const matches: { start: number; end: number; path: string }[] = [];
+  for (const path of knownPaths) {
+    for (let start = text.indexOf(path); start >= 0; start = text.indexOf(path, start + 1)) {
+      if (pathEnd.test(text.slice(Math.max(start - 2, 0), start))) continue;
+      const tail = text.slice(start + path.length);
+      const suffix = tail.match(lineSuffix)?.[0] ?? '';
+      const rest = tail.slice(suffix.length);
+      if (pathStart.test(rest) && !sentencePeriod.test(rest)) continue;
+      matches.push({ start, end: start + path.length + suffix.length, path });
     }
   }
+  // Prefer complete names at each occurrence. The same suffix may be a separate
+  // file elsewhere in the input, including on the same line.
+  matches.sort((a, b) => b.path.length - a.path.length || a.start - b.start);
+  const consumed = new Uint8Array(text.length);
+  const selected = matches.filter(({ start, end }) => {
+    if (consumed.subarray(start, end).includes(1)) return false;
+    consumed.fill(1, start, end);
+    return true;
+  });
+  return { selected: selected.sort((a, b) => a.start - b.start), consumed };
+}
+
+function textTerms(
+  field: string,
+  knownPaths: readonly string[],
+  keys: SearchTerm[] | undefined,
+  paths: SearchTerm[],
+  words: SearchTerm[],
+) {
+  const { selected, consumed } = mentionedPaths(field, knownPaths);
+  for (const { path } of selected) paths.push(['path', path]);
+  if (keys) {
+    // Markdown and shell quotes delimit names but can also enclose entire
+    // commands. Scan inside them without discarding the original positions.
+    for (const match of field.matchAll(/[\p{L}\p{N}_@./\\-]+/gu)) {
+      const name = match[0].replace(/\.+$/, '');
+      if (
+        criterionKey.test(name) &&
+        /[-_]/.test(name) &&
+        !consumed.subarray(match.index, match.index + name.length).includes(1)
+      )
+        keys.push(['key', name]);
+    }
+  }
+  for (const word of wordTokens(field)) words.push(['word', word]);
 }
 
 export function savePublishedLesson(store: Store, task: Task) {
@@ -302,47 +343,59 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
     task.source?.body.slice(0, 2200),
     task.planning?.result?.text.slice(0, 2200),
   ];
+  const scope = { $repository: repository(task), $task: task.id };
+  const eligible = `SELECT l.data,l.id,l.confirmed_at,json_extract(l.data,'$.key') AS criterion,
+      json_extract(l.data,'$.component') AS component,json_extract(l.data,'$.test') AS test
+    FROM review_lessons l JOIN tasks s ON s.id=l.task_id
+    LEFT JOIN review_groups g ON g.id=json_extract(s.data,'$.groupId')
+    WHERE l.repository=$repository AND l.task_id<>$task
+      AND json_extract(s.data,'$.state')='complete' AND json_extract(s.data,'$.revision.head')=l.head AND json_extract(s.data,'$.review.id')=l.review_id
+      AND json_extract(g.data,'$.deletedAt') IS NULL AND json_extract(g.data,'$.deletion') IS NULL`;
+  const knownPaths = store.db
+    .prepare(
+      `WITH eligible AS (${eligible})
+      SELECT component AS path FROM eligible UNION SELECT test FROM eligible`,
+    )
+    .all(scope)
+    .map(({ path }) => path)
+    .filter(repoPath);
+  if (!knownPaths.length) return;
+
   const criteria = task.reviewRecovery?.criteria ?? [];
   const explicit: SearchTerm[] = criteria.map((key) => ['key', key]);
   const paths: SearchTerm[] = [];
-  const terms: SearchTerm[] = [];
-  for (const field of taskFields) if (field) textTerms(field, true, paths, terms);
-  for (const word of wordTokens(criteria.join(' '))) terms.push(['word', word]);
+  const keys: SearchTerm[] = [];
+  const words: SearchTerm[] = [];
+  for (const field of taskFields) if (field) textTerms(field, knownPaths, keys, paths, words);
+  for (const word of wordTokens(criteria.join(' '))) words.push(['word', word]);
   for (const comment of feedback) {
     const key = findingKey(task.id, comment);
     if (key) explicit.push(['key', key]);
     const path = comment.location?.path;
     if (repoPath(path)) {
       explicit.push(['path', path]);
-      for (const word of wordTokens(path)) terms.push(['word', word]);
+      for (const word of wordTokens(path)) words.push(['word', word]);
     }
-    textTerms(comment.body.slice(0, 240), false, paths, terms);
+    const body = comment.body.replace(/<!-- daddyloop:[^\s<>]+ -->\s*$/, '');
+    textTerms(body.slice(0, 240), knownPaths, undefined, paths, words);
   }
-  if (!explicit.length && !paths.length && !terms.length) return;
-  // Check identifiers against eligible metadata before counting them against the query limit.
-  // Once a whole line names a known file, ignore path fragments from that line.
+  if (!explicit.length && !paths.length && !keys.length && !words.length) return;
+  // Validate exact identifiers before the limit, then keep ordinary words in
+  // source order within the remaining slots.
   const rows = store.db
     .prepare(
-      `WITH eligible AS (
-        SELECT l.data,l.id,l.confirmed_at,json_extract(l.data,'$.key') AS criterion,
-          json_extract(l.data,'$.component') AS component,json_extract(l.data,'$.test') AS test
-        FROM review_lessons l JOIN tasks s ON s.id=l.task_id
-        LEFT JOIN review_groups g ON g.id=json_extract(s.data,'$.groupId')
-        WHERE l.repository=$repository AND l.task_id<>$task
-          AND json_extract(s.data,'$.state')='complete' AND json_extract(s.data,'$.revision.head')=l.head AND json_extract(s.data,'$.review.id')=l.review_id
-          AND json_extract(g.data,'$.deletedAt') IS NULL AND json_extract(g.data,'$.deletion') IS NULL
+      `WITH eligible AS (${eligible}
       ), known_paths AS (
         SELECT component AS path FROM eligible UNION SELECT test FROM eligible
       ), input AS (
         SELECT key AS position,json_extract(value,'$[0]') AS kind,
-          json_extract(value,'$[1]') AS term,json_extract(value,'$[2]') AS whole
+          json_extract(value,'$[1]') AS term
         FROM json_each($query)
       ), query AS (
         SELECT kind,term FROM input
         WHERE kind='word'
           OR kind='key' AND term IN (SELECT criterion FROM eligible)
           OR kind='path' AND term IN (SELECT path FROM known_paths)
-            AND (whole IS NULL OR whole NOT IN (SELECT path FROM known_paths))
         GROUP BY kind,term ORDER BY min(position) LIMIT 96
       ), words AS (
         SELECT lesson_id, count(*) AS hits, sum(weight) AS score
@@ -361,9 +414,8 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
       ORDER BY exact_path DESC,exact_key DESC,score DESC,confirmed_at DESC,id LIMIT 3`,
     )
     .all({
-      $repository: repository(task),
-      $task: task.id,
-      $query: JSON.stringify([...explicit, ...paths, ...terms]),
+      ...scope,
+      $query: JSON.stringify([...explicit, ...paths, ...keys, ...words]),
     });
   const matches = [];
   let bytes = 0;

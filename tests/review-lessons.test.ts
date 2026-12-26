@@ -182,41 +182,69 @@ it('reuses only independently reviewed, published lessons on completed revisions
 it('matches published lesson keys and content, excluding review vocabulary on either index', async () => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет доступен статус. При повторных ревью в исправлениях виден статус.';
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет доступен статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус.';
   const lesson = { ...meta, key: 'reviewer-timeout' };
+  const lessonKeys = (prompt: string) => {
+    const json = prompt
+      .split('Published lessons from other tasks in this repository')[1]
+      ?.split('\n')[1];
+    return json ? (JSON.parse(json) as { key: string }[]).map(({ key }) => key) : [];
+  };
   const references = (count: number) =>
     Array.from({ length: count }, (_, i) => 'T-' + (i + 1)).join(' ');
   let stopped = false;
   try {
     await stage(annotated(text, lesson));
     await f.engine.publish(source.id);
-    const ref = { ...prRef(source), number: 170, url: source.ref.url.replace(/169$/, '170') };
-    const pr = await provider.getPR(ref);
-    f.store.setSetting('demo-pr:' + ref.number, { ...pr, head });
-    const correction = await f.engine.create({
-      ref,
-      repoPath: source.repoPath,
-      groupId: source.groupId,
-      workspaceId: source.workspaceId,
-      requirements: references(120),
-    });
-    f.store.saveTask({ ...correction, title: 'Новая задача' });
-    await f.engine.review(correction.id);
-    const review = f.store.claim((j) => j.taskId === correction.id)!;
-    await f.engine.broker.call(review, 'add_comment', {
-      key: lesson.key,
-      body: 'Очередь зависает',
-      path: 'src/order.ts',
-      line: 1,
-    });
-    await f.engine.completeJob(review, {
-      status: 'completed',
-      checkedHead: head,
-      summary: 'Checked',
-    });
-    f.store.saveJob({ ...review, status: 'completed' });
-    await f.engine.publish(correction.id);
-    const fix = f.store.jobs().find((j) => j.taskId === correction.id && j.kind === 'fix')!;
+    const cases = [
+      { requirements: references(120), key: lesson.key, expected: true },
+      { requirements: 'переключение между тарифами через приложение', expected: false },
+      { requirements: 'доставка публикации', expected: true },
+      {
+        requirements:
+          Array.from({ length: 96 }, (_, i) => 'маркер' + i).join(' ') + ' ' + lesson.key,
+        expected: true,
+      },
+      { requirements: '', command: 'npm test -- tests/queue.test.ts', expected: true },
+      { requirements: '', command: '`npm test -- tests/queue.test.ts`', expected: true },
+    ];
+    const queued = new Map<string, { expected: boolean; body: string; requirements: string }>();
+    const queueCorrection = async (row: (typeof cases)[number], i: number) => {
+      const { requirements, key, command, expected } = row;
+      const number = 170 + i;
+      const ref = { ...prRef(source), number, url: source.ref.url.replace(/169$/, String(number)) };
+      const pr = await provider.getPR(ref);
+      f.store.setSetting('demo-pr:' + number, { ...pr, head });
+      const next = await f.engine.create({
+        ref,
+        repoPath: source.repoPath,
+        groupId: f.daddy.create({ workspaceId: f.workspace.id }).id,
+        workspaceId: source.workspaceId,
+        requirements,
+      });
+      f.store.saveTask({ ...next, title: 'Новая задача' });
+      await f.engine.review(next.id);
+      const review = f.store.claim((j) => j.taskId === next.id)!;
+      const body = command ?? 'Очередь зависает';
+      await f.engine.broker.call(review, 'add_comment', {
+        key: key ?? 'widgets',
+        body,
+        path: 'src/order.ts',
+        line: 1,
+      });
+      await f.engine.completeJob(review, {
+        status: 'completed',
+        checkedHead: head,
+        summary: 'Checked',
+      });
+      f.store.saveJob({ ...review, status: 'completed' });
+      await f.engine.publish(next.id);
+      const job = f.store.jobs().find((j) => j.taskId === next.id && j.kind === 'fix')!;
+      queued.set(job.id, { body, requirements, expected });
+      return { correction: next, fix: job };
+    };
+    const { correction, fix } = await queueCorrection(cases[0], 0);
+    for (const [i, row] of cases.slice(1).entries()) await queueCorrection(row, i + 1);
     const published = f.store.getTask(correction.id).feedback!;
     expect(published.status).toBe('published');
     const ticket: Task = {
@@ -238,6 +266,13 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         ['когда будет готов отчёт', false],
         ['будет готов отчёт', false],
         ['при повторных ревью и исправлениях замечаний', false],
+        ['переключение между тарифами', false],
+        ['вход через приложение', false],
+        ['переключение между тарифами через приложение', false],
+        ['в задаче', false],
+        ['с тестами', false],
+        ['в задаче с тестами', false],
+        ['в задачах с тестом', false],
         ['доставка уже', false],
         ['доставка доставка', false],
         ['доставка публикации', true],
@@ -302,6 +337,57 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         expect
           .soft(promptFor(store, { ...ticket, requirements }, job).includes(text))
           .toBe(expected);
+      }
+      for (const count of [94, 95, 96]) {
+        const words = Array.from({ length: count }, (_, i) => 'маркер' + i).join(' ');
+        for (const key of [lesson.key, 'worker-timeout', '']) {
+          for (const requirements of [key + ' ' + words, words + ' ' + key]) {
+            expect
+              .soft(promptFor(store, { ...ticket, requirements }, job).includes(text), requirements)
+              .toBe(key === lesson.key);
+          }
+        }
+      }
+      const unrelatedFeedback = {
+        ...published,
+        comments: published.comments.map((comment) => ({
+          ...comment,
+          marker: comment.marker?.replace(lesson.key, 'widgets'),
+          body: comment.body.replace(lesson.key, 'widgets'),
+        })),
+      };
+      for (const [operand, expected] of [
+        [meta.test, true],
+        [meta.test + ':8:2', true],
+        [meta.test + '.bak', false],
+        ['other/' + meta.test, false],
+      ] as const) {
+        for (const command of [
+          'npm test -- ' + operand,
+          'npm test -- `' + operand + '`',
+          '`npm test -- ' + operand + '`',
+        ]) {
+          for (const inFinding of [false, true]) {
+            const feedback = {
+              ...unrelatedFeedback,
+              comments: unrelatedFeedback.comments.map((comment) => ({
+                ...comment,
+                body: inFinding ? command + '\n\n' + comment.body : comment.body,
+              })),
+            };
+            const task = { ...current, requirements: inFinding ? '' : command, feedback };
+            const prompt = promptFor(store, task, fix);
+            expect(prompt).toContain(command);
+            expect.soft(prompt.includes(text), command + ' in finding=' + inFinding).toBe(expected);
+          }
+        }
+      }
+      for (const key of [lesson.key, 'worker-timeout']) {
+        for (const requirements of ['--key ' + key, '--key `' + key + '`', '`--key ' + key + '`']) {
+          expect
+            .soft(promptFor(store, { ...ticket, requirements }, job).includes(text), requirements)
+            .toBe(key === lesson.key);
+        }
       }
       for (const [key, expected] of [
         [lesson.key, true],
@@ -369,6 +455,12 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         исправлениях: 1,
         когда: 1,
         будет: 1,
+        между: 1,
+        через: 1,
+        задаче: 1,
+        тестами: 1,
+        задачах: 1,
+        тестом: 1,
         reviewer: 4,
         'path:src/queue.ts': 12,
         'path:tests/queue.test.ts': 12,
@@ -393,15 +485,34 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         checkedHead: head,
         summary: 'Stopped after prompt delivery',
       });
+      await vi.waitFor(async () => {
+        await reopened.worker.tick();
+        expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(queued.size);
+      });
+      const jobIds = [...queued.keys()];
+      for (const [input] of reopened.agentRuntime.run.mock.calls) {
+        const row = queued.get(input.job.id);
+        if (!row) throw new Error('Unexpected correction job: ' + input.job.id);
+        const prompt = taskSession(input).prompt;
+        expect(prompt).toContain(row.body);
+        expect(prompt).toContain(row.requirements);
+        expect
+          .soft(lessonKeys(prompt), row.body + ' ' + row.requirements)
+          .toEqual(row.expected ? [lesson.key] : []);
+        queued.delete(input.job.id);
+      }
+      expect(queued.size).toBe(0);
+      await vi.waitFor(() => {
+        const jobs = reopened.store.jobs();
+        for (const id of jobIds)
+          expect(jobs.find((job) => job.id === id)?.status).toBe('completed');
+      });
       await reopened.worker.tick();
-      await vi.waitFor(() => expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(1));
-      const input = reopened.agentRuntime.run.mock.calls[0][0];
-      expect(input.job.id).toBe(fix.id);
-      const prompt = taskSession(input).prompt;
-      expect(prompt).toContain('Очередь зависает');
-      expect(prompt).toContain('T-120');
-      expect.soft(prompt).toContain(text);
+      expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(jobIds.length);
       expect(readIndex(reopened.store)).toEqual(before);
+      expect(
+        reopened.store.events(source.id).filter((e) => e.type === 'review.lesson_saved'),
+      ).toHaveLength(1);
     } finally {
       await reopened.close(true);
     }
@@ -690,6 +801,45 @@ it.each(
             .toBe('LICENSE');
           expect.soft(promptFor(reader, task, job)).toContain(note);
         }
+        for (const format of [
+          (path: string) => 'проверь "' + path + '"',
+          (path: string) => "проверь '" + path + "'",
+          (path: string) => '`npm test -- "' + path + '"`',
+        ]) {
+          const mention = format(paths.test);
+          for (const inFinding of [false, true]) {
+            const task = {
+              ...competing,
+              requirements: inFinding ? '' : mention,
+              ...(inFinding && {
+                feedback: {
+                  ...feedback,
+                  comments: [{ ...feedback.comments[0], location: undefined, body: mention }],
+                },
+              }),
+            };
+            const matches = ranked(task);
+            expect
+              .soft(matches[0]?.component, mention + ' in finding=' + inFinding)
+              .toBe('LICENSE');
+            expect(promptFor(reader, task, job)).toContain(JSON.stringify(matches));
+          }
+          for (const requirements of [
+            mention,
+            mention + ' behavior.ts',
+            'behavior.ts ' + mention,
+          ]) {
+            const prompt = promptFor(
+              reader,
+              { ...target, title: 'Новая задача', requirements },
+              job,
+            );
+            expect.soft(prompt).toContain(note);
+            expect
+              .soft(prompt.includes('Long but relevant receipt observation.'))
+              .toBe(requirements !== mention);
+          }
+        }
         expect(ranked({ ...competing, requirements: 'behavior.ts' })[0]?.component).toBe(
           'behavior.ts',
         );
@@ -699,6 +849,22 @@ it.each(
         ]) {
           expect(ranked(task).map((l) => l.component)).toEqual(['LICENSE']);
         }
+        const markerOnly = {
+          ...target,
+          title: 'Новая задача',
+          requirements: '',
+          feedback: {
+            ...feedback,
+            comments: [
+              {
+                ...feedback.comments[0],
+                location: undefined,
+                body: body + '\n\n<!-- daddyloop:' + target.id + ':1:1:comment:LICENSE -->',
+              },
+            ],
+          },
+        };
+        expect.soft(promptFor(reader, markerOnly, job)).not.toContain(note);
         expect(ranked({ ...competing, requirements: 'license' })[0]?.component).not.toBe('LICENSE');
         expect(ranked({ ...competing, requirements: 'LICENSES' })[0]?.component).not.toBe(
           'LICENSE',
