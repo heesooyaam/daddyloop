@@ -13,7 +13,8 @@ jobs:
       # Match the Playwright version in package-lock.json.
       image: mcr.microsoft.com/playwright:v1.63.0-noble
       options: --user 1001
-    timeout-minutes: 45
+    # Leave time for the browser step on slower runners.
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
