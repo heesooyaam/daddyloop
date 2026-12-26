@@ -369,12 +369,12 @@ function visibleProse(markdown: string) {
 }
 
 function compoundTokens(text: string) {
-  const tokens: { spelling: string; word: string; gap: string }[] = [];
+  const tokens: { word: string; gap: string }[] = [];
   let end = 0;
   for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
     let start = match.index;
     for (const spelling of match[0].split(/(?<=[a-z])(?=[A-Z])/g)) {
-      tokens.push({ spelling, word: spelling.toLowerCase(), gap: text.slice(end, start) });
+      tokens.push({ word: spelling.toLowerCase(), gap: text.slice(end, start) });
       start += spelling.length;
       end = start;
     }
@@ -386,10 +386,29 @@ const requestNoun = /^(?:request|requests)$/;
 const adjoining = /^[ \t_-]*$/;
 
 function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
+  const { gap, word } = tokens[i];
+  const previous = tokens[i - 1]?.word;
+  if (previous && adjoining.test(gap)) {
+    // A review name or a subject/auxiliary identifies a different use of "request".
+    return /^(?:pull|merge|reviewers?|authors?|please|i|we|you|he|she|they|can|could|will|would|should|must|may|might)$/.test(
+      previous,
+    );
+  }
+  if (previous === 'please' && /^[ \t]*,[ \t]*$/.test(gap)) return true;
+  // A standalone imperative can omit both the subject and "please".
+  const code = tokens[i + 1];
+  const object = tokens[i + 2];
+  const after = tokens[i + 3];
+  const sentenceBreak = /[.!?\n]/;
   return (
-    requestNoun.test(tokens[i].word) &&
-    adjoining.test(tokens[i].gap) &&
-    /^(?:pull|merge|reviewer|author|please)$/.test(tokens[i - 1]?.word ?? '')
+    word === 'request' &&
+    (!previous || sentenceBreak.test(gap)) &&
+    code?.word === 'code' &&
+    /^[ \t]+$/.test(code.gap) &&
+    object !== undefined &&
+    /^(?:changes|edits|fixes)$/.test(object.word) &&
+    /^[ \t]+$/.test(object.gap) &&
+    (!after || sentenceBreak.test(after.gap))
   );
 }
 
@@ -407,19 +426,10 @@ function technicalCompounds(text: string): [string, string][] {
     )
       continue;
     if (requestNoun.test(first.word)) {
-      // An identifier or a qualified noun supplies context that bare
-      // adjacency lacks. E.g. "requests" can be the verb of the sentence.
       if (reviewRequest(tokens, i)) continue;
-      const previous = tokens[i - 1];
-      const after = tokens[i + 2];
-      const identifier = /^[-_]*$/.test(second.gap);
-      const qualified =
-        previous &&
-        /^[ \t]+$/.test(first.gap) &&
-        (/^(?:a|an|the|http|https)$/.test(previous.word) || httpMethods.has(previous.spelling));
-      const clauseSubject =
-        after && /^[ \t]+$/.test(after.gap) && /^(?:is|are|was|were)$/.test(after.word);
-      if (!identifier && !(first.word === 'request' && (qualified || clauseSubject))) continue;
+      // The singular attributive noun works with or without a determiner.
+      // In prose "requests" is not that modifier, but it can occur in an identifier.
+      if (first.word === 'requests' && !/^[-_]*$/.test(second.gap)) continue;
     }
     compounds.push([first.word, second.word]);
   }

@@ -1155,8 +1155,8 @@ it.each([false, true])(
     const lessons = [
       [
         't5-cache',
-        '**Код ответа** сервера терялся. The HTTP **response code** was lost. RequestCodes are retained. Request code was retained.',
-        'are codes http lost request response retained was код ответа сервера терялся',
+        '**Код ответа** сервера терялся. The HTTP **response code** was lost. RequestCodes are retained. The server accepted the request code despite an expired session.',
+        'accepted are codes despite expired http lost request response retained server session was код ответа сервера терялся',
       ],
       [
         't8-format',
@@ -1173,6 +1173,12 @@ it.each([false, true])(
         'Pull request code review missed a stale tree after checkout. The response. Code was edited.',
         'checkout edited missed pull request response stale tree was',
       ],
+      [
+        't9-invalid',
+        'The server accepted the invalid request code despite an expired session.',
+        'accepted despite expired invalid request server session',
+      ],
+      ['t10-retry', 'Request code disappeared on retry.', 'disappeared request retry'],
     ] as const;
     const taskIds: string[] = [];
     let stopped = false;
@@ -1220,6 +1226,13 @@ it.each([false, true])(
         .all(...taskIds.slice(0, 2))
         .map((row) => String(row.key));
       expect(responseKeys).toHaveLength(2);
+      const requestKeys = f.store.db
+        .prepare(
+          "SELECT json_extract(data,'$.key') AS key FROM review_lessons WHERE task_id IN (?,?,?) ORDER BY confirmed_at DESC,id",
+        )
+        .all(taskIds[0], ...taskIds.slice(4))
+        .map((row) => String(row.key));
+      expect(requestKeys).toHaveLength(3);
       const pairs = [
         ['код', 'ответа', responseKeys],
         ['response', 'code', responseKeys],
@@ -1227,11 +1240,14 @@ it.each([false, true])(
         ['The reviewer requests', 'code changes', []],
         ['requests', 'code', []],
         ['Please request', 'code changes', []],
+        ['Please, request', 'code changes', []],
+        ['Reviewers request', 'code changes', []],
+        ['Could you request', 'code changes?', []],
         ['Review the code', 'in this pull request', []],
         ['code', 'merge **request**', []],
         ['stale', 'token', ['t6-token']],
         ['request', 'codes', ['t5-cache']],
-        ['request', 'code', ['t5-cache']],
+        ['request', 'code', requestKeys],
       ] as const;
       const cases: CorrectionCase[] = pairs.flatMap(([first, second, keys]) =>
         [
@@ -1248,9 +1264,13 @@ it.each([false, true])(
       );
       for (const [requirements, keys] of [
         ['responseCode', responseKeys],
+        ['requestCode', requestKeys],
+        ['Request code changes.', []],
+        ['The request code changes.', requestKeys],
         ['код ответа сервера', responseKeys],
         ['t8-format', ['t8-format']],
         ['response', []],
+        ['request', []],
         ['code', []],
       ] as const)
         cases.push({ requirements, expected: false, expectedKeys: [...keys] });
@@ -1259,6 +1279,12 @@ it.each([false, true])(
         key: 'response-code',
         expected: false,
         expectedKeys: responseKeys,
+      });
+      cases.push({
+        requirements: '',
+        key: 'request-code',
+        expected: false,
+        expectedKeys: requestKeys,
       });
       const { queued, queueCorrection } = lessonCorrections(fixture);
       const conflictCases = [];
@@ -1302,6 +1328,8 @@ it.each([false, true])(
           },
         };
         expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(responseKeys);
+        recovered.reviewRecovery!.criteria = ['request-code'];
+        expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(requestKeys);
         expect(reopened.store.db.prepare(index).all()).toEqual(before);
         for (const taskId of taskIds)
           expect(
