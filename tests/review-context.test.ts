@@ -13,7 +13,7 @@ import {
   readPublishedReview,
   reviewDecisionTool,
 } from '../src/core/review-decisions.js';
-import { codexInputLimit, taskSession } from '../src/runtime/agent.js';
+import { codexInputLimit, executionInstructions, taskSession } from '../src/runtime/agent.js';
 import { prRef, type Decision, type Job, type Task } from '../src/core/types.js';
 import { CodexRuntime } from '../src/modules/agents/codex/runtime.js';
 import { buildContext } from '../src/runtime/context.js';
@@ -984,19 +984,27 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     };
     const plan = session(ticket, { ...first, kind: 'plan', role: 'author' });
     expect(plan.readOnly).toBe(true);
+    expect.soft(executionInstructions(plan)).toContain('find every reachable source');
+    expect.soft(executionInstructions(plan)).toContain('preserve it in one place');
     expect(plan.instructions).toContain('independent conditions');
-    expect(plan.instructions).not.toContain('run a small table');
+    expect(plan.instructions).not.toContain('run one small table');
     const implementation = session(ticket, { ...first, kind: 'implement', role: 'author' });
-    expect(implementation.instructions).toContain('run a small table');
-    expect(firstReview.instructions).toContain('a reachable combination the worker missed');
+    expect
+      .soft(executionInstructions(implementation))
+      .toContain('run one small table before first review');
+    expect
+      .soft(executionInstructions(firstReview))
+      .toContain('independently find another source of the same outcome');
+    expect.soft(firstReview.instructions).toContain('together in this review');
     const reportPlan = session(
       { ...ticket, reportOnly: true },
       { ...first, kind: 'plan', role: 'author' },
     );
+    expect(reportPlan.instructions).not.toContain('find every reachable source');
     expect(reportPlan.instructions).not.toContain('independent conditions');
     // Planning and report-only work keep their existing acceptance contract.
-    expect(session({ ...initial, kind: 'plan' }, first).instructions).not.toContain(
-      'blocking native finding',
+    expect(session({ ...initial, kind: 'plan' }, first).instructions).not.toMatch(
+      /another source of the same outcome|blocking native finding/,
     );
     expect(session({ ...initial, reportOnly: true }, first).instructions).not.toContain(
       'blocking native finding',
@@ -1016,7 +1024,8 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     const fix = session(fixing, author);
     expect(fix.readOnly).toBe(false);
     expect(fix.instructions).toContain('permanent automated regression test');
-    expect(fix.instructions).toContain('run a small table');
+    expect.soft(executionInstructions(fix)).toContain('extend that table to other sources');
+    expect.soft(fix.instructions).toContain('handoff to another run');
     expect(fix.prompt).toContain(body);
     expect(fix.instructions).toContain('rerun past the first failure');
     expect(fix.instructions).not.toContain('in the same finding');
@@ -1034,7 +1043,10 @@ it('routes a missing behavior test to the worker and reviews its correction on t
       expect(turn.instructions).toContain('in the same finding');
       expect(turn.instructions).not.toContain('rerun past the first failure');
     }
-    expect(correction.instructions).toContain('a reachable combination the worker missed');
+    expect
+      .soft(executionInstructions(correction))
+      .toContain('independently find another source of the same outcome');
+    expect(correction.prompt).toContain('this fix introduced it or earlier coverage missed it');
     for (const turn of [plan, implementation, firstReview, fix, correction]) {
       expect(turn.instructions).toMatch(/edit or remove.*independent conditions/);
       expect(turn.instructions).toContain('request, application and reply');

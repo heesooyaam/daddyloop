@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { daddyFixture } from './daddy-fixture.js';
-import { taskSession } from '../src/runtime/agent.js';
+import { executionInstructions, taskSession } from '../src/runtime/agent.js';
 import { ProviderHttp } from '../src/providers/http.js';
 import { profiles } from './planning-fixture.js';
 import { parseTaskInput } from '../src/integrations/telegram-tasks.js';
@@ -27,6 +27,7 @@ it('validates the supplied design before implementation and passes the checked p
         execution: 'sandbox',
         profile: profiles.daddy,
       });
+      expect(executionInstructions(taskSession(input))).toContain('find every reachable source');
       input.onSession('planner-thread');
       return { status: 'completed', summary, checkedHead: input.task.revision!.head };
     });
@@ -43,12 +44,51 @@ it('validates the supplied design before implementation and passes the checked p
     await vi.waitFor(() => expect(f.checkouts.commitTicket).toHaveBeenCalledOnce());
     const implementation = f.agentRuntime.run.mock.calls[1][0];
     expect(implementation.prompt).toContain(summary);
+    const instructions = executionInstructions(taskSession(implementation));
+    expect(instructions).toContain('run one small table before first review');
+    expect(instructions).not.toContain('preserve it in one place');
     expect(taskSession(implementation)).toMatchObject({
       readOnly: false,
       threadId: 'planner-thread',
       profile: profiles.worker,
     });
     expect(f.store.getTask(task.id).planning?.result?.revision.head).toBe(task.revision!.head);
+  } finally {
+    await f.close();
+  }
+});
+
+it('omits code regression instructions from the actual report-only stages', async () => {
+  const f = daddyFixture();
+  try {
+    const group = f.daddy.create({ workspaceId: f.workspace.id });
+    const task = await f.tickets.local({
+      workspace: f.workspace,
+      groupId: group.id,
+      groupGeneration: group.generation,
+      title: 'Research entry points',
+      requirements: 'Report which entry points reach the saved result.',
+      createdByAction: 'research',
+      startImplementation: true,
+      reportOnly: true,
+      validatePlan: true,
+    });
+    for (const kind of ['plan', 'implement', 'review']) {
+      await f.worker.tick();
+      await vi.waitFor(() =>
+        expect(f.store.jobs(task.id).find((job) => job.kind === kind)?.status).toBe('completed'),
+      );
+      const input = f.agentRuntime.run.mock.lastCall![0];
+      expect(input.job.kind).toBe(kind);
+      const session = taskSession(input);
+      expect(session.readOnly).toBe(true);
+      expect(executionInstructions(session)).not.toMatch(
+        /find every reachable source|run one small table|another source of the same outcome/,
+      );
+    }
+    expect(f.agentRuntime.run).toHaveBeenCalledTimes(3);
+    expect(f.checkouts.commitTicket).not.toHaveBeenCalled();
+    expect(f.store.getTask(task.id).state).toBe('complete');
   } finally {
     await f.close();
   }

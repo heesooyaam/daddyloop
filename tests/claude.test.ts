@@ -7,7 +7,8 @@ import { ClaudeCatalogue } from '../src/modules/agents/claude/models.js';
 import { ClaudeUsage } from '../src/modules/agents/claude/usage.js';
 import { Store } from '../src/core/store.js';
 import { profileSchema } from '../src/core/agents.js';
-import { withInstructions } from '../src/core/instructions.js';
+import { fixture } from './helpers.js';
+import { taskSession } from '../src/runtime/agent.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { ClaudeQuery } from '../src/modules/agents/claude/connection.js';
@@ -20,6 +21,7 @@ const final = {
   disputedCommentIds: [],
 };
 it('routes Claude tools, structured output, model/effort and native resume through the common runtime', async () => {
+  const f = await fixture();
   const cwd = mkdtempSync(join(tmpdir(), 'daddyloop-claude-test-'));
   const onTool = vi.fn(async () => ({ comments: [] })),
     onSession = vi.fn();
@@ -36,6 +38,9 @@ it('routes Claude tools, structured output, model/effort and native resume throu
     });
     expect(options?.systemPrompt).toMatchObject({
       append: expect.stringContaining('inspect filenames under ~/.tokens'),
+    });
+    expect(options?.systemPrompt).toMatchObject({
+      append: expect.stringContaining('independently find another source of the same outcome'),
     });
     expect(options?.sandbox).toEqual({ enabled: false });
     expect(options?.permissionMode).toBe('bypassPermissions');
@@ -96,20 +101,27 @@ it('routes Claude tools, structured output, model/effort and native resume throu
       profileSchema.parse({ engine: 'claude', model: 'sonnet[1m]', effort: 'max' }).model,
     ).toBe('sonnet[1m]');
     const result = await runtime.runSession({
-      cwd,
-      threadId: 'native-session',
-      profile: { engine: 'claude', model: 'sonnet[1m]', effort: 'max' },
-      prompt: 'Review',
-      readOnly: true,
-      instructions: withInstructions('Scoped task', { prompt: 'Use concise review explanations.' }),
-      processScope: {
-        cacheDir: join(cwd, 'cache'),
-        env: { DADDYLOOP_RUN_SCOPE: 'fixture-owned-run', DADDYLOOP_RUN_CACHE: join(cwd, 'cache') },
-      },
-      signal: new AbortController().signal,
-      onTool,
-      onSession,
-      onEvent: vi.fn(),
+      ...taskSession({
+        cwd,
+        task: { ...f.task, reviewerThreadId: 'native-session' },
+        job: {
+          ...f.job(),
+          profile: { engine: 'claude', model: 'sonnet[1m]', effort: 'max' },
+          instructions: { prompt: 'Use concise review explanations.' },
+        },
+        prompt: 'Review',
+        processScope: {
+          cacheDir: join(cwd, 'cache'),
+          env: {
+            DADDYLOOP_RUN_SCOPE: 'fixture-owned-run',
+            DADDYLOOP_RUN_CACHE: join(cwd, 'cache'),
+          },
+        },
+        signal: new AbortController().signal,
+        onTool,
+        onSession,
+        onEvent: vi.fn(),
+      }),
       onAssistantMessage,
     });
     expect(result.summary).toBe('Verified');
@@ -120,6 +132,7 @@ it('routes Claude tools, structured output, model/effort and native resume throu
     expect(onSession).toHaveBeenCalledWith('native-session');
     expect(closed).toBe(true);
   } finally {
+    f.store.close();
     rmSync(cwd, { recursive: true, force: true });
   }
 });

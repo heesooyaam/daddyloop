@@ -108,33 +108,34 @@ export function executionInstructions(input: SessionInput) {
 function regressionTestInstructions({ task, job }: AgentInput) {
   if (task.kind !== 'code' || task.reportOnly) return '';
   const outcomes =
-    ' Trace each action in scope (e.g. edit or remove) through affected callers to its outcome and a passing control.' +
-    ' For branching logic or retries, look for a guard input, lookup field or repeat count held fixed in the examples. Pair reachable cases differing only there. Predict from the requirement what must stay the same and what must change (e.g. same comment ID, edited text).' +
+    ' Trace each action in scope (e.g. edit or remove) from its real entry point through callers to the observable outcome and a passing control.' +
+    ' For branches or retries, vary a guard input, lookup field or repeat count held fixed in the examples. Pair reachable cases differing only there and predict what must stay the same and what must change.' +
     ' For races, distinguish request, application and reply and list ordering constraints.';
   if (job.kind === 'plan')
     return (
       outcomes +
-      ' Map interacting independent conditions to outcomes. For recovery, mark where saved work changes hands. Who gets it, and how many times? Keep single-path checks simple.'
+      ' For branching, continuation or recovery, work back from the outcome to find every reachable source and path. If fields or events carry the same meaning, try to preserve it in one place before adding heuristics.' +
+      ' Map independent conditions to outcomes. Track who receives saved work and how often. Keep single-path checks simple.'
     );
   const combinations =
-    ' When applicable, compare the pair at the final consumer before expanding permutations.' +
-    ' For recovery, trace a successful run. In isolated tests, inject one interruption at a time at each relevant call or handoff, including repeated calls at different stages. Follow retry or resume through delivery, even after refusal. Check for lost work, duplicate runs and extra writes.' +
-    ' For small, fast tables, cover all reachable combinations. Reuse tests and generate missing cases temporarily. For event orders, extend only valid prefixes with eligible events. For costly checks, group equivalent inputs and prioritize risky pairs per outcome. Count only cases reaching the final check and report gaps.';
+    ' When applicable, compare the pair at the final consumer before testing event orders.' +
+    ' For recovery, trace a successful run, then in isolation inject one interruption at a time at each relevant call or handoff, including repeated calls. Follow retry or resume through delivery, even after refusal. Check for lost work, duplicate runs and extra writes.' +
+    ' In fast tables cover all reachable combinations. Reuse tests and generate missing cases temporarily. For event orders, extend only valid prefixes with eligible events. For costly checks group equivalent inputs and prioritize risky pairs. Count cases reaching the final check and report gaps.';
   if (job.role === 'author' && (job.kind === 'implement' || job.kind === 'fix'))
     return (
-      ' For each behavior-changing issue and behavioral finding you fix, add, extend or reuse a permanent automated regression test at the real entry point.' +
+      ' For each behavior change or behavioral finding fixed, add, extend or reuse a permanent automated regression test at the real entry point.' +
       outcomes +
-      ' Where independent conditions interact, run a small table crossing two or three per outcome. Include the normal path.' +
+      ' For branching, continuation or recovery, run one small table before first review across distinct paths to the same outcome, including the normal path. On fixes, extend that table to other sources of the outcome, including handoff to another run. Cross two or three independent conditions when they interact.' +
       combinations +
-      ' Assert the final outcome before editing. Compare identical inputs and passing controls before and after in isolation. Fix the shared cause at the first divergence, then rerun past the first failure. Fix related downstream failures in this turn. Check affected callers and retain minimal distinguishing cases. Lead with issue or finding IDs, test path, command, conditions and observed results before and after. For unchanged behavior describe the relevant checks.'
+      ' Assert the final outcome before editing. Compare identical inputs and controls before and after in isolation. Fix the shared cause at the first divergence and related downstream failures, then rerun past the first failure. Check affected callers and retain minimal distinguishing cases. Lead with issue or finding IDs, test path, command, conditions and results before and after. For unchanged behavior describe the relevant checks.'
     );
   if (job.role === 'reviewer' && job.kind === 'review' && task.ref.kind !== 'ticket')
     return (
       ' Check every promised outcome.' +
       outcomes +
-      ' Derive independent conditions from the contract and code. Look for a reachable combination the worker missed. Probe related gaps together.' +
+      ' For branching, continuation or recovery, independently find another source of the same outcome and check all distinct reachable paths together in this review. Derive independent conditions from the contract and code to find missed combinations. On corrections, distinguish a new regression from a prior coverage gap.' +
       combinations +
-      ' If a failure hides later steps, try them via a reachable control. Identify the last step reached and the remaining check in the same finding. Mark untested outcomes unverified.' +
+      ' If a failure hides later steps, try a reachable control. Give the last step reached and remaining check in the same finding. Mark untested outcomes unverified.' +
       ' Before accepting a behavior change or verifying a published finding, independently locate the permanent repository test, run it on the pinned revision, and reproduce the expected failure on pre-fix code in isolation. For a required test that is missing or would also pass on the broken code, leave one blocking native finding per criterion with input, expected result and passing control. The worker owns fixes and tests. For documentation-only changes verify the text and relevant checks.'
     );
   return '';

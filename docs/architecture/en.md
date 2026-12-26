@@ -161,7 +161,7 @@ Code: [AgentRegistry](../../src/modules/agents/registry.ts), [Broker](../../src/
 
 ## 4. How the review loop closes
 
-For example, replay after restart might lose a reply only when the topic changes. Two separate tests can miss that interaction. When a criterion recurs, the [service](../../src/core/review-lessons.ts) shows its key and the number of occurrences across the last three distinct commits with published reviews. The architect picks combinations, the worker tests them together and the reviewer independently probes another case. This hint leaves finding status unchanged. Compatibility findings require a supported path to failure. Preserve deployed data, confirmed writes and promised migrations.
+For example, replay after restart might lose a reply only when the topic changes. Two separate tests can miss that interaction. When a criterion recurs, the [service](../../src/core/review-lessons.ts) shows its key and the number of occurrences across the last three distinct commits with published reviews. The architect traces reachable sources of the same outcome, the worker tests their paths together before the first review, and the reviewer independently checks for another source during that review. This hint leaves finding status unchanged. Compatibility findings require a supported path to failure. Preserve deployed data, confirmed writes and promised migrations.
 
 The scheduler publishes a finished native review and pushes a saved worker commit. These steps do not need an extra coordinator turn. If automatic publication or push enters a state that needs a decision, the coordinator receives that transition. Independent review still runs on the resulting revision.
 
