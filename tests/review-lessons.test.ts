@@ -938,6 +938,202 @@ it.each([false, true])(
   },
 );
 
+it.each([false, true])(
+  'matches a technical word pair only in the lesson that binds its terms after restart (legacy=%s)',
+  async (legacy) => {
+    const fixture = await lessonFixture();
+    const { f, source, target, job, provider, stage, close, head } = fixture;
+    const key = 't5-cache';
+    const reviewKey = 't6-delay';
+    const technical =
+      'Код ответа сервера терялся. The HTTP response code was lost. Коды запросов сохранялись. RequestCodes are retained. Доставка публикации. Verification code remained valid. A DELETE request failed.';
+    const ordinary =
+      'Автор проверял изменения. Авторы проверяли изменения. Автор проверяет изменения. Автор проверит изменения. Автор удалил комментарий. Они удаляют комментарий. The author edited a comment. The author edits a comment. The author deleted a comment. Автор получил ответ. Код менялся до ответа автора. The response. Code was edited.';
+    let stopped = false;
+    try {
+      await stage(annotated(technical, { ...meta, key }));
+      await f.engine.publish(source.id);
+      const ref = { ...prRef(source), number: 350, url: source.ref.url.replace(/169$/, '350') };
+      f.store.setSetting('demo-pr:350', { ...(await provider.getPR(ref)), head });
+      const other = await f.engine.create({
+        ref,
+        repoPath: source.repoPath,
+        groupId: f.daddy.create({ workspaceId: f.workspace.id }).id,
+        workspaceId: source.workspaceId,
+        requirements: 'Correct the delay',
+      });
+      f.store.saveTask({ ...other, reviewerWorktree: source.repoPath });
+      await stage(annotated(ordinary, { ...meta, key: reviewKey }), other.id);
+      await f.engine.publish(other.id);
+      if (legacy) {
+        // Terms saved by 390dd54d for the two published lessons. In particular,
+        // neither index row contains the English word "code".
+        for (const [taskId, words, stem] of [
+          [
+            source.id,
+            'are codes delete failed http lost remained request response retained valid verification was доставка запросов код коды ответа публикации сервера сохранялись терялся',
+            'cache',
+          ],
+          [
+            other.id,
+            'author comment deleted edited edits response was автор автора авторы изменения код комментарий менялся они ответ ответа получил проверит проверяет проверял проверяли удалил удаляют',
+            'delay',
+          ],
+        ]) {
+          const terms = {
+            ...Object.fromEntries(words.split(' ').map((word) => [word, 1])),
+            [stem]: 4,
+            queue: 4,
+            ['path:' + meta.component]: 12,
+            ['path:' + meta.test]: 12,
+          };
+          f.store.db
+            .prepare('UPDATE review_lessons SET terms=? WHERE task_id=?')
+            .run(JSON.stringify(terms), taskId);
+        }
+      }
+      const pairs = [
+        ['код', 'ответа', true],
+        ['response', 'code', true],
+        ['коды', 'запросов', true],
+        ['request', 'codes', true],
+        ['проверял', 'изменения', false],
+        ['проверяли', 'изменения', false],
+        ['проверяет', 'изменения', false],
+        ['проверит', 'изменения', false],
+        ['автор удалил', 'комментарий', false],
+        ['удаляют', 'комментарий', false],
+        ['The author edited', 'a comment', false],
+        ['author edits', 'comment', false],
+        ['deleted', 'comment', false],
+        ['автор получил', 'ответ', false],
+        ['DELETE', 'request', true],
+        ['delete', 'request', false],
+        ['verification', 'code', true],
+        ['доставка', 'публикации', true],
+        ['request', 'code', false],
+        ['response', 'response', false],
+      ] as const;
+      const cases: CorrectionCase[] = pairs.flatMap(([first, second, expected]) => [
+        { requirements: first + ' ' + second, expected },
+        { requirements: '', body: first + ' ' + second, expected },
+        { requirements: first, body: second, expected },
+        { requirements: second, body: first, expected },
+      ]);
+      for (const [requirements, expected] of [
+        ['responseCode', true],
+        ['код ответа сервера', true],
+        ['HTTP response code', true],
+        [key, true],
+        ['код', false],
+        ['ответа', false],
+        ['code', false],
+        ['response', false],
+      ] as const) {
+        cases.push({ requirements, expected }, { requirements: '', body: requirements, expected });
+      }
+      cases.push({ requirements: '', key: 'response-code', expected: true });
+
+      const { queued, queueCorrection } = lessonCorrections(fixture);
+      const conflictCases = [];
+      for (const [i, row] of cases.entries()) {
+        const { correction, fix } = await queueCorrection(row, i);
+        if (
+          (row.requirements === 'code' && row.body === 'response') ||
+          (row.requirements === 'изменения' && row.body === 'проверял')
+        )
+          conflictCases.push({ taskId: correction.id, fix, expected: row.expected });
+      }
+      expect(conflictCases).toHaveLength(2);
+      const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
+      const before = f.store.db.prepare(index).all();
+      await close(true);
+      stopped = true;
+      const reopened = daddyFixture(true, 1, f.dir);
+      try {
+        await checkDeliveredLessons(reopened, f.dir, head, queued, key);
+        const jobCount = reopened.store.jobs().length;
+        const input = { ...target, title: '', feedback: undefined };
+        for (const [count, expected] of [
+          [94, [key]],
+          [95, []],
+        ] as const) {
+          const filler = Array.from({ length: count }, (_, i) => 'filler' + i).join(' ');
+          const requirements = filler + ' response code';
+          expect
+            .soft(lessonKeys(promptFor(reopened.store, { ...input, requirements }, job)))
+            .toEqual(expected);
+        }
+        for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
+          for (const [first, second, expected] of pairs) {
+            const requirements = first + ' ' + second;
+            expect
+              .soft(
+                lessonKeys(
+                  promptFor(
+                    reopened.store,
+                    { ...input, requirements },
+                    {
+                      ...job,
+                      kind,
+                      role: kind === 'review' ? 'reviewer' : 'author',
+                    },
+                  ),
+                ),
+                kind + ' ' + requirements,
+              )
+              .toEqual(expected ? [key] : []);
+          }
+        }
+        for (const { taskId, fix, expected } of conflictCases) {
+          const task = reopened.store.getTask(taskId);
+          const conflict = {
+            ...task,
+            feedback: undefined,
+            fixingMergeConflict: true,
+            conflictFeedback: { reviewId: task.review!.id, snapshot: task.feedback! },
+          };
+          expect
+            .soft(lessonKeys(promptFor(reopened.store, conflict, fix)))
+            .toEqual(expected ? [key] : []);
+        }
+        for (const [criteria, expected] of [
+          [['response-code'], [key]],
+          [['проверял-изменения'], []],
+          [[reviewKey], [reviewKey]],
+        ] as const) {
+          const recovered: Task = {
+            ...input,
+            requirements: '',
+            reviewRecovery: {
+              reviewId: 'earlier-review',
+              revision: input.revision!,
+              branch: 'work',
+              targetBranch: 'main',
+              fingerprint: 'earlier-feedback',
+              attempts: [],
+              runId: job.id,
+              criteria: [...criteria],
+            },
+          };
+          expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(expected);
+        }
+        expect(reopened.store.db.prepare(index).all()).toEqual(before);
+        expect(reopened.store.jobs()).toHaveLength(jobCount);
+        for (const taskId of [source.id, other.id])
+          expect(
+            reopened.store.events(taskId).filter((e) => e.type === 'review.lesson_saved'),
+          ).toHaveLength(1);
+      } finally {
+        await reopened.close(true);
+      }
+    } finally {
+      if (stopped) rmSync(f.dir, { recursive: true, force: true });
+      else await close();
+    }
+  },
+);
+
 it('ranks matches from both index generations using the published word weights', async () => {
   const { f, source, target, job, head, provider, stage, close } = await lessonFixture();
   const keys = ['code-login', 'retry-payload', 'decoder-failure'];

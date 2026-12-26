@@ -228,7 +228,7 @@ const stop = new Set(
 
 // These words describe routine review activity but can also name part of a
 // technical subject (for example, a database commit). Keep them in the index.
-// A set of matches consisting entirely of these words cannot select a lesson.
+// As isolated words these cannot establish a subject.
 const reviewVocabulary = new Set(
   `pull pulls pulled pulling merge merges merged merging request requests requested requesting
    commit commits committed committing change changes changed changing code codes
@@ -241,6 +241,7 @@ const reviewVocabulary = new Set(
    answer answers answered answering respond responds responded responding
    add adds added adding publish publishes published publishing feedback response responses
    write writes writing wrote written post posts posted posting
+   edit edits edited editing delete deletes deleted deleting remove removes removed removing
    автор автора автору автором авторе авторы авторов авторам авторами авторах
    комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
    воркер воркера воркеру воркером воркере воркеры воркеров воркерам воркерами воркерах
@@ -282,16 +283,20 @@ const reviewVocabulary = new Set(
 // Match complete forms. A shared stem alone is not evidence that a word
 // describes a review action. For example, писать and писатель differ.
 const reviewActions = [
-  ['дела сдела отправля обновля исправля дополня проверя изменя', 'ю ешь ет ем ете ют й йте'],
-  ['публику опублику', 'ю ешь ет ем ете ют й йте'],
+  [
+    'дела сдела отправля обновля исправля дополня проверя изменя удаля',
+    'ю ешь ет ем ете ют й йте ть л ла ло ли',
+  ],
+  ['публику опублику редактиру отредактиру', 'ю ешь ет ем ете ют й йте'],
   ['пиш напиш', 'у ешь ет ем ете ут и ите'],
   ['внес', 'у ешь ёшь ет ёт ем ём ете ёте ут'],
   ['внос прос попрос дополн отправ обнов измен исправ провер', 'ишь ит им ите ят'],
   ['попрос прос внос', 'и ите ил ила ило или ить'],
   ['попрош прош внош', 'у'],
-  ['дополн измен провер', 'ю ить и ите ил ила ило или'],
+  ['дополн измен провер удал', 'ю ить и ите ил ила ило или'],
+  ['удал', 'ишь ит им ят ен ена ено ены ён'],
   ['отправ обнов исправ', 'лю ить ь ьте ил ила ило или'],
-  ['писа написа публикова опубликова дела отправля обновля дополня изменя', 'ть л ла ло ли'],
+  ['писа написа публикова опубликова редактирова отредактирова', 'ть л ла ло ли'],
 ] as const;
 for (const [bases, endings] of reviewActions) {
   for (const base of bases.split(' ')) {
@@ -311,12 +316,43 @@ const httpMethods = new Set([
   'PATCH',
 ]);
 
-function wordTokens(text: string) {
+// A protocol message can modify a property noun in English. In Russian the
+// property comes first and the message noun is in the genitive. The other
+// uses of these words still need independent evidence of a subject.
+const compoundPatterns = [
+  [
+    ['request', 'requests', 'response', 'responses'],
+    ['code', 'codes'],
+  ],
+  [
+    'код кода коду кодом коде коды кодов кодам кодами кодах'.split(' '),
+    ['запроса', 'запросов', 'ответа', 'ответов'],
+  ],
+];
+const compoundPatternJson = JSON.stringify(compoundPatterns);
+
+function wordTokens(text: string, compounds?: [string, string][]) {
   const words = new Map<string, boolean>();
-  const tokens = text.replace(/([a-z])([A-Z])/g, '$1 $2').match(/[\p{L}\p{N}]{3,}/gu) ?? [];
-  for (const token of tokens) {
+  const split = text.replace(/([a-z])([A-Z])/g, '$1 $2');
+  let previousWord = '';
+  let previousEnd = 0;
+  for (const match of split.matchAll(/[\p{L}\p{N}]+/gu)) {
+    const token = match[0];
     const word = token.toLowerCase();
-    if (word.length > 50 || stop.has(word) || /^\d+$/.test(word)) continue;
+    if (word.length < 3 || word.length > 50 || stop.has(word) || /^\d+$/.test(word)) {
+      previousWord = '';
+      continue;
+    }
+    if (
+      compounds &&
+      compoundPatterns.some(
+        ([first, second]) => first.includes(previousWord) && second.includes(word),
+      ) &&
+      /^[ \t_-]+$/.test(split.slice(previousEnd, match.index))
+    )
+      compounds.push([previousWord, word]);
+    previousWord = word;
+    previousEnd = match.index + token.length;
     // Only overloaded review words need case-sensitive evidence for a subject.
     const method = reviewVocabulary.has(word) && httpMethods.has(token);
     words.set(word, method || words.get(word) === true);
@@ -327,16 +363,19 @@ function wordTokens(text: string) {
 function lessonWords(lesson: Lesson) {
   const weights: Record<string, number> = Object.create(null);
   const methods = new Set<string>();
+  const compounds: [string, string][] = [];
   for (const [text, weight] of [
     [lesson.text, 1],
-    [[lesson.key, lesson.component, lesson.test].join(' '), 4],
+    [lesson.key, 4],
+    [lesson.component, 4],
+    [lesson.test, 4],
   ] as const) {
-    for (const [word, method] of wordTokens(text)) {
+    for (const [word, method] of wordTokens(text, compounds)) {
       weights[word] = weight;
       if (method) methods.add(word);
     }
   }
-  return { weights, methods: [...methods] };
+  return { weights, methods: [...methods], compounds };
 }
 
 const lessonWordFunctions = new WeakSet<Store['db']>();
@@ -558,9 +597,8 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   if (!explicit.length && !paths.length && !keys.length && !words.length) return;
   // Validate exact identifiers before the limit, then keep ordinary words in
   // source order within the remaining slots.
-  // Older indexes can lack words that are now usable alongside a subject.
-  // Read those words from the published lesson only for otherwise viable candidates.
-  // The index folds case, so a potential HTTP method also needs the saved spelling.
+  // The index omits some older stop words and carries neither spelling nor
+  // adjacency. Read the original lesson for candidates that need that evidence.
   registerLessonWords(store.db);
   const rows = store.db
     .prepare(
@@ -582,6 +620,14 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         FROM query q JOIN review_lesson_terms t ON t.term=q.term AND t.repository=$repository
         JOIN eligible l ON l.id=t.lesson_id
         WHERE q.kind IN ('word','review-word')
+      ), compound_query AS MATERIALIZED (
+        SELECT a.term AS first_term,b.term AS second_term FROM json_each($compoundPatterns) p
+        JOIN query a ON a.kind='review-word' AND a.term IN (SELECT value FROM json_each(p.value,'$[0]'))
+        JOIN query b ON b.kind='review-word' AND b.term IN (SELECT value FROM json_each(p.value,'$[1]'))
+      ), compound_candidates AS MATERIALIZED (
+        SELECT DISTINCT lesson_id FROM indexed_hits WHERE term IN (
+          SELECT first_term FROM compound_query UNION SELECT second_term FROM compound_query
+        )
       ), exact_matches AS (
         SELECT l.*,
           (l.component IN (SELECT term FROM query WHERE kind='path')
@@ -593,7 +639,8 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         FROM exact_matches l CROSS JOIN query q
         WHERE q.kind='review-word'
           AND (l.exact_path OR l.exact_key OR l.id IN (
-            SELECT lesson_id FROM indexed_hits WHERE kind='word' OR method
+            SELECT lesson_id FROM compound_candidates
+            UNION SELECT lesson_id FROM indexed_hits WHERE kind='word' OR method
           ))
           AND NOT EXISTS (
             SELECT 1 FROM review_lesson_terms t
@@ -604,6 +651,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         FROM eligible l
         WHERE l.id IN (SELECT id FROM missing_review_words)
           OR l.id IN (SELECT lesson_id FROM indexed_hits WHERE method)
+          OR l.id IN (SELECT lesson_id FROM compound_candidates)
       ), hits AS (
         SELECT lesson_id,term,kind,weight,method FROM indexed_hits
         UNION ALL
@@ -612,6 +660,11 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         JOIN missing_review_words m ON m.id=s.id AND m.term=w.key
       ), technical_words AS (
         SELECT s.id,m.value AS term FROM saved_words s CROSS JOIN json_each(s.words,'$.methods') m
+      ), technical_compounds AS (
+        SELECT DISTINCT s.id
+        FROM saved_words s CROSS JOIN json_each(s.words,'$.compounds') c
+        JOIN compound_query q ON q.first_term=json_extract(c.value,'$[0]')
+          AND q.second_term=json_extract(c.value,'$[1]')
       ), words AS (
         SELECT h.lesson_id,count(*) AS hits,sum(h.weight) AS score,
           max(h.kind='word' OR (h.method AND t.term IS NOT NULL)) AS has_subject
@@ -619,12 +672,15 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         GROUP BY h.lesson_id
       )
       SELECT l.data FROM exact_matches l LEFT JOIN words w ON w.lesson_id=l.id
-      WHERE exact_path OR exact_key OR (hits>=2 AND score>=2 AND has_subject)
+       WHERE exact_path OR exact_key OR (
+         hits>=2 AND score>=2 AND (has_subject OR l.id IN (SELECT id FROM technical_compounds))
+       )
       ORDER BY exact_path DESC,exact_key DESC,score DESC,confirmed_at DESC,id LIMIT 3`,
     )
     .all({
       ...scope,
       $query: JSON.stringify([...explicit, ...paths, ...keys, ...words]),
+      $compoundPatterns: compoundPatternJson,
     });
   const matches = [];
   let bytes = 0;
