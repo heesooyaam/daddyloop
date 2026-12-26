@@ -1676,6 +1676,11 @@ const purposeProfiles = [false, true].flatMap((legacy) => [
       'transition-roles',
       'stored-transition-roles',
       'stored-mixed-roles',
+      'stored-mixed-state-roles',
+      'combined-transition-roles',
+      'alternate-purpose',
+      'alternate-state',
+      'alternate-purpose-and-state',
       'noun-heads',
       'wrapped-operators',
     ] as const
@@ -1751,9 +1756,54 @@ it.each(purposeProfiles)(
     const alicePurpose = 'Request code changes from Alice to merge without conflicts.';
     const aliceWithObject = 'Request code changes from Alice to merge the patch without conflicts.';
     const timedTransition = symbolic + ' for ten seconds.';
-    const annePurpose = purposeVariants[3];
+    const requestPurpose = (action: string, person = 'Alice') =>
+      `Request code changes from ${person} to ${action}.`;
+    const compilePurpose = requestPurpose('compile cleanly');
+    const returningState = (to: string, from = 'pending', article = '') =>
+      `On retry, ${article}request code changes from ${from} to ${to} and back.`;
+    const combinedLessons = (purposeText: string, transitionText: string) =>
+      [
+        technical,
+        [
+          token,
+          purposeText + stale,
+          'request changes alice merge conflicts compile cleanly stale token remained valid logout',
+        ],
+        [
+          clock,
+          transitionText + replay,
+          'retry request changes abc xyz seconds pending ready back timestamp incorrectly allowed replay',
+        ],
+      ] satisfies [string, string, string][];
+    const reviewActions = [
+      ['принял', 'правки'],
+      ['отклонил', 'правки'],
+      ['запросил', 'изменения'],
+      ['одобрил', 'изменения'],
+      ['accepted', 'changes'],
+      ['rejected', 'changes'],
+      ['author', 'dismissed'],
+    ];
     const addressDelegation = (verb: string, person: string) =>
       `Please ${verb} ${person} address the changes requested by the reviewer.`;
+    const withAndWithoutPlease = (verb: string, person: string) => {
+      const phrase = addressDelegation(verb, person);
+      return [phrase, phrase.replace(/^Please ([a-z])/, (_, initial) => initial.toUpperCase())];
+    };
+    const reviewerCommands = [
+      ...['have', 'let', 'help'].flatMap((verb) => withAndWithoutPlease(verb, 'Anne')),
+      ...[
+        'Anne Smith',
+        'Anne van Dyke',
+        'Anne M. Smith',
+        'Anne and Bob',
+        'QA Team',
+        '@alice',
+      ].flatMap((person) => withAndWithoutPlease('have', person)),
+    ];
+    const annotatedReview = (qualifier: string, modifier: string, object: string) =>
+      `Please address the ${qualifier} ${modifier} review ${object}.`;
+    const annePurpose = purposeVariants[3];
     const findings = 'Please address the remaining review findings.';
     const threads = 'Please resolve the outstanding review threads.';
     const sql = (separator: string) =>
@@ -1795,6 +1845,10 @@ it.each(purposeProfiles)(
           'retry request changes abc xyz seconds timestamp incorrectly allowed replay',
         ],
       ],
+      'combined-transition-roles': combinedLessons(alicePurpose, timedTransition),
+      'alternate-purpose': combinedLessons(compilePurpose, timedTransition),
+      'alternate-state': combinedLessons(alicePurpose, returningState('review')),
+      'alternate-purpose-and-state': combinedLessons(compilePurpose, returningState('review')),
       'stored-mixed-roles': [
         technical,
         [
@@ -1808,11 +1862,24 @@ it.each(purposeProfiles)(
           'retry request changes abc xyz seconds anne marie enable timestamp incorrectly allowed replay',
         ],
       ],
+      'stored-mixed-state-roles': [
+        technical,
+        [
+          clock,
+          returningState('review') + ' ' + annePurpose + replay,
+          'retry request changes pending back anne marie enable timestamp incorrectly allowed replay',
+        ],
+        [
+          format,
+          annePurpose + ' ' + returningState('review') + replay,
+          'retry request changes pending back anne marie enable timestamp incorrectly allowed replay',
+        ],
+      ],
       'noun-heads': [
         [
           base,
-          'The remaining balance decreases when a refund is issued.',
-          'remaining balance decreases refund issued',
+          'The remaining balance decreases when a refund is issued. A blocking queue cannot accept work.',
+          'remaining balance decreases refund issued blocking queue accept work',
         ],
         [
           clock,
@@ -1821,8 +1888,20 @@ it.each(purposeProfiles)(
         ],
         [
           token,
-          findings + ' ' + threads + ' ' + addressDelegation('have', 'Anne-Marie') + stale,
-          'address resolve remaining outstanding findings threads anne marie changes requested stale token remained valid logout',
+          findings +
+            ' ' +
+            threads +
+            ' ' +
+            ['comments', 'findings', 'threads']
+              .map(
+                (object) =>
+                  annotatedReview('remaining', 'minor', object) +
+                  ' ' +
+                  annotatedReview('outstanding', 'minor', object),
+              )
+              .join(' ') +
+            stale,
+          'address resolve remaining outstanding minor findings threads comments stale token remained valid logout',
         ],
       ],
       'wrapped-operators': [[clock, idioms[3][1], 'union all duplicated rows schema migration']],
@@ -1898,8 +1977,12 @@ it.each(purposeProfiles)(
             ' Please have Dana address the changes requested by the reviewer.' +
             ' ' +
             addressDelegation('have', 'Jean-Luc') +
+            ' ' +
+            withAndWithoutPlease('have', 'Anne M. Smith').join(' ') +
+            ' ' +
+            withAndWithoutPlease('let', '@alice').join(' ') +
             stale,
-          'address all changes requested reviewer suggested dana jean luc stale token remained valid logout',
+          'address all changes requested reviewer suggested dana jean luc anne smith stale token remained valid logout',
         ],
         [
           address,
@@ -1927,9 +2010,10 @@ it.each(purposeProfiles)(
       activity: [
         [
           token,
-          'The author accepted the changes and resolved the review comments. The reviewer closed comments. Please resolve all review comments. The author accepted all changes and closed all comments. Автор принял все правки и ответил на комментарий.' +
+          'Доставка публикации. Автор принял правки. Автор отклонил правки. Автор запросил изменения. Автор одобрил изменения. The author rejected changes. The author dismissed the review. ' +
+            'The author accepted the changes and resolved the review comments. The reviewer closed comments. Please resolve all review comments. The author accepted all changes and closed all comments. Автор принял все правки и ответил на комментарий.' +
             stale,
-          'author accepted changes resolved comments reviewer closed please resolve all автор принял все правки ответил комментарий stale token remained valid logout',
+          'author accepted changes resolved comments reviewer closed please resolve all автор принял все правки ответил комментарий отклонил запросил одобрил изменения rejected dismissed доставка публикации stale token remained valid logout',
         ],
         [
           format,
@@ -1960,7 +2044,12 @@ it.each(purposeProfiles)(
         roles: keys(clock, base),
         'transition-roles': [base],
         'stored-transition-roles': keys(clock, base),
+        'combined-transition-roles': keys(clock, base),
+        'alternate-purpose': keys(clock, base),
+        'alternate-state': keys(clock, base),
+        'alternate-purpose-and-state': keys(clock, base),
         'stored-mixed-roles': ordered,
+        'stored-mixed-state-roles': ordered,
         'noun-heads': [],
         'wrapped-operators': [],
         members: [],
@@ -2005,6 +2094,26 @@ it.each(purposeProfiles)(
       if (usage === 'transition-roles')
         examples.push(
           [aliceWithObject, []],
+          ...[
+            'build cleanly',
+            'compile cleanly',
+            'recompile cleanly',
+            'ship cleanly',
+            'compile without warnings',
+            'compile the patch cleanly',
+          ].map((action): [string, string[]] => [requestPurpose(action), []]),
+          [requestPurpose('refactor safely', 'Morgan'), []],
+          ...['ready', 'review', 'REVIEW', 'build', 'test', 'merge', 'deploy'].flatMap(
+            (state): [string, string[]][] => [
+              [returningState(state), [base]],
+              [returningState(state, 'pending', 'the '), [base]],
+            ],
+          ),
+          [returningState('pending', 'review'), [base]],
+          [returningState('verify', 'queued'), [base]],
+          [compilePurpose + ' ' + returningState('review'), [base]],
+          [returningState('review') + ' ' + compilePurpose, [base]],
+          [compilePurpose + ' ' + alicePurpose, []],
           [alicePurpose, []],
           ...[
             'build without warnings',
@@ -2029,14 +2138,33 @@ it.each(purposeProfiles)(
           [`${alicePurpose} ${timedTransition}`, [base]],
           [`${timedTransition} ${alicePurpose}`, [base]],
         );
+      if (
+        [
+          'combined-transition-roles',
+          'alternate-purpose',
+          'alternate-state',
+          'alternate-purpose-and-state',
+        ].includes(usage)
+      )
+        examples.push(['stale token', [token]], ['timestamp replay', [clock]]);
       if (usage === 'stored-transition-roles')
         examples.push(['stale token', [token]], ['timestamp replay', [clock]]);
-      if (usage === 'stored-mixed-roles') examples.push(['timestamp replay', keys(clock, format)]);
+      if (usage === 'stored-mixed-roles' || usage === 'stored-mixed-state-roles')
+        examples.push(['timestamp replay', keys(clock, format)]);
       if (usage === 'noun-heads')
         examples.push(
+          ...['comments', 'findings', 'threads'].flatMap((object) =>
+            ['remaining', 'outstanding'].flatMap((qualifier) =>
+              ['minor', 'inline', 'blocking', 'new'].map((modifier): [string, string[]] => [
+                annotatedReview(qualifier, modifier, object),
+                [],
+              ]),
+            ),
+          ),
           ['remaining balance', keys(base, clock)],
           ['outstanding balance', [clock]],
           ['balance', []],
+          ['blocking queue', [base]],
           [findings, []],
           [threads, []],
           ['Please address the review findings.', []],
@@ -2119,6 +2247,7 @@ it.each(purposeProfiles)(
           [qualifiedAddress, []],
           ['Please address the changes.', []],
           [suggestedAddress, []],
+          ...reviewerCommands.map((phrase): [string, string[]] => [phrase, []]),
           ['Please promptly address the remaining changes.', []],
           ['Please help address the requested changes.', []],
           ['Please have Alice address the changes requested by the reviewer.', []],
@@ -2149,7 +2278,9 @@ it.each(purposeProfiles)(
         );
       if (usage === 'activity')
         examples.push(
-          ['принял правки', []],
+          ...reviewActions.map((words): [string, string[]] => [words.join(' '), []]),
+          ['The author dismissed the review.', []],
+          ['доставка публикации', [token]],
           ['accepted changes', []],
           ['resolved comments', []],
           ['closed comments', []],
@@ -2170,11 +2301,7 @@ it.each(purposeProfiles)(
         { requirements: '', body: phrase, expected: false, expectedKeys },
       ]);
       if (usage === 'activity') {
-        for (const [first, second] of [
-          ['accepted', 'changes'],
-          ['resolved', 'comments'],
-          ['принял', 'правки'],
-        ]) {
+        for (const [first, second] of [...reviewActions, ['resolved', 'comments']]) {
           cases.push({ requirements: first, body: second, expected: false, expectedKeys: [] });
           cases.push({ requirements: second, body: first, expected: false, expectedKeys: [] });
         }
@@ -2214,6 +2341,8 @@ it.each(purposeProfiles)(
             numeric + ' within seconds.',
             transition('ABC-1', 'XYZ-2'),
             alicePurpose,
+            compilePurpose,
+            returningState('review'),
             timedTransition,
             findings,
             sql('\n'),

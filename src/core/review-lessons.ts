@@ -307,11 +307,17 @@ for (const [bases, endings] of reviewActions) {
 
 // These verbs need local evidence before counting as the subject of a lesson.
 const contextualActions = new Set(
-  `accept accepts accepted accepting resolve resolves resolved resolving
+  `accept accepts accepted accepting reject rejects rejected rejecting dismiss dismisses dismissed dismissing
+   resolve resolves resolved resolving
    address addresses addressed addressing close closes closed closing
    принять прими примите принял приняла приняло приняли принят принята принято приняты
    принимать принимаю принимаешь принимает принимаем принимаете принимают принимай принимайте
    принимал принимала принимало принимали
+   отклонить отклони отклоните отклонил отклонила отклонило отклонили отклонён отклонен отклонена отклонено отклонены
+   отклонять отклоняю отклоняешь отклоняет отклоняем отклоняете отклоняют отклонял отклоняла отклоняло отклоняли
+   запросить запроси запросите запросил запросила запросило запросили запрошен запрошена запрошено запрошены
+   одобрить одобри одобрите одобрил одобрила одобрило одобрили одобрен одобрена одобрено одобрены
+   одобрять одобряю одобряешь одобряет одобряем одобряете одобряют одобрял одобряла одобряло одобряли
    закрыть закрой закройте закрыл закрыла закрыло закрыли закрыт закрыта закрыто закрыты
    закрывать закрываю закрывает закрывают закрывал закрывала закрывали`.split(/\s+/),
 );
@@ -344,7 +350,7 @@ const compoundPatterns = [
 ];
 const compoundPatternJson = JSON.stringify(compoundPatterns);
 
-const reviewQualifiers = new Set(['outstanding', 'remaining']);
+const reviewQualifiers = new Set(['outstanding', 'remaining', 'minor', 'inline', 'blocking']);
 const reviewArtifacts = new Set(['finding', 'findings', 'thread', 'threads']);
 const contextWords = new Set([...reviewQualifiers, ...reviewArtifacts]);
 const contextWordJson = JSON.stringify([...contextWords]);
@@ -416,9 +422,11 @@ const transition = new RegExp(
 );
 const recipient = /^(?:authors?|reviewers?|maintainers?|owners?|me|you|us|him|her|them)$/i;
 
+const properName = /^\p{Lu}\p{Ll}+(?:[-'’]\p{Lu}\p{Ll}+)*$/u;
+const returnToSource = /^and[ \t]+back\b/i;
 const auxiliary = /^(?:is|are|was|were|has|have|had)$/;
 const transitionAdjunct =
-  /^(?:(?:on|in|at|for|before|after|during|under|when|while|within|without|again|once|twice|per|over|by|until|upon|\p{L}+ly)\b|and[ \t]+back\b)/iu;
+  /^(?:on|in|at|for|before|after|during|under|when|while|within|without|again|once|twice|per|over|by|until|upon|\p{L}+ly)\b/iu;
 const timeInterval =
   /^every[ \t]+(?:(?:\d+|[a-z]+(?:[- ][a-z]+)*)[ \t]+)?(?:milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b/i;
 const literalValue = /^(?:\d+$|["'“‘])/u;
@@ -436,8 +444,14 @@ function valueTransition(afterFrom: string) {
   const tail = afterFrom.slice(match[0].length).replace(/^[ \t]+/, '');
   const next = tail.match(/^\p{L}+/u)?.[0].toLowerCase() ?? '';
   if (auxiliary.test(next) || modal.test(next)) return true;
-  // An infinitive may be followed by an object or an adjunct. Neither
-  // "merge the patch" nor "merge without conflicts" supplies a value.
+  // The return qualifies the whole pair, including states named after actions.
+  if (returnToSource.test(tail)) return true;
+
+  // With a named recipient and a bare verb, an object or an adverb
+  // describes the purpose. It cannot turn the verb into a value.
+  const bareVerb = /^[a-z]+(?:-[a-z]+)*$/;
+  if (properName.test(source) && bareVerb.test(destination)) return false;
+  // Ambiguous bare words still use the ordinary purpose and value cues.
   if (!literalValue.test(source) && purposeVerb.test(destination)) return false;
   if (!tail || /^[.,!?;:)\r\n]/.test(tail)) return true;
   if (transitionAdjunct.test(tail) || timeInterval.test(tail)) return true;
@@ -509,57 +523,71 @@ function reviewRequest(text: string, tokens: ProseTokens, i: number) {
 }
 
 const reviewObject =
-  /^(?:reviews?|comments?|feedback|changes?|edits?|fix(?:es)?|прав(?:ка|ки|ке|ку|кой|ок|кам|ками|ках)|комментар(?:ий|ия|ию|ием|ии|иев|иям|иями|иях))$/;
+  /^(?:reviews?|comments?|feedback|changes?|edits?|fix(?:es)?|прав(?:ка|ки|ке|ку|кой|ок|кам|ками|ках)|изменени(?:е|я|ю|ем|и|й|ям|ями|ях)|отзыв(?:ы|а|у|ом|е|ов|ам|ами|ах)?|комментар(?:ий|ия|ию|ием|ии|иев|иям|иями|иях))$/;
 const phraseEnd =
   /^(?:and|or|then|but|from|to|of|for|by|on|in|at|with|without|within|under|when|while|after|before|during|because|и|или|но|для|после|когда)$/;
 const objectPrefix = /^(?:a|an|the|all|any|each|every|both|все|всё|эти)$/;
 
-function reviewObjectIndex(tokens: ProseTokens, i: number) {
+function reviewArtifactHead(tokens: ProseTokens, index: number, word: string) {
+  return (
+    reviewArtifacts.has(word) &&
+    tokens[index - 1]?.word === 'review' &&
+    !!followingWord(tokens, index)
+  );
+}
+
+function reviewObjectIndex(tokens: ProseTokens, i: number, qualifier = false) {
+  let possibleNoun = false;
   for (let index = i + 1; index < tokens.length; index++) {
     const word = followingWord(tokens, index);
     if (!word || phraseEnd.test(word) || auxiliary.test(word) || modal.test(word)) break;
-    if (reviewObject.test(word)) return index;
+    if (qualifier && word === 'review') {
+      const head = followingWord(tokens, index + 1);
+      if (head && (reviewObject.test(head) || reviewArtifactHead(tokens, index + 1, head)))
+        return index + 1;
+    }
+    if (reviewObject.test(word)) return qualifier && possibleNoun ? undefined : index;
+    if (qualifier && !reviewModifier.test(word) && !reviewQualifiers.has(word)) possibleNoun = true;
   }
 }
 
 const causative = /^(?:have|help|let)$/;
-const namePart = /^\p{Lu}(?:\p{Ll}|$)/u;
+const namePart = /^(?:\p{Lu}\p{Ll}+|\p{Lu}+)$/u;
+const nameParticle = /^(?:van|von|de|da|di|del|der|den|la|le|and)$/;
 const nameJoiner = /^[-_'’]*$/;
 
-function reviewVerbComplement(tokens: ProseTokens, i: number) {
-  if (!followingWord(tokens, i)) return false;
+function reviewActorStart(tokens: ProseTokens, i: number) {
+  if (!followingWord(tokens, i)) return;
   let actor = i - 1;
-  if (tokens[actor]?.word === 'help') return true;
+  if (tokens[actor]?.word === 'help') return actor;
   while (actor > 0) {
-    const { gap, spelling } = tokens[actor];
-    const separateNamePart =
-      followingWord(tokens, actor) &&
-      namePart.test(spelling) &&
-      namePart.test(tokens[actor - 1].spelling);
-    if (!nameJoiner.test(gap) && !separateNamePart) break;
+    const { gap, spelling, word } = tokens[actor];
+    const previous = tokens[actor - 1];
+    if (causative.test(previous.word)) {
+      if (!objectPrefix.test(word) && /^[ \t]+@?$/.test(gap)) return actor - 1;
+      break;
+    }
+
+    const startsNamePart = namePart.test(spelling) || nameParticle.test(word);
+    const continuesName =
+      startsNamePart &&
+      (namePart.test(previous.spelling) || nameParticle.test(previous.word)) &&
+      (/^[ \t]+$/.test(gap) || (/^\p{Lu}$/u.test(previous.spelling) && /^\.[ \t]+$/.test(gap)));
+    if (!nameJoiner.test(gap) && !continuesName) break;
     actor--;
   }
-  return (
-    actor > 0 &&
-    !!followingWord(tokens, actor) &&
-    !objectPrefix.test(tokens[actor].word) &&
-    causative.test(tokens[actor - 1].word)
-  );
 }
 
-const reviewModifier = /^(?:code|other|related|unresolved|open|requested|suggested)$/;
+const reviewModifier = /^(?:code|other|related|unresolved|open|requested|suggested|new)$/;
 
 function technicalContextWord(tokens: ProseTokens, i: number) {
-  if (reviewArtifacts.has(tokens[i].word))
-    return tokens[i - 1]?.word !== 'review' || !followingWord(tokens, i);
+  if (reviewArtifacts.has(tokens[i].word)) return !reviewArtifactHead(tokens, i, tokens[i].word);
   // A qualifier belongs to its noun. A later predicate such as "changes"
   // in "remaining balance changes" cannot retroactively make it review prose.
-  let index = i + 1;
-  while (reviewModifier.test(followingWord(tokens, index) ?? '')) index++;
-  return !reviewObject.test(followingWord(tokens, index) ?? '');
+  return reviewObjectIndex(tokens, i, true) === undefined;
 }
 
-function technicalUse(tokens: ProseTokens, i: number) {
+function technicalUse(tokens: ProseTokens, i: number, takesReviewObject: boolean) {
   const { word } = tokens[i];
   const previous = tokens[i - 1]?.word;
   const next = tokens[i + 1];
@@ -577,8 +605,6 @@ function technicalUse(tokens: ProseTokens, i: number) {
   const object = followingWord(tokens, index);
   // A noun modifier or a preceding article distinguishes the subject of
   // "changes" from the imperative with "changes" as its object.
-  const takesReviewObject = reviewObjectIndex(tokens, i) !== undefined;
-  if (takesReviewObject && reviewVerbComplement(tokens, i)) return false;
   if (/^address(?:es)?$/.test(word) && precedingNounModifier(tokens, i, object)) return true;
   if (takesReviewObject) return false;
   return object && object.length >= 3 && !stop.has(object) && !reviewVocabulary.has(object);
@@ -630,16 +656,22 @@ function proseEvidence(text: string) {
   const compounds: [string, string][] = [];
   const subjects = new Set<string>();
   const requestTerms = new Map<string, boolean>();
+  const reviewActors = new Set<number>();
   for (const [i, first] of tokens.entries()) {
     const isRequest = requestNoun.test(first.word);
     const isReviewAction = isRequest && reviewRequest(text, tokens, i);
     if (isRequest)
       requestTerms.set(first.word, requestTerms.get(first.word) === true || !isReviewAction);
-    if (
-      (contextualActions.has(first.word) && technicalUse(tokens, i)) ||
-      (contextWords.has(first.word) && technicalContextWord(tokens, i))
-    )
-      subjects.add(first.word);
+    if (contextualActions.has(first.word)) {
+      const takesReviewObject = reviewObjectIndex(tokens, i) !== undefined;
+      const actor = takesReviewObject ? reviewActorStart(tokens, i) : undefined;
+      if (actor !== undefined) {
+        for (let j = actor; j < i; j++) reviewActors.add(j);
+      } else if (technicalUse(tokens, i, takesReviewObject)) {
+        subjects.add(first.word);
+      }
+    }
+    if (contextWords.has(first.word) && technicalContextWord(tokens, i)) subjects.add(first.word);
 
     const second = tokens[i + 1];
     if (!second || isReviewAction) continue;
@@ -654,7 +686,14 @@ function proseEvidence(text: string) {
     if (first.word === 'requests' && !identifierGap.test(second.gap)) continue;
     compounds.push([first.word, second.word]);
   }
-  return { compounds, subjects, requestTerms };
+  // A name can still carry meaning elsewhere in the same field.
+  const actorWords = new Set([...reviewActors].map((index) => tokens[index].word));
+  if (actorWords.size) {
+    for (const [index, token] of tokens.entries()) {
+      if (!reviewActors.has(index)) actorWords.delete(token.word);
+    }
+  }
+  return { compounds, subjects, requestTerms, actorWords };
 }
 
 function lessonFields(lesson: Lesson) {
@@ -679,6 +718,7 @@ function fieldWords(text: string, evidence?: ReturnType<typeof proseEvidence>) {
     const word = token.toLowerCase();
     if (word.length < 3 || word.length > 50 || stop.has(word) || /^\d+$/.test(word)) continue;
     if (contextWords.has(word) && !evidence?.subjects.has(word)) continue;
+    if (evidence?.actorWords.has(word)) continue;
     words.set(
       word,
       (reviewVocabulary.has(word) && httpMethods.has(token)) || words.get(word) === true,
