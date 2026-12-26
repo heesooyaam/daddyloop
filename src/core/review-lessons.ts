@@ -186,7 +186,9 @@ const stop = new Set(
    under underneath unlike upon via within without
    are was were been being has have had having does did doing can could may might must
    shall should will would your yours our ours their theirs them they its his her hers
-   who whom whose which whatever whenever wherever than also any some more most each
+   you she him what where why how whom whoever myself yourself himself herself
+   itself ourselves yourselves themselves these those whose which who whatever whenever wherever
+   than also any some more most each
    both either neither other another there here very just such too
    для при или эта это эти этот этой этих этом этим этими как что чтобы после перед если когда
    пока хотя хоть либо однако зато поскольку поэтому потому отчего причём причем нежели
@@ -194,6 +196,10 @@ const stop = new Set(
    который которая которое которые которого которой которому которым которую
    котором которою которых которыми
    без уже ещё еще только даже также тоже того тому тем тех его свое своё все всё всех всем есть
+   она оно они меня мне мной мною тебя тебе тобой тобою себя себе собой собою
+   ему ним нему нём нем неё нее ней нею ими них наш наша наше наши
+   нам нас нами вам вас вами ваш ваша ваше ваши нашему вашему своего своей свою своих
+   моего моему моим мой моя моё мои твой твоя твоё твои
    быть был была было были буду будешь будет будем будете будут теперь
    отдельный отдельная отдельное отдельные отдельного отдельной отдельному отдельным
    отдельную отдельною отдельном отдельными отдельных отдельно
@@ -228,7 +234,6 @@ type SearchTerm = [kind: 'path' | 'key' | 'word', value: string];
 const pathStart = /^[\p{L}\p{M}\p{N}_@./\\-]/u;
 const pathEnd = /[\p{L}\p{M}\p{N}_@./\\-]$/u;
 const lineSuffix = /^:\d+(?::\d+)?/;
-const sentencePeriod = /^\.(?=$|[\s)\]}'"`])/;
 
 // Keep offsets into the original field. Only actual Markdown delimiters
 // count as markup, so an underscore in a filename still belongs to the name.
@@ -262,14 +267,11 @@ function mentionedPaths(text: string, knownPaths: readonly string[], markup: Rea
       const suffix = tail.match(lineSuffix)?.[0] ?? '';
       const end = start + path.length + suffix.length;
       const rest = tail.slice(suffix.length);
-      const periodBeforeMarkup = rest.startsWith('.') && markup.has(end + 1);
-      if (
-        pathStart.test(rest) &&
-        !markup.has(end) &&
-        !periodBeforeMarkup &&
-        !sentencePeriod.test(rest)
-      )
-        continue;
+      // A period before closing punctuation ends the sentence. A period
+      // followed by another filename character belongs to a longer path.
+      const period =
+        rest.startsWith('.') && (markup.has(end + 1) || !pathStart.test(rest.slice(1)));
+      if (pathStart.test(rest) && !markup.has(end) && !period) continue;
       matches.push({ start, end, path });
     }
   }

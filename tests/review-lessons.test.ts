@@ -182,7 +182,7 @@ it('reuses only independently reviewed, published lessons on completed revisions
 it('matches published lesson keys and content, excluding review vocabulary on either index', async () => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant.';
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок.';
   const lesson = { ...meta, key: 'reviewer-timeout' };
   const lessonKeys = (prompt: string) => {
     const json = prompt
@@ -203,16 +203,25 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
       ['Do not include totals for refunds', false],
       ['Do not include totals', false],
       ['Include totals for refunds', false],
+      ['Can these invoices use those prices?', false],
+      ['Ему и мне нравится музыка', false],
       ['доставка публикации', true],
     ] as const;
     const boundaries = [meta.test, meta.test + ':8:2', meta.test + '.bak'].flatMap((path, i) =>
-      ['**', '*', '_'].flatMap(
+      ['**', '*', '_', '~~'].flatMap(
         (mark) =>
           [
             [mark + 'Проверь ' + path + '.' + mark, i !== 2],
             [mark + 'Проверь ' + path + mark + '.', i !== 2],
           ] as const,
       ),
+    );
+    const quotes = ['«»', '“”'].flatMap(
+      ([open, end]) =>
+        [
+          [open + 'Проверь ' + meta.test + ':8:2.' + end, true],
+          [open + 'Проверь ' + meta.test + '.bak.' + end, false],
+        ] as const,
     );
     const criteria = [
       ['schema-cache', true],
@@ -415,7 +424,7 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
           .soft(lessonKeys(promptFor(store, task, fix)), variant)
           .toEqual(expected ? [lesson.key] : []);
       };
-      for (const [phrase, expected] of [...boundaries, ...wording]) {
+      for (const [phrase, expected] of [...boundaries, ...quotes, ...wording]) {
         checkPrompt(
           { ...current, requirements: phrase, feedback: unrelatedFeedback },
           expected,
@@ -559,6 +568,10 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         задачах: 1,
         тестом: 1,
         reviewer: 4,
+        these: 1,
+        those: 1,
+        мне: 1,
+        ему: 1,
         'path:src/queue.ts': 12,
         'path:tests/queue.test.ts': 12,
       }),
