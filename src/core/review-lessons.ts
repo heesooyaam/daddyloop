@@ -384,10 +384,17 @@ function compoundTokens(text: string) {
 
 const requestNoun = /^(?:request|requests)$/;
 const adjoining = /^[ \t_-]*$/;
+const identifierGap = /^[-_]*$/;
+const modal = /^(?:can|could|will|would|should|must|may|might)$/;
 
 function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   const { gap, word } = tokens[i];
   const previous = tokens[i - 1]?.word;
+  const code = tokens[i + 1];
+  if (previous && /^(?:pull|merge)$/.test(previous) && adjoining.test(gap)) return true;
+  // A joined field name stays a noun even after a modal verb such as "can".
+  if (code && /^codes?$/.test(code.word) && identifierGap.test(code.gap)) return false;
+
   // An address can take a comma. Don't carry it into the next sentence.
   if (
     previous &&
@@ -396,25 +403,25 @@ function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   )
     return true;
   if (previous && adjoining.test(gap)) {
-    // A review name or a subject/auxiliary identifies a different use of "request".
-    return /^(?:pull|merge|i|we|you|he|she|they|can|could|will|would|should|must|may|might)$/.test(
-      previous,
-    );
+    return /^(?:i|we|you|he|she|they)$/.test(previous) || modal.test(previous);
   }
-  // A standalone imperative can omit both the subject and "please".
-  const code = tokens[i + 1];
+  // The object identifies a standalone review request even with a recipient or other modifier.
   const object = tokens[i + 2];
-  const after = tokens[i + 3];
-  const sentenceBreak = /[.!?\n]/;
+  const predicate = tokens[i + 3];
+  // An auxiliary here makes the preceding words a subject ("Request code changes are delayed").
+  const hasPredicate =
+    predicate &&
+    /^[ \t]+$/.test(predicate.gap) &&
+    (/^(?:is|are|was|were|has|have|had)$/.test(predicate.word) || modal.test(predicate.word));
   return (
     word === 'request' &&
-    (!previous || sentenceBreak.test(gap)) &&
+    (!previous || /[.!?\n]/.test(gap)) &&
     code?.word === 'code' &&
     /^[ \t]+$/.test(code.gap) &&
     object !== undefined &&
     /^(?:reviews?|changes|edits|fixes)$/.test(object.word) &&
     /^[ \t]+$/.test(object.gap) &&
-    (!after || sentenceBreak.test(after.gap))
+    !hasPredicate
   );
 }
 
@@ -435,7 +442,7 @@ function technicalCompounds(text: string): [string, string][] {
       if (reviewRequest(tokens, i)) continue;
       // The singular attributive noun works with or without a determiner.
       // In prose "requests" is not that modifier, but it can occur in an identifier.
-      if (first.word === 'requests' && !/^[-_]*$/.test(second.gap)) continue;
+      if (first.word === 'requests' && !identifierGap.test(second.gap)) continue;
     }
     compounds.push([first.word, second.word]);
   }
