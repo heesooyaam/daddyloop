@@ -419,14 +419,15 @@ const transition = new RegExp(
 );
 const recipient = /^(?:authors?|reviewers?|maintainers?|owners?|me|you|us|him|her|them)$/i;
 
-const numericValue = /^["'“‘]?\d+["'”’]?$/;
+// Spelling that distinguishes a literal or identifier from a word in prose.
+const explicitValue = /^["'“‘]|\p{N}|[-_]|\p{Ll}\p{Lu}|^\p{Lu}+$/u;
 
 function valueTransition(afterFrom: string) {
   const match = transition.exec(afterFrom);
   if (!match || recipient.test(match[1])) return false;
-  // Two numbers already establish a transition. The rest describes when
-  // or how it happens and cannot turn the destination into an infinitive.
-  if (numericValue.test(match[1]) && numericValue.test(match[2])) return true;
+  // When both operands are explicit, timing qualifiers apply equally
+  // to numeric codes, symbolic codes and identifiers.
+  if (explicitValue.test(match[1]) && explicitValue.test(match[2])) return true;
   // A value can end the clause or take an adjunct. A following object, as
   // in "to address review comments", makes this a purpose instead.
   const tail = afterFrom.slice(match[0].length);

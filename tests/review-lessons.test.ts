@@ -1660,13 +1660,22 @@ it.each(clauseProfiles)(
 
 const purposeProfiles = [false, true].flatMap((legacy) => [
   ...batchDeliveryProfiles([{ legacy, usage: 'query' as const }]),
-  ...(['review', 'values', 'mixed', 'activity', 'numbers', 'addresses', 'protocol'] as const).map(
-    (usage) => ({
-      legacy,
-      usage,
-      batch: undefined,
-    }),
-  ),
+  ...(
+    [
+      'review',
+      'values',
+      'mixed',
+      'activity',
+      'numbers',
+      'symbols',
+      'addresses',
+      'protocol',
+    ] as const
+  ).map((usage) => ({
+    legacy,
+    usage,
+    batch: undefined,
+  })),
 ]);
 
 it.each(purposeProfiles)(
@@ -1685,6 +1694,7 @@ it.each(purposeProfiles)(
     const transition = (from: string, to: string, article = '') =>
       `On retry, ${article}request code changes from ${from} to ${to}.`;
     const numeric = 'On retry, request code changes from 503 to 200';
+    const symbolic = 'On retry, request code changes from ABC-1 to XYZ-2';
     const sequenced = 'Please review and then request code changes.';
     const qualifiedAddress = 'Please address all changes requested by the reviewer.';
     const suggestedAddress = 'Please address the suggested changes.';
@@ -1722,6 +1732,15 @@ it.each(purposeProfiles)(
         ],
       ],
       mixed: [technical, withPurpose, withValue],
+      symbols: [
+        technical,
+        withPurpose,
+        [
+          clock,
+          symbolic + ' within seconds.' + replay,
+          'retry request changes abc xyz seconds timestamp incorrectly allowed replay',
+        ],
+      ],
       numbers: [
         technical,
         [
@@ -1804,6 +1823,7 @@ it.each(purposeProfiles)(
         review: [base],
         values: ordered,
         numbers: ordered,
+        symbols: keys(clock, base),
         addresses: [],
         protocol: [],
         mixed: keys(clock, base),
@@ -1840,6 +1860,9 @@ it.each(purposeProfiles)(
           [transition('pendingState', 'readyState'), [base]],
           [transition('XYZ-2', 'ABC-1'), [base]],
           [transition('ABC-1', 'XYZ-2', 'the '), [base]],
+          [symbolic + ' within seconds.', [base]],
+          ['Request code changes from ABC to XYZ and back.', [base]],
+          ['Request code changes from pendingState to readyState without a restart.', [base]],
           ...[
             'again',
             'in seconds',
