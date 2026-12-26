@@ -25,6 +25,13 @@ const annotated = (text = note, m = meta) =>
   JSON.stringify(m) +
   ' -->';
 
+function lessonKeys(prompt: string) {
+  const json = prompt
+    .split('Published lessons from other tasks in this repository')[1]
+    ?.split('\n')[1];
+  return json ? (JSON.parse(json) as { key: string }[]).map(({ key }) => key) : [];
+}
+
 function promptFor(store: Store, task: Task, job: Job) {
   return taskSession({
     task,
@@ -189,12 +196,6 @@ it.each([
   const text =
     'Автор письма получил замечание и ответил. Ревьюер оставил комментарий. Она оставила комментарий. The reviewer left a comment. Verification code remained valid. Access code expired. при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов. A new commit arrived. В новом коммите воркер изменил код. Пожалуйста, проверь изменения. Изменения проверены. A request timeout interrupted delivery. In the previous merge request a stale session survived logout. A failed docker pull left an image. Код подтверждения оставался действительным.';
   const lesson = { ...meta, key };
-  const lessonKeys = (prompt: string) => {
-    const json = prompt
-      .split('Published lessons from other tasks in this repository')[1]
-      ?.split('\n')[1];
-    return json ? (JSON.parse(json) as { key: string }[]).map(({ key }) => key) : [];
-  };
   const references = (count: number) =>
     Array.from({ length: count }, (_, i) => 'T-' + (i + 1)).join(' ');
   let stopped = false;
@@ -302,12 +303,6 @@ it.each([
       ['timeout', false],
       ['worker-timeout', false],
     ] as const;
-    interface CorrectionCase {
-      requirements: string;
-      key?: string;
-      body?: string;
-      expected: boolean;
-    }
     const cases: CorrectionCase[] = [
       { requirements: references(120), key: lesson.key, expected: true },
       { requirements: 'переключение между тарифами через приложение', expected: false },
@@ -369,40 +364,7 @@ it.each([
           { requirements: '', body: 'Inspect ' + key, expected },
         ]),
     ];
-    const queued = new Map<string, { expected: boolean; body: string; requirements: string }>();
-    const queueCorrection = async (row: CorrectionCase, i: number) => {
-      const { requirements, key, body = 'Очередь зависает', expected } = row;
-      const number = 170 + i;
-      const ref = { ...prRef(source), number, url: source.ref.url.replace(/169$/, String(number)) };
-      const pr = await provider.getPR(ref);
-      f.store.setSetting('demo-pr:' + number, { ...pr, head });
-      const next = await f.engine.create({
-        ref,
-        repoPath: source.repoPath,
-        groupId: f.daddy.create({ workspaceId: f.workspace.id }).id,
-        workspaceId: source.workspaceId,
-        requirements,
-      });
-      f.store.saveTask({ ...next, title: 'Новая задача' });
-      await f.engine.review(next.id);
-      const review = f.store.claim((j) => j.taskId === next.id)!;
-      await f.engine.broker.call(review, 'add_comment', {
-        key: key ?? 'widgets',
-        body,
-        path: 'src/order.ts',
-        line: 1,
-      });
-      await f.engine.completeJob(review, {
-        status: 'completed',
-        checkedHead: head,
-        summary: 'Checked',
-      });
-      f.store.saveJob({ ...review, status: 'completed' });
-      await f.engine.publish(next.id);
-      const job = f.store.jobs().find((j) => j.taskId === next.id && j.kind === 'fix')!;
-      queued.set(job.id, { body, requirements, expected });
-      return { correction: next, fix: job };
-    };
+    const { queued, queueCorrection } = lessonCorrections({ f, provider, source, head });
     const { correction, fix } = await queueCorrection(cases[0], 0);
     for (const [i, row] of cases.slice(1).entries()) await queueCorrection(row, i + 1);
     const published = f.store.getTask(correction.id).feedback!;
@@ -748,40 +710,7 @@ it.each([
       expect(reopened.store.jobs()).toHaveLength(jobs);
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
       expect(reopened.agentRuntime.run).not.toHaveBeenCalled();
-      vi.spyOn(reopened.checkouts, 'prepare').mockResolvedValue(f.dir);
-      reopened.agentRuntime.run.mockResolvedValue({
-        status: 'incomplete',
-        checkedHead: head,
-        summary: 'Stopped after prompt delivery',
-      });
-      // One slot, one job per tick. Wait for its own group instead of spending
-      // the entire batch's time budget on fixed polling intervals.
-      const jobIds = [...queued.keys()];
-      for (let i = 0; i < jobIds.length; i++) {
-        await reopened.worker.tick();
-        const active = reopened.store.jobs().find((job) => job.status === 'running');
-        if (active?.groupId) await reopened.worker.waitForGroup(active.groupId);
-        expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(i + 1);
-      }
-      for (const [input] of reopened.agentRuntime.run.mock.calls) {
-        const row = queued.get(input.job.id);
-        if (!row) throw new Error('Unexpected correction job: ' + input.job.id);
-        const prompt = taskSession(input).prompt;
-        expect(prompt).toContain(row.body);
-        expect(prompt).toContain(row.requirements);
-        expect
-          .soft(lessonKeys(prompt), row.body + ' ' + row.requirements)
-          .toEqual(row.expected ? [lesson.key] : []);
-        queued.delete(input.job.id);
-      }
-      expect(queued.size).toBe(0);
-      await vi.waitFor(() => {
-        const jobs = reopened.store.jobs();
-        for (const id of jobIds)
-          expect(jobs.find((job) => job.id === id)?.status).toBe('completed');
-      });
-      await reopened.worker.tick();
-      expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(jobIds.length);
+      await checkDeliveredLessons(reopened, f.dir, head, queued, lesson.key);
       expect(readIndex(reopened.store)).toEqual(before);
       expect(
         reopened.store.events(source.id).filter((e) => e.type === 'review.lesson_saved'),
@@ -795,17 +724,234 @@ it.each([
   }
 });
 
+interface CorrectionCase {
+  requirements: string;
+  key?: string;
+  body?: string;
+  expected: boolean;
+}
+type DeliveredLessonCase = Required<Pick<CorrectionCase, 'requirements' | 'body' | 'expected'>>;
+
+function lessonCorrections({
+  f,
+  provider,
+  source,
+  head,
+}: Pick<Awaited<ReturnType<typeof lessonFixture>>, 'f' | 'provider' | 'source' | 'head'>) {
+  const queued = new Map<string, DeliveredLessonCase>();
+  const queueCorrection = async (row: CorrectionCase, i: number) => {
+    const { requirements, key, body = 'Очередь зависает', expected } = row;
+    const number = 170 + i;
+    const ref = { ...prRef(source), number, url: source.ref.url.replace(/169$/, String(number)) };
+    const pr = await provider.getPR(ref);
+    f.store.setSetting('demo-pr:' + number, { ...pr, head });
+    const next = await f.engine.create({
+      ref,
+      repoPath: source.repoPath,
+      groupId: f.daddy.create({ workspaceId: f.workspace.id }).id,
+      workspaceId: source.workspaceId,
+      requirements,
+    });
+    f.store.saveTask({ ...next, title: 'Новая задача' });
+    await f.engine.review(next.id);
+    const review = f.store.claim((j) => j.taskId === next.id)!;
+    await f.engine.broker.call(review, 'add_comment', {
+      key: key ?? 'widgets',
+      body,
+      path: 'src/order.ts',
+      line: 1,
+    });
+    await f.engine.completeJob(review, {
+      status: 'completed',
+      checkedHead: head,
+      summary: 'Checked',
+    });
+    f.store.saveJob({ ...review, status: 'completed' });
+    await f.engine.publish(next.id);
+    const job = f.store.jobs().find((j) => j.taskId === next.id && j.kind === 'fix')!;
+    queued.set(job.id, { body, requirements, expected });
+    return { correction: next, fix: job };
+  };
+  return { queued, queueCorrection };
+}
+
+async function checkDeliveredLessons(
+  reopened: ReturnType<typeof daddyFixture>,
+  dir: string,
+  head: string,
+  queued: Map<string, DeliveredLessonCase>,
+  key: string,
+) {
+  vi.spyOn(reopened.checkouts, 'prepare').mockResolvedValue(dir);
+  reopened.agentRuntime.run.mockResolvedValue({
+    status: 'incomplete',
+    checkedHead: head,
+    summary: 'Stopped after prompt delivery',
+  });
+  // One slot, one job per tick. Wait for its own group instead of spending
+  // the entire batch's time budget on fixed polling intervals.
+  const jobIds = [...queued.keys()];
+  for (let i = 0; i < jobIds.length; i++) {
+    await reopened.worker.tick();
+    const active = reopened.store.jobs().find((job) => job.status === 'running');
+    if (active?.groupId) await reopened.worker.waitForGroup(active.groupId);
+    expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(i + 1);
+  }
+  for (const [input] of reopened.agentRuntime.run.mock.calls) {
+    const row = queued.get(input.job.id);
+    if (!row) throw new Error('Unexpected correction job: ' + input.job.id);
+    const prompt = taskSession(input).prompt;
+    expect(prompt).toContain(row.body);
+    expect(prompt).toContain(row.requirements);
+    expect
+      .soft(lessonKeys(prompt), row.body + ' ' + row.requirements)
+      .toEqual(row.expected ? [key] : []);
+    queued.delete(input.job.id);
+  }
+  expect(queued.size).toBe(0);
+  await vi.waitFor(() => {
+    const jobs = reopened.store.jobs();
+    for (const id of jobIds) expect(jobs.find((job) => job.id === id)?.status).toBe('completed');
+  });
+  const jobs = reopened.store.jobs().length;
+  await reopened.worker.tick();
+  expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(jobIds.length);
+  expect(reopened.store.jobs()).toHaveLength(jobs);
+}
+
+it.each([false, true])(
+  'preserves HTTP method pairs and excludes review actions (legacy=%s)',
+  async (legacy) => {
+    const fixture = await lessonFixture();
+    const { f, source, target, job, stage, close, head } = fixture;
+    const text =
+      'Повторный GET-запрос возвращал устаревшие данные. POST-запрос очищал кеш. A GET request exposed stale data. A POST request cleared the cache. A HEAD request returned the headers. The authors get a request for changes. The author added a comment. Ревьюер оставил комментарий. Они оставят комментарий. Ревьюер оставит комментарий. Автор добавил комментарий и получит ответ. С опубликованным отзывом. Автор письма. Доставка публикации.';
+    const words = [
+      ['Кешировать', 'GET-запрос', true],
+      ['Кешировать', 'POST-запрос', true],
+      ['GET', 'request', true],
+      ['POST', 'request', true],
+      ['HEAD', 'request', true],
+      ['get', 'request', false],
+      ['GET', 'GET', false],
+      ['get', 'GET', false],
+      ['ревьюер оставил', 'комментарий', false],
+      ['ревьюер оставит', 'комментарий', false],
+      ['оставят', 'комментарий', false],
+      ['автор добавил', 'комментарий', false],
+      ['The author added', 'a comment', false],
+      ['автор получит', 'ответ', false],
+      ['с опубликованным', 'отзывом', false],
+      ['автор', 'письма', true],
+      ['доставка', 'публикации', true],
+    ] as const;
+    const cases: CorrectionCase[] = words.flatMap(([first, second, expected]) => [
+      { requirements: first + ' ' + second, expected },
+      { requirements: '', body: first + ' ' + second, expected },
+      { requirements: first, body: second, expected },
+      { requirements: second, body: first, expected },
+    ]);
+    for (const [phrase, expected] of [
+      ['GET', false],
+      ['request', false],
+      ['запрос', false],
+      ['Кешировать GET-запрос кеш', true],
+    ] as const) {
+      cases.push({ requirements: phrase, expected }, { requirements: '', body: phrase, expected });
+    }
+    let stopped = false;
+    try {
+      await stage(annotated(text));
+      await f.engine.publish(source.id);
+      if (legacy) {
+        // Snapshot of the terms written by 390dd54d for this published paragraph.
+        const legacyTerms = {
+          ...Object.fromEntries(
+            'added author authors cache changes cleared comment data exposed for get head headers post request returned stale автор возвращал данные добавил доставка запрос кеш комментарий они опубликованным оставил оставит оставят ответ отзывом очищал письма повторный получит публикации ревьюер устаревшие'
+              .split(' ')
+              .map((term) => [term, 1]),
+          ),
+          'path:src/queue.ts': 12,
+          'path:tests/queue.test.ts': 12,
+          retry: 4,
+          payload: 4,
+          queue: 4,
+        };
+        f.store.db
+          .prepare('UPDATE review_lessons SET terms=? WHERE task_id=?')
+          .run(JSON.stringify(legacyTerms), source.id);
+      }
+      const { queued, queueCorrection } = lessonCorrections(fixture);
+      const conflictCases: { taskId: string; fix: Job; expected: boolean }[] = [];
+      for (const [i, row] of cases.entries()) {
+        const { correction, fix } = await queueCorrection(row, i);
+        if (
+          (row.body === 'request' && row.requirements === 'GET') ||
+          (row.body === 'комментарий' && row.requirements === 'ревьюер оставит')
+        )
+          conflictCases.push({ taskId: correction.id, fix, expected: row.expected });
+      }
+      expect(conflictCases).toHaveLength(2);
+      const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
+      const before = f.store.db.prepare(index).all();
+      await close(true);
+      stopped = true;
+      const reopened = daddyFixture(true, 1, f.dir);
+      try {
+        await checkDeliveredLessons(reopened, f.dir, head, queued, meta.key);
+        const jobs = reopened.store.jobs().length;
+        for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
+          for (const [first, second, expected] of words) {
+            const requirements = first + ' ' + second;
+            const prompt = promptFor(
+              reopened.store,
+              { ...target, title: '', requirements },
+              { ...job, kind },
+            );
+            expect.soft(prompt.includes(text), kind + ' ' + requirements).toBe(expected);
+          }
+        }
+        for (const { taskId, fix, expected } of conflictCases) {
+          const task = reopened.store.getTask(taskId);
+          const conflict = {
+            ...task,
+            feedback: undefined,
+            fixingMergeConflict: true,
+            conflictFeedback: { reviewId: task.review!.id, snapshot: task.feedback! },
+          };
+          expect(lessonKeys(promptFor(reopened.store, conflict, fix))).toEqual(
+            expected ? [meta.key] : [],
+          );
+        }
+        expect(reopened.store.db.prepare(index).all()).toEqual(before);
+        expect(reopened.store.jobs()).toHaveLength(jobs);
+        expect(
+          reopened.store.events(source.id).filter((e) => e.type === 'review.lesson_saved'),
+        ).toHaveLength(1);
+      } finally {
+        await reopened.close(true);
+      }
+    } finally {
+      if (stopped) rmSync(f.dir, { recursive: true, force: true });
+      else await close();
+    }
+  },
+);
+
 it('ranks matches from both index generations using the published word weights', async () => {
   const { f, source, target, job, head, provider, stage, close } = await lessonFixture();
   const keys = ['code-login', 'retry-payload', 'decoder-failure'];
   let reopened: Store | undefined;
   try {
     await stage(
-      annotated('The verification code remains valid after logout.', { ...meta, key: keys[0] }),
+      annotated(
+        'The verification code remains valid after logout. A GET request exposed stale data.',
+        { ...meta, key: keys[0] },
+      ),
     );
     await f.engine.publish(source.id);
     for (const [i, text] of [
-      'The verification code expires after logout.',
+      'The verification code expires after logout. Authors get a request.',
       'The verification step must decode an expired payload.',
     ].entries()) {
       const number = 170 + i;
@@ -823,21 +969,23 @@ it('ranks matches from both index generations using the published word weights',
       await stage(annotated(text, { ...meta, key: keys[i + 1] }), task.id);
       await f.engine.publish(task.id);
     }
-    const input = { ...target, title: '', requirements: 'verification code' };
-    const selected = (store: Store) => {
-      const prompt = promptFor(store, input, job);
-      const json = prompt
-        .split('Published lessons from other tasks in this repository')[1]
-        ?.split('\n')[1];
-      return json ? JSON.parse(json).map((lesson: { key: string }) => lesson.key) : [];
-    };
+    const selected = (store: Store, requirements = 'verification code') =>
+      lessonKeys(promptFor(store, { ...target, title: '', requirements }, job));
     expect(selected(f.store)).toEqual(keys.slice(0, 2));
     f.store.db
       .prepare("UPDATE review_lessons SET terms=json_remove(terms,'$.code') WHERE task_id=?")
       .run(source.id);
     reopened = new Store(join(f.dir, 'state.sqlite'));
-    for (let attempt = 0; attempt < 2; attempt++)
+    for (let attempt = 0; attempt < 2; attempt++) {
       expect(selected(reopened)).toEqual(keys.slice(0, 2));
+      expect(selected(reopened, 'GET request')).toEqual([keys[0]]);
+      expect(selected(reopened, 'get request')).toEqual([]);
+      expect(selected(reopened, 'GET code')).toEqual([keys[0]]);
+      expect(selected(reopened, 'get code')).toEqual([]);
+      const filler = Array.from({ length: 94 }, (_, i) => 'filler' + i).join(' ');
+      for (const pair of ['get GET request', 'GET get request'])
+        expect(selected(reopened, filler + ' ' + pair)).toEqual([keys[0]]);
+    }
     expect(
       reopened.db.prepare("SELECT count(*) AS n FROM review_lesson_terms WHERE term='code'").get()
         ?.n,

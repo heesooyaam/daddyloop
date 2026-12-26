@@ -239,6 +239,7 @@ const reviewVocabulary = new Set(
    receive receives received receiving get gets got gotten getting
    leave leaves left leaving reply replies replied replying
    answer answers answered answering respond responds responded responding
+   add adds added adding publish publishes published publishing feedback response responses
    автор автора автору автором авторе авторы авторов авторам авторами авторах
    комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
    воркер воркера воркеру воркером воркере воркеры воркеров воркерам воркерами воркерах
@@ -251,12 +252,25 @@ const reviewVocabulary = new Set(
    обновить обнови обновите обновил обновила обновили обновлён обновлен обновлена обновлены
    попросить попросил попросила попросили
    получить получил получила получило получили получен получена получено получены
-   получать получаю получает получаем получаете получают получал получала получали
+   получать получаю получаешь получает получаем получаете получают получал получала получало получали
    получу получишь получит получим получите получат
    оставить оставь оставьте оставил оставила оставило оставили оставлен оставлена оставлено оставлены
-   оставлять оставляю оставляет оставляем оставляют оставлял оставляла оставляли
-   ответить ответь ответьте ответил ответила ответило ответили ответит ответят
-   отвечать отвечаю отвечает отвечаем отвечают отвечал отвечала отвечали
+   оставлю оставишь оставит оставим оставите оставят
+   оставлять оставляю оставляешь оставляет оставляем оставляете оставляют
+   оставляй оставляйте оставлял оставляла оставляло оставляли
+   добавить добавь добавьте добавил добавила добавило добавили добавлен добавлена добавлено добавлены
+   добавлю добавишь добавит добавим добавите добавят
+   добавлять добавляю добавляешь добавляет добавляем добавляете добавляют
+   добавляй добавляйте добавлял добавляла добавляло добавляли
+   ответить ответь ответьте ответил ответила ответило ответили
+   отвечу ответишь ответит ответим ответите ответят
+   отвечать отвечаю отвечаешь отвечает отвечаем отвечаете отвечают
+   отвечай отвечайте отвечал отвечала отвечало отвечали
+   ответ ответа ответу ответом ответе ответы ответов ответам ответами ответах
+   отзыв отзыва отзыву отзывом отзыве отзывы отзывов отзывам отзывами отзывах
+   опубликованный опубликованная опубликованное опубликованные опубликованного опубликованной
+   опубликованному опубликованную опубликованным опубликованном опубликованных опубликованными
+   опубликован опубликована опубликовано опубликованы
    код кода коду кодом коде коды кодов кодам кодами кодах
    коммит коммита коммиту коммитом коммите коммиты коммитов коммитам коммитами коммитах
    изменение изменения изменению изменением изменении изменений изменениям изменениями изменениях
@@ -264,39 +278,63 @@ const reviewVocabulary = new Set(
    изменён изменённый измененный`.split(/\s+/),
 );
 
+const httpMethods = new Set([
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'DELETE',
+  'CONNECT',
+  'OPTIONS',
+  'TRACE',
+  'PATCH',
+]);
+
 function wordTokens(text: string) {
-  const words =
-    text
-      .replace(/([a-z])([A-Z])/g, '$1 $2')
-      .toLowerCase()
-      .match(/[\p{L}\p{N}]{3,}/gu) ?? [];
-  return [...new Set(words.filter((w) => w.length <= 50 && !stop.has(w) && !/^\d+$/.test(w)))];
+  const words = new Map<string, boolean>();
+  const tokens = text.replace(/([a-z])([A-Z])/g, '$1 $2').match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  for (const token of tokens) {
+    const word = token.toLowerCase();
+    if (word.length > 50 || stop.has(word) || /^\d+$/.test(word)) continue;
+    // Only overloaded review words need case-sensitive evidence for a subject.
+    const method = reviewVocabulary.has(word) && httpMethods.has(token);
+    words.set(word, method || words.get(word) === true);
+  }
+  return words;
 }
 
-function lessonWordWeights(lesson: Lesson) {
-  const terms: Record<string, number> = Object.create(null);
-  for (const term of wordTokens(lesson.text)) terms[term] = 1;
-  for (const term of wordTokens([lesson.key, lesson.component, lesson.test].join(' ')))
-    terms[term] = 4;
-  return terms;
+function lessonWords(lesson: Lesson) {
+  const weights: Record<string, number> = Object.create(null);
+  const methods = new Set<string>();
+  for (const [text, weight] of [
+    [lesson.text, 1],
+    [[lesson.key, lesson.component, lesson.test].join(' '), 4],
+  ] as const) {
+    for (const [word, method] of wordTokens(text)) {
+      weights[word] = weight;
+      if (method) methods.add(word);
+    }
+  }
+  return { weights, methods: [...methods] };
 }
 
 const lessonWordFunctions = new WeakSet<Store['db']>();
 
-function registerLessonWordWeights(db: Store['db']) {
+function registerLessonWords(db: Store['db']) {
   if (lessonWordFunctions.has(db)) return;
-  db.function('lesson_word_weights', { deterministic: true, directOnly: true }, (data) =>
-    JSON.stringify(lessonWordWeights(JSON.parse(String(data)))),
+  db.function('lesson_words', { deterministic: true, directOnly: true }, (data) =>
+    JSON.stringify(lessonWords(JSON.parse(String(data)))),
   );
   lessonWordFunctions.add(db);
 }
 
-type SearchTerm = [kind: 'path' | 'key' | 'word' | 'review-word', value: string];
+type SearchTerm = [kind: 'path' | 'key' | 'word' | 'review-word', value: string, method?: boolean];
 
 function wordTerms(text: string): SearchTerm[] {
-  return wordTokens(text).map((word) => [
+  return Array.from(wordTokens(text), ([word, method]) => [
     reviewVocabulary.has(word) ? 'review-word' : 'word',
     word,
+    method,
   ]);
 }
 
@@ -431,7 +469,7 @@ export function savePublishedLesson(store: Store, task: Task) {
       proof.revision.head,
       proof.at,
       data,
-      JSON.stringify(lessonWordWeights(lesson)),
+      JSON.stringify(lessonWords(lesson).weights),
     );
   if (saved.changes)
     store.event(task.id, 'review.lesson_saved', {
@@ -501,7 +539,8 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   // source order within the remaining slots.
   // Older indexes can lack words that are now usable alongside a subject.
   // Read those words from the published lesson only for otherwise viable candidates.
-  registerLessonWordWeights(store.db);
+  // The index folds case, so a potential HTTP method also needs the saved spelling.
+  registerLessonWords(store.db);
   const rows = store.db
     .prepare(
       `WITH eligible AS (${eligible}
@@ -509,16 +548,16 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         SELECT component AS path FROM eligible UNION SELECT test FROM eligible
       ), input AS (
         SELECT key AS position,json_extract(value,'$[0]') AS kind,
-          json_extract(value,'$[1]') AS term
+          json_extract(value,'$[1]') AS term,json_extract(value,'$[2]') AS method
         FROM json_each($query)
       ), query AS (
-        SELECT kind,term FROM input
+        SELECT kind,term,max(method) AS method FROM input
         WHERE kind IN ('word','review-word')
           OR kind='key' AND term IN (SELECT criterion FROM eligible)
           OR kind='path' AND term IN (SELECT path FROM known_paths)
         GROUP BY kind,term ORDER BY min(position) LIMIT 96
       ), indexed_hits AS MATERIALIZED (
-        SELECT t.lesson_id,q.term,q.kind,t.weight
+        SELECT t.lesson_id,q.term,q.kind,t.weight,q.method
         FROM query q JOIN review_lesson_terms t ON t.term=q.term AND t.repository=$repository
         JOIN eligible l ON l.id=t.lesson_id
         WHERE q.kind IN ('word','review-word')
@@ -529,29 +568,34 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
           l.criterion IN (SELECT term FROM query WHERE kind='key') AS exact_key
         FROM eligible l
       ), missing_review_words AS MATERIALIZED (
-        SELECT l.id,q.term
+        SELECT l.id,q.term,q.method
         FROM exact_matches l CROSS JOIN query q
         WHERE q.kind='review-word'
           AND (l.exact_path OR l.exact_key OR l.id IN (
-            SELECT lesson_id FROM indexed_hits WHERE kind='word'
+            SELECT lesson_id FROM indexed_hits WHERE kind='word' OR method
           ))
           AND NOT EXISTS (
             SELECT 1 FROM review_lesson_terms t
             WHERE t.repository=$repository AND t.lesson_id=l.id AND t.term=q.term
           )
       ), saved_words AS MATERIALIZED (
-        SELECT l.id,lesson_word_weights(l.data) AS weights
+        SELECT l.id,lesson_words(l.data) AS words
         FROM eligible l
         WHERE l.id IN (SELECT id FROM missing_review_words)
+          OR l.id IN (SELECT lesson_id FROM indexed_hits WHERE method)
       ), hits AS (
-        SELECT lesson_id,kind,weight FROM indexed_hits
+        SELECT lesson_id,term,kind,weight,method FROM indexed_hits
         UNION ALL
-        SELECT s.id,'review-word',w.value
-        FROM saved_words s CROSS JOIN json_each(s.weights) w
+        SELECT s.id,w.key,'review-word',w.value,m.method
+        FROM saved_words s CROSS JOIN json_each(s.words,'$.weights') w
         JOIN missing_review_words m ON m.id=s.id AND m.term=w.key
+      ), technical_words AS (
+        SELECT s.id,m.value AS term FROM saved_words s CROSS JOIN json_each(s.words,'$.methods') m
       ), words AS (
-        SELECT lesson_id,count(*) AS hits,sum(weight) AS score,max(kind='word') AS has_subject
-        FROM hits GROUP BY lesson_id
+        SELECT h.lesson_id,count(*) AS hits,sum(h.weight) AS score,
+          max(h.kind='word' OR (h.method AND t.term IS NOT NULL)) AS has_subject
+        FROM hits h LEFT JOIN technical_words t ON t.id=h.lesson_id AND t.term=h.term
+        GROUP BY h.lesson_id
       )
       SELECT l.data FROM exact_matches l LEFT JOIN words w ON w.lesson_id=l.id
       WHERE exact_path OR exact_key OR (hits>=2 AND score>=2 AND has_subject)
