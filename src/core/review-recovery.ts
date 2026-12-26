@@ -2963,6 +2963,39 @@ function* fixPredecessors(store: Store, task: Task, job: Job, head: string, befo
     );
   const previousState = states('DESC', '<');
   const nextState = states('ASC', '>');
+  const profileUpdates = store.db.prepare(
+    `SELECT data FROM events WHERE task_id=? AND type='agents.updated'
+     AND id>? AND id<? ORDER BY id`,
+  );
+  // An idle worker profile change preserves the pending question or paused retry.
+  const workerProfileContinues = (
+    after: number,
+    before: number,
+    generation: number,
+    expected: number,
+  ) => {
+    if (!Number.isInteger(generation) || generation > expected) return false;
+    for (const row of profileUpdates.iterate(task.id, after, before)) {
+      const data = JSON.parse(String(row.data));
+      if (
+        task.groupId &&
+        data.role === 'reviewer' &&
+        data.groupId === task.groupId &&
+        data.previousGeneration === generation &&
+        data.generation === generation
+      )
+        continue;
+      if (
+        data.role !== 'author' ||
+        data.groupId !== undefined ||
+        data.generation !== generation + 1 ||
+        !profileGenerationContinues('agents.updated', data, generation)
+      )
+        return false;
+      generation++;
+    }
+    return generation === expected;
+  };
   const sessionRestored = (paused: number, restored: number, observed: number) =>
     !!task.groupId && sessionPauseRestored(store, task.groupId, paused, restored, observed);
   const questionBefore = (continuation: number, generation: number) => {
@@ -2973,7 +3006,12 @@ function* fixPredecessors(store: Store, task: Task, job: Job, head: string, befo
       const inputRunId: unknown = question.inputRunId;
       if (
         question.state !== 'needs_input' ||
-        question.generation !== generation ||
+        !workerProfileContinues(
+          Number(request.id),
+          continuation,
+          question.generation,
+          generation,
+        ) ||
         (restoredReason !== undefined && question.reason !== restoredReason)
       )
         return;
@@ -2983,7 +3021,7 @@ function* fixPredecessors(store: Store, task: Task, job: Job, head: string, befo
         typeof inputRunId === 'string' &&
         request.run_id === inputRunId
       )
-        return { id: Number(request.id), runId: inputRunId, generation };
+        return { id: Number(request.id), runId: inputRunId, generation: question.generation };
 
       // Session restoration keeps the question on the task. Its state event
       // records the restoration, while the original question still names the run.
@@ -3001,13 +3039,14 @@ function* fixPredecessors(store: Store, task: Task, job: Job, head: string, befo
       if (
         paused.state !== 'paused' ||
         paused.reason !== 'Paused with the session' ||
-        paused.generation !== generation ||
+        paused.generation !== question.generation ||
         !sessionRestored(Number(pause.id), Number(request.id), continuation)
       )
         return;
       restoredReason = question.reason;
-      generation--;
-      request = previousState.get(task.id, Number(pause.id));
+      generation = paused.generation - 1;
+      continuation = Number(pause.id);
+      request = previousState.get(task.id, continuation);
     }
   };
   const target = reviewTarget(task)!;
@@ -3077,7 +3116,6 @@ function* fixPredecessors(store: Store, task: Task, job: Job, head: string, befo
       const running = prior && JSON.parse(String(prior.data));
       if (
         paused.state !== 'paused' ||
-        paused.generation !== current.generation ||
         resumed.state !== 'fixing' ||
         resumed.generation !== current.generation ||
         running?.state !== resumed.state ||
@@ -3085,15 +3123,23 @@ function* fixPredecessors(store: Store, task: Task, job: Job, head: string, befo
         !(running.generation < current.generation) ||
         (running.head !== undefined && running.head !== head) ||
         (entry.restore
-          ? paused.previousState !== 'fixing' || paused.head !== head
+          ? paused.previousState !== 'fixing' ||
+            paused.head !== head ||
+            !workerProfileContinues(
+              Number(pause.id),
+              Number(resume.id),
+              paused.generation,
+              resumed.generation,
+            )
           : paused.reason !== 'Paused with the session' ||
+            paused.generation !== current.generation ||
             !sessionRestored(Number(pause.id), Number(resume.id), before))
       )
         return;
       const [cancelled, ambiguous] = jobs.filter(
         (candidate) =>
           sameFix(candidate) &&
-          candidate.generation + 1 === current.generation &&
+          candidate.generation + 1 === paused.generation &&
           candidate.status === 'cancelled' &&
           candidate.input === current.input &&
           (!entry.restore ||

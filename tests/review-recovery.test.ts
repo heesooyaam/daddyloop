@@ -309,9 +309,16 @@ it.each<{
   pauseAgain?: boolean;
   reviewer?: 'before' | 'paused' | 'resumed';
   worker?: 'queued' | 'running';
+  waitingProfile?: 'task' | 'slot' | 'twice';
   differentKey?: boolean;
   missing?:
-    'confirmation' | 'fingerprint' | 'assignment' | 'quota link' | 'question link' | 'pause link';
+    | 'confirmation'
+    | 'fingerprint'
+    | 'assignment'
+    | 'quota link'
+    | 'question link'
+    | 'pause link'
+    | 'profile link';
 }>([
   { point: 'ordinary' },
   { point: 'PR delivery' },
@@ -370,6 +377,32 @@ it.each<{
   { point: 'CI direct', question: 'before', missing: 'assignment' },
   { point: 'CI direct', question: 'before', missing: 'confirmation' },
   { point: 'CI direct', question: 'before', differentKey: true },
+  ...(['github', 'gitlab', 'arcadia'] as const).flatMap((provider) =>
+    (['CI direct', 'CI delivery', 'CI saved'] as const).flatMap((point) => [
+      { point, provider, question: 'before', waitingProfile: 'task' } as const,
+      { point, provider, quota: 1, handoff: 'task after quota', waitingProfile: 'task' } as const,
+    ]),
+  ),
+  { point: 'CI direct', question: 'before', waitingProfile: 'slot' },
+  { point: 'CI direct', quota: 1, handoff: 'task after quota', waitingProfile: 'slot' },
+  { point: 'CI delivery', question: 'before', pauseQuestion: true, waitingProfile: 'twice' },
+  { point: 'CI saved', quota: 1, handoff: 'task twice then session', waitingProfile: 'twice' },
+  { point: 'CI direct', question: 'before', waitingProfile: 'task', differentKey: true },
+  {
+    point: 'CI direct',
+    quota: 1,
+    handoff: 'task after quota',
+    waitingProfile: 'task',
+    differentKey: true,
+  },
+  { point: 'CI direct', question: 'before', waitingProfile: 'task', missing: 'profile link' },
+  {
+    point: 'CI direct',
+    quota: 1,
+    handoff: 'task after quota',
+    waitingProfile: 'task',
+    missing: 'profile link',
+  },
 ])('delivers the previous fix after a session resume (%j)', async (variant) => {
   const {
     point,
@@ -443,7 +476,9 @@ it.each<{
       await f.worker.waitForGroup(group.id);
     };
     let coordinatorCall = 0;
-    const coordinate = async (...actions: ('pause_task' | 'resume_task' | 'message_worker')[]) => {
+    const coordinate = async (
+      ...actions: ('pause_task' | 'resume_task' | 'message_worker' | 'set_worker_model')[]
+    ) => {
       f.daddy.chat(group.id, 'Continue the CI repair');
       const coordinator = f.store.daddyJobs(group.id).at(-1)!;
       for (const action of actions) {
@@ -454,6 +489,13 @@ it.each<{
             taskId: task.id,
             ...(action === 'pause_task' && { reason: 'Pause this repair' }),
             ...(action === 'message_worker' && { instruction: 'Use queue A' }),
+            ...(action === 'set_worker_model' && {
+              profile: {
+                engine: 'codex',
+                model: 'gpt-5.6-sol',
+                effort: current().agents?.worker.effort === 'medium' ? 'max' : 'medium',
+              },
+            }),
           },
           action + '-' + ++coordinatorCall,
           new AbortController().signal,
@@ -471,6 +513,25 @@ it.each<{
         }
       }
     };
+    const changeWaitingProfile = async () => {
+      if (variant.waitingProfile === 'slot') {
+        await f.daddy.configureWorker(group.id, 1, {
+          engine: 'codex',
+          model: 'gpt-5.6-sol',
+          effort: 'medium',
+        });
+      } else if (variant.waitingProfile) {
+        const generation = current().generation;
+        await coordinate('set_worker_model');
+        expect(current().generation).toBe(generation + 1);
+      }
+    };
+    const pauseTask = async () => {
+      await coordinate('pause_task');
+      await changeWaitingProfile();
+      if (variant.waitingProfile === 'twice') await changeWaitingProfile();
+      await coordinate('resume_task');
+    };
     const askAndAnswer = async () => {
       f.agentRuntime.run.mockResolvedValueOnce({
         status: 'needs_input',
@@ -483,7 +544,9 @@ it.each<{
         state: 'needs_input',
         reason: 'Which queue owns the correction?',
       });
+      await changeWaitingProfile();
       if (variant.pauseQuestion) await resume();
+      if (variant.waitingProfile === 'twice') await changeWaitingProfile();
       await coordinate('message_worker');
       expect(f.store.activeJobs(task.id)).toMatchObject([{ kind: 'fix', input: 'Use queue A' }]);
       expect(commit).not.toHaveBeenCalled();
@@ -539,9 +602,9 @@ it.each<{
       });
       if (handoff === 'session then task') await resume();
       if (handoff && handoff !== 'session after quota' && handoff !== 'task before quota') {
-        await coordinate('pause_task', 'resume_task');
+        await pauseTask();
         if (handoff === 'task twice then session') {
-          await coordinate('pause_task', 'resume_task');
+          await pauseTask();
           await resume();
         }
       } else if (handoff === 'session after quota') await resume();
@@ -657,6 +720,10 @@ it.each<{
         .prepare(
           "DELETE FROM events WHERE task_id=? AND type='task.state' AND json_extract(data,'$.state')='fixing' AND json_extract(data,'$.previousState')='paused'",
         )
+        .run(task.id);
+    else if (missing === 'profile link')
+      f.store.db
+        .prepare("DELETE FROM events WHERE task_id=? AND type='agents.updated'")
         .run(task.id);
     const prompt = await workerPrompt(f, group.id);
     expect(prompt).toContain('Current published example');
