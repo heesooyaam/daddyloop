@@ -1520,6 +1520,117 @@ it.each(requestDeliveryProfiles)(
   },
 );
 
+const clauseProfiles = [false, true].flatMap((legacy) =>
+  (['review', 'value'] as const).map((usage) => ({ legacy, usage })),
+);
+
+it.each(clauseProfiles)(
+  'distinguishes introductory review clauses from value changes after restart (legacy=$legacy, usage=$usage)',
+  async ({ legacy, usage }) => {
+    const fixture = await lessonFixture();
+    const { f, close, head } = fixture;
+    const prefix = 'Before merge, request code review.';
+    const suffix = 'Request code review before merge.';
+    const change = 'Request code changes from ABC to XYZ on retry.';
+    const withArticle = 'The request code changes from ABC to XYZ on retry.';
+    const token = ' A stale token remained valid after logout.';
+    const replay = ' The timestamp incorrectly allowed replay.';
+    const baseKey = 't5-cache';
+    let stopped = false;
+    try {
+      const taskIds = await publishTechnicalLessons(
+        fixture,
+        [
+          [
+            baseKey,
+            'The server accepted the request code despite an expired session.',
+            'accepted despite expired request server session',
+          ],
+          ...(usage === 'review'
+            ? ([
+                ['t6-token', prefix + token, 'merge request logout remained stale token valid'],
+                ['t8-format', suffix + token, 'merge request logout remained stale token valid'],
+              ] as const)
+            : ([
+                [
+                  't7-clock',
+                  change + replay,
+                  'abc allowed changes incorrectly replay request retry timestamp xyz',
+                ],
+                [
+                  't8-format',
+                  withArticle + replay,
+                  'abc allowed changes incorrectly replay request retry timestamp xyz',
+                ],
+              ] as const)),
+        ],
+        legacy,
+      );
+      const orderedKeys = f.store.db
+        .prepare(
+          "SELECT json_extract(data,'$.key') AS key FROM review_lessons WHERE task_id IN (?,?,?) ORDER BY confirmed_at DESC,id",
+        )
+        .all(...taskIds)
+        .map((row) => String(row.key));
+      expect(orderedKeys).toHaveLength(3);
+      const others = orderedKeys.filter((key) => key !== baseKey);
+      const matches = usage === 'review' ? [baseKey] : orderedKeys;
+      const examples: [string, string[]][] = [
+        [prefix, []],
+        [suffix, []],
+        ['Before merge, request a review of the code.', []],
+        ['After checkout, request code review from the author.', []],
+        ['Request code changes.', []],
+        ['Request code changes from the author.', []],
+        ['Could you request code changes?', []],
+        ['Should requestCode be optional?', matches],
+        ['requestCode', matches],
+        usage === 'review'
+          ? ['stale token', ['t6-token', 't8-format']]
+          : ['timestamp replay', others],
+      ];
+      if (usage === 'review') {
+        // Keep the published technical lesson fixed while varying the query.
+        examples.push(
+          [change, [baseKey]],
+          [withArticle, [baseKey]],
+          ['On retry, request code changes from queued to ready.', [baseKey]],
+          ['Request code changes are delayed.', [baseKey]],
+        );
+      }
+      const cases: CorrectionCase[] = examples.flatMap(([phrase, expectedKeys]) => [
+        { requirements: phrase, expected: false, expectedKeys },
+        { requirements: '', body: phrase, expected: false, expectedKeys },
+      ]);
+      cases.push(
+        { requirements: 'request', body: 'code', expected: false, expectedKeys: matches },
+        { requirements: 'code', body: 'request', expected: false, expectedKeys: matches },
+        { requirements: '', key: 'request-code', expected: false, expectedKeys: matches },
+      );
+      const { queued, queueCorrection } = lessonCorrections(fixture);
+      for (const [i, row] of cases.entries()) await queueCorrection(row, i);
+      const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
+      const before = f.store.db.prepare(index).all();
+      await close(true);
+      stopped = true;
+      const reopened = daddyFixture(true, 1, f.dir);
+      try {
+        await checkDeliveredLessons(reopened, f.dir, head, queued, '');
+        expect(reopened.store.db.prepare(index).all()).toEqual(before);
+        for (const taskId of taskIds)
+          expect(
+            reopened.store.events(taskId).filter((e) => e.type === 'review.lesson_saved'),
+          ).toHaveLength(1);
+      } finally {
+        await reopened.close(true);
+      }
+    } finally {
+      if (stopped) rmSync(f.dir, { recursive: true, force: true });
+      else await close();
+    }
+  },
+);
+
 it('ranks matches from both index generations using the published word weights', async () => {
   const { f, source, target, job, head, provider, stage, close } = await lessonFixture();
   const keys = ['code-login', 'retry-payload', 'decoder-failure'];

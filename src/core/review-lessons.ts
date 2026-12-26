@@ -385,6 +385,7 @@ function compoundTokens(text: string) {
 const requestNoun = /^(?:request|requests)$/;
 const adjoining = /^[ \t_-]*$/;
 const identifierGap = /^[-_]*$/;
+const comma = /^[ \t]*,[ \t]*$/;
 const modal = /^(?:can|could|will|would|should|must|may|might)$/;
 
 function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
@@ -399,13 +400,14 @@ function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   if (
     previous &&
     /^(?:please|reviewers?|authors?)$/.test(previous) &&
-    (adjoining.test(gap) || /^[ \t]*,[ \t]*$/.test(gap))
+    (adjoining.test(gap) || comma.test(gap))
   )
     return true;
   if (previous && adjoining.test(gap)) {
     return /^(?:i|we|you|he|she|they)$/.test(previous) || modal.test(previous);
   }
-  if (word !== 'request' || (previous && !/[.!?\n]/.test(gap))) return false;
+  // An imperative can start a clause after a comma, as in "Before merge, request ...".
+  if (word !== 'request' || (previous && !/[.!?\n]/.test(gap) && !comma.test(gap))) return false;
   // Find the object of the imperative. Both "request a code review" and
   // "request changes to the code" refer to a review action.
   const following = (index: number) => {
@@ -414,11 +416,21 @@ function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   };
   let index = i + 1;
   if (/^(?:a|an|the)$/.test(following(index) ?? '')) index++;
+  const canBeCodeSubject = index === i + 1 && following(index) === 'code';
   if (following(index) === 'code') index++;
-  if (!/^(?:reviews?|changes|edits|fixes)$/.test(following(index) ?? '')) return false;
+  const object = following(index);
+  if (!object || !/^(?:reviews?|changes|edits|fixes)$/.test(object)) return false;
   // An auxiliary here makes the preceding words a subject ("Request code changes are delayed").
   const predicate = following(index + 1) ?? '';
-  return !/^(?:is|are|was|were|has|have|had)$/.test(predicate) && !modal.test(predicate);
+  if (/^(?:is|are|was|were|has|have|had)$/.test(predicate) || modal.test(predicate)) return false;
+  // "Changes" can also be the verb. A source and destination in the same
+  // clause distinguish a value transition from a request with just a recipient.
+  if (canBeCodeSubject && object === 'changes' && predicate === 'from' && following(index + 2)) {
+    for (let cursor = index + 3; following(cursor); cursor++) {
+      if (following(cursor) === 'to' && following(cursor + 1)) return false;
+    }
+  }
+  return true;
 }
 
 function technicalCompounds(text: string): [string, string][] {
