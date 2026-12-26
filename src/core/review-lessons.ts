@@ -175,9 +175,17 @@ export async function attestReviewLesson(
 }
 
 const stop = new Set(
-  'after before with from this that when then into only original current check checks tests test src core spec docs issue task code repo github gitlab daddy daddyloop review worker file with the and для при или эта это как что после перед если тест тесты тестов задача задачи проверка исправление'.split(
-    ' ',
-  ),
+  `after before with from this that when then into only original current check checks tests test
+   src core spec docs issue task code repo github gitlab daddy daddyloop worker file the and
+   review reviews reviewer reviewers reviewed reviewing
+   для при или эта это эти этот этой этих как что чтобы после перед если
+   без уже ещё еще только даже также тоже того тому тем тех его свое своё
+   отдельный отдельная отдельное отдельные отдельной отдельного отдельном отдельных отдельно
+   первый первая первое первые первой первого первом первых
+   тест теста тесты тестов задача задачи задачу проверка проверки проверку
+   исправление исправления исправлений
+   ревью ревьюер ревьюера ревьюеру ревьюеры ревьюеров
+   замечание замечания замечаний замечанием замечаниями замечаниях`.split(/\s+/),
 );
 function tokens(text: string) {
   const paths = text.match(/(?:[\p{L}\p{N}_@.-]+\/)+[\p{L}\p{N}_.-]+\.[a-z\d]{1,9}\b/gu) ?? [];
@@ -275,15 +283,17 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
   ].join(' ');
   const terms = tokens(text).slice(0, 96);
   if (!terms.length) return;
+  // Only matched query tokens contribute, including when a stored index still contains stop words.
   const rows = store.db
     .prepare(
-      `SELECT l.data FROM review_lesson_terms x JOIN review_lessons l ON l.repository=x.repository AND l.id=x.lesson_id
+      `SELECT l.data, max(x.weight)>=12 AS exact_path
+    FROM review_lesson_terms x JOIN review_lessons l ON l.repository=x.repository AND l.id=x.lesson_id
     JOIN tasks s ON s.id=l.task_id LEFT JOIN review_groups g ON g.id=json_extract(s.data,'$.groupId')
     WHERE x.repository=? AND x.term IN (SELECT value FROM json_each(?)) AND l.task_id<>?
       AND json_extract(s.data,'$.state')='complete' AND json_extract(s.data,'$.revision.head')=l.head AND json_extract(s.data,'$.review.id')=l.review_id
       AND json_extract(g.data,'$.deletedAt') IS NULL AND json_extract(g.data,'$.deletion') IS NULL
-    GROUP BY l.id HAVING max(x.weight)>=12 OR count(*)>=2 AND sum(x.weight)>=2
-    ORDER BY sum(x.weight) DESC,l.confirmed_at DESC,l.id LIMIT 3`,
+    GROUP BY l.id HAVING exact_path OR count(*)>=2 AND sum(x.weight)>=2
+    ORDER BY exact_path DESC,sum(x.weight) DESC,l.confirmed_at DESC,l.id LIMIT 3`,
     )
     .all(repository(task), JSON.stringify(terms), task.id);
   const matches = [];

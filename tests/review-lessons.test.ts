@@ -97,8 +97,8 @@ async function lessonFixture() {
     f.store.saveJob({ ...review, status: 'completed' });
     return f.store.getTask(source.id);
   };
-  const close = async () => {
-    await f.close();
+  const close = async (keepDatabase = false) => {
+    await f.close(keepDatabase);
     rmSync(root, { recursive: true, force: true });
   };
   return { f, source, target, job, root, head, provider, lookup, stage, close };
@@ -158,6 +158,73 @@ it('reuses only independently reviewed, published lessons on completed revisions
     expect(lookup()).toEqual([]);
   } finally {
     await close();
+  }
+});
+
+it('filters review vocabulary before building the prompt for new and previously stored lessons', async () => {
+  const { f, target, job, source, stage, close } = await lessonFixture();
+  const text =
+    'доставка публикации уже работает без отдельной очереди. ревью касалось только того сбоя.';
+  let stopped = false;
+  try {
+    await stage(annotated(text));
+    await f.engine.publish(source.id);
+    const ticket: Task = {
+      ...target,
+      ref: { ...prRef(target), kind: 'ticket', key: 'T-1' },
+      title: 'Новая задача',
+      requirements: '',
+    };
+    const check = (store: Store) => {
+      for (const [requirements, expected] of [
+        ['без отдельной', false],
+        ['ревью уже', false],
+        ['только того', false],
+        ['доставка уже', false],
+        ['доставка доставка', false],
+        ['доставка публикации', true],
+      ] as const) {
+        expect
+          .soft(buildContext(store, { ...ticket, requirements }, job).includes(text), requirements)
+          .toBe(expected);
+      }
+      const reviewRecovery = {
+        reviewId: 'earlier-review',
+        revision: ticket.revision!,
+        branch: 'work',
+        targetBranch: 'main',
+        fingerprint: 'earlier-feedback',
+        criteria: [meta.key],
+        attempts: [],
+        runId: job.id,
+      };
+      expect(buildContext(store, { ...ticket, reviewRecovery }, job)).toContain(text);
+    };
+    check(f.store);
+    // The old writer kept these words. Reopen SQLite without rewriting or republishing the lesson.
+    f.store.db
+      .prepare('UPDATE review_lessons SET terms=json_patch(terms,?) WHERE task_id=?')
+      .run(
+        JSON.stringify({ без: 1, отдельной: 1, ревью: 1, уже: 1, только: 1, того: 1 }),
+        source.id,
+      );
+    const readIndex = (store: Store) => store.db.prepare('SELECT * FROM review_lesson_terms').all();
+    const before = readIndex(f.store);
+    const jobs = f.store.jobs().length;
+    await close(true);
+    stopped = true;
+    const reopened = new Store(join(f.dir, 'state.sqlite'));
+    try {
+      check(reopened);
+      expect(readIndex(reopened)).toEqual(before);
+      expect(reopened.jobs()).toHaveLength(jobs);
+      expect(f.agentRuntime.run).not.toHaveBeenCalled();
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    if (stopped) rmSync(f.dir, { recursive: true, force: true });
+    else await close();
   }
 });
 
@@ -330,7 +397,7 @@ it('ranks exact paths, limits the shared excerpt and gives near-limit task evide
       f.store.saveTask(next);
       const data = {
         ...JSON.parse(String(saved.data)),
-        key: 'other-' + i,
+        key: 'session-branch-status-history-storage-' + i,
         component: 'other/file' + i + '.ts',
         text: 'Long but relevant receipt observation. '.repeat(8),
       };
@@ -344,13 +411,28 @@ it('ranks exact paths, limits the shared excerpt and gives near-limit task evide
           saved.head,
           saved.confirmed_at,
           JSON.stringify(data),
-          JSON.stringify({ queue: 4, payload: 4 }),
+          JSON.stringify({ session: 4, branch: 4, status: 4, history: 4, storage: 4 }),
         );
     }
-    const matches = lookup();
-    expect(matches).toHaveLength(3);
-    expect(matches[0].component).toBe(meta.component);
-    expect(Buffer.byteLength(JSON.stringify(matches))).toBeLessThanOrEqual(2400);
+    const competing = {
+      ...target,
+      title: 'session branch status history storage',
+      requirements: '',
+    };
+    expect(lookup(competing).map((l) => l.component)).toEqual([
+      'other/file0.ts',
+      'other/file1.ts',
+      'other/file2.ts',
+    ]);
+    for (const path of [meta.component, meta.test]) {
+      const prompt = buildContext(f.store, { ...competing, requirements: path }, job);
+      const matches = lookup({ ...competing, requirements: path });
+      expect(matches).toHaveLength(3);
+      expect.soft(matches[0]?.component, path).toBe(meta.component);
+      const excerpt = JSON.stringify(matches);
+      expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(2400);
+      expect(prompt).toContain(excerpt);
+    }
     const text = 'The user’s complete acceptance criteria.';
     expect(appendReviewLessons(f.store, target, job, text, text.length + 3)).toBe(text);
     expect(appendReviewLessons(f.store, target, job, text, 5000)).toContain(note);
