@@ -2,6 +2,7 @@ import { appendReviewLessons } from '../core/review-lessons.js';
 import {
   publishedFixFeedback,
   feedbackFingerprint,
+  confirmedCorrectionForReview,
   previousReviewFix,
   recoveryEvidence,
   relatedArchitecturePlans,
@@ -79,6 +80,17 @@ export function buildContext(
       ? savedCorrectionRun(store, task)
       : undefined;
   const fixReport = savedFixRun ? store.messageById(task.id, savedFixRun) : undefined;
+  const reviewingCode =
+    !ticket &&
+    task.kind === 'code' &&
+    !task.reportOnly &&
+    job.role === 'reviewer' &&
+    job.kind === 'review' &&
+    job.taskId === task.id &&
+    job.generation === task.generation;
+  const correctionHasFindings = correction && !!task.feedback?.comments.length;
+  const confirmedCorrection =
+    reviewingCode && !correctionHasFindings ? confirmedCorrectionForReview(store, task) : undefined;
   const report = reportReview
     ? store
         .messages(task.id)
@@ -254,7 +266,17 @@ Read the native review before editing it. Use add_comment/edit_comment/remove_co
         : []),
       ...(correction && job.kind === 'review'
         ? [
-            'For a correction, start from the worker’s revision-matched report, the last published findings and the actual diff. Check every claimed fix, its affected callers and any newly introduced regressions. For a newly discovered failure, compare the last reviewed head when practical and identify whether this fix introduced it or earlier coverage missed it. If an acceptance criterion still fails, explain why the last approach missed it and propose a different approach with a discriminating check in set_summary before adding its finding. Starting with the third review, do this before adding further findings even if the keys changed. Perform this diagnosis within this review turn. Reuse verified unchanged scenarios only if a complete earlier review covers the same PR and target and its head is an ancestor. Check affected paths and new regressions on the current revision. If the baseline, scope or previous coverage cannot be verified, inspect the full change.',
+            'For a correction, start from the last published findings, the actual diff and the worker’s revision-matched report when available. Check every claimed fix, its affected callers and any newly introduced regressions.' +
+              ' For a newly discovered failure, compare the last reviewed head when practical and identify whether this fix introduced it or earlier coverage missed it. If an acceptance criterion still fails, explain why the last approach missed it and propose a different approach with a discriminating check in set_summary before adding its finding. Starting with the third review, do this before adding further findings even if the keys changed. Perform this diagnosis within this review turn. Reuse verified unchanged scenarios only if a complete earlier review covers the same PR and target and its head is an ancestor. Check affected paths and new regressions on the current revision. If the baseline, scope or previous coverage cannot be verified, inspect the full change.',
+          ]
+        : []),
+      ...(reviewingCode && (correctionHasFindings || confirmedCorrection)
+        ? [
+            'Independently rerun a key previously passing case affected by the fix on the current revision. Compare its observable result with the same input on the earlier version.' +
+              (confirmedCorrection?.start
+                ? ` The confirmed correction started at ${confirmedCorrection.start}.`
+                : '') +
+              ' Treat the worker’s comparison as a lead and report any unavailable baseline or check as unverified.',
           ]
         : []),
     ].join('\n\n');

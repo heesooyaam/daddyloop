@@ -22,6 +22,9 @@ import { fixture } from './helpers.js';
 import { daddyFixture } from './daddy-fixture.js';
 import { dequeueThroughBoundary } from './fixtures/restart-order.js';
 
+const repeatPassingCases = 'rerun affected previously passing cases';
+const verifyPassingCase = 'Independently rerun a key previously passing case';
+
 it.each([
   { pilot: false, interrupted: false },
   { pilot: true, interrupted: false },
@@ -90,6 +93,16 @@ it.each([
       expect(fixSession.prompt).toContain('Preserve FIFO after reopening the queue.');
       expect(fixSession.instructions).toContain(workerPrompt);
       expect(fixSession.instructions).not.toContain(reviewerPrompt);
+      expect.soft(fixSession.instructions).toContain(repeatPassingCases);
+      expect.soft(fixSession.instructions).toContain('Start summary with the per-case comparison');
+      expect.soft(fixSession.instructions).toContain('Leave unavailable comparisons unverified');
+      expect.soft(fixSession.instructions).toContain('Compare the observable result of each case');
+      expect
+        .soft(fixSession.instructions)
+        .toContain('Distinguish repaired failures, preserved successes and newly failing cases');
+      expect
+        .soft(fixSession.instructions)
+        .toContain('Resolve regressions in still-required behavior before handoff');
       const twoRuns = 'Run it continuously and repeat it with a save and resume';
       expect(pilotPrompt).toContain(twoRuns);
       const hasPilotCheck = fixSession.instructions.includes(twoRuns);
@@ -110,7 +123,31 @@ it.each([
         );
       }
       const savedHead = 'f'.repeat(40);
-      const result = f.result({ summary: evidence.join('\n') });
+      const cases = await Promise.all(
+        [true, false].map(async (restart) => ({
+          label: restart ? 'FIFO after reopening' : 'FIFO without reopening',
+          before: (await dequeueThroughBoundary(restart, restart)).join('/'),
+          attempted: (
+            await dequeueThroughBoundary(restart, restart ? false : 'without restart')
+          ).join('/'),
+          after: (await dequeueThroughBoundary(restart, false)).join('/'),
+        })),
+      );
+      const expected = 'A/B/C';
+      expect(cases.map(({ before }) => before)).toEqual(['A/C/B', expected]);
+      expect(cases.map(({ attempted }) => attempted)).toEqual([expected, 'A/C/B']);
+      expect(cases.map(({ after }) => after)).toEqual([expected, expected]);
+      const comparison = cases
+        .map(
+          ({ label, before, attempted, after }) =>
+            `${label}, same queue A/B/C: ${before} → ${attempted} → ${after} (${
+              before !== expected ? 'fixed' : 'new failure in first attempt, then restored'
+            })`,
+        )
+        .join('\n');
+      const details = evidence.join('\n');
+      const summary = `${comparison}\n${details}\n${'More check details. '.repeat(130)}`;
+      const result = f.result({ summary });
       if (interrupted) {
         store.db.exec(`
           CREATE TEMP TRIGGER stop_fix_save BEFORE INSERT ON events
@@ -176,9 +213,10 @@ it.each([
       expect(reviewer.instructions).not.toContain(twoRuns);
       const context = reviewer.prompt;
       expect(context).not.toContain(twoRuns);
-      expect(context).toContain(`"correctionReport": ${JSON.stringify(result.summary)}`);
+      expect.soft(context).toContain(verifyPassingCase);
+      expect(context).toContain(`"correctionReport": ${JSON.stringify(summary.slice(0, 2400))}`);
       if (pilot) {
-        expect(result.summary.split('\n')).toEqual([
+        expect(details.split('\n')).toEqual([
           `${finding.id} — FIFO after reopening SQLite`,
           command,
           boundary,
@@ -188,9 +226,13 @@ it.each([
         ]);
       }
       expect(context).not.toContain('Unrelated worker chat');
-      expect(
-        buildContext(store, { ...task, revision: { ...task.revision!, head: pr.base } }, next),
-      ).not.toContain('"correctionReport"');
+      const unmatched = buildContext(
+        store,
+        { ...task, revision: { ...task.revision!, head: pr.base } },
+        next,
+      );
+      expect(unmatched).not.toContain('"correctionReport"');
+      expect.soft(unmatched).toContain(verifyPassingCase);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -816,7 +858,9 @@ it.each(['correction', 'waiting for CI', 'partial', 'first review', 'draft work'
         f.store.setSetting('demo-pr:1', { ...pr, checks: 'passing' });
         await f.engine.review(id);
       }
-      const [next] = f.store.activeJobs(id);
+      const jobs = f.store.activeJobs(id);
+      expect(jobs).toHaveLength(1);
+      const [next] = jobs;
       const current = f.store.getTask(id);
       expect(current).toMatchObject({
         state: 'reviewing',
@@ -827,8 +871,11 @@ it.each(['correction', 'waiting for CI', 'partial', 'first review', 'draft work'
       expect(next.generation).toBe(current.generation);
       const focused = scenario === 'correction' || pending;
       expect(next.input.includes('Check the correction on the pinned revision')).toBe(focused);
-      if (focused) expect(buildContext(f.store, current, next)).toContain('updated base');
+      const context = buildContext(f.store, current, next);
+      if (focused) expect(context).toContain('updated base');
       else expect(next.input).toContain('full current revision');
+      if (scenario === 'first review') expect(context).not.toContain(verifyPassingCase);
+      else expect.soft(context).toContain(verifyPassingCase);
     } finally {
       f.store.close();
     }
@@ -1038,6 +1085,18 @@ it('routes a missing behavior test to the worker and reviews its correction on t
     expect(corrected.revision?.head).not.toBe(initial.revision?.head);
     expect(repeat.input).toContain('Check the correction on the pinned revision');
     const correction = session(corrected, repeat);
+    for (const turn of [
+      plan,
+      implementation,
+      firstReview,
+      reportPlan,
+      session({ ...fixing, reportOnly: true }, author),
+      session(fixing, { ...author, kind: 'chat' }),
+      session({ ...fixing, feedback: { ...fixing.feedback!, status: 'draft' } }, author),
+    ]) {
+      expect(turn.instructions).not.toContain(repeatPassingCases);
+      expect(turn.prompt).not.toContain(verifyPassingCase);
+    }
     expect(correction.prompt).toContain(body);
     for (const turn of [firstReview, correction]) {
       expect(turn.instructions).toContain('in the same finding');
