@@ -4,7 +4,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { git } from '../runtime/git.js';
 import { resolve, relative, isAbsolute, sep, win32 } from 'node:path';
 import { redact } from './security.js';
-import { feedbackFingerprint, findingKey } from './review-recovery.js';
+import { feedbackFingerprint, findingKey, publishedFixFeedback } from './review-recovery.js';
 import {
   sameRevision,
   type Task,
@@ -25,6 +25,7 @@ const lessonBudget = 2400;
 // Include the brackets for a single-entry list, even when checking before storage.
 const lessonBytes = (json: string) => Buffer.byteLength(json) + 2;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const criterionKey = /^[a-zA-Z0-9_-]{1,64}$/;
 function repository(task: Task) {
   // A shared workspace permits reuse across its sessions. Standalone sources stay within their own boundary.
   return digest(
@@ -74,7 +75,7 @@ function lessonFrom(body: string): Lesson | undefined {
   }
   if (
     typeof meta?.key !== 'string' ||
-    !/^[a-zA-Z0-9_-]{1,64}$/.test(meta.key) ||
+    !criterionKey.test(meta.key) ||
     !repoPath(meta.component) ||
     !repoPath(meta.test)
   )
@@ -178,28 +179,35 @@ const stop = new Set(
   `after before with from this that when then into only original current check checks tests test
    src core spec docs issue task code repo github gitlab daddy daddyloop worker file the and
    review reviews reviewer reviewers reviewed reviewing
-   для при или эта это эти этот этой этих как что чтобы после перед если
-   без уже ещё еще только даже также тоже того тому тем тех его свое своё
+   для при или эта это эти этот этой этих этом этим этими как что чтобы после перед если
+   без уже ещё еще только даже также тоже того тому тем тех его свое своё все всё всех всем есть
    отдельный отдельная отдельное отдельные отдельной отдельного отдельном отдельных отдельно
    первый первая первое первые первой первого первом первых
-   тест теста тесты тестов задача задачи задачу проверка проверки проверку
+   тест теста тесты тестов задача задачи задачу
+   проверка проверки проверку проверке проверкой проверок проверками проверках
+   проверить проверять проверил проверила проверили проверено
    исправление исправления исправлений
-   ревью ревьюер ревьюера ревьюеру ревьюеры ревьюеров
+   ревью ревьюер ревьюера ревьюеру ревьюером ревьюере ревьюеры ревьюеров ревьюерам ревьюерами
    замечание замечания замечаний замечанием замечаниями замечаниях`.split(/\s+/),
 );
-function tokens(text: string) {
-  const paths = text.match(/(?:[\p{L}\p{N}_@.-]+\/)+[\p{L}\p{N}_.-]+\.[a-z\d]{1,9}\b/gu) ?? [];
+function wordTokens(text: string) {
   const words =
     text
       .replace(/([a-z])([A-Z])/g, '$1 $2')
       .toLowerCase()
       .match(/[\p{L}\p{N}]{3,}/gu) ?? [];
-  return [
-    ...new Set([
-      ...paths.filter(repoPath).map((p) => 'path:' + p.toLowerCase()),
-      ...words.filter((w) => w.length <= 50 && !stop.has(w) && !/^\d+$/.test(w)),
-    ]),
-  ];
+  return [...new Set(words.filter((w) => w.length <= 50 && !stop.has(w) && !/^\d+$/.test(w)))];
+}
+
+function mentionedNames(text: string) {
+  return (text.match(/[\p{L}\p{N}_@./\\-]+/gu) ?? []).map((name) => name.replace(/\.+$/, ''));
+}
+
+function mentionedPaths(text: string) {
+  const literals = Array.from(text.matchAll(/`([^`\r\n]+)`/g), (match) => match[1]);
+  return [...literals, ...mentionedNames(text).filter((name) => /[./]/.test(name))].filter(
+    repoPath,
+  );
 }
 
 export function savePublishedLesson(store: Store, task: Task) {
@@ -237,9 +245,8 @@ export function savePublishedLesson(store: Store, task: Task) {
   // An entry that could never be sent must not replace a usable lesson with the same key.
   if (lessonBytes(data) > lessonBudget) return;
   const terms: Record<string, number> = Object.create(null);
-  for (const t of tokens(lesson.text)) terms[t] = 1;
-  for (const t of tokens([lesson.key, lesson.component, lesson.test].join(' ')))
-    terms[t] = t.startsWith('path:') ? 12 : 4;
+  for (const t of wordTokens(lesson.text)) terms[t] = 1;
+  for (const t of wordTokens([lesson.key, lesson.component, lesson.test].join(' '))) terms[t] = 4;
   const saved = store.db
     .prepare(
       `INSERT INTO review_lessons(repository,id,task_id,review_id,head,confirmed_at,data,terms) VALUES(?,?,?,?,?,?,?,?)
@@ -271,31 +278,67 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
     !['plan', 'implement', 'fix', 'review'].includes(job.kind)
   )
     return;
-  const feedback = task.feedback?.status === 'published' ? task.feedback.comments : [];
-  const text = [
+  const snapshot = job.kind === 'fix' ? publishedFixFeedback(task, job) : task.feedback;
+  const feedback = snapshot?.status === 'published' ? snapshot.comments.slice(0, 10) : [];
+  const taskText = [
     task.title,
     task.source?.title,
     task.requirements.slice(0, 3200),
     task.source?.body.slice(0, 2200),
     task.planning?.result?.text.slice(0, 2200),
-    task.reviewRecovery?.criteria.join(' '),
-    ...feedback.slice(0, 10).map((c) => (c.location?.path ?? '') + ' ' + c.body.slice(0, 240)),
   ].join(' ');
-  const terms = tokens(text).slice(0, 96);
-  if (!terms.length) return;
-  // Only matched query tokens contribute, including when a stored index still contains stop words.
+  const text = [
+    taskText,
+    task.reviewRecovery?.criteria.join(' '),
+    ...feedback.map((c) => (c.location?.path ?? '') + ' ' + c.body.slice(0, 240)),
+  ].join(' ');
+  const keys = [
+    ...new Set([
+      ...(task.reviewRecovery?.criteria ?? []),
+      ...feedback.map((c) => findingKey(task.id, c)).filter((key) => key !== undefined),
+      ...mentionedNames(taskText).filter((name) => criterionKey.test(name) && /[-_]/.test(name)),
+    ]),
+  ].slice(0, 96);
+  const paths = [
+    ...new Set([
+      ...feedback.map((c) => c.location?.path).filter(repoPath),
+      ...mentionedPaths(text),
+    ]),
+  ].slice(0, 96 - keys.length);
+  const terms = wordTokens(text).slice(0, 96 - keys.length - paths.length);
+  if (!keys.length && !paths.length && !terms.length) return;
+  // Compare exact identifiers with the saved metadata. Older indexes may fold path case
+  // or omit root paths and full criterion keys.
   const rows = store.db
     .prepare(
-      `SELECT l.data, max(x.weight)>=12 AS exact_path
-    FROM review_lesson_terms x JOIN review_lessons l ON l.repository=x.repository AND l.id=x.lesson_id
-    JOIN tasks s ON s.id=l.task_id LEFT JOIN review_groups g ON g.id=json_extract(s.data,'$.groupId')
-    WHERE x.repository=? AND x.term IN (SELECT value FROM json_each(?)) AND l.task_id<>?
-      AND json_extract(s.data,'$.state')='complete' AND json_extract(s.data,'$.revision.head')=l.head AND json_extract(s.data,'$.review.id')=l.review_id
-      AND json_extract(g.data,'$.deletedAt') IS NULL AND json_extract(g.data,'$.deletion') IS NULL
-    GROUP BY l.id HAVING exact_path OR count(*)>=2 AND sum(x.weight)>=2
-    ORDER BY exact_path DESC,sum(x.weight) DESC,l.confirmed_at DESC,l.id LIMIT 3`,
+      `WITH words AS (
+        SELECT lesson_id, count(*) AS hits, sum(weight) AS score
+        FROM review_lesson_terms
+        WHERE repository=$repository AND term IN (SELECT value FROM json_each($terms))
+        GROUP BY lesson_id
+      ), paths AS (SELECT value FROM json_each($paths)),
+      candidates AS (
+        SELECT l.data,l.id,l.confirmed_at,w.hits,coalesce(w.score,0) AS score,
+          (json_extract(l.data,'$.component') IN (SELECT value FROM paths)
+            OR json_extract(l.data,'$.test') IN (SELECT value FROM paths)) AS exact_path,
+          json_extract(l.data,'$.key') IN (SELECT value FROM json_each($keys)) AS exact_key
+        FROM review_lessons l JOIN tasks s ON s.id=l.task_id
+        LEFT JOIN words w ON w.lesson_id=l.id
+        LEFT JOIN review_groups g ON g.id=json_extract(s.data,'$.groupId')
+        WHERE l.repository=$repository AND l.task_id<>$task
+          AND json_extract(s.data,'$.state')='complete' AND json_extract(s.data,'$.revision.head')=l.head AND json_extract(s.data,'$.review.id')=l.review_id
+          AND json_extract(g.data,'$.deletedAt') IS NULL AND json_extract(g.data,'$.deletion') IS NULL
+      )
+      SELECT data FROM candidates WHERE exact_path OR exact_key OR hits>=2 AND score>=2
+      ORDER BY exact_path DESC,exact_key DESC,score DESC,confirmed_at DESC,id LIMIT 3`,
     )
-    .all(repository(task), JSON.stringify(terms), task.id);
+    .all({
+      $repository: repository(task),
+      $task: task.id,
+      $terms: JSON.stringify(terms),
+      $paths: JSON.stringify(paths),
+      $keys: JSON.stringify(keys),
+    });
   const matches = [];
   let bytes = 0;
   for (const row of rows) {

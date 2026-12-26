@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { daddyFixture } from './daddy-fixture.js';
 import { DemoProvider } from '../src/providers/demo.js';
 import { prRef, type Job, type Task } from '../src/core/types.js';
@@ -11,6 +11,7 @@ import {
   appendReviewLessons,
 } from '../src/core/review-lessons.js';
 import { buildContext } from '../src/runtime/context.js';
+import { taskSession } from '../src/runtime/agent.js';
 import { Store } from '../src/core/store.js';
 import { git } from '../src/runtime/git.js';
 
@@ -24,6 +25,19 @@ const annotated = (text = note, m = meta) =>
   JSON.stringify(m) +
   ' -->';
 
+function promptFor(store: Store, task: Task, job: Job) {
+  return taskSession({
+    task,
+    job,
+    cwd: task.repoPath,
+    prompt: buildContext(store, task, job),
+    signal: new AbortController().signal,
+    onSession: () => {},
+    onEvent: () => {},
+    onTool: async () => undefined,
+  }).prompt;
+}
+
 async function lessonFixture() {
   const f = daddyFixture(true),
     group = f.daddy.create({ workspaceId: f.workspace.id });
@@ -32,6 +46,8 @@ async function lessonFixture() {
   mkdirSync(join(root, 'tests'));
   writeFileSync(join(root, meta.component), 'export const queue=1;\n');
   writeFileSync(join(root, meta.test), '// regression case for both consumers\n');
+  writeFileSync(join(root, 'package.json'), '{}\n');
+  writeFileSync(join(root, 'reviewer.config.ts'), 'export {};\n');
   await git(['init', '-q'], root);
   await git(['add', '.'], root);
   await git(
@@ -161,14 +177,44 @@ it('reuses only independently reviewed, published lessons on completed revisions
   }
 });
 
-it('filters review vocabulary before building the prompt for new and previously stored lessons', async () => {
-  const { f, target, job, source, stage, close } = await lessonFixture();
+it('matches published lesson keys and content, excluding review vocabulary on either index', async () => {
+  const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'доставка публикации уже работает без отдельной очереди. ревью касалось только того сбоя.';
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы.';
+  const lesson = { ...meta, key: 'reviewer-timeout' };
   let stopped = false;
   try {
-    await stage(annotated(text));
+    await stage(annotated(text, lesson));
     await f.engine.publish(source.id);
+    const ref = { ...prRef(source), number: 170, url: source.ref.url.replace(/169$/, '170') };
+    const pr = await provider.getPR(ref);
+    f.store.setSetting('demo-pr:' + ref.number, { ...pr, head });
+    const correction = await f.engine.create({
+      ref,
+      repoPath: source.repoPath,
+      groupId: source.groupId,
+      workspaceId: source.workspaceId,
+      requirements: '',
+    });
+    f.store.saveTask({ ...correction, title: 'Новая задача' });
+    await f.engine.review(correction.id);
+    const review = f.store.claim((j) => j.taskId === correction.id)!;
+    await f.engine.broker.call(review, 'add_comment', {
+      key: lesson.key,
+      body: 'Очередь зависает',
+      path: 'src/order.ts',
+      line: 1,
+    });
+    await f.engine.completeJob(review, {
+      status: 'completed',
+      checkedHead: head,
+      summary: 'Checked',
+    });
+    f.store.saveJob({ ...review, status: 'completed' });
+    await f.engine.publish(correction.id);
+    const fix = f.store.jobs().find((j) => j.taskId === correction.id && j.kind === 'fix')!;
+    const published = f.store.getTask(correction.id).feedback!;
+    expect(published.status).toBe('published');
     const ticket: Task = {
       ...target,
       ref: { ...prRef(target), kind: 'ticket', key: 'T-1' },
@@ -180,47 +226,135 @@ it('filters review vocabulary before building the prompt for new and previously 
         ['без отдельной', false],
         ['ревью уже', false],
         ['только того', false],
+        ['проверить все тарифы', false],
+        ['есть ли в этом списке скидки', false],
+        ['при проверке ревьюером', false],
         ['доставка уже', false],
         ['доставка доставка', false],
         ['доставка публикации', true],
+        [lesson.key, true],
+        ['worker-timeout', false],
       ] as const) {
-        expect
-          .soft(buildContext(store, { ...ticket, requirements }, job).includes(text), requirements)
-          .toBe(expected);
+        for (const [kind, role] of [
+          ['plan', 'author'],
+          ['implement', 'author'],
+          ['fix', 'author'],
+          ['review', 'reviewer'],
+        ] as const) {
+          const task =
+            kind === 'plan' || kind === 'implement' ? ticket : { ...ticket, ref: target.ref };
+          expect
+            .soft(
+              promptFor(store, { ...task, requirements }, { ...job, kind, role }).includes(text),
+              kind + ' ' + requirements,
+            )
+            .toBe(expected);
+        }
       }
-      const reviewRecovery = {
+      const recovery = {
         reviewId: 'earlier-review',
         revision: ticket.revision!,
         branch: 'work',
         targetBranch: 'main',
         fingerprint: 'earlier-feedback',
-        criteria: [meta.key],
         attempts: [],
         runId: job.id,
       };
-      expect(buildContext(store, { ...ticket, reviewRecovery }, job)).toContain(text);
+      for (const [key, expected] of [
+        [lesson.key, true],
+        ['timeout', false],
+        ['worker-timeout', false],
+      ] as const) {
+        const fromRecovery = promptFor(
+          store,
+          {
+            ...target,
+            title: ticket.title,
+            requirements: '',
+            reviewRecovery: { ...recovery, criteria: [key] },
+          },
+          job,
+        );
+        expect.soft(fromRecovery.includes(text), 'recovery ' + key).toBe(expected);
+        const current = store.getTask(correction.id);
+        const feedback =
+          key === lesson.key
+            ? current.feedback!
+            : {
+                ...published,
+                comments: published.comments.map((comment) => ({
+                  ...comment,
+                  body: comment.body.replace(lesson.key, key),
+                  marker: comment.marker?.replace(lesson.key, key),
+                })),
+              };
+        const task = { ...current, feedback };
+        const fromFeedback = promptFor(store, task, fix);
+        expect(fromFeedback).toContain('Очередь зависает');
+        expect.soft(fromFeedback.includes(text), 'published ' + key).toBe(expected);
+        expect(
+          promptFor(store, { ...task, feedback: { ...feedback, status: 'draft' } }, fix),
+        ).not.toContain(text);
+        const conflict = {
+          ...current,
+          fixingMergeConflict: true,
+          conflictFeedback: { reviewId: current.review!.id, snapshot: feedback },
+        };
+        expect
+          .soft(promptFor(store, conflict, fix).includes(text), 'conflict ' + key)
+          .toBe(expected);
+      }
     };
     check(f.store);
     // The old writer kept these words. Reopen SQLite without rewriting or republishing the lesson.
-    f.store.db
-      .prepare('UPDATE review_lessons SET terms=json_patch(terms,?) WHERE task_id=?')
-      .run(
-        JSON.stringify({ без: 1, отдельной: 1, ревью: 1, уже: 1, только: 1, того: 1 }),
-        source.id,
-      );
+    f.store.db.prepare('UPDATE review_lessons SET terms=json_patch(terms,?) WHERE task_id=?').run(
+      JSON.stringify({
+        без: 1,
+        отдельной: 1,
+        ревью: 1,
+        уже: 1,
+        только: 1,
+        того: 1,
+        проверить: 1,
+        все: 1,
+        есть: 1,
+        этом: 1,
+        проверке: 1,
+        ревьюером: 1,
+        reviewer: 4,
+        'path:src/queue.ts': 12,
+        'path:tests/queue.test.ts': 12,
+      }),
+      source.id,
+    );
     const readIndex = (store: Store) => store.db.prepare('SELECT * FROM review_lesson_terms').all();
     const before = readIndex(f.store);
     const jobs = f.store.jobs().length;
     await close(true);
     stopped = true;
-    const reopened = new Store(join(f.dir, 'state.sqlite'));
+    const reopened = daddyFixture(true, 1, f.dir);
     try {
-      check(reopened);
-      expect(readIndex(reopened)).toEqual(before);
-      expect(reopened.jobs()).toHaveLength(jobs);
+      check(reopened.store);
+      expect(readIndex(reopened.store)).toEqual(before);
+      expect(reopened.store.jobs()).toHaveLength(jobs);
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
+      expect(reopened.agentRuntime.run).not.toHaveBeenCalled();
+      vi.spyOn(reopened.checkouts, 'prepare').mockResolvedValue(f.dir);
+      reopened.agentRuntime.run.mockResolvedValue({
+        status: 'incomplete',
+        checkedHead: head,
+        summary: 'Stopped after prompt delivery',
+      });
+      await reopened.worker.tick();
+      await vi.waitFor(() => expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(1));
+      const input = reopened.agentRuntime.run.mock.calls[0][0];
+      expect(input.job.id).toBe(fix.id);
+      const prompt = taskSession(input).prompt;
+      expect(prompt).toContain('Очередь зависает');
+      expect.soft(prompt).toContain(text);
+      expect(readIndex(reopened.store)).toEqual(before);
     } finally {
-      reopened.close();
+      await reopened.close(true);
     }
   } finally {
     if (stopped) rmSync(f.dir, { recursive: true, force: true });
@@ -385,25 +519,43 @@ it('points to the original GitHub lines for a recurring published finding withou
   }
 });
 
-it('ranks exact paths, limits the shared excerpt and gives near-limit task evidence priority', async () => {
-  const { f, source, target, job, lookup, stage, close } = await lessonFixture();
-  try {
-    await stage(annotated());
-    await f.engine.publish(source.id);
-    const saved = f.store.db.prepare('SELECT * FROM review_lessons').get()!;
-    const sourceData = f.store.getTask(source.id);
-    for (let i = 0; i < 5; i++) {
-      const next = { ...sourceData, id: 'completed-' + i };
-      f.store.saveTask(next);
-      const data = {
-        ...JSON.parse(String(saved.data)),
-        key: 'session-branch-status-history-storage-' + i,
-        component: 'other/file' + i + '.ts',
-        text: 'Long but relevant receipt observation. '.repeat(8),
-      };
-      f.store.db
-        .prepare('INSERT INTO review_lessons VALUES(?,?,?,?,?,?,?,?)')
-        .run(
+it.each(
+  [meta, { ...meta, component: 'package.json', test: 'reviewer.config.ts' }].flatMap((paths) =>
+    [false, true].map((legacy) => ({ ...paths, legacy })),
+  ),
+)(
+  'ranks the exact component $component and test $test ahead of higher word scores (legacy=$legacy)',
+  async (paths) => {
+    const { f, source, target, job, lookup, stage, close } = await lessonFixture();
+    try {
+      await stage(annotated(note, paths));
+      await f.engine.publish(source.id);
+      if (paths.legacy) {
+        const oldTerms = {
+          ...(paths.component.includes('/')
+            ? {
+                ['path:' + paths.component.toLowerCase()]: 12,
+                ['path:' + paths.test.toLowerCase()]: 12,
+              }
+            : { reviewer: 4 }),
+        };
+        f.store.db
+          .prepare('UPDATE review_lessons SET terms=json_patch(terms,?) WHERE task_id=?')
+          .run(JSON.stringify(oldTerms), source.id);
+      }
+      const saved = f.store.db.prepare('SELECT * FROM review_lessons').get()!;
+      const sourceData = f.store.getTask(source.id);
+      for (let i = 0; i < 5; i++) {
+        const next = { ...sourceData, id: 'completed-' + i };
+        f.store.saveTask(next);
+        const data = {
+          ...JSON.parse(String(saved.data)),
+          key: 'session-branch-status-history-storage-' + i,
+          component: 'src/Queue.ts',
+          test: 'tests/Queue.test.ts',
+          text: 'Long but relevant receipt observation. '.repeat(8),
+        };
+        f.store.db.prepare('INSERT INTO review_lessons VALUES(?,?,?,?,?,?,?,?)').run(
           saved.repository,
           'other-' + i,
           next.id,
@@ -411,34 +563,43 @@ it('ranks exact paths, limits the shared excerpt and gives near-limit task evide
           saved.head,
           saved.confirmed_at,
           JSON.stringify(data),
-          JSON.stringify({ session: 4, branch: 4, status: 4, history: 4, storage: 4 }),
+          JSON.stringify({
+            session: 4,
+            branch: 4,
+            status: 4,
+            history: 4,
+            storage: 4,
+            ...(paths.legacy ? { 'path:src/queue.ts': 12, 'path:tests/queue.test.ts': 12 } : {}),
+          }),
         );
+      }
+      const competing = {
+        ...target,
+        title: 'session branch status history storage',
+        requirements: '',
+      };
+      expect(lookup(competing).map((l) => l.key)).toEqual([
+        'session-branch-status-history-storage-0',
+        'session-branch-status-history-storage-1',
+        'session-branch-status-history-storage-2',
+      ]);
+      for (const path of [paths.component, paths.test]) {
+        const prompt = promptFor(f.store, { ...competing, requirements: path }, job);
+        const matches = lookup({ ...competing, requirements: path });
+        expect(matches).toHaveLength(3);
+        expect.soft(matches[0]?.component, path).toBe(paths.component);
+        const excerpt = JSON.stringify(matches);
+        expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(2400);
+        expect(prompt).toContain(excerpt);
+      }
+      const text = 'The user’s complete acceptance criteria.';
+      target.requirements = paths.component;
+      expect(appendReviewLessons(f.store, target, job, text, text.length + 3)).toBe(text);
+      expect(appendReviewLessons(f.store, target, job, text, 5000)).toContain(note);
+      f.store.db.prepare('DELETE FROM tasks WHERE id=?').run(source.id);
+      expect(lookup().some((l) => l.key === meta.key)).toBe(false);
+    } finally {
+      await close();
     }
-    const competing = {
-      ...target,
-      title: 'session branch status history storage',
-      requirements: '',
-    };
-    expect(lookup(competing).map((l) => l.component)).toEqual([
-      'other/file0.ts',
-      'other/file1.ts',
-      'other/file2.ts',
-    ]);
-    for (const path of [meta.component, meta.test]) {
-      const prompt = buildContext(f.store, { ...competing, requirements: path }, job);
-      const matches = lookup({ ...competing, requirements: path });
-      expect(matches).toHaveLength(3);
-      expect.soft(matches[0]?.component, path).toBe(meta.component);
-      const excerpt = JSON.stringify(matches);
-      expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(2400);
-      expect(prompt).toContain(excerpt);
-    }
-    const text = 'The user’s complete acceptance criteria.';
-    expect(appendReviewLessons(f.store, target, job, text, text.length + 3)).toBe(text);
-    expect(appendReviewLessons(f.store, target, job, text, 5000)).toContain(note);
-    f.store.db.prepare('DELETE FROM tasks WHERE id=?').run(source.id);
-    expect(lookup().some((l) => l.key === meta.key)).toBe(false);
-  } finally {
-    await close();
-  }
-});
+  },
+);
