@@ -405,24 +405,20 @@ function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
   if (previous && adjoining.test(gap)) {
     return /^(?:i|we|you|he|she|they)$/.test(previous) || modal.test(previous);
   }
-  // The object identifies a standalone review request even with a recipient or other modifier.
-  const object = tokens[i + 2];
-  const predicate = tokens[i + 3];
+  if (word !== 'request' || (previous && !/[.!?\n]/.test(gap))) return false;
+  // Find the object of the imperative. Both "request a code review" and
+  // "request changes to the code" refer to a review action.
+  const following = (index: number) => {
+    const token = tokens[index];
+    return token && /^[ \t]+$/.test(token.gap) ? token.word : undefined;
+  };
+  let index = i + 1;
+  if (/^(?:a|an|the)$/.test(following(index) ?? '')) index++;
+  if (following(index) === 'code') index++;
+  if (!/^(?:reviews?|changes|edits|fixes)$/.test(following(index) ?? '')) return false;
   // An auxiliary here makes the preceding words a subject ("Request code changes are delayed").
-  const hasPredicate =
-    predicate &&
-    /^[ \t]+$/.test(predicate.gap) &&
-    (/^(?:is|are|was|were|has|have|had)$/.test(predicate.word) || modal.test(predicate.word));
-  return (
-    word === 'request' &&
-    (!previous || /[.!?\n]/.test(gap)) &&
-    code?.word === 'code' &&
-    /^[ \t]+$/.test(code.gap) &&
-    object !== undefined &&
-    /^(?:reviews?|changes|edits|fixes)$/.test(object.word) &&
-    /^[ \t]+$/.test(object.gap) &&
-    !hasPredicate
-  );
+  const predicate = following(index + 1) ?? '';
+  return !/^(?:is|are|was|were|has|have|had)$/.test(predicate) && !modal.test(predicate);
 }
 
 function technicalCompounds(text: string): [string, string][] {
