@@ -189,14 +189,22 @@ it('reuses only independently reviewed, published lessons on completed revisions
 // A one-slot worker scans the queue on every tick. Split deliveries across
 // independent databases instead of making a single test drain every example.
 const deliveryBatches = 3;
-const lessonProfiles = [
+function batchDeliveryProfiles<T extends object>(profiles: readonly T[]) {
+  return profiles.flatMap((profile) =>
+    Array.from({ length: deliveryBatches }, (_, batch) => ({ ...profile, batch })),
+  );
+}
+
+function deliveryCases<T>(cases: readonly T[], batch: number) {
+  return cases.filter((_, i) => i % deliveryBatches === batch);
+}
+
+const lessonProfiles = batchDeliveryProfiles([
   { key: 'reviewer-timeout', legacy: true },
   { key: 'signOut', legacy: false },
   { key: 'signOut', legacy: true },
   { key: 'reviewerTimeout', legacy: true },
-].flatMap((profile) =>
-  Array.from({ length: deliveryBatches }, (_, batch) => ({ ...profile, batch })),
-);
+]);
 
 const deliveryTitle =
   'matches published lesson keys and content ($key, legacy=$legacy, batch=$batch)';
@@ -374,7 +382,7 @@ it.each(lessonProfiles)(deliveryTitle, async ({ key, legacy, batch }) => {
         ]),
     ];
     const { queued, queueCorrection } = lessonCorrections({ f, provider, source, head });
-    const inputs = cases.filter((_, i) => i % deliveryBatches === batch);
+    const inputs = deliveryCases(cases, batch);
     const { correction, fix } = await queueCorrection(inputs[0], 0);
     for (const [i, row] of inputs.slice(1).entries()) await queueCorrection(row, i + 1);
     const published = f.store.getTask(correction.id).feedback!;
@@ -832,9 +840,11 @@ async function checkDeliveredLessons(
   expect(reopened.store.jobs()).toHaveLength(jobs);
 }
 
-it.each([false, true])(
-  'preserves HTTP method pairs and excludes review actions (legacy=%s)',
-  async (legacy) => {
+const indexDeliveryProfiles = batchDeliveryProfiles([{ legacy: false }, { legacy: true }]);
+
+it.each(indexDeliveryProfiles)(
+  'preserves HTTP method pairs and excludes review actions (legacy=$legacy, batch=$batch)',
+  async ({ legacy, batch }) => {
     const fixture = await lessonFixture();
     const { f, source, target, job, stage, close, head } = fixture;
     const text =
@@ -895,16 +905,16 @@ it.each([false, true])(
           .run(JSON.stringify(legacyTerms), source.id);
       }
       const { queued, queueCorrection } = lessonCorrections(fixture);
+      const isConflictCase = (row: CorrectionCase) =>
+        (row.body === 'request' && row.requirements === 'GET') ||
+        (row.body === 'комментарий' && row.requirements === 'ревьюер оставит');
+      expect(cases.filter(isConflictCase)).toHaveLength(2);
       const conflictCases: { taskId: string; fix: Job; expected: boolean }[] = [];
-      for (const [i, row] of cases.entries()) {
+      for (const [i, row] of deliveryCases(cases, batch).entries()) {
         const { correction, fix } = await queueCorrection(row, i);
-        if (
-          (row.body === 'request' && row.requirements === 'GET') ||
-          (row.body === 'комментарий' && row.requirements === 'ревьюер оставит')
-        )
+        if (isConflictCase(row))
           conflictCases.push({ taskId: correction.id, fix, expected: row.expected });
       }
-      expect(conflictCases).toHaveLength(2);
       const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
       const before = f.store.db.prepare(index).all();
       await close(true);
@@ -913,15 +923,17 @@ it.each([false, true])(
       try {
         await checkDeliveredLessons(reopened, f.dir, head, queued, meta.key);
         const jobs = reopened.store.jobs().length;
-        for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
-          for (const [first, second, expected] of words) {
-            const requirements = first + ' ' + second;
-            const prompt = promptFor(
-              reopened.store,
-              { ...target, title: '', requirements },
-              { ...job, kind },
-            );
-            expect.soft(prompt.includes(text), kind + ' ' + requirements).toBe(expected);
+        if (batch === 0) {
+          for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
+            for (const [first, second, expected] of words) {
+              const requirements = first + ' ' + second;
+              const prompt = promptFor(
+                reopened.store,
+                { ...target, title: '', requirements },
+                { ...job, kind },
+              );
+              expect.soft(prompt.includes(text), kind + ' ' + requirements).toBe(expected);
+            }
           }
         }
         for (const { taskId, fix, expected } of conflictCases) {
@@ -951,9 +963,9 @@ it.each([false, true])(
   },
 );
 
-it.each([false, true])(
-  'matches a technical word pair only in the lesson that binds its terms after restart (legacy=%s)',
-  async (legacy) => {
+it.each(indexDeliveryProfiles)(
+  'matches a technical word pair only in the lesson that binds its terms after restart (legacy=$legacy, batch=$batch)',
+  async ({ legacy, batch }) => {
     const fixture = await lessonFixture();
     const { f, source, target, job, provider, stage, close, head } = fixture;
     const key = 't5-cache';
@@ -1048,16 +1060,16 @@ it.each([false, true])(
       cases.push({ requirements: '', key: 'response-code', expected: true });
 
       const { queued, queueCorrection } = lessonCorrections(fixture);
+      const isConflictCase = (row: CorrectionCase) =>
+        (row.requirements === 'code' && row.body === 'response') ||
+        (row.requirements === 'изменения' && row.body === 'проверял');
+      expect(cases.filter(isConflictCase)).toHaveLength(2);
       const conflictCases = [];
-      for (const [i, row] of cases.entries()) {
+      for (const [i, row] of deliveryCases(cases, batch).entries()) {
         const { correction, fix } = await queueCorrection(row, i);
-        if (
-          (row.requirements === 'code' && row.body === 'response') ||
-          (row.requirements === 'изменения' && row.body === 'проверял')
-        )
+        if (isConflictCase(row))
           conflictCases.push({ taskId: correction.id, fix, expected: row.expected });
       }
-      expect(conflictCases).toHaveLength(2);
       const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
       const before = f.store.db.prepare(index).all();
       await close(true);
@@ -1067,35 +1079,37 @@ it.each([false, true])(
         await checkDeliveredLessons(reopened, f.dir, head, queued, key);
         const jobCount = reopened.store.jobs().length;
         const input = { ...target, title: '', feedback: undefined };
-        for (const [count, expected] of [
-          [94, [key]],
-          [95, []],
-        ] as const) {
-          const filler = Array.from({ length: count }, (_, i) => 'filler' + i).join(' ');
-          const requirements = filler + ' response code';
-          expect
-            .soft(lessonKeys(promptFor(reopened.store, { ...input, requirements }, job)))
-            .toEqual(expected);
-        }
-        for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
-          for (const [first, second, expected] of pairs) {
-            const requirements = first + ' ' + second;
+        if (batch === 0) {
+          for (const [count, expected] of [
+            [94, [key]],
+            [95, []],
+          ] as const) {
+            const filler = Array.from({ length: count }, (_, i) => 'filler' + i).join(' ');
+            const requirements = filler + ' response code';
             expect
-              .soft(
-                lessonKeys(
-                  promptFor(
-                    reopened.store,
-                    { ...input, requirements },
-                    {
-                      ...job,
-                      kind,
-                      role: kind === 'review' ? 'reviewer' : 'author',
-                    },
+              .soft(lessonKeys(promptFor(reopened.store, { ...input, requirements }, job)))
+              .toEqual(expected);
+          }
+          for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
+            for (const [first, second, expected] of pairs) {
+              const requirements = first + ' ' + second;
+              expect
+                .soft(
+                  lessonKeys(
+                    promptFor(
+                      reopened.store,
+                      { ...input, requirements },
+                      {
+                        ...job,
+                        kind,
+                        role: kind === 'review' ? 'reviewer' : 'author',
+                      },
+                    ),
                   ),
-                ),
-                kind + ' ' + requirements,
-              )
-              .toEqual(expected ? [key] : []);
+                  kind + ' ' + requirements,
+                )
+                .toEqual(expected ? [key] : []);
+            }
           }
         }
         for (const { taskId, fix, expected } of conflictCases) {
@@ -1110,26 +1124,28 @@ it.each([false, true])(
             .soft(lessonKeys(promptFor(reopened.store, conflict, fix)))
             .toEqual(expected ? [key] : []);
         }
-        for (const [criteria, expected] of [
-          [['response-code'], [key]],
-          [['проверял-изменения'], []],
-          [[reviewKey], [reviewKey]],
-        ] as const) {
-          const recovered: Task = {
-            ...input,
-            requirements: '',
-            reviewRecovery: {
-              reviewId: 'earlier-review',
-              revision: input.revision!,
-              branch: 'work',
-              targetBranch: 'main',
-              fingerprint: 'earlier-feedback',
-              attempts: [],
-              runId: job.id,
-              criteria: [...criteria],
-            },
-          };
-          expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(expected);
+        if (batch === 0) {
+          for (const [criteria, expected] of [
+            [['response-code'], [key]],
+            [['проверял-изменения'], []],
+            [[reviewKey], [reviewKey]],
+          ] as const) {
+            const recovered: Task = {
+              ...input,
+              requirements: '',
+              reviewRecovery: {
+                reviewId: 'earlier-review',
+                revision: input.revision!,
+                branch: 'work',
+                targetBranch: 'main',
+                fingerprint: 'earlier-feedback',
+                attempts: [],
+                runId: job.id,
+                criteria: [...criteria],
+              },
+            };
+            expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(expected);
+          }
         }
         expect(reopened.store.db.prepare(index).all()).toEqual(before);
         expect(reopened.store.jobs()).toHaveLength(jobCount);
@@ -1192,9 +1208,9 @@ async function publishTechnicalLessons(
   return taskIds;
 }
 
-it.each([false, true])(
-  'uses visible technical compounds and excludes review requests after restart (legacy=%s)',
-  async (legacy) => {
+it.each(indexDeliveryProfiles)(
+  'uses visible technical compounds and excludes review requests after restart (legacy=$legacy, batch=$batch)',
+  async ({ legacy, batch }) => {
     const fixture = await lessonFixture();
     const { f, target, job, close, head } = fixture;
     const lessons = [
@@ -1300,13 +1316,15 @@ it.each([false, true])(
         expectedKeys: requestKeys,
       });
       const { queued, queueCorrection } = lessonCorrections(fixture);
+      const isConflictCase = (row: CorrectionCase) =>
+        row.requirements === 'code' && ['response', 'requests'].includes(row.body ?? '');
+      expect(cases.filter(isConflictCase)).toHaveLength(2);
       const conflictCases = [];
-      for (const [i, row] of cases.entries()) {
+      for (const [i, row] of deliveryCases(cases, batch).entries()) {
         const { correction, fix } = await queueCorrection(row, i);
-        if (row.requirements === 'code' && ['response', 'requests'].includes(row.body ?? ''))
+        if (isConflictCase(row))
           conflictCases.push({ taskId: correction.id, fix, keys: row.expectedKeys });
       }
-      expect(conflictCases).toHaveLength(2);
       const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
       const before = f.store.db.prepare(index).all();
       await close(true);
@@ -1324,25 +1342,27 @@ it.each([false, true])(
           };
           expect.soft(lessonKeys(promptFor(reopened.store, conflict, fix))).toEqual(keys);
         }
-        const recovered: Task = {
-          ...target,
-          title: '',
-          requirements: '',
-          feedback: undefined,
-          reviewRecovery: {
-            reviewId: 'earlier-review',
-            revision: target.revision!,
-            branch: 'work',
-            targetBranch: 'main',
-            fingerprint: 'earlier-feedback',
-            attempts: [],
-            runId: job.id,
-            criteria: ['response-code'],
-          },
-        };
-        expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(responseKeys);
-        recovered.reviewRecovery!.criteria = ['request-code'];
-        expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(requestKeys);
+        if (batch === 0) {
+          const recovered: Task = {
+            ...target,
+            title: '',
+            requirements: '',
+            feedback: undefined,
+            reviewRecovery: {
+              reviewId: 'earlier-review',
+              revision: target.revision!,
+              branch: 'work',
+              targetBranch: 'main',
+              fingerprint: 'earlier-feedback',
+              attempts: [],
+              runId: job.id,
+              criteria: ['response-code'],
+            },
+          };
+          expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(responseKeys);
+          recovered.reviewRecovery!.criteria = ['request-code'];
+          expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(requestKeys);
+        }
         expect(reopened.store.db.prepare(index).all()).toEqual(before);
         for (const taskId of taskIds)
           expect(
@@ -1358,15 +1378,17 @@ it.each([false, true])(
   },
 );
 
-const requestDeliveryProfiles = [false, true].flatMap((legacy) =>
-  [false, true].flatMap((qualified) =>
-    [false, true].map((article) => ({ legacy, qualified, article })),
+const requestDeliveryProfiles = batchDeliveryProfiles(
+  [false, true].flatMap((legacy) =>
+    [false, true].flatMap((qualified) =>
+      [false, true].map((article) => ({ legacy, qualified, article })),
+    ),
   ),
 );
 
 it.each(requestDeliveryProfiles)(
-  'distinguishes review requests from field identifiers after restart (legacy=$legacy, qualified=$qualified, article=$article)',
-  async ({ legacy, qualified, article }) => {
+  'distinguishes review requests from field identifiers after restart (legacy=$legacy, qualified=$qualified, article=$article, batch=$batch)',
+  async ({ legacy, qualified, article, batch }) => {
     const fixture = await lessonFixture();
     const { f, target, job, close, head } = fixture;
     const reviewRequest = qualified
@@ -1447,12 +1469,13 @@ it.each(requestDeliveryProfiles)(
       );
 
       const { queued, queueCorrection } = lessonCorrections(fixture);
+      const isSplit = (row: CorrectionCase) => Boolean(row.requirements && row.body);
+      expect(cases.filter(isSplit)).toHaveLength(2);
       const split = [];
-      for (const [i, row] of cases.entries()) {
+      for (const [i, row] of deliveryCases(cases, batch).entries()) {
         const correction = await queueCorrection(row, i);
-        if (row.requirements && row.body) split.push(correction);
+        if (isSplit(row)) split.push(correction);
       }
-      expect(split).toHaveLength(2);
       const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
       const before = f.store.db.prepare(index).all();
       await close(true);
@@ -1470,39 +1493,41 @@ it.each(requestDeliveryProfiles)(
           };
           expect.soft(lessonKeys(promptFor(reopened.store, conflict, fix))).toEqual(technicalKeys);
         }
-        const recovered: Task = {
-          ...target,
-          title: '',
-          requirements: '',
-          feedback: undefined,
-          reviewRecovery: {
-            reviewId: 'earlier-review',
-            revision: target.revision!,
-            branch: 'work',
-            targetBranch: 'main',
-            fingerprint: 'earlier-feedback',
-            attempts: [],
-            runId: job.id,
-            criteria: ['request-code'],
-          },
-        };
-        expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(technicalKeys);
-        for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
-          for (const [requirements, keys] of [
-            [extended, []],
-            [question, technicalKeys],
-          ] as const) {
-            expect
-              .soft(
-                lessonKeys(
-                  promptFor(
-                    reopened.store,
-                    { ...recovered, reviewRecovery: undefined, requirements },
-                    { ...job, kind },
+        if (batch === 0) {
+          const recovered: Task = {
+            ...target,
+            title: '',
+            requirements: '',
+            feedback: undefined,
+            reviewRecovery: {
+              reviewId: 'earlier-review',
+              revision: target.revision!,
+              branch: 'work',
+              targetBranch: 'main',
+              fingerprint: 'earlier-feedback',
+              attempts: [],
+              runId: job.id,
+              criteria: ['request-code'],
+            },
+          };
+          expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(technicalKeys);
+          for (const kind of ['plan', 'implement', 'fix', 'review'] as const) {
+            for (const [requirements, keys] of [
+              [extended, []],
+              [question, technicalKeys],
+            ] as const) {
+              expect
+                .soft(
+                  lessonKeys(
+                    promptFor(
+                      reopened.store,
+                      { ...recovered, reviewRecovery: undefined, requirements },
+                      { ...job, kind },
+                    ),
                   ),
-                ),
-              )
-              .toEqual(keys);
+                )
+                .toEqual(keys);
+            }
           }
         }
         expect(reopened.store.db.prepare(index).all()).toEqual(before);
