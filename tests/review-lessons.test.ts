@@ -754,14 +754,15 @@ it.each([
         checkedHead: head,
         summary: 'Stopped after prompt delivery',
       });
-      await vi.waitFor(
-        async () => {
-          await reopened.worker.tick();
-          expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(queued.size);
-        },
-        { timeout: 5000 },
-      );
+      // One slot, one job per tick. Wait for its own group instead of spending
+      // the entire batch's time budget on fixed polling intervals.
       const jobIds = [...queued.keys()];
+      for (let i = 0; i < jobIds.length; i++) {
+        await reopened.worker.tick();
+        const active = reopened.store.jobs().find((job) => job.status === 'running');
+        if (active?.groupId) await reopened.worker.waitForGroup(active.groupId);
+        expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(i + 1);
+      }
       for (const [input] of reopened.agentRuntime.run.mock.calls) {
         const row = queued.get(input.job.id);
         if (!row) throw new Error('Unexpected correction job: ' + input.job.id);
