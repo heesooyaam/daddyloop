@@ -280,13 +280,14 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
     return;
   const snapshot = job.kind === 'fix' ? publishedFixFeedback(task, job) : task.feedback;
   const feedback = snapshot?.status === 'published' ? snapshot.comments.slice(0, 10) : [];
-  const taskText = [
+  const taskFields = [
     task.title,
     task.source?.title,
     task.requirements.slice(0, 3200),
     task.source?.body.slice(0, 2200),
     task.planning?.result?.text.slice(0, 2200),
-  ].join(' ');
+  ];
+  const taskText = taskFields.join(' ');
   const text = [
     taskText,
     task.reviewRecovery?.criteria.join(' '),
@@ -306,7 +307,14 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
     ]),
   ].slice(0, 96 - keys.length);
   const terms = wordTokens(text).slice(0, 96 - keys.length - paths.length);
-  if (!keys.length && !paths.length && !terms.length) return;
+  // A whole field may name LICENSE or a file with spaces. Compare the five
+  // bounded literals separately so ordinary titles don't displace search terms.
+  const literals = taskFields
+    .map((field) =>
+      field && field.length < 2200 ? field.trim().replace(/:\d+(?::\d+)?$/, '') : undefined,
+    )
+    .filter(repoPath);
+  if (!keys.length && !paths.length && !literals.length && !terms.length) return;
   // Compare exact identifiers with the saved metadata. Older indexes may fold path case
   // or omit root paths and full criterion keys.
   const rows = store.db
@@ -336,7 +344,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
       $repository: repository(task),
       $task: task.id,
       $terms: JSON.stringify(terms),
-      $paths: JSON.stringify(paths),
+      $paths: JSON.stringify([...paths, ...literals]),
       $keys: JSON.stringify(keys),
     });
   const matches = [];

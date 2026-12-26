@@ -48,6 +48,8 @@ async function lessonFixture() {
   writeFileSync(join(root, meta.test), '// regression case for both consumers\n');
   writeFileSync(join(root, 'package.json'), '{}\n');
   writeFileSync(join(root, 'reviewer.config.ts'), 'export {};\n');
+  writeFileSync(join(root, 'LICENSE'), 'Fixture license\n');
+  writeFileSync(join(root, 'tests/queue behavior.ts'), '// fixture\n');
   await git(['init', '-q'], root);
   await git(['add', '.'], root);
   await git(
@@ -520,9 +522,11 @@ it('points to the original GitHub lines for a recurring published finding withou
 });
 
 it.each(
-  [meta, { ...meta, component: 'package.json', test: 'reviewer.config.ts' }].flatMap((paths) =>
-    [false, true].map((legacy) => ({ ...paths, legacy })),
-  ),
+  [
+    meta,
+    { ...meta, component: 'package.json', test: 'reviewer.config.ts' },
+    { ...meta, component: 'LICENSE', test: 'tests/queue behavior.ts' },
+  ].flatMap((paths) => [false, true].map((legacy) => ({ ...paths, legacy }))),
 )(
   'ranks the exact component $component and test $test ahead of higher word scores (legacy=$legacy)',
   async (paths) => {
@@ -583,7 +587,12 @@ it.each(
         'session-branch-status-history-storage-1',
         'session-branch-status-history-storage-2',
       ]);
-      for (const path of [paths.component, paths.test]) {
+      for (const path of [
+        paths.component,
+        paths.test,
+        paths.component + ':32',
+        paths.test + ':7:1',
+      ]) {
         const prompt = promptFor(f.store, { ...competing, requirements: path }, job);
         const matches = lookup({ ...competing, requirements: path });
         expect(matches).toHaveLength(3);
@@ -591,6 +600,12 @@ it.each(
         const excerpt = JSON.stringify(matches);
         expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(2400);
         expect(prompt).toContain(excerpt);
+      }
+      if (paths.component === 'LICENSE') {
+        expect(lookup({ ...competing, requirements: 'license' })[0]?.component).not.toBe('LICENSE');
+        expect(lookup({ ...competing, requirements: 'LICENSES' })[0]?.component).not.toBe(
+          'LICENSE',
+        );
       }
       const text = 'The user’s complete acceptance criteria.';
       target.requirements = paths.component;
