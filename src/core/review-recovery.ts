@@ -1189,6 +1189,7 @@ function releasedFeedback(
 interface SavedFix {
   revision: Revision;
   head: string;
+  resultRunId?: string;
   reviewId?: string;
   feedbackRevision?: Revision;
   target?: string;
@@ -3316,56 +3317,21 @@ export function previousReviewFix(store: Store, task: Task, job: Job, feedback?:
   }
 }
 
-function confirmedReviewFixes(
-  store: Store,
-  task: Task,
-  snapshot: ReviewSnapshot,
-  depth: 1 | 2,
-  conflictReview?: ReviewHandle,
-): Omit<ReviewRecovery, 'runId'> | undefined {
-  const review = conflictReview ?? task.review;
-  if (
-    task.kind !== 'code' ||
-    task.reportOnly ||
-    isTicket(task) ||
-    !review ||
-    !task.pr ||
-    snapshot.status !== 'published' ||
-    !sameRevision(snapshot.revision, review.revision) ||
-    (conflictReview
-      ? snapshot.revision.head !== task.revision?.head
-      : task.fixingMergeConflict || !sameRevision(snapshot.revision, task.revision))
-  )
-    return;
-  const last = task.reviewRecovery;
-  // The worker consumes the whole publication and the accepted plan. Re-entering
-  // with the same evidence must not elect a different subset of its findings.
-  if (
-    last &&
-    last.reviewId === review.id &&
-    sameRevision(last.revision, snapshot.revision) &&
-    last.branch === task.pr.branch &&
-    last.targetBranch === task.pr.targetBranch &&
-    publishedFeedbackForFingerprint(task, snapshot, last.fingerprint)
-  )
-    return;
-  let keys = [
-    ...new Set(
-      snapshot.comments.map((c) => findingKey(task.id, c)).filter((k): k is string => !!k),
-    ),
-  ];
-  const attempts: ReviewFixAttempt[] = [];
-  let head = snapshot.revision.head;
+// Follow only saves confirmed on this PR and target. A change outside the
+// recorded chain ends the history, even if an old commit reappears later.
+function* confirmedFixHistory(store: Store, task: Task, headAtReview: string) {
+  const { pr } = task;
+  const target = reviewTarget(task);
+  if (!pr || !target) return;
+  let head = headAtReview;
   let cursor = Number.MAX_SAFE_INTEGER;
   const seen = new Set([head]);
-  const recentHeads = new Set([head]);
-  const target = reviewTarget(task)!;
   const saved = store.db
     .prepare(`SELECT e.id,e.data,e.run_id,j.status,json_extract(j.data,'$.generation') AS generation FROM events e JOIN jobs j ON j.id=e.run_id AND j.task_id=e.task_id
     WHERE e.task_id=? AND e.id<? AND e.type='author.fixes_saved' AND json_extract(e.data,'$.head')=?
     AND json_extract(e.data,'$.revision.head')!=? AND json_extract(j.data,'$.kind')='fix' AND json_extract(j.data,'$.role')='author'
     ORDER BY e.id DESC LIMIT 1`);
-  while (keys.length && attempts.length < depth) {
+  while (true) {
     let row = saved.get(task.id, cursor, head, head);
     if (!row && task.ref.provider === 'github') {
       // retireIncludedFix verified ancestry and reread the PR. Follow its exact
@@ -3407,7 +3373,7 @@ function confirmedReviewFixes(
     if (
       receipt.target !== undefined
         ? receipt.target !== target
-        : receipt.targetBranch !== task.pr.targetBranch || receipt.branch !== task.pr.branch
+        : receipt.targetBranch !== pr.targetBranch || receipt.branch !== pr.branch
     )
       return;
     const confirmed = confirmedFix(
@@ -3427,12 +3393,89 @@ function confirmedReviewFixes(
       reviewId: receipt.reviewId,
       ...(receipt.feedbackRevision && { feedbackRevision: receipt.feedbackRevision }),
     };
+    yield { receipt, attempt, savedId: Number(row.id), cursor };
+    seen.add(attempt.before.head);
+    head = attempt.before.head;
+    cursor = Number(row.id);
+  }
+}
+
+// The earlier publication may have changed since the worker received it.
+// This evidence only selects the review instructions, never its source text.
+export function confirmedCorrectionStart(store: Store, task: Task) {
+  if (!task.revision) return;
+  for (const { receipt, attempt, savedId } of confirmedFixHistory(
+    store,
+    task,
+    task.revision.head,
+  )) {
+    const feedback =
+      releasedFeedback(
+        store,
+        task.id,
+        { ...attempt, runId: receipt.resultRunId ?? attempt.runId },
+        false,
+        savedId,
+      ) ?? resumedFixFeedback(store, task, attempt, receipt, savedId);
+    if (
+      feedback?.comments.length &&
+      receipt.feedbackHead === feedback.revision.head &&
+      receipt.feedbackFingerprint === feedbackFingerprint(feedback)
+    )
+      return attempt.before.head;
+  }
+}
+
+function confirmedReviewFixes(
+  store: Store,
+  task: Task,
+  snapshot: ReviewSnapshot,
+  depth: 1 | 2,
+  conflictReview?: ReviewHandle,
+): Omit<ReviewRecovery, 'runId'> | undefined {
+  const review = conflictReview ?? task.review;
+  if (
+    task.kind !== 'code' ||
+    task.reportOnly ||
+    isTicket(task) ||
+    !review ||
+    !task.pr ||
+    snapshot.status !== 'published' ||
+    !sameRevision(snapshot.revision, review.revision) ||
+    (conflictReview
+      ? snapshot.revision.head !== task.revision?.head
+      : task.fixingMergeConflict || !sameRevision(snapshot.revision, task.revision))
+  )
+    return;
+  const last = task.reviewRecovery;
+  // The worker consumes the whole publication and the accepted plan. Re-entering
+  // with the same evidence must not elect a different subset of its findings.
+  if (
+    last &&
+    last.reviewId === review.id &&
+    sameRevision(last.revision, snapshot.revision) &&
+    last.branch === task.pr.branch &&
+    last.targetBranch === task.pr.targetBranch &&
+    publishedFeedbackForFingerprint(task, snapshot, last.fingerprint)
+  )
+    return;
+  let keys = [
+    ...new Set(
+      snapshot.comments.map((c) => findingKey(task.id, c)).filter((k): k is string => !!k),
+    ),
+  ];
+  if (!keys.length) return;
+  const attempts: ReviewFixAttempt[] = [];
+  const recentHeads = new Set([snapshot.revision.head]);
+  for (const { receipt, attempt, savedId, cursor } of confirmedFixHistory(
+    store,
+    task,
+    snapshot.revision.head,
+  )) {
     if (!receipt.conflict || receipt.feedbackRevision) {
       const prior =
         releasedFeedback(store, task.id, attempt, receipt.target === undefined) ??
-        (depth === 1
-          ? resumedFixFeedback(store, task, attempt, receipt, Number(row.id))
-          : undefined);
+        (depth === 1 ? resumedFixFeedback(store, task, attempt, receipt, savedId) : undefined);
       if (prior) {
         if (receipt.conflict && prior.revision.head !== receipt.revision.head) return;
         const earlier = new Set(prior.comments.map((c) => findingKey(task.id, c)));
@@ -3443,14 +3486,13 @@ function confirmedReviewFixes(
         receipt.reviewId ||
         receipt.branch !== task.pr.branch ||
         receipt.targetBranch !== task.pr.targetBranch ||
-        !confirmedCIRepair(store, task, attempt, Number(row.id), cursor, depth === 1)
+        !confirmedCIRepair(store, task, attempt, savedId, cursor, depth === 1)
       )
         return;
     }
+    if (!keys.length) return;
     if (attempts.length <= 1) recentHeads.add(attempt.before.head);
-    seen.add(attempt.before.head);
-    head = attempt.before.head;
-    cursor = Number(row.id);
+    if (attempts.length === depth) break;
   }
   if (attempts.length !== depth) return;
   if (

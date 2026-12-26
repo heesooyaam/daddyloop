@@ -12360,6 +12360,7 @@ it.each<RoutedRetryCase>([
   const f = await reviewFixture();
   try {
     f.enableAutoMerge();
+    const beforeFix = f.remote.head;
     await f.engine.review(f.task.id);
     f.options.hidden = false;
     f.reviews[0].state = 'COMMENTED';
@@ -12669,6 +12670,22 @@ it.each<RoutedRetryCase>([
             if (repeatedRead?.duringRefresh) expect(touchedDraft).toBe(true);
             const input = next.run.mock.calls[0][0];
             expect(input.job.kind).toBe(nextMerge ? 'verify_merge' : 'review');
+            if (
+              !nextMerge &&
+              ['unchanged', 'summary', 'edited', 'dismissed', 'added'].includes(history)
+            ) {
+              const { prompt } = taskSession(input);
+              expect.soft(prompt).toContain('Independently rerun a key previously passing case');
+              expect.soft(prompt).toContain('same input on the earlier version');
+              expect
+                .soft(prompt)
+                .toContain('report any unavailable baseline or check as unverified');
+              if (!eligible) {
+                expect(prompt).toContain(`The confirmed correction started at ${beforeFix}.`);
+                expect(prompt).not.toContain('"correctionReport"');
+              }
+              expect(f.writeAttempts.filter((method) => method === 'POST')).toHaveLength(2);
+            }
             expect(input.task.feedback?.comments[0]?.body).toBe(
               eligible ? '**Original finding**' : undefined,
             );

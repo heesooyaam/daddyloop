@@ -6,7 +6,7 @@ import { fixture } from '../helpers.js';
 
 export async function dequeueThroughBoundary(
   restart: boolean,
-  loseRetryPosition: boolean,
+  loseRetryPosition: boolean | 'without restart',
   QueueStore = Store,
 ) {
   const directory = mkdtempSync(join(tmpdir(), 'daddyloop-restart-order-'));
@@ -27,11 +27,11 @@ export async function dequeueThroughBoundary(
     if (restart) {
       store.close();
       store = new QueueStore(path);
-      if (loseRetryPosition) {
-        // Model a recovery regression that drops the original queue position.
-        const restored = store.jobs(task.id).find((job) => job.id === replacement.id)!;
-        store.saveJob({ ...restored, firstAttemptId: undefined });
-      }
+    }
+    if (loseRetryPosition === (restart ? true : 'without restart')) {
+      // Inject loss of the original queue position on one of the two paths.
+      const queued = store.jobs(task.id).find((job) => job.id === replacement.id)!;
+      store.saveJob({ ...queued, firstAttemptId: undefined });
     }
 
     for (let claimed = store.claim(); claimed; claimed = store.claim()) {

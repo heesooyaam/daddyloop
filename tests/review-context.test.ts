@@ -96,6 +96,13 @@ it.each([
       expect.soft(fixSession.instructions).toContain(repeatPassingCases);
       expect.soft(fixSession.instructions).toContain('Start summary with the per-case comparison');
       expect.soft(fixSession.instructions).toContain('Leave unavailable comparisons unverified');
+      expect.soft(fixSession.instructions).toContain('Compare the observable result of each case');
+      expect
+        .soft(fixSession.instructions)
+        .toContain('Distinguish repaired failures, preserved successes and newly failing cases');
+      expect
+        .soft(fixSession.instructions)
+        .toContain('Resolve regressions in still-required behavior before handoff');
       const twoRuns = 'Run it continuously and repeat it with a save and resume';
       expect(pilotPrompt).toContain(twoRuns);
       const hasPilotCheck = fixSession.instructions.includes(twoRuns);
@@ -116,10 +123,28 @@ it.each([
         );
       }
       const savedHead = 'f'.repeat(40);
-      const comparison = [
-        'FIFO after reopening, same queue A/B/C: B/A/C → A/B/C (fixed)',
-        'FIFO without reopening, same queue A/B/C: A/B/C → A/B/C (preserved)',
-      ].join('\n');
+      const cases = await Promise.all(
+        [true, false].map(async (restart) => ({
+          label: restart ? 'FIFO after reopening' : 'FIFO without reopening',
+          before: (await dequeueThroughBoundary(restart, restart)).join('/'),
+          attempted: (
+            await dequeueThroughBoundary(restart, restart ? false : 'without restart')
+          ).join('/'),
+          after: (await dequeueThroughBoundary(restart, false)).join('/'),
+        })),
+      );
+      const expected = 'A/B/C';
+      expect(cases.map(({ before }) => before)).toEqual(['A/C/B', expected]);
+      expect(cases.map(({ attempted }) => attempted)).toEqual([expected, 'A/C/B']);
+      expect(cases.map(({ after }) => after)).toEqual([expected, expected]);
+      const comparison = cases
+        .map(
+          ({ label, before, attempted, after }) =>
+            `${label}, same queue A/B/C: ${before} → ${attempted} → ${after} (${
+              before !== expected ? 'fixed' : 'new failure in first attempt, then restored'
+            })`,
+        )
+        .join('\n');
       const details = evidence.join('\n');
       const summary = `${comparison}\n${details}\n${'More check details. '.repeat(130)}`;
       const result = f.result({ summary });
