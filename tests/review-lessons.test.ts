@@ -740,8 +740,10 @@ interface CorrectionCase {
   key?: string;
   body?: string;
   expected: boolean;
+  expectedKeys?: string[];
 }
-type DeliveredLessonCase = Required<Pick<CorrectionCase, 'requirements' | 'body' | 'expected'>>;
+type DeliveredLessonCase = Required<Pick<CorrectionCase, 'requirements' | 'body' | 'expected'>> &
+  Pick<CorrectionCase, 'expectedKeys'>;
 
 function lessonCorrections({
   f,
@@ -780,7 +782,7 @@ function lessonCorrections({
     f.store.saveJob({ ...review, status: 'completed' });
     await f.engine.publish(next.id);
     const job = f.store.jobs().find((j) => j.taskId === next.id && j.kind === 'fix')!;
-    queued.set(job.id, { body, requirements, expected });
+    queued.set(job.id, { body, requirements, expected, expectedKeys: row.expectedKeys });
     return { correction: next, fix: job };
   };
   return { queued, queueCorrection };
@@ -816,7 +818,7 @@ async function checkDeliveredLessons(
     expect(prompt).toContain(row.requirements);
     expect
       .soft(lessonKeys(prompt), row.body + ' ' + row.requirements)
-      .toEqual(row.expected ? [key] : []);
+      .toEqual(row.expectedKeys ?? (row.expected ? [key] : []));
     queued.delete(input.job.id);
   }
   expect(queued.size).toBe(0);
@@ -1132,6 +1134,176 @@ it.each([false, true])(
         expect(reopened.store.db.prepare(index).all()).toEqual(before);
         expect(reopened.store.jobs()).toHaveLength(jobCount);
         for (const taskId of [source.id, other.id])
+          expect(
+            reopened.store.events(taskId).filter((e) => e.type === 'review.lesson_saved'),
+          ).toHaveLength(1);
+      } finally {
+        await reopened.close(true);
+      }
+    } finally {
+      if (stopped) rmSync(f.dir, { recursive: true, force: true });
+      else await close();
+    }
+  },
+);
+
+it.each([false, true])(
+  'uses visible technical compounds and excludes review requests after restart (legacy=%s)',
+  async (legacy) => {
+    const fixture = await lessonFixture();
+    const { f, source, target, job, provider, stage, close, head } = fixture;
+    const lessons = [
+      [
+        't5-cache',
+        '**Код ответа** сервера терялся. The HTTP **response code** was lost. RequestCodes are retained. Request code was retained.',
+        'are codes http lost request response retained was код ответа сервера терялся',
+      ],
+      [
+        't8-format',
+        'Код **ответа** сервера терялся. The HTTP **response** code was lost. The response. Code was edited.',
+        'edited http lost response was код ответа сервера терялся',
+      ],
+      [
+        't6-token',
+        'The reviewer requests code changes. The reviewer requested code changes. The reviewer requests **code** for review. A stale token remained valid after logout.',
+        'changes for logout remained requested requests reviewer stale token valid',
+      ],
+      [
+        't7-tree',
+        'Pull request code review missed a stale tree after checkout. The response. Code was edited.',
+        'checkout edited missed pull request response stale tree was',
+      ],
+    ] as const;
+    const taskIds: string[] = [];
+    let stopped = false;
+    try {
+      for (const [i, [key, text, words]] of lessons.entries()) {
+        let task = source;
+        if (i) {
+          const number = 350 + i;
+          const ref = {
+            ...prRef(source),
+            number,
+            url: source.ref.url.replace(/169$/, String(number)),
+          };
+          f.store.setSetting('demo-pr:' + number, { ...(await provider.getPR(ref)), head });
+          task = await f.engine.create({
+            ref,
+            repoPath: source.repoPath,
+            workspaceId: source.workspaceId,
+            groupId: f.daddy.create({ workspaceId: f.workspace.id }).id,
+            requirements: 'Correct the behavior',
+          });
+          f.store.saveTask({ ...task, reviewerWorktree: source.repoPath });
+        }
+        await stage(annotated(text, { ...meta, key }), task.id);
+        await f.engine.publish(task.id);
+        taskIds.push(task.id);
+        if (legacy) {
+          // Terms written by ff36d5b4 for the published paragraph.
+          const terms = {
+            ...Object.fromEntries(words.split(' ').map((word) => [word, 1])),
+            [key.split('-')[1]]: 4,
+            queue: 4,
+            ['path:' + meta.component]: 12,
+            ['path:' + meta.test]: 12,
+          };
+          f.store.db
+            .prepare('UPDATE review_lessons SET terms=? WHERE task_id=?')
+            .run(JSON.stringify(terms), task.id);
+        }
+      }
+      const responseKeys = f.store.db
+        .prepare(
+          "SELECT json_extract(data,'$.key') AS key FROM review_lessons WHERE task_id IN (?,?) ORDER BY confirmed_at DESC,id",
+        )
+        .all(...taskIds.slice(0, 2))
+        .map((row) => String(row.key));
+      expect(responseKeys).toHaveLength(2);
+      const pairs = [
+        ['код', 'ответа', responseKeys],
+        ['response', 'code', responseKeys],
+        ['The reviewer requested', 'code changes', []],
+        ['The reviewer requests', 'code changes', []],
+        ['requests', 'code', []],
+        ['Please request', 'code changes', []],
+        ['Review the code', 'in this pull request', []],
+        ['code', 'merge **request**', []],
+        ['stale', 'token', ['t6-token']],
+        ['request', 'codes', ['t5-cache']],
+        ['request', 'code', ['t5-cache']],
+      ] as const;
+      const cases: CorrectionCase[] = pairs.flatMap(([first, second, keys]) =>
+        [
+          [first + ' ' + second, 'Виджет не появился'],
+          ['', first + ' ' + second],
+          [first, second],
+          [second, first],
+        ].map(([requirements, body]) => ({
+          requirements,
+          body,
+          expected: false,
+          expectedKeys: [...keys],
+        })),
+      );
+      for (const [requirements, keys] of [
+        ['responseCode', responseKeys],
+        ['код ответа сервера', responseKeys],
+        ['t8-format', ['t8-format']],
+        ['response', []],
+        ['code', []],
+      ] as const)
+        cases.push({ requirements, expected: false, expectedKeys: [...keys] });
+      cases.push({
+        requirements: '',
+        key: 'response-code',
+        expected: false,
+        expectedKeys: responseKeys,
+      });
+      const { queued, queueCorrection } = lessonCorrections(fixture);
+      const conflictCases = [];
+      for (const [i, row] of cases.entries()) {
+        const { correction, fix } = await queueCorrection(row, i);
+        if (row.requirements === 'code' && ['response', 'requests'].includes(row.body ?? ''))
+          conflictCases.push({ taskId: correction.id, fix, keys: row.expectedKeys });
+      }
+      expect(conflictCases).toHaveLength(2);
+      const index = 'SELECT * FROM review_lesson_terms ORDER BY lesson_id,term';
+      const before = f.store.db.prepare(index).all();
+      await close(true);
+      stopped = true;
+      const reopened = daddyFixture(true, 1, f.dir);
+      try {
+        await checkDeliveredLessons(reopened, f.dir, head, queued, '');
+        for (const { taskId, fix, keys } of conflictCases) {
+          const task = reopened.store.getTask(taskId);
+          const conflict = {
+            ...task,
+            feedback: undefined,
+            fixingMergeConflict: true,
+            conflictFeedback: { reviewId: task.review!.id, snapshot: task.feedback! },
+          };
+          expect.soft(lessonKeys(promptFor(reopened.store, conflict, fix))).toEqual(keys);
+        }
+        const recovered: Task = {
+          ...target,
+          title: '',
+          requirements: '',
+          feedback: undefined,
+          reviewRecovery: {
+            reviewId: 'earlier-review',
+            revision: target.revision!,
+            branch: 'work',
+            targetBranch: 'main',
+            fingerprint: 'earlier-feedback',
+            attempts: [],
+            runId: job.id,
+            criteria: ['response-code'],
+          },
+        };
+        expect.soft(lessonKeys(promptFor(reopened.store, recovered, job))).toEqual(responseKeys);
+        expect(reopened.store.db.prepare(index).all()).toEqual(before);
+        for (const taskId of taskIds)
           expect(
             reopened.store.events(taskId).filter((e) => e.type === 'review.lesson_saved'),
           ).toHaveLength(1);

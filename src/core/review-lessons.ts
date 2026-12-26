@@ -331,28 +331,12 @@ const compoundPatterns = [
 ];
 const compoundPatternJson = JSON.stringify(compoundPatterns);
 
-function wordTokens(text: string, compounds?: [string, string][]) {
+function wordTokens(text: string) {
   const words = new Map<string, boolean>();
   const split = text.replace(/([a-z])([A-Z])/g, '$1 $2');
-  let previousWord = '';
-  let previousEnd = 0;
-  for (const match of split.matchAll(/[\p{L}\p{N}]+/gu)) {
-    const token = match[0];
+  for (const token of split.match(/[\p{L}\p{N}]+/gu) ?? []) {
     const word = token.toLowerCase();
-    if (word.length < 3 || word.length > 50 || stop.has(word) || /^\d+$/.test(word)) {
-      previousWord = '';
-      continue;
-    }
-    if (
-      compounds &&
-      compoundPatterns.some(
-        ([first, second]) => first.includes(previousWord) && second.includes(word),
-      ) &&
-      /^[ \t_-]+$/.test(split.slice(previousEnd, match.index))
-    )
-      compounds.push([previousWord, word]);
-    previousWord = word;
-    previousEnd = match.index + token.length;
+    if (word.length < 3 || word.length > 50 || stop.has(word) || /^\d+$/.test(word)) continue;
     // Only overloaded review words need case-sensitive evidence for a subject.
     const method = reviewVocabulary.has(word) && httpMethods.has(token);
     words.set(word, method || words.get(word) === true);
@@ -360,41 +344,145 @@ function wordTokens(text: string, compounds?: [string, string][]) {
   return words;
 }
 
+// Keep inline labels and emphasis visible. Block boundaries and punctuation
+// still separate words, and link destinations and raw HTML provide no evidence.
+function visibleProse(markdown: string) {
+  const visible = (node: Nodes): string => {
+    switch (node.type) {
+      case 'text':
+        return node.value.replace(/\r?\n/g, ' ');
+      case 'inlineCode':
+      case 'code':
+        return node.value;
+      case 'paragraph':
+      case 'heading':
+      case 'emphasis':
+      case 'strong':
+      case 'link':
+      case 'linkReference':
+        return node.children.map(visible).join('');
+      default:
+        return 'children' in node ? node.children.map(visible).join('\n') : '\n';
+    }
+  };
+  return visible(fromMarkdown(markdown));
+}
+
+function compoundTokens(text: string) {
+  const tokens: { spelling: string; word: string; gap: string }[] = [];
+  let end = 0;
+  for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+    let start = match.index;
+    for (const spelling of match[0].split(/(?<=[a-z])(?=[A-Z])/g)) {
+      tokens.push({ spelling, word: spelling.toLowerCase(), gap: text.slice(end, start) });
+      start += spelling.length;
+      end = start;
+    }
+  }
+  return tokens;
+}
+
+const requestNoun = /^(?:request|requests)$/;
+const adjoining = /^[ \t_-]*$/;
+
+function reviewRequest(tokens: ReturnType<typeof compoundTokens>, i: number) {
+  return (
+    requestNoun.test(tokens[i].word) &&
+    adjoining.test(tokens[i].gap) &&
+    /^(?:pull|merge|reviewer|author|please)$/.test(tokens[i - 1]?.word ?? '')
+  );
+}
+
+function technicalCompounds(text: string): [string, string][] {
+  const tokens = compoundTokens(text);
+  const compounds: [string, string][] = [];
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const first = tokens[i];
+    const second = tokens[i + 1];
+    if (
+      !adjoining.test(second.gap) ||
+      !compoundPatterns.some(
+        ([heads, tails]) => heads.includes(first.word) && tails.includes(second.word),
+      )
+    )
+      continue;
+    if (requestNoun.test(first.word)) {
+      // An identifier or a qualified noun supplies context that bare
+      // adjacency lacks. E.g. "requests" can be the verb of the sentence.
+      if (reviewRequest(tokens, i)) continue;
+      const previous = tokens[i - 1];
+      const after = tokens[i + 2];
+      const identifier = /^[-_]*$/.test(second.gap);
+      const qualified =
+        previous &&
+        /^[ \t]+$/.test(first.gap) &&
+        (/^(?:a|an|the|http|https)$/.test(previous.word) || httpMethods.has(previous.spelling));
+      const clauseSubject =
+        after && /^[ \t]+$/.test(after.gap) && /^(?:is|are|was|were)$/.test(after.word);
+      if (!identifier && !(first.word === 'request' && (qualified || clauseSubject))) continue;
+    }
+    compounds.push([first.word, second.word]);
+  }
+  return compounds;
+}
+
 function lessonWords(lesson: Lesson) {
   const weights: Record<string, number> = Object.create(null);
   const methods = new Set<string>();
-  const compounds: [string, string][] = [];
   for (const [text, weight] of [
     [lesson.text, 1],
     [lesson.key, 4],
     [lesson.component, 4],
     [lesson.test, 4],
   ] as const) {
-    for (const [word, method] of wordTokens(text, compounds)) {
+    for (const [word, method] of wordTokens(text)) {
       weights[word] = weight;
       if (method) methods.add(word);
     }
   }
-  return { weights, methods: [...methods], compounds };
+  return { weights, methods: [...methods] };
 }
 
 const lessonWordFunctions = new WeakSet<Store['db']>();
 
 function registerLessonWords(db: Store['db']) {
   if (lessonWordFunctions.has(db)) return;
-  db.function('lesson_words', { deterministic: true, directOnly: true }, (data) =>
-    JSON.stringify(lessonWords(JSON.parse(String(data)))),
-  );
+  db.function('lesson_words', { deterministic: true, directOnly: true }, (data) => {
+    const lesson: Lesson = JSON.parse(String(data));
+    const words = lessonWords(lesson);
+    const compounds = [visibleProse(lesson.text), lesson.key, lesson.component, lesson.test]
+      .flatMap(technicalCompounds)
+      .filter(([first, second]) => words.weights[first] && words.weights[second]);
+    return JSON.stringify({ ...words, compounds });
+  });
   lessonWordFunctions.add(db);
 }
 
-type SearchTerm = [kind: 'path' | 'key' | 'word' | 'review-word', value: string, method?: boolean];
+type SearchTerm = [
+  kind: 'path' | 'key' | 'word' | 'review-word',
+  value: string,
+  method?: boolean,
+  compound?: boolean,
+];
 
 function wordTerms(text: string): SearchTerm[] {
-  return Array.from(wordTokens(text), ([word, method]) => [
+  const words = wordTokens(text);
+  const compoundRequests = new Map<string, boolean>();
+  if (words.has('request') || words.has('requests')) {
+    const visible = compoundTokens(visibleProse(text));
+    for (const [i, { word }] of visible.entries()) {
+      if (requestNoun.test(word))
+        compoundRequests.set(
+          word,
+          compoundRequests.get(word) === true || !reviewRequest(visible, i),
+        );
+    }
+  }
+  return Array.from(words, ([word, method]) => [
     reviewVocabulary.has(word) ? 'review-word' : 'word',
     word,
     method,
+    compoundRequests.get(word),
   ]);
 }
 
@@ -607,10 +695,11 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         SELECT component AS path FROM eligible UNION SELECT test FROM eligible
       ), input AS (
         SELECT key AS position,json_extract(value,'$[0]') AS kind,
-          json_extract(value,'$[1]') AS term,json_extract(value,'$[2]') AS method
+          json_extract(value,'$[1]') AS term,json_extract(value,'$[2]') AS method,
+          coalesce(json_extract(value,'$[3]'),1) AS compound
         FROM json_each($query)
       ), query AS (
-        SELECT kind,term,max(method) AS method FROM input
+        SELECT kind,term,max(method) AS method,max(compound) AS compound FROM input
         WHERE kind IN ('word','review-word')
           OR kind='key' AND term IN (SELECT criterion FROM eligible)
           OR kind='path' AND term IN (SELECT path FROM known_paths)
@@ -622,7 +711,7 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         WHERE q.kind IN ('word','review-word')
       ), compound_query AS MATERIALIZED (
         SELECT a.term AS first_term,b.term AS second_term FROM json_each($compoundPatterns) p
-        JOIN query a ON a.kind='review-word' AND a.term IN (SELECT value FROM json_each(p.value,'$[0]'))
+        JOIN query a ON a.kind='review-word' AND a.compound AND a.term IN (SELECT value FROM json_each(p.value,'$[0]'))
         JOIN query b ON b.kind='review-word' AND b.term IN (SELECT value FROM json_each(p.value,'$[1]'))
       ), compound_candidates AS MATERIALIZED (
         SELECT DISTINCT lesson_id FROM indexed_hits WHERE term IN (
