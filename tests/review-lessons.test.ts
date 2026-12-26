@@ -1153,3 +1153,52 @@ it.each(['open123', 'signout'])(
     }
   },
 );
+
+it('requires a subject alongside ambiguous review words in task and finding text', async () => {
+  const { f, target, job, source, stage, close } = await lessonFixture();
+  const text = [
+    'The author made a commit, pushed changes and opened a pull request.',
+    'The author email was missing from a notification comment after an approved merge request.',
+    'Воркер внёс правки, сделал коммит и отправил изменения.',
+    'Автор письма не видит комментарий пользователя. Профиль воркера пропадал.',
+  ].join(' ');
+  try {
+    await stage(annotated(text));
+    await f.engine.publish(source.id);
+    const fix = { ...job, kind: 'fix' as const };
+    for (const [phrase, expected] of [
+      ['made a commit', false],
+      ['the author opened a pull request', false],
+      ['pushed changes', false],
+      ['approved merge request', false],
+      ['автор внёс правки', false],
+      ['отправил изменения', false],
+      ['воркер сделал коммит', false],
+      ['author email', true],
+      ['notification comment', true],
+      ['автор письма', true],
+      ['комментарий пользователя', true],
+      ['профиль воркера', true],
+      ['email', false],
+      ['письма', false],
+    ] as const) {
+      const input = { ...target, title: '', requirements: phrase };
+      expect.soft(promptFor(f.store, input, job).includes(text), phrase).toBe(expected);
+      const feedback = {
+        status: 'published' as const,
+        body: '',
+        url: target.ref.url,
+        revision: target.revision!,
+        comments: [{ id: '7', body: phrase, url: target.ref.url }],
+      };
+      expect
+        .soft(
+          promptFor(f.store, { ...input, requirements: '', feedback }, fix).includes(text),
+          phrase,
+        )
+        .toBe(expected);
+    }
+  } finally {
+    await close();
+  }
+});

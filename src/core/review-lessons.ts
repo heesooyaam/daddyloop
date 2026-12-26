@@ -180,8 +180,7 @@ const stop = new Set(
   `after before with from this that when then into only original current check checks tests test
    src core spec docs issue task repo github gitlab daddy daddyloop worker file the and
    review reviews reviewer reviewers reviewed reviewing
-   author authors authored new latest previous prior next please
-   comment comments commented commenting fix fixes fixed fixing
+   new latest previous prior next please
    for nor not but yet because although though while whereas unless whether since until
    about above across against along among around below beneath beside between beyond
    despite down during near off onto out outside over past per through throughout toward
@@ -218,12 +217,9 @@ const stop = new Set(
    проверить проверять проверил проверила проверили проверено проверь проверьте
    проверен проверена проверены пожалуйста
    новый новая новое новые нового новой новому новым новую новою новом новыми новых
-   воркер воркера воркеру воркером воркере воркеры воркеров воркерам воркерами воркерах
    исправление исправления исправлению исправлением исправлении исправлений исправлениям исправлениями исправлениях
    исправить исправлять исправил исправила исправило исправили исправлял исправляла исправляли
    исправлен исправлена исправлено исправлены исправленный исправленная исправленные
-   автор автора автору автором авторе авторы авторов авторам авторами авторах
-   комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
    ревью ревьюер ревьюера ревьюеру ревьюером ревьюере ревьюеры ревьюеров ревьюерам ревьюерами ревьюерах
    замечание замечания замечанию замечанием замечании замечаний замечаниям замечаниями замечаниях`.split(
     /\s+/,
@@ -236,6 +232,21 @@ const stop = new Set(
 const reviewVocabulary = new Set(
   `pull pulls pulled pulling merge merges merged merging request requests requested requesting
    commit commits committed committing change changes changed changing code codes
+   author authors authored comment comments commented commenting fix fixes fixed fixing
+   make makes made making ask asks asked asking approve approves approved approving
+   push pushes pushed pushing open opens opened opening send sends sent sending
+   update updates updated updating submit submits submitted submitting
+   автор автора автору автором авторе авторы авторов авторам авторами авторах
+   комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
+   воркер воркера воркеру воркером воркере воркеры воркеров воркерам воркерами воркерах
+   правка правки правке правку правкой правок правкам правками правках
+   слияние слияния слиянию слиянием слиянии слияний слияниям слияниями слияниях
+   запрос запроса запросу запросом запросе запросы запросов запросам запросами запросах
+   сделать сделай сделайте сделал сделала сделали сделан сделана сделано сделаны
+   внести внеси внесите внёс внес внесла внесли внесён внесен внесена внесены
+   отправить отправь отправьте отправил отправила отправили отправлен отправлена отправлены
+   обновить обнови обновите обновил обновила обновили обновлён обновлен обновлена обновлены
+   попросить попросил попросила попросили
    код кода коду кодом коде коды кодов кодам кодами кодах
    коммит коммита коммиту коммитом коммите коммиты коммитов коммитам коммитами коммитах
    изменение изменения изменению изменением изменении изменений изменениям изменениями изменениях
