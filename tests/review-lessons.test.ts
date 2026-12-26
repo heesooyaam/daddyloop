@@ -186,12 +186,21 @@ it('reuses only independently reviewed, published lessons on completed revisions
   }
 });
 
-it.each([
+// A one-slot worker scans the queue on every tick. Split deliveries across
+// independent databases instead of making a single test drain every example.
+const deliveryBatches = 3;
+const lessonProfiles = [
   { key: 'reviewer-timeout', legacy: true },
   { key: 'signOut', legacy: false },
   { key: 'signOut', legacy: true },
   { key: 'reviewerTimeout', legacy: true },
-])('matches published lesson keys and content ($key, legacy=$legacy)', async ({ key, legacy }) => {
+].flatMap((profile) =>
+  Array.from({ length: deliveryBatches }, (_, batch) => ({ ...profile, batch })),
+);
+
+const deliveryTitle =
+  'matches published lesson keys and content ($key, legacy=$legacy, batch=$batch)';
+it.each(lessonProfiles)(deliveryTitle, async ({ key, legacy, batch }) => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
     'Автор письма получил замечание и ответил. Ревьюер оставил комментарий. Она оставила комментарий. The reviewer left a comment. Verification code remained valid. Access code expired. при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant. Those buffers preserve these records. После исправления мне не пришлось объяснять ему порядок. In the previous pull request a stale session survived logout. Автор исправил замечания ревьюера. В комментарии к коду указал пропуск отзыва токенов. A new commit arrived. В новом коммите воркер изменил код. Пожалуйста, проверь изменения. Изменения проверены. A request timeout interrupted delivery. In the previous merge request a stale session survived logout. A failed docker pull left an image. Код подтверждения оставался действительным.';
@@ -365,8 +374,9 @@ it.each([
         ]),
     ];
     const { queued, queueCorrection } = lessonCorrections({ f, provider, source, head });
-    const { correction, fix } = await queueCorrection(cases[0], 0);
-    for (const [i, row] of cases.slice(1).entries()) await queueCorrection(row, i + 1);
+    const inputs = cases.filter((_, i) => i % deliveryBatches === batch);
+    const { correction, fix } = await queueCorrection(inputs[0], 0);
+    for (const [i, row] of inputs.slice(1).entries()) await queueCorrection(row, i + 1);
     const published = f.store.getTask(correction.id).feedback!;
     expect(published.status).toBe('published');
     const ticket: Task = {
@@ -628,7 +638,8 @@ it.each([
           .toBe(expected);
       }
     };
-    check(f.store);
+    // The full context checks use the first case as their reference, once per profile.
+    if (batch === 0) check(f.store);
     // The base writer kept these words but omitted English "code" from the index.
     // Leave the published data intact before reopening SQLite.
     if (legacy)
@@ -705,7 +716,7 @@ it.each([
     stopped = true;
     const reopened = daddyFixture(true, 1, f.dir);
     try {
-      check(reopened.store);
+      if (batch === 0) check(reopened.store);
       expect(readIndex(reopened.store)).toEqual(before);
       expect(reopened.store.jobs()).toHaveLength(jobs);
       expect(f.agentRuntime.run).not.toHaveBeenCalled();
