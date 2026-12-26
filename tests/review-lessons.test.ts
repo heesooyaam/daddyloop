@@ -1447,3 +1447,42 @@ it('requires a subject alongside ambiguous review words in task and finding text
     await close();
   }
 });
+
+it('distinguishes review activity across tenses from a method or a specific subject', async () => {
+  const { f, source, target, job, stage, close } = await lessonFixture();
+  const paragraph = [
+    'Автор дополнил отзыв. Ревьюер дополнит отзыв. Воркер напишет комментарий.',
+    'Воркер вносит правки, сделает коммит и отправит изменения. Автор обновляет комментарий.',
+    'Автор публикует отзыв и проверит изменения. Воркер исправляет код.',
+    'The reviewer wrote a comment. Authors post a comment. A POST request failed.',
+    'Автор письма отправит уведомление.',
+  ].join(' ');
+  try {
+    await stage(annotated(paragraph));
+    await f.engine.publish(source.id);
+    for (const [action, subject, expected] of [
+      ['дополнил', 'отзыв', false],
+      ['дополнит', 'отзыв', false],
+      ['напишет', 'комментарий', false],
+      ['вносит', 'правки', false],
+      ['сделает', 'коммит', false],
+      ['отправит', 'изменения', false],
+      ['обновляет', 'комментарий', false],
+      ['публикует', 'отзыв', false],
+      ['проверит', 'изменения', false],
+      ['исправляет', 'код', false],
+      ['wrote', 'comment', false],
+      ['post', 'comment', false],
+      ['POST', 'request', true],
+      ['отправит', 'уведомление', true],
+      ['автор', 'письма', true],
+    ] as const) {
+      const current = { ...target, title: action, requirements: subject };
+      expect
+        .soft(promptFor(f.store, current, job).includes(paragraph), action + ' ' + subject)
+        .toBe(expected);
+    }
+  } finally {
+    await close();
+  }
+});

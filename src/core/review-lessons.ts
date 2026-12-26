@@ -240,6 +240,7 @@ const reviewVocabulary = new Set(
    leave leaves left leaving reply replies replied replying
    answer answers answered answering respond responds responded responding
    add adds added adding publish publishes published publishing feedback response responses
+   write writes writing wrote written post posts posted posting
    автор автора автору автором авторе авторы авторов авторам авторами авторах
    комментарий комментария комментарию комментарием комментарии комментариев комментариям комментариями комментариях
    воркер воркера воркеру воркером воркере воркеры воркеров воркерам воркерами воркерах
@@ -277,6 +278,26 @@ const reviewVocabulary = new Set(
    изменить изменять изменил изменила изменило изменили изменен изменена изменено изменены
    изменён изменённый измененный`.split(/\s+/),
 );
+
+// Match complete forms. A shared stem alone is not evidence that a word
+// describes a review action. For example, писать and писатель differ.
+const reviewActions = [
+  ['дела сдела отправля обновля исправля дополня проверя изменя', 'ю ешь ет ем ете ют й йте'],
+  ['публику опублику', 'ю ешь ет ем ете ют й йте'],
+  ['пиш напиш', 'у ешь ет ем ете ут и ите'],
+  ['внес', 'у ешь ёшь ет ёт ем ём ете ёте ут'],
+  ['внос прос попрос дополн отправ обнов измен исправ провер', 'ишь ит им ите ят'],
+  ['попрос прос внос', 'и ите ил ила ило или ить'],
+  ['попрош прош внош', 'у'],
+  ['дополн измен провер', 'ю ить и ите ил ила ило или'],
+  ['отправ обнов исправ', 'лю ить ь ьте ил ила ило или'],
+  ['писа написа публикова опубликова дела отправля обновля дополня изменя', 'ть л ла ло ли'],
+] as const;
+for (const [bases, endings] of reviewActions) {
+  for (const base of bases.split(' ')) {
+    for (const ending of endings.split(' ')) reviewVocabulary.add(base + ending);
+  }
+}
 
 const httpMethods = new Set([
   'GET',
