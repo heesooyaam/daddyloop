@@ -182,7 +182,7 @@ it('reuses only independently reviewed, published lessons on completed revisions
 it('matches published lesson keys and content, excluding review vocabulary on either index', async () => {
   const { f, target, job, source, stage, close, provider, head } = await lessonFixture();
   const text =
-    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет доступен статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус.';
+    'при проверке ревьюером выяснилось, что доставка публикации уже работает без отдельной очереди. Ревью касалось только того сбоя. В этом случае есть смысл проверить все переходы. При повторном ревью и исправлении замечаний видно, когда будет виден статус. При повторных ревью в исправлениях виден статус. Между сохранением и отправкой потерялся статус. Через минуту в задаче с тестами и в задачах с тестом виден статус. Сбой повторялся, пока обработчик ждал подтверждения, хотя доставка публикации уже прошла. A retry for expired sessions did not send the payload twice. A schema change now invalidates the cache for the active tenant.';
   const lesson = { ...meta, key: 'reviewer-timeout' };
   const lessonKeys = (prompt: string) => {
     const json = prompt
@@ -196,7 +196,39 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
   try {
     await stage(annotated(text, lesson));
     await f.engine.publish(source.id);
-    const cases = [
+    const wording = [
+      ['Скрой кнопку, пока корзина пуста, хотя каталог доступен', false],
+      ['Скрой кнопку, пока корзина пуста', false],
+      ['Корзина пуста, хотя каталог доступен', false],
+      ['Do not include totals for refunds', false],
+      ['Do not include totals', false],
+      ['Include totals for refunds', false],
+      ['доставка публикации', true],
+    ] as const;
+    const boundaries = [meta.test, meta.test + ':8:2', meta.test + '.bak'].flatMap((path, i) =>
+      ['**', '*', '_'].flatMap(
+        (mark) =>
+          [
+            [mark + 'Проверь ' + path + '.' + mark, i !== 2],
+            [mark + 'Проверь ' + path + mark + '.', i !== 2],
+          ] as const,
+      ),
+    );
+    const criteria = [
+      ['schema-cache', true],
+      [lesson.key, true],
+      ['schema', false],
+      ['cache', false],
+      ['timeout', false],
+      ['worker-timeout', false],
+    ] as const;
+    interface CorrectionCase {
+      requirements: string;
+      key?: string;
+      body?: string;
+      expected: boolean;
+    }
+    const cases: CorrectionCase[] = [
       { requirements: references(120), key: lesson.key, expected: true },
       { requirements: 'переключение между тарифами через приложение', expected: false },
       { requirements: 'доставка публикации', expected: true },
@@ -205,12 +237,24 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
           Array.from({ length: 96 }, (_, i) => 'маркер' + i).join(' ') + ' ' + lesson.key,
         expected: true,
       },
-      { requirements: '', command: 'npm test -- tests/queue.test.ts', expected: true },
-      { requirements: '', command: '`npm test -- tests/queue.test.ts`', expected: true },
+      { requirements: '', body: 'npm test -- tests/queue.test.ts', expected: true },
+      { requirements: '', body: '`npm test -- tests/queue.test.ts`', expected: true },
+      { requirements: '', body: '**Проверь ' + meta.test + '.**', expected: true },
+      { requirements: '', body: '**Проверь ' + meta.test + '**.', expected: true },
+      { requirements: '', body: '**Проверь ' + meta.test + '.bak.**', expected: false },
+      ...[wording[0], wording[3]].map(([body, expected]) => ({
+        requirements: '',
+        body,
+        expected,
+      })),
+      ...criteria.slice(0, 3).flatMap(([key, expected]) => [
+        { requirements: '', key, expected },
+        { requirements: '', body: 'Inspect ' + key, expected },
+      ]),
     ];
     const queued = new Map<string, { expected: boolean; body: string; requirements: string }>();
-    const queueCorrection = async (row: (typeof cases)[number], i: number) => {
-      const { requirements, key, command, expected } = row;
+    const queueCorrection = async (row: CorrectionCase, i: number) => {
+      const { requirements, key, body = 'Очередь зависает', expected } = row;
       const number = 170 + i;
       const ref = { ...prRef(source), number, url: source.ref.url.replace(/169$/, String(number)) };
       const pr = await provider.getPR(ref);
@@ -225,7 +269,6 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
       f.store.saveTask({ ...next, title: 'Новая задача' });
       await f.engine.review(next.id);
       const review = f.store.claim((j) => j.taskId === next.id)!;
-      const body = command ?? 'Очередь зависает';
       await f.engine.broker.call(review, 'add_comment', {
         key: key ?? 'widgets',
         body,
@@ -356,6 +399,56 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
           body: comment.body.replace(lesson.key, 'widgets'),
         })),
       };
+      const withFinding = (body: string, key = 'widgets') => ({
+        ...unrelatedFeedback,
+        comments: unrelatedFeedback.comments.map((comment) => ({
+          ...comment,
+          marker: comment.marker?.replace('widgets', key),
+          body:
+            body +
+            '\n\n' +
+            comment.body.slice(comment.body.indexOf('<!--')).replace('widgets', key),
+        })),
+      });
+      const checkPrompt = (task: Task, expected: boolean, variant: string) => {
+        expect
+          .soft(lessonKeys(promptFor(store, task, fix)), variant)
+          .toEqual(expected ? [lesson.key] : []);
+      };
+      for (const [phrase, expected] of [...boundaries, ...wording]) {
+        checkPrompt(
+          { ...current, requirements: phrase, feedback: unrelatedFeedback },
+          expected,
+          'requirements: ' + phrase,
+        );
+        checkPrompt(
+          { ...current, requirements: '', feedback: withFinding(phrase) },
+          expected,
+          'finding text: ' + phrase,
+        );
+      }
+      for (const [key, expected] of criteria) {
+        const input = { ...current, requirements: '' };
+        checkPrompt(
+          { ...input, feedback: withFinding('Виджет не появился', key) },
+          expected,
+          'finding key: ' + key,
+        );
+        checkPrompt(
+          { ...input, feedback: withFinding('Inspect ' + key) },
+          expected,
+          'finding text: ' + key,
+        );
+        checkPrompt(
+          {
+            ...input,
+            feedback: unrelatedFeedback,
+            reviewRecovery: { ...recovery, criteria: [key] },
+          },
+          expected,
+          'recovery criterion: ' + key,
+        );
+      }
       for (const [operand, expected] of [
         [meta.test, true],
         [meta.test + ':8:2', true],
@@ -455,6 +548,10 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         исправлениях: 1,
         когда: 1,
         будет: 1,
+        пока: 1,
+        хотя: 1,
+        for: 1,
+        not: 1,
         между: 1,
         через: 1,
         задаче: 1,
@@ -485,10 +582,13 @@ it('matches published lesson keys and content, excluding review vocabulary on ei
         checkedHead: head,
         summary: 'Stopped after prompt delivery',
       });
-      await vi.waitFor(async () => {
-        await reopened.worker.tick();
-        expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(queued.size);
-      });
+      await vi.waitFor(
+        async () => {
+          await reopened.worker.tick();
+          expect(reopened.agentRuntime.run).toHaveBeenCalledTimes(queued.size);
+        },
+        { timeout: 5000 },
+      );
       const jobIds = [...queued.keys()];
       for (const [input] of reopened.agentRuntime.run.mock.calls) {
         const row = queued.get(input.job.id);

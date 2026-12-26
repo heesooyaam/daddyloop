@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { fromMarkdown } from 'mdast-util-from-markdown';
+import type { Nodes } from 'mdast';
 import { git } from '../runtime/git.js';
 import { resolve, relative, isAbsolute, sep, win32 } from 'node:path';
 import { redact } from './security.js';
@@ -179,7 +180,19 @@ const stop = new Set(
   `after before with from this that when then into only original current check checks tests test
    src core spec docs issue task code repo github gitlab daddy daddyloop worker file the and
    review reviews reviewer reviewers reviewed reviewing
+   for nor not but yet because although though while whereas unless whether since until
+   about above across against along among around below beneath beside between beyond
+   despite down during near off onto out outside over past per through throughout toward
+   under underneath unlike upon via within without
+   are was were been being has have had having does did doing can could may might must
+   shall should will would your yours our ours their theirs them they its his her hers
+   who whom whose which whatever whenever wherever than also any some more most each
+   both either neither other another there here very just such too
    для при или эта это эти этот этой этих этом этим этими как что чтобы после перед если когда
+   пока хотя хоть либо однако зато поскольку поэтому потому отчего причём причем нежели
+   будто словно едва лишь пусть пускай разве неужели именно
+   который которая которое которые которого которой которому которым которую
+   котором которою которых которыми
    без уже ещё еще только даже также тоже того тому тем тех его свое своё все всё всех всем есть
    быть был была было были буду будешь будет будем будете будут теперь
    отдельный отдельная отдельное отдельные отдельного отдельной отдельному отдельным
@@ -217,16 +230,47 @@ const pathEnd = /[\p{L}\p{M}\p{N}_@./\\-]$/u;
 const lineSuffix = /^:\d+(?::\d+)?/;
 const sentencePeriod = /^\.(?=$|[\s)\]}'"`])/;
 
-function mentionedPaths(text: string, knownPaths: readonly string[]) {
+// Keep offsets into the original field. Only actual Markdown delimiters
+// count as markup, so an underscore in a filename still belongs to the name.
+function emphasisDelimiters(field: string) {
+  const offsets = new Set<number>();
+  const visit = (node: Nodes) => {
+    if (node.type === 'emphasis' || node.type === 'strong') {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      const width = node.type === 'strong' ? 2 : 1;
+      if (start !== undefined && end !== undefined) {
+        for (let i = 0; i < width; i++) {
+          offsets.add(start + i);
+          offsets.add(end - 1 - i);
+        }
+      }
+    }
+    if ('children' in node) node.children.forEach(visit);
+  };
+  if (/[*_]/.test(field)) visit(fromMarkdown(field));
+  return offsets;
+}
+
+function mentionedPaths(text: string, knownPaths: readonly string[], markup: ReadonlySet<number>) {
   const matches: { start: number; end: number; path: string }[] = [];
   for (const path of knownPaths) {
     for (let start = text.indexOf(path); start >= 0; start = text.indexOf(path, start + 1)) {
-      if (pathEnd.test(text.slice(Math.max(start - 2, 0), start))) continue;
+      if (!markup.has(start - 1) && pathEnd.test(text.slice(Math.max(start - 2, 0), start)))
+        continue;
       const tail = text.slice(start + path.length);
       const suffix = tail.match(lineSuffix)?.[0] ?? '';
+      const end = start + path.length + suffix.length;
       const rest = tail.slice(suffix.length);
-      if (pathStart.test(rest) && !sentencePeriod.test(rest)) continue;
-      matches.push({ start, end: start + path.length + suffix.length, path });
+      const periodBeforeMarkup = rest.startsWith('.') && markup.has(end + 1);
+      if (
+        pathStart.test(rest) &&
+        !markup.has(end) &&
+        !periodBeforeMarkup &&
+        !sentencePeriod.test(rest)
+      )
+        continue;
+      matches.push({ start, end, path });
     }
   }
   // Prefer complete names at each occurrence. The same suffix may be a separate
@@ -244,24 +288,23 @@ function mentionedPaths(text: string, knownPaths: readonly string[]) {
 function textTerms(
   field: string,
   knownPaths: readonly string[],
-  keys: SearchTerm[] | undefined,
+  keys: SearchTerm[],
   paths: SearchTerm[],
   words: SearchTerm[],
 ) {
-  const { selected, consumed } = mentionedPaths(field, knownPaths);
+  const markup = emphasisDelimiters(field);
+  const { selected, consumed } = mentionedPaths(field, knownPaths, markup);
   for (const { path } of selected) paths.push(['path', path]);
-  if (keys) {
-    // Markdown and shell quotes delimit names but can also enclose entire
-    // commands. Scan inside them without discarding the original positions.
-    for (const match of field.matchAll(/[\p{L}\p{N}_@./\\-]+/gu)) {
-      const name = match[0].replace(/\.+$/, '');
-      if (
-        criterionKey.test(name) &&
-        /[-_]/.test(name) &&
-        !consumed.subarray(match.index, match.index + name.length).includes(1)
-      )
-        keys.push(['key', name]);
-    }
+  // Scan inside quotes and code spans, preserving the offsets of names.
+  const keyText = field.replace(/[*_]/g, (char, offset) => (markup.has(offset) ? ' ' : char));
+  for (const match of keyText.matchAll(/[\p{L}\p{N}_@./\\-]+/gu)) {
+    const name = match[0].replace(/\.+$/, '');
+    if (
+      criterionKey.test(name) &&
+      /[-_]/.test(name) &&
+      !consumed.subarray(match.index, match.index + name.length).includes(1)
+    )
+      keys.push(['key', name]);
   }
   for (const word of wordTokens(field)) words.push(['word', word]);
 }
@@ -361,23 +404,26 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
     .filter(repoPath);
   if (!knownPaths.length) return;
 
-  const criteria = task.reviewRecovery?.criteria ?? [];
-  const explicit: SearchTerm[] = criteria.map((key) => ['key', key]);
+  const explicit: SearchTerm[] = [];
   const paths: SearchTerm[] = [];
   const keys: SearchTerm[] = [];
   const words: SearchTerm[] = [];
+  const addCriterion = (key: string) => {
+    explicit.push(['key', key]);
+    for (const word of wordTokens(key)) words.push(['word', word]);
+  };
   for (const field of taskFields) if (field) textTerms(field, knownPaths, keys, paths, words);
-  for (const word of wordTokens(criteria.join(' '))) words.push(['word', word]);
+  for (const key of task.reviewRecovery?.criteria ?? []) addCriterion(key);
   for (const comment of feedback) {
     const key = findingKey(task.id, comment);
-    if (key) explicit.push(['key', key]);
     const path = comment.location?.path;
     if (repoPath(path)) {
       explicit.push(['path', path]);
       for (const word of wordTokens(path)) words.push(['word', word]);
     }
     const body = comment.body.replace(/<!-- daddyloop:[^\s<>]+ -->\s*$/, '');
-    textTerms(body.slice(0, 240), knownPaths, undefined, paths, words);
+    textTerms(body.slice(0, 240), knownPaths, keys, paths, words);
+    if (key) addCriterion(key);
   }
   if (!explicit.length && !paths.length && !keys.length && !words.length) return;
   // Validate exact identifiers before the limit, then keep ordinary words in
