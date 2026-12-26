@@ -1769,16 +1769,17 @@ it.each(purposeProfiles)(
       members: [
         [
           base,
-          idioms[0][1] + ' ' + idioms[1][1],
-          'promise all any rejected upload resolved pending',
+          idioms[0][1] + ' ' + idioms[1][1] + ' Check seen.has() and previous.latest.',
+          'promise all any rejected upload resolved pending seen has previous latest',
         ],
         [
           token,
           idioms[2][1] +
             ' ' +
             idioms[4][1] +
-            ' jobs.all timed out. cachedPromise.all settled late. Promise.allSettled was missed.',
-          'jobs every skipped entries promise race timeout all timed out',
+            ' jobs.all timed out. cachedPromise.all settled late. Promise.allSettled was missed.' +
+            ' Check buttons.some() and task.previousPublishedReview.',
+          'jobs every skipped entries promise race timeout all timed out buttons some previous published',
         ],
         [
           clock,
@@ -1940,6 +1941,14 @@ it.each(purposeProfiles)(
           ...reviewWithModifiers.map((phrase): [string, string[]] => [phrase, []]),
           ['Promise all', []],
           ['cachedPromise.all', [token]],
+          ['seen.has', [base]],
+          ['previous.latest', [base]],
+          ['buttons.some', [token]],
+          ['task.previousPublishedReview', [token]],
+          ['seen.some', []],
+          ['previous latest', []],
+          ['xseen.has', []],
+          ['buttons.someOther', []],
           ['every', []],
           ['timestamp replay', [clock]],
         );

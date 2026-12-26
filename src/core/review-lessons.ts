@@ -344,7 +344,6 @@ const compoundPatterns = [
 ];
 const compoundPatternJson = JSON.stringify(compoundPatterns);
 
-const memberQuantifiers = new Set(['all', 'any', 'every']);
 const reviewQualifiers = new Set(['outstanding', 'remaining']);
 const reviewQualifierJson = JSON.stringify([...reviewQualifiers]);
 
@@ -564,25 +563,27 @@ function precedingNounModifier(tokens: ProseTokens, i: number, object: string | 
   );
 }
 
-// Keep the receiver/operator attached when a quantifier is part of its name.
-function qualifiedName(text: string, tokens: ProseTokens, i: number) {
-  const { word, gap, end } = tokens[i];
-  if (!memberQuantifiers.has(word) || /^[\p{L}\p{N}_$]/u.test(text.slice(end))) return;
-  const previous = tokens[i - 1];
-  if (!previous) return;
-  if (gap === '.') {
-    const receiver = text.slice(0, previous.end).match(/[\p{L}\p{N}_$]+$/u)?.[0];
-    if (receiver && /\p{L}/u.test(receiver)) return receiver.toLowerCase() + '.' + word;
+// A dotted name can lose even its receiver to the stop list (previous.latest).
+// Match the whole expression on both sides without admitting its words on their own.
+function qualifiedNames(markdown: string) {
+  const names = new Set<string>();
+  if (!markdown.includes('.') && !/\ball\b/i.test(markdown)) return names;
+  const text = visibleProse(markdown);
+  const member =
+    /(?<![\p{L}\p{N}_$@./\\-])[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)+(?![\p{L}\p{N}_$@/\\-])/gu;
+  for (const [name] of text.matchAll(member)) {
+    const parts = new Set(wordSpellings(name).map((part) => part.toLowerCase()));
+    if (parts.size >= 2 && [...parts].some((part) => stop.has(part))) names.add(name);
   }
-  if (word === 'all' && /^[ \t]+$/.test(gap) && /^(?:union|intersect|except)$/.test(previous.word))
-    return previous.word + ' ' + word;
+  for (const [, operator] of text.matchAll(/\b(union|intersect|except)[ \t]+all\b/gi))
+    names.add(operator.toLowerCase() + ' all');
+  return names;
 }
 
 function proseEvidence(text: string) {
   const tokens = compoundTokens(text);
   const compounds: [string, string][] = [];
   const subjects = new Set<string>();
-  const names = new Map<string, string>();
   const requestTerms = new Map<string, boolean>();
   for (const [i, first] of tokens.entries()) {
     const isRequest = requestNoun.test(first.word);
@@ -594,8 +595,6 @@ function proseEvidence(text: string) {
       (reviewQualifiers.has(first.word) && reviewObjectIndex(tokens, i) === undefined)
     )
       subjects.add(first.word);
-    const name = qualifiedName(text, tokens, i);
-    if (name) names.set(name, tokens[i - 1].word);
 
     const second = tokens[i + 1];
     if (!second || isReviewAction) continue;
@@ -610,7 +609,7 @@ function proseEvidence(text: string) {
     if (first.word === 'requests' && !identifierGap.test(second.gap)) continue;
     compounds.push([first.word, second.word]);
   }
-  return { compounds, subjects, requestTerms, names };
+  return { compounds, subjects, requestTerms };
 }
 
 function lessonFields(lesson: Lesson) {
@@ -626,12 +625,7 @@ function fieldWords(text: string, evidence?: ReturnType<typeof proseEvidence>) {
   const spellings = wordSpellings(text);
   evidence ??= spellings.some((token) => {
     const word = token.toLowerCase();
-    return (
-      requestNoun.test(word) ||
-      contextualActions.has(word) ||
-      memberQuantifiers.has(word) ||
-      reviewQualifiers.has(word)
-    );
+    return requestNoun.test(word) || contextualActions.has(word) || reviewQualifiers.has(word);
   })
     ? proseEvidence(visibleProse(text))
     : undefined;
@@ -644,10 +638,6 @@ function fieldWords(text: string, evidence?: ReturnType<typeof proseEvidence>) {
       word,
       (reviewVocabulary.has(word) && httpMethods.has(token)) || words.get(word) === true,
     );
-    for (const [name, receiver] of evidence?.names ?? []) {
-      // The receiver counts separately, as it did when both parts were ordinary words.
-      if (receiver === word) words.set(name, true);
-    }
   }
   return { words, evidence };
 }
@@ -668,6 +658,9 @@ const lessonWordFunctions = new WeakSet<Store['db']>();
 
 function registerLessonWords(db: Store['db']) {
   if (lessonWordFunctions.has(db)) return;
+  db.function('lesson_names', { deterministic: true, directOnly: true }, (text) =>
+    JSON.stringify([...qualifiedNames(String(text))]),
+  );
   db.function('lesson_words', { deterministic: true, directOnly: true }, (data) => {
     const lesson: Lesson = JSON.parse(String(data));
     const evidence = lessonFields(lesson).map(([field], i) =>
@@ -686,7 +679,7 @@ function registerLessonWords(db: Store['db']) {
 }
 
 type SearchTerm = [
-  kind: 'path' | 'key' | 'word' | 'review-word',
+  kind: 'path' | 'key' | 'name' | 'word' | 'review-word',
   value: string,
   subject?: boolean,
   compound?: boolean,
@@ -695,9 +688,7 @@ type SearchTerm = [
 function wordTerms(text: string): SearchTerm[] {
   const { words, evidence } = fieldWords(text);
   return Array.from(words, ([word, intrinsicSubject]) => [
-    reviewVocabulary.has(word) || reviewQualifiers.has(word) || evidence?.names.has(word)
-      ? 'review-word'
-      : 'word',
+    reviewVocabulary.has(word) || reviewQualifiers.has(word) ? 'review-word' : 'word',
     word,
     intrinsicSubject || evidence?.subjects.has(word),
     evidence?.requestTerms.get(word),
@@ -785,6 +776,7 @@ function textTerms(
       keys.push(['key', name]);
   }
   words.push(...wordTerms(field));
+  for (const name of qualifiedNames(field)) words.push(['name', name]);
 }
 
 export function savePublishedLesson(store: Store, task: Task) {
@@ -919,10 +911,14 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         FROM json_each($query)
       ), query AS (
         SELECT kind,term,max(subject) AS subject,max(compound) AS compound FROM input
-        WHERE kind IN ('word','review-word')
+        WHERE kind IN ('word','review-word','name')
           OR kind='key' AND term IN (SELECT criterion FROM eligible)
           OR kind='path' AND term IN (SELECT path FROM known_paths)
         GROUP BY kind,term ORDER BY min(position) LIMIT 96
+      ), named_lessons AS (
+        SELECT l.id FROM eligible l CROSS JOIN json_each(lesson_names(json_extract(l.data,'$.text'))) n
+        WHERE EXISTS (SELECT 1 FROM query WHERE kind='name')
+          AND n.value IN (SELECT term FROM query WHERE kind='name')
       ), indexed_hits AS MATERIALIZED (
         SELECT t.lesson_id,q.term,q.kind,t.weight,q.subject
         FROM query q JOIN review_lesson_terms t ON t.term=q.term AND t.repository=$repository
@@ -940,7 +936,8 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         SELECT l.*,
           (l.component IN (SELECT term FROM query WHERE kind='path')
             OR l.test IN (SELECT term FROM query WHERE kind='path')) AS exact_path,
-          l.criterion IN (SELECT term FROM query WHERE kind='key') AS exact_key
+          l.criterion IN (SELECT term FROM query WHERE kind='key') AS exact_key,
+          l.id IN (SELECT id FROM named_lessons) AS exact_name
         FROM eligible l
       ), missing_review_words AS MATERIALIZED (
         SELECT l.id,q.term,q.subject
@@ -982,10 +979,10 @@ export function matchingReviewLessons(store: Store, task: Task, job: Job, budget
         GROUP BY h.lesson_id
       )
       SELECT l.data FROM exact_matches l LEFT JOIN words w ON w.lesson_id=l.id
-       WHERE exact_path OR exact_key OR (
+       WHERE exact_path OR exact_key OR exact_name OR (
          hits>=2 AND score>=2 AND (has_subject OR l.id IN (SELECT id FROM technical_compounds))
        )
-      ORDER BY exact_path DESC,exact_key DESC,score DESC,confirmed_at DESC,id LIMIT 3`,
+      ORDER BY exact_path DESC,exact_key DESC,exact_name DESC,score DESC,confirmed_at DESC,id LIMIT 3`,
     )
     .all({
       ...scope,
