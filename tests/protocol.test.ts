@@ -218,6 +218,7 @@ it('applies separate role models and efforts on thread start, resume and every t
       const job = {
         ...f.job(),
         role,
+        kind: role === 'author' ? ('fix' as const) : ('review' as const),
         profile: { engine: 'codex' as const, model, effort: 'max' as const },
         instructions: { prompt: `Custom ${role} instructions for this task.` },
       };
@@ -244,11 +245,15 @@ it('applies separate role models and efforts on thread start, resume and every t
         model,
         effort: 'max',
       });
-      expect(
-        packets.find(
-          (packet) => packet.method === (role === 'reviewer' ? 'thread/resume' : 'thread/start'),
-        ).params.developerInstructions,
-      ).toContain(job.instructions.prompt);
+      const instructions = packets.find(
+        (packet) => packet.method === (role === 'reviewer' ? 'thread/resume' : 'thread/start'),
+      ).params.developerInstructions;
+      expect(instructions).toContain(job.instructions.prompt);
+      expect(instructions).toContain(
+        role === 'author'
+          ? 'extend that table to other sources'
+          : 'independently find another source of the same outcome',
+      );
       const injected = packets.find((packet) => packet.method === 'thread/inject_items');
       if (role === 'reviewer') {
         expect(injected.params.threadId).toBe('thread-fixture');
@@ -257,7 +262,8 @@ it('applies separate role models and efforts on thread start, resume and every t
           role: 'developer',
           content: [{ type: 'input_text', text: expect.stringContaining(job.instructions.prompt) }],
         });
-        expect(injected.params.items[0].content[0].text).toContain('~/.tokens');
+        expect(injected.params.items[0].content[0].text).toBe(instructions);
+        expect(instructions).toContain('~/.tokens');
         expect(packets.indexOf(injected)).toBeLessThan(
           packets.findIndex((packet) => packet.method === 'turn/start'),
         );

@@ -345,13 +345,17 @@ it.each(quotaAdmissionCases)(
       const [assigned] = f.store.activeJobs(task.id);
       expect(assigned.kind).toBe(stage);
 
+      const regressionGuidance =
+        stage === 'plan' ? 'find every reachable source' : 'extend that table to other sources';
       const denied = new CodexRuntime({
         executable: process.execPath,
         args: [resolve('tests/fixtures/fake-codex.mjs'), 'usage-limit'],
         timeoutMs: 5000,
       });
       f.agentRuntime.run.mockImplementationOnce((input) => {
-        expect(taskSession(input).instructions).toContain('Instructions for this step');
+        const { instructions } = taskSession(input);
+        expect(instructions).toContain('Instructions for this step');
+        expect(instructions).toContain(regressionGuidance);
         return denied.run({ ...input, tools: [] });
       });
       await f.worker.tick();
@@ -436,6 +440,7 @@ it.each(quotaAdmissionCases)(
             pause === 'task' ? 'Instructions for later jobs' : 'Instructions for this step',
           ),
         );
+        expect(received.mock.lastCall?.[2]).toContain(regressionGuidance);
         if (stage === 'plan') {
           expect(next.store.getTask(task.id).reviewRecovery?.plan).toBe(
             'Exercise the final consumer',
