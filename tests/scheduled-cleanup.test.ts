@@ -307,7 +307,11 @@ it.each([true, false])(
       text: 'Run two first and preserve three.',
     });
     f.runtime.runSession.mockImplementation(async (input) => {
-      expect(input).toMatchObject({ execution: 'sandbox', readOnly: true });
+      expect(input).toMatchObject({
+        execution: 'sandbox',
+        readOnly: true,
+        owner: { kind: 'maintenance' },
+      });
       expect(input.instructions).toContain(skill.text);
       await input.onTool('choose_cleanup_order', { ids: valid ? ['two', 'one'] : ['unknown'] });
       return completed;

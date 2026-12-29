@@ -162,6 +162,7 @@ export class ClaudeRuntime implements AgentRuntime, SessionRuntime {
         cwd,
         abortController: controller,
         resume: input.threadId,
+        ...(input.owner?.kind === 'maintenance' && !input.threadId && { persistSession: false }),
         model: input.profile?.model,
         effort: input.profile?.effort as Options['effort'],
         systemPrompt: {

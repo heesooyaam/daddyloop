@@ -345,9 +345,14 @@ it('exposes only Codex commentary through the public assistant callback', async 
   ]);
 });
 
-it.each(['host', 'sandbox'] as const)(
-  'uses the shared %s execution mode for Codex start and turns',
-  async (execution) => {
+it.each([
+  ['host', 'daddy'],
+  ['sandbox', 'worker'],
+  ['sandbox', 'maintenance'],
+  ['host', 'maintenance'],
+] as const)(
+  'uses the shared %s execution mode for Codex start and turns (%s)',
+  async (execution, kind) => {
     const dir = mkdtempSync(join(tmpdir(), 'daddyloop-execution-'));
     vi.stubEnv('DADDYLOOP_CODEX_COMPACT_AT', execution === 'host' ? undefined : '-1');
     try {
@@ -358,6 +363,7 @@ it.each(['host', 'sandbox'] as const)(
         timeoutMs: 5000,
       });
       await runtime.runSession({
+        owner: { kind, groupId: 'session', runId: 'run' },
         execution,
         processScope: {
           cacheDir: dir,
@@ -378,6 +384,7 @@ it.each(['host', 'sandbox'] as const)(
         .map((line) => JSON.parse(line));
       const start = packets.find((packet) => packet.method === 'thread/start').params;
       const turn = packets.find((packet) => packet.method === 'turn/start').params;
+      expect(start.ephemeral ?? false).toBe(kind === 'maintenance');
       expect(start.approvalPolicy).toBe('never');
       expect(start.config).not.toHaveProperty('model_auto_compact_token_limit');
       expect(start.sandbox).toBe(execution === 'host' ? 'danger-full-access' : 'workspace-write');
@@ -446,6 +453,7 @@ it('starts a read-only plan and resumes the same Codex thread with the developer
       .map((line) => JSON.parse(line));
     const start = packets.filter((p) => p.method === 'thread/start');
     expect(start).toHaveLength(1);
+    expect(start[0].params.ephemeral).not.toBe(true);
     expect(start[0].params.dynamicTools.map((t: { name: string }) => t.name)).toEqual([
       'read_review',
       'record_decision',

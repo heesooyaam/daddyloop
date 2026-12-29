@@ -622,6 +622,7 @@ export class CodexRuntime implements AgentRuntime, SessionRuntime {
         const response = await rpc.request<{ thread: { id: string } }>('thread/start', {
           ...common,
           serviceName: 'daddyloop',
+          ...(input.owner?.kind === 'maintenance' && { ephemeral: true }),
           dynamicTools: (initialTools ?? tools).filter((tool) => !isHistoryTool(tool)),
         });
         threadId = response.thread.id;
