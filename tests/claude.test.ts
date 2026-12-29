@@ -30,6 +30,7 @@ it('routes Claude tools, structured output, model/effort and native resume throu
   let closed = false;
   const connect: ClaudeQuery = vi.fn(({ options }) => {
     expect(options?.resume).toBe('native-session');
+    expect(options?.persistSession).not.toBe(false);
     expect(options?.model).toBe('sonnet[1m]');
     expect(options?.effort).toBe('max');
     expect(options?.settingSources).toEqual([]);
@@ -175,7 +176,7 @@ it('never advances a malformed, failed, missing or cancelled Claude result', asy
     { type: 'result', subtype: 'error_max_turns', errors: ['Turn limit'] },
   ]) {
     let closed = false;
-    const connect = (() =>
+    const connect = vi.fn((() =>
       Object.assign(
         (async function* () {
           if (message) yield message;
@@ -185,10 +186,11 @@ it('never advances a malformed, failed, missing or cancelled Claude result', asy
             closed = true;
           },
         },
-      )) as unknown as ClaudeQuery;
+      )) as unknown as ClaudeQuery);
     const runtime = new ClaudeRuntime({ connect });
     await expect(
       runtime.runSession({
+        owner: { kind: 'maintenance', groupId: 'session', runId: 'run' },
         cwd: tmpdir(),
         prompt: '',
         readOnly: true,
@@ -199,6 +201,7 @@ it('never advances a malformed, failed, missing or cancelled Claude result', asy
         onTool: vi.fn(),
       }),
     ).rejects.toThrow();
+    expect(connect.mock.calls[0][0].options?.persistSession).toBe(false);
     expect(closed).toBe(true);
   }
   const connect = vi.fn(),

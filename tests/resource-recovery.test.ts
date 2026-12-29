@@ -102,6 +102,8 @@ it('asks daddy to repair resource pressure without allocating a repository and k
     expect(f.context.prepare).toHaveBeenCalledOnce();
     expect(f.daddy.group(group.id).resourceWait).toBeUndefined();
     expect(f.calls[0].cwd).toBe(join(f.dir, 'maintenance'));
+    expect(f.calls[0].owner?.kind).toBe('maintenance');
+    expect(f.calls[1].owner?.kind).toBe('daddy');
   } finally {
     await f.close();
   }
