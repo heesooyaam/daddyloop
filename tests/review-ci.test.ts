@@ -40,7 +40,15 @@ async function setup() {
   return { ...f, current, ci, worker, run };
 }
 
-it.each(['same head', 'different head', 'cancelled during lookup'])(
+const evidenceCases = [
+  'same head',
+  'same head without timings',
+  'missing steps',
+  'different head',
+  'cancelled during lookup',
+];
+
+it.each(evidenceCases)(
   'only attaches matching CI evidence at reviewer admission (%s)',
   async (change) => {
     const f = await setup();
@@ -48,6 +56,7 @@ it.each(['same head', 'different head', 'cancelled during lookup'])(
     try {
       const read = vi.fn(async () => {
         if (change === 'cancelled during lookup') await f.engine.action(id, 'pause');
+        if (change === 'missing steps') return;
         return {
           head: change === 'different head' ? 'f'.repeat(40) : f.current().revision!.head,
           workflow: '.github/workflows/test.yml',
@@ -56,7 +65,9 @@ it.each(['same head', 'different head', 'cancelled during lookup'])(
           jobId: 9,
           runner: 'ubuntu-24.04',
           commands: ['npm ci', 'npm run check'],
-          commandDurationsSeconds: [null, 1271],
+          ...(change !== 'same head without timings' && {
+            commandDurationsSeconds: [null, 1271],
+          }),
         };
       });
       Object.assign(f.provider, { reviewSteps: read });
@@ -76,20 +87,55 @@ it.each(['same head', 'different head', 'cancelled during lookup'])(
       expect(f.run).toHaveBeenCalledOnce();
       const runInput = f.run.mock.calls[0][0];
       const input = taskSession(runInput);
+      const verified = change === 'same head' || change === 'same head without timings';
       expect(input.prompt).toContain('fresh checks');
-      expect(input.prompt.includes('"jobId":9')).toBe(change === 'same head');
+      expect(input.prompt.includes('"attempt":2')).toBe(verified);
+      expect(input.prompt.includes('"jobId":9')).toBe(verified);
       expect(input.prompt.includes('"commandDurationsSeconds":[null,1271]')).toBe(
         change === 'same head',
       );
+      expect(input.prompt.includes('measured in CI')).toBe(change === 'same head');
+      expect(input.prompt).toContain(
+        'Report incomplete when the full review could not be finished',
+      );
+      if (verified) {
+        expect(input.prompt).toContain(
+          'skip duplicate suites and costly subsets regardless of command',
+        );
+        expect(input.prompt).toContain(
+          'name the untested case, pick the smallest check and leave time to record the review',
+        );
+        expect(input.prompt).toContain(
+          'Still check explicit requirements, discrepancies and unknown or partial coverage',
+        );
+        expect(input.prompt).toContain(
+          'Independently test pinned and broken versions and adjacent cases',
+        );
+      } else {
+        expect(input.prompt).toContain('Names alone do not prove coverage');
+        expect(input.prompt).not.toContain('skip duplicate suites and costly subsets');
+      }
+      expect(input.prompt.endsWith(runInput.prompt)).toBe(true);
       if (change === 'same head') {
         expect(input.prompt).toContain('remaining turn time');
-        expect(input.prompt).toContain('measured in CI');
         expect(input.prompt).not.toMatch(/started_at|completed_at/);
 
         const { commandDurationsSeconds, ...push } = runInput.reviewSteps!;
         const probe = { ...runInput, prompt: '', reviewSteps: push };
         const plain = taskSession(probe).prompt;
         const timed = taskSession(runInput).prompt.slice(0, -runInput.prompt.length);
+        const evidence = { head: push.head, successfulChecks: ['fresh checks'] };
+        // Keep the pre-change room for evidence independent of the current wording.
+        for (const [steps, overhead, expected] of [
+          [push, 482, plain],
+          [runInput.reviewSteps, 658, timed],
+        ] as const) {
+          const length = JSON.stringify({ ...evidence, push: steps }).length + overhead;
+          const prompt = 'p'.repeat(codexInputLimit - length);
+          expect(taskSession({ ...runInput, prompt, reviewSteps: steps }).prompt).toBe(
+            expected + prompt,
+          );
+        }
         for (const [prefix, expected] of [
           [timed, timed],
           [plain, plain],
